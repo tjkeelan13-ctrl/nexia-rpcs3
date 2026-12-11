@@ -61,11 +61,13 @@
 #include <stb_image_write.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 #include <unordered_map>
@@ -117,6 +119,7 @@ namespace
 
 	// Latest frame from the Vulkan renderer, picked up by the UI thread.
 	std::mutex g_frame_mutex;
+	std::condition_variable g_frame_ready;
 	// First fatal log line since the last boot, shown on the error screen (guarded by g_frame_mutex).
 	std::string g_fatal_text;
 	void start_background_precompile(u32 ticks);
@@ -1583,6 +1586,7 @@ namespace
 		bool have_frame = false;
 		bool frame_live = false; // a frame counts as live until it has gone a second without changing
 		ID3D11Texture2D* texture = nullptr;
+		u64 serial = 0; // Last submitted image observed under g_frame_mutex.
 	};
 
 	game_frame update_game_frame(ID3D11Device* dev, ID3D11DeviceContext* ctx, shell_state st, bool new_game = false)
@@ -1591,6 +1595,7 @@ namespace
 		static ID3D11Texture2D* frame_tex = nullptr;
 		static std::vector<u8> shown_pixels;
 		bool have_frame = false, upload = false;
+		u64 serial = 0;
 		if (st == shell_state::running || st == shell_state::booting)
 		{
 			std::lock_guard lock(g_frame_mutex);
@@ -1600,6 +1605,7 @@ namespace
 				g_frame_serial = 0;
 				shown_serial = 0;
 			}
+			serial = g_frame_serial;
 			if (g_frame_serial && g_frame_width == c_display_width && g_frame_height == c_display_height)
 			{
 				if (!frame_tex)
@@ -1629,7 +1635,7 @@ namespace
 		static auto last_new_frame = std::chrono::steady_clock::now();
 		if (upload)
 			last_new_frame = std::chrono::steady_clock::now();
-		return {have_frame, have_frame && std::chrono::steady_clock::now() - last_new_frame < std::chrono::seconds(1), frame_tex};
+		return {have_frame, have_frame && std::chrono::steady_clock::now() - last_new_frame < std::chrono::seconds(1), frame_tex, serial};
 	}
 
 	// While a game boots without a frame (first boots compile PPU code for minutes), or while
@@ -1650,7 +1656,7 @@ namespace
 		const u32 total = g_progr_ptotal, done = g_progr_pdone;
 		const u32 ftotal = g_progr_ftotal, fdone = g_progr_fdone;
 		const bool compiling = (total && done < total) || (ftotal && fdone < ftotal);
-		const std::string text = compiling ? std::string() : std::string(g_progr_text);
+		const std::string text = !compiling && !have_frame && st == shell_state::booting ? std::string(g_progr_text) : std::string{};
 
 		// Over a picture, only when a compile has run 1.5 s (short on-demand compiles don't flash it).
 		static bool was_compiling = false;
@@ -2032,6 +2038,8 @@ namespace
 		const xaml_gfx& g = g_xaml_gfx;
 		static const float dark[4] = {0.08f, 0.085f, 0.105f, 1};
 		bool was_in_game = false;
+		std::optional<u64> presented_serial;
+		std::chrono::steady_clock::time_point refresh_at{};
 		u32 frames = 0;
 		HRESULT last_hr = S_OK;
 
@@ -2049,14 +2057,27 @@ namespace
 				g_xaml_have_frame = false;
 				g_xaml_frame_live = false;
 				was_in_game = false;
+				presented_serial.reset();
 				Sleep(33);
 				continue;
 			}
 
-			const game_frame game = update_game_frame(g.dev, g.ctx, st, in_game && !was_in_game);
+			const bool new_game = in_game && !was_in_game;
+			const game_frame game = update_game_frame(g.dev, g.ctx, st, new_game);
 			was_in_game = in_game;
 			g_xaml_have_frame = game.have_frame;
 			g_xaml_frame_live = game.frame_live;
+
+			// The compositor holds the last image. Only a new frame needs a full GPU copy and flip.
+			// Poll controller and state on timeout, and present at least once a second while idle.
+			const u64 display_serial = game.have_frame ? game.serial : 0;
+			if (!new_game && (st == shell_state::running || st == shell_state::booting)
+				&& presented_serial == display_serial && std::chrono::steady_clock::now() < refresh_at)
+			{
+				std::unique_lock lock(g_frame_mutex);
+				g_frame_ready.wait_for(lock, std::chrono::milliseconds(16), [&] { return g_frame_serial != game.serial; });
+				continue;
+			}
 
 			if (game.have_frame)
 			{
@@ -2070,6 +2091,15 @@ namespace
 				g.ctx->ClearRenderTargetView(g.rtv, dark);
 			}
 			const HRESULT hr_present = g.sc->Present(1, 0);
+			if (hr_present == S_OK)
+			{
+				presented_serial = display_serial;
+				refresh_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+			}
+			else
+			{
+				presented_serial.reset();
+			}
 			if (++frames == 1 || hr_present != last_hr)
 				sys_log.notice("UWP: XAML frame %u, state %u, Present: 0x%08x", frames, static_cast<u32>(st), static_cast<u32>(hr_present));
 			if (hr_present == DXGI_ERROR_DEVICE_REMOVED || hr_present == DXGI_ERROR_DEVICE_RESET)
@@ -2136,7 +2166,7 @@ namespace
 		const u32 total = g_progr_ptotal, done = g_progr_pdone;
 		const u32 ftotal = g_progr_ftotal, fdone = g_progr_fdone;
 		const bool compiling = (total && done < total) || (ftotal && fdone < ftotal);
-		const std::string text = compiling ? std::string() : std::string(g_progr_text);
+		const std::string text = !compiling && !have_frame && st == shell_state::booting ? std::string(g_progr_text) : std::string{};
 
 		const auto now = std::chrono::steady_clock::now();
 		if (compiling && !was_compiling)
@@ -2213,11 +2243,14 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height)
 {
 	std::lock_guard spare_lock(g_frame_spare_mutex);
 	g_frame_spare.assign(static_cast<const u8*>(bgra_pixels), static_cast<const u8*>(bgra_pixels) + usz{width} * height * 4);
-	std::lock_guard lock(g_frame_mutex);
-	g_frame_pixels.swap(g_frame_spare);
-	g_frame_width = width;
-	g_frame_height = height;
-	g_frame_serial++;
+	{
+		std::lock_guard lock(g_frame_mutex);
+		g_frame_pixels.swap(g_frame_spare);
+		g_frame_width = width;
+		g_frame_height = height;
+		g_frame_serial++;
+	}
+	g_frame_ready.notify_one();
 }
 
 // Called by the emulator for unrecoverable errors.

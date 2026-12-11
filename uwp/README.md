@@ -139,6 +139,8 @@ MAKEMSIX=/path/to/makemsix uwp/package/package.sh build-uwp NexiaRPCS3.appx cert
 
 ### Local diagnostics
 
+The XAML game panel wakes on newly submitted PS3 frames. During a static image or loading screen it reuses the displayed picture and refreshes the surface once per second. When testing, watch the Pod and Popit for flicker and confirm that the picture resumes immediately after the Xbox pause menu closes.
+
 The Nexia app excludes the upstream log uploader from its build. The `startup PPU modules ready` line in `LocalState/rpcs3/RPCS3.log` measures startup analysis and initialization. Compare it with time to the first interactive screen on the same console and drive.
 
 ### Version and update notice
