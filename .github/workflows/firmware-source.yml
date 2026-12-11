@@ -1,0 +1,25 @@
+name: Verify PlayStation firmware source
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [xbox/first-run-and-cache, main]
+    paths:
+      - 'uwp/app/uwp_firmware.h'
+      - 'uwp/app/uwp_firmware.cpp'
+      - 'uwp/app/test/firmware_source_test.py'
+      - '.github/workflows/firmware-source.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stream the official PUP and verify the bytes used by the Xbox installer
+        run: python3 uwp/app/test/firmware_source_test.py
