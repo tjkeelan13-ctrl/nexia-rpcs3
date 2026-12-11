@@ -1110,16 +1110,7 @@ namespace uwp_frontend
 
 			std::thread([path, online, prog = g_job.get()]()
 			{
-				std::string error;
-				try
-				{
-					error = online ? uwp_firmware::download_and_install(*prog) : uwp_firmware::install(path, *prog);
-				}
-				catch (const std::exception& e)
-				{
-					ui_log.error("Firmware setup failed: %s", e.what());
-					error = "Firmware setup stopped. Check the drive and available space, then try again.";
-				}
+				const std::string error = online ? uwp_firmware::download_and_install(*prog) : uwp_firmware::install(path, *prog);
 				const std::string version = prog->version;
 
 				// Unmount and pick the firmware up for the next boot, on the main thread.

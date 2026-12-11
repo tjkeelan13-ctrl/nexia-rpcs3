@@ -17,9 +17,9 @@
 
 #include <algorithm>
 #include <array>
-#include <exception>
 #include <memory>
 #include <curl/curl.h>
+#include "uwp_storage.h"
 
 LOG_CHANNEL(fw_log, "UWPFW");
 
@@ -173,14 +173,7 @@ namespace uwp_firmware
 			if (!size || count > (download_size - received) / size || t.prog.download.load() == download_state::cancelled)
 				return 0;
 			const size_t bytes = size * count;
-			try
-			{
-				t.write_failed = t.file.write(data, bytes) != bytes;
-			}
-			catch (const std::exception&)
-			{
-				t.write_failed = true;
-			}
+			t.write_failed = !uwp_storage::write_all(t.file, data, bytes);
 			if (t.write_failed || mbedtls_sha256_update_ret(&t.hash, reinterpret_cast<const u8*>(data), bytes))
 				return 0;
 			t.prog.received = received + static_cast<u32>(bytes);

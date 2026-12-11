@@ -14,6 +14,7 @@
 #include "winrt_min.h"
 #include "uwp_frontend.h"
 #include "uwp_localized.h"
+#include "uwp_storage.h"
 #include "uwp_xaml.h"
 
 #include "Emu/System.h"
@@ -265,7 +266,8 @@ namespace
 			if (fs::file f{marker})
 			{
 				preferred = f.to_string();
-				saved = !preferred.empty();
+				saved = !preferred.empty() && preferred.front() >= 'D' && preferred.front() <= 'Z'
+					&& std::string_view(preferred).substr(1) == ":/RPCS3/";
 			}
 			// Existing installations recorded their original cache drive in hdd_home.
 			if (!saved)
@@ -299,16 +301,11 @@ namespace
 		for (const drive& candidate : drives)
 		{
 			const std::string dir = candidate.dir + "cache/";
-			try
-			{
-				if (!fs::create_path(dir))
-					continue;
-				// A private temporary file avoids overwriting an existing file on the user's drive.
-				fs::pending_file probe(dir + "write_test");
-				if (!probe.file || probe.file.write("ok", 2) != 2)
-					continue;
-			}
-			catch (const std::exception&)
+			if (!fs::create_path(dir))
+				continue;
+			// A private temporary file avoids overwriting an existing file on the user's drive.
+			fs::pending_file probe(dir + "write_test");
+			if (!uwp_storage::write_all(probe.file, "ok", 2))
 			{
 				note += "; write failed on " + dir;
 				continue;
@@ -319,16 +316,10 @@ namespace
 			// A temporary fallback must not displace a disconnected drive.
 			if (override_dir.empty() && !saved)
 			{
-				try
-				{
-					fs::pending_file home(marker);
-					if (!home.file || home.file.write(candidate.dir.data(), candidate.dir.size()) != candidate.dir.size() || !home.commit())
-						note += "; could not remember cache drive";
-				}
-				catch (const std::exception&)
-				{
+				// An interrupted preference write is ignored and reconstructed from hdd_home on next launch.
+				const fs::file home(marker, fs::rewrite);
+				if (!uwp_storage::write_all(home, candidate.dir.data(), candidate.dir.size()))
 					note += "; could not remember cache drive";
-				}
 			}
 			return note + "; cache on " + dir;
 		}

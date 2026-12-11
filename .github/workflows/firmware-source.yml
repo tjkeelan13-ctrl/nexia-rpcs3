@@ -14,6 +14,7 @@ on:
       - 'uwp/app/test/compile_startup.py'
       - 'rpcs3/Emu/Cell/PPUThread.cpp'
       - 'uwp/app/uwp_firmware.h'
+      - 'uwp/app/uwp_storage.h'
       - 'uwp/app/uwp_firmware.cpp'
       - 'uwp/app/test/firmware_source_test.py'
       - '.github/workflows/firmware-source.yml'
