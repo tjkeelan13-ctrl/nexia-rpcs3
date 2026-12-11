@@ -105,15 +105,14 @@ export UWP_EXTRA_FILES=build-dzn/src/microsoft/vulkan/vulkan_dzn.dll:/path/dxil.
 MAKEMSIX=/path/to/makemsix uwp/package/package.sh build-uwp NexiaRPCS3.appx cert.pfx <password>
 ```
 
-`dxil.dll`/`dxcompiler.dll` come from the NuGet package Microsoft.Direct3D.DXC. Bump `Version=` in
-`uwp/package/AppxManifest.xml` for every build you install (builds are numbered 0.1.34.x now).
+`dxil.dll` and `dxcompiler.dll` come from the Microsoft.Direct3D.DXC NuGet package. The package version displayed by the menu comes from `uwp/package/AppxManifest.xml`. Increase it when preparing an upgrade to an installed build.
 
 ## Installing on the Xbox
 
+Download and extract the **NexiaRPCS3-Xbox-Beta** artifact from a successful [Xbox beta package build](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/workflows/xbox-beta.yml).
+
 1. Put the console in Developer Mode and open the Device Portal (`https://<xbox-ip>:11443/`).
-2. Home > Add, pick the `.appx` (first time: as a dependency also
-   `Microsoft.UI.Xaml.2.8.appx` (x64) from the Microsoft.UI.Xaml 2.8.7 NuGet package,
-   `tools/AppX/x64/Release`), install.
+2. In **Home > Add**, select `NexiaRPCS3-Xbox-Beta.appx`. On first install add the included `Microsoft.UI.Xaml.2.8.appx` as a dependency, then install.
 3. In Dev Home, select Nexia RPCS3 > View details and set **App type: Game** (5 GB RAM instead of 1 GB).
    A reinstall can reset this.
 4. On **Install**, confirm **Install PS3 firmware 4.93 from PlayStation**, or select a local `PS3UPDAT.PUP`. The download uses temporary cache-drive space, checks the full file against a pinned SHA-256 and passes the verified file to the existing PUP installer. Boot the XMB or a game from **Games**.
