@@ -2,7 +2,7 @@
 
 This technical guide covers the Nexia fork of the experimental RPCS3 Xbox port. The compatibility table below comes from upstream console tests.
 
-The port is one app package (`RPCS3Xbox`): a XAML controller menu (games, installs, settings) plus
+The port is one development package (`NexiaRPCS3.Dev`): a XAML controller menu (games, installs, settings) plus
 the full emulator. It is built on Linux with a zig/clang cross toolchain, needs no Qt and no Windows
 PC, and is installed through the Xbox Device Portal.
 
@@ -102,7 +102,7 @@ Garden Warfare crash). Release builds use LTO (`-DUSE_LTO=ON`) for the XMB's 60 
 
 ```sh
 export UWP_EXTRA_FILES=build-dzn/src/microsoft/vulkan/vulkan_dzn.dll:/path/dxil.dll:/path/dxcompiler.dll:/path/DXIL-LICENSE.txt
-MAKEMSIX=/path/to/makemsix uwp/package/package.sh build-uwp RPCS3Xbox.appx cert.pfx <password>
+MAKEMSIX=/path/to/makemsix uwp/package/package.sh build-uwp NexiaRPCS3.appx cert.pfx <password>
 ```
 
 `dxil.dll`/`dxcompiler.dll` come from the NuGet package Microsoft.Direct3D.DXC. Bump `Version=` in
@@ -114,7 +114,7 @@ MAKEMSIX=/path/to/makemsix uwp/package/package.sh build-uwp RPCS3Xbox.appx cert.
 2. Home > Add, pick the `.appx` (first time: as a dependency also
    `Microsoft.UI.Xaml.2.8.appx` (x64) from the Microsoft.UI.Xaml 2.8.7 NuGet package,
    `tools/AppX/x64/Release`), install.
-3. In Dev Home, select RPCS3Xbox > View details and set **App type: Game** (5 GB RAM instead of 1 GB).
+3. In Dev Home, select Nexia RPCS3 > View details and set **App type: Game** (5 GB RAM instead of 1 GB).
    A reinstall can reset this.
 4. On **Install**, confirm **Install PS3 firmware 4.93 from PlayStation**, or select a local `PS3UPDAT.PUP`. The download uses temporary cache-drive space, checks the full file against a pinned SHA-256 and passes the verified file to the existing PUP installer. Boot the XMB or a game from **Games**.
 

@@ -1,0 +1,133 @@
+name: Xbox beta package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [xbox/first-run-and-cache]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xbox-beta-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the UWP resources and native patch parser
+        run: |
+          python3 -c 'from pathlib import Path; from xml.etree import ElementTree as ET; [ET.parse(p) for p in Path("uwp/app/xaml").glob("*.xaml")]; ET.parse("uwp/package/AppxManifest.xml")'
+          python3 uwp/app/gen_xaml_pages.py uwp/app/xaml "$RUNNER_TEMP/uwp_xaml_pages.inc"
+          c++ -std=c++20 -Iuwp/app uwp/app/uwp_patches_json.cpp uwp/app/test/patches_json_test.cpp -o "$RUNNER_TEMP/patch-test"
+          "$RUNNER_TEMP/patch-test"
+
+  llvm:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Identify compiler inputs
+        id: llvm
+        run: |
+          revision=$(git rev-parse HEAD:3rdparty/llvm/llvm)
+          echo "key=uwp-llvm-v1-$revision-zig-0.15.2-${{ hashFiles('uwp/toolchain/*') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: restore
+        with:
+          path: deps/llvm
+          key: ${{ steps.llvm.outputs.key }}
+      - name: Cross-build LLVM
+        if: steps.restore.outputs.cache-hit != 'true'
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: 3
+        run: |
+          git submodule update --init --depth 1 3rdparty/llvm/llvm
+          python3 -m venv "$RUNNER_TEMP/cross"
+          source "$RUNNER_TEMP/cross/bin/activate"
+          pip install ziglang==0.15.2
+          sudo apt-get update -qq
+          sudo apt-get install -y clang llvm-18 ninja-build
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          uwp/toolchain/build-llvm.sh "$RUNNER_TEMP/llvm-build" "$PWD/deps/llvm"
+          test -f deps/llvm/lib/cmake/llvm/LLVMConfig.cmake
+      - uses: actions/cache/save@v4
+        if: steps.restore.outputs.cache-hit != 'true'
+        with:
+          path: deps/llvm
+          key: ${{ steps.llvm.outputs.key }}
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+
+  emulator:
+    needs: llvm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: deps/llvm
+          key: ${{ needs.llvm.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Prepare and compile the Xbox executables
+        run: |
+          git submodule update --init --recursive --depth 1
+          python3 -m venv "$RUNNER_TEMP/cross"
+          source "$RUNNER_TEMP/cross/bin/activate"
+          pip install ziglang==0.15.2
+          sudo apt-get update -qq
+          sudo apt-get install -y llvm-18 nasm ninja-build
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          git clone --depth 1 --branch n8.1 https://github.com/FFmpeg/FFmpeg.git "$RUNNER_TEMP/ffmpeg"
+          test "$(git -C "$RUNNER_TEMP/ffmpeg" rev-parse HEAD)" = 9047fa1b084f76b1b4d065af2d743df1b40dfb56
+          git clone --depth 1 --branch v1.4.335 https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/vulkan"
+          test "$(git -C "$RUNNER_TEMP/vulkan" rev-parse HEAD)" = 2fa203425eb4af9dfc6b03f97ef72b0b5bcb8350
+          uwp/toolchain/build-ffmpeg.sh "$RUNNER_TEMP/ffmpeg" "$RUNNER_TEMP/ffbuild" "$RUNNER_TEMP/ffinstall"
+          cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$PWD/uwp/toolchain/toolchain-uwp.cmake" \
+            -DCMAKE_BUILD_TYPE=Release -DRPCS3_UWP=ON -DRPCS3_UWP_FFMPEG_LIB_DIR="$RUNNER_TEMP/ffinstall/lib" \
+            -DUSE_VULKAN=ON -DRPCS3_UWP_VULKAN_INCLUDE_DIR="$RUNNER_TEMP/vulkan/include" \
+            -DWITH_LLVM=ON -DBUILD_LLVM=OFF -DSTATIC_LINK_LLVM=ON -DLLVM_DIR="$PWD/deps/llvm/lib/cmake/llvm" \
+            -DUSE_NATIVE_INSTRUCTIONS=OFF -DUSE_PRECOMPILED_HEADERS=OFF -DUSE_SDL=OFF -DUSE_FAUDIO=OFF \
+            -DUSE_SYSTEM_ZLIB=OFF -DUSE_SYSTEM_CURL=OFF -DUSE_SYSTEM_SDL=OFF \
+            -DUSE_DISCORD_RPC=OFF -DUSE_GAMEMODE=OFF -DUSE_LIBEVDEV=OFF
+          cmake --build build --parallel 3 --target rpcs3_uwp rpcs3_uwp_importcheck
+          test -s build/bin/rpcs3_uwp.exe && test -s build/bin/rpcs3_uwp_importcheck.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xbox-executables
+          path: |
+            build/bin/rpcs3_uwp.exe
+            build/bin/rpcs3_uwp_importcheck.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  package:
+    needs: emulator
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: xbox-executables
+          path: build/bin
+      - name: Assemble and sign the test package
+        shell: pwsh
+        run: ./uwp/package/package-beta.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NexiaRPCS3-Xbox-Beta
+          path: dist/
+          if-no-files-found: error

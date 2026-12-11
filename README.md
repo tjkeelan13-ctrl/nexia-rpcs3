@@ -58,7 +58,7 @@ Use an Xbox Series X|S in **Developer Mode**, a PC on the same network, an exter
 
 1. Put the console in Developer Mode (Microsoft's "Xbox Dev Mode" app and a developer account) and
    enable the Device Portal in Dev Home. Open it in a browser on your PC: `https://<your-xbox-ip>:11443/`.
-2. Use the signed test package for the build you are testing and the x64 Microsoft.UI.Xaml.2.8 dependency.
+2. The **Xbox beta package** Actions workflow produces a **NexiaRPCS3-Xbox-Beta** artifact after a successful build. Extract the app, public development certificate and x64 WinUI dependency on your PC. The test app installs alongside the original port, has its own LocalState and can reuse existing caches on your external drive.
 3. In Device Portal: **Home > Add**, choose the RPCS3 `.appx`, then on the next page add
    `Microsoft.UI.Xaml.2.8.appx` as a dependency, and install.
 4. In Dev Home, highlight **Nexia RPCS3 (Xbox Beta)**, open **View details** and choose the **Game** app type.
