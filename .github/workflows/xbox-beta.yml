@@ -136,7 +136,9 @@ jobs:
           fail-on-cache-miss: true
       - name: Prepare and compile the Xbox executables
         run: |
-          git submodule update --init --recursive --depth 1
+          # LLVM is restored as a complete SDK above.
+          mapfile -t modules < <(git ls-files --stage | awk '$1 == "160000" && $4 != "3rdparty/llvm/llvm" {print $4}')
+          git submodule update --init --recursive --depth 1 -- "${modules[@]}"
           python3 -m venv "$RUNNER_TEMP/cross"
           source "$RUNNER_TEMP/cross/bin/activate"
           pip install ziglang==0.15.2
@@ -152,7 +154,7 @@ jobs:
             -DUSE_NATIVE_INSTRUCTIONS=OFF -DUSE_PRECOMPILED_HEADERS=OFF -DUSE_SDL=OFF -DUSE_FAUDIO=OFF \
             -DUSE_SYSTEM_ZLIB=OFF -DUSE_SYSTEM_CURL=OFF -DUSE_SYSTEM_SDL=OFF \
             -DUSE_DISCORD_RPC=OFF -DUSE_GAMEMODE=OFF -DUSE_LIBEVDEV=OFF
-          cmake --build build --parallel 3 --target rpcs3_uwp rpcs3_uwp_importcheck
+          cmake --build build --parallel 3 --target rpcs3_uwp rpcs3_uwp_importcheck -- -k 0
           test -s build/bin/rpcs3_uwp.exe && test -s build/bin/rpcs3_uwp_importcheck.exe
       - uses: actions/upload-artifact@v4
         with:

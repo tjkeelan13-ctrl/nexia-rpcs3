@@ -13,6 +13,8 @@ on:
       - 'uwp/app/uwp_xaml.cpp'
       - 'uwp/app/test/compile_startup.py'
       - 'rpcs3/Emu/Cell/PPUThread.cpp'
+      - 'rpcs3/Emu/RSX/Common/BufferUtils.cpp'
+      - 'rpcs3/Emu/RSX/Common/BufferUtils_avx512.h'
       - 'uwp/app/uwp_firmware.h'
       - 'uwp/app/uwp_storage.h'
       - 'uwp/app/uwp_firmware.cpp'
