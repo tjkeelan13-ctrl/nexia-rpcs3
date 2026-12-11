@@ -5,6 +5,9 @@ on:
   push:
     branches: [xbox/first-run-and-cache, main]
     paths:
+      - 'uwp/package/package-beta.ps1'
+      - 'uwp/package/make_layout.py'
+      - 'uwp/package/AppxManifest.xml'
       - 'uwp/app/uwp_frontend.*'
       - 'uwp/app/uwp_main.cpp'
       - 'uwp/app/uwp_xaml.cpp'
@@ -57,3 +60,26 @@ jobs:
           python3 uwp/app/gen_localized.py rpcs3/rpcs3qt/localized_emu.h build/uwp_localized/uwp_localized_strings.inc
           python3 uwp/app/gen_xaml_pages.py uwp/app/xaml build/uwp_xaml/uwp_xaml_pages.inc
           python3 uwp/app/test/compile_startup.py build/compile_commands.json
+
+  verify-packaging:
+    name: Verify the Windows SDK packaging and signing steps
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Package disposable PE inputs and check the resulting signature
+        shell: pwsh
+        run: |
+          # The real release workflow supplies the source-built emulator. This job only tests packaging.
+          New-Item -ItemType Directory -Force build/bin | Out-Null
+          $fixture = Join-Path $env:SystemRoot 'System32/where.exe'
+          Copy-Item $fixture build/bin/rpcs3_uwp.exe
+          Copy-Item $fixture build/bin/rpcs3_uwp_importcheck.exe
+          ./uwp/package/package-beta.ps1
+          $signed = Get-AuthenticodeSignature dist/NexiaRPCS3-Xbox-Beta.appx
+          $expected = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path dist/NexiaRPCS3-Dev.cer).Path)
+          if (!$signed.SignerCertificate -or $signed.SignerCertificate.Thumbprint -ne $expected.Thumbprint) {
+              throw 'The package signer does not match the exported development certificate'
+          }

@@ -1,4 +1,4 @@
-"""Type-check the changed startup sources with the project's real cross-compiler flags."""
+"""Compile the edited Xbox startup sources with the project's actual UWP flags."""
 import json
 import shlex
 import subprocess
@@ -10,19 +10,20 @@ def main():
     names = {"uwp_firmware.cpp", "uwp_frontend.cpp", "uwp_main.cpp", "uwp_xaml.cpp",
              "uwp_patches.cpp", "uwp_update.cpp", "PPUThread.cpp"}
     checked = set()
+    failed = []
     for entry in json.loads(Path(sys.argv[1]).read_text()):
         name = Path(entry["file"]).name
         if name not in names or name in checked:
             continue
         args = entry.get("arguments") or shlex.split(entry["command"])
-        output = args.index("-o")
-        del args[output:output + 2]
-        args[args.index("-c")] = "-fsyntax-only"
-        print(f"Checking {name}", flush=True)
-        subprocess.run(args, cwd=entry["directory"], check=True)
+        print(f"Compiling {name}", flush=True)
+        if subprocess.run(args, cwd=entry["directory"]).returncode:
+            failed.append(name)
         checked.add(name)
-    if checked != names:
-        raise SystemExit(f"Missing translation units: {sorted(names - checked)}")
+    if missing := names - checked:
+        raise SystemExit(f"Missing translation units: {sorted(missing)}")
+    if failed:
+        raise SystemExit(f"Xbox startup sources failed to compile: {', '.join(failed)}")
 
 
 if __name__ == "__main__":
