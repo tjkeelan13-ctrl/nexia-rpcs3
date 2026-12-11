@@ -12,12 +12,11 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: xbox-beta-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   checks:
+    concurrency:
+      group: xbox-beta-${{ github.ref }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +30,10 @@ jobs:
           "$RUNNER_TEMP/patch-test"
 
   llvm:
+    # Finish the compiler once so later revisions can share its cache.
+    concurrency:
+      group: xbox-llvm-${{ github.ref }}
+      cancel-in-progress: false
     needs: checks
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -71,6 +74,9 @@ jobs:
       key: ${{ steps.llvm.outputs.key }}
 
   emulator:
+    concurrency:
+      group: xbox-emulator-${{ github.ref }}
+      cancel-in-progress: true
     needs: llvm
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -116,6 +122,9 @@ jobs:
           retention-days: 3
 
   package:
+    concurrency:
+      group: xbox-package-${{ github.ref }}
+      cancel-in-progress: true
     needs: emulator
     runs-on: windows-2022
     timeout-minutes: 20
