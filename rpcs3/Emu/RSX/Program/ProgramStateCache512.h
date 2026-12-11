@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ProgramStateCache.h"
+#include "Emu/RSX/Common/AVX512Targets.h"
 
 #include <array>
 
@@ -10,7 +11,7 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #define AVX512_ICL_FUNC
 #else
-#define AVX512_ICL_FUNC __attribute__((__target__("bmi2,avx512f,avx512bw,avx512dq,avx512cd,avx512vl,avx512bitalg,avx512ifma,avx512vbmi,avx512vbmi2,avx512vnni,avx512vpopcntdq")))
+#define AVX512_ICL_FUNC __attribute__((__target__("bmi2," RSX_AVX512_ICL_TARGET)))
 #endif
 
 static AVX512_ICL_FUNC NEVER_INLINE usz get_vertex_program_ucode_hash_512(const RSXVertexProgram &program)

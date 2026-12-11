@@ -1,19 +1,15 @@
 #pragma once
 
+#include "AVX512Targets.h"
+
 #if defined(_MSC_VER) || !defined(__SSE2__)
 #define AVX512_SSE4_1_FUNC
 #define AVX512_AVX3_FUNC
 #define AVX512_ICL_FUNC
 #else
-// The pinned Xbox Clang 20 models 512-bit vector width as a separate target feature.
-#if defined(RPCS3_UWP) && defined(__clang__) && __clang_major__ == 20
-#define RPCS3_AVX512_WIDTH ",evex512"
-#else
-#define RPCS3_AVX512_WIDTH ""
-#endif
 #define AVX512_SSE4_1_FUNC __attribute__((__target__("sse4.1")))
-#define AVX512_AVX3_FUNC __attribute__((__target__("avx512f,avx512bw,avx512dq,avx512cd,avx512vl" RPCS3_AVX512_WIDTH)))
-#define AVX512_ICL_FUNC __attribute__((__target__("avx512f,avx512bw,avx512dq,avx512cd,avx512vl,avx512bitalg,avx512ifma,avx512vbmi,avx512vbmi2,avx512vnni,avx512vpopcntdq" RPCS3_AVX512_WIDTH)))
+#define AVX512_AVX3_FUNC __attribute__((__target__(RSX_AVX512_TARGET)))
+#define AVX512_ICL_FUNC __attribute__((__target__(RSX_AVX512_ICL_TARGET)))
 #endif
 
 namespace
@@ -157,5 +153,3 @@ AVX512_AVX3_FUNC std::tuple<u32, u32, u32> upload_u32_swapped_avx3_skip_restart(
 }
 
 }
-
-#undef RPCS3_AVX512_WIDTH
