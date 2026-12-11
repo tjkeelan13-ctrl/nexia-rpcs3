@@ -73,11 +73,51 @@ jobs:
     outputs:
       key: ${{ steps.llvm.outputs.key }}
 
+  ffmpeg:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    concurrency:
+      group: xbox-ffmpeg-${{ github.ref }}
+      cancel-in-progress: false
+    outputs:
+      key: ${{ steps.inputs.outputs.key }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Identify FFmpeg inputs
+        id: inputs
+        run: echo "key=uwp-ffmpeg-n8.1-9047fa1b-zig-0.15.2-${{ hashFiles('uwp/toolchain/*') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: restore
+        with:
+          path: deps/ffmpeg
+          key: ${{ steps.inputs.outputs.key }}
+      - name: Cross-build the pinned media libraries
+        if: steps.restore.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cross"
+          source "$RUNNER_TEMP/cross/bin/activate"
+          pip install ziglang==0.15.2
+          sudo apt-get update -qq
+          sudo apt-get install -y llvm-18 nasm
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          git clone --depth 1 --branch n8.1 https://github.com/FFmpeg/FFmpeg.git "$RUNNER_TEMP/ffmpeg"
+          test "$(git -C "$RUNNER_TEMP/ffmpeg" rev-parse HEAD)" = 9047fa1b084f76b1b4d065af2d743df1b40dfb56
+          uwp/toolchain/build-ffmpeg.sh "$RUNNER_TEMP/ffmpeg" "$RUNNER_TEMP/ffbuild" "$PWD/deps/ffmpeg"
+          test -s deps/ffmpeg/lib/libavcodec.a
+      - uses: actions/cache/save@v4
+        if: steps.restore.outputs.cache-hit != 'true'
+        with:
+          path: deps/ffmpeg
+          key: ${{ steps.inputs.outputs.key }}
+
   emulator:
     concurrency:
       group: xbox-emulator-${{ github.ref }}
       cancel-in-progress: true
-    needs: llvm
+    needs: [llvm, ffmpeg]
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -89,6 +129,11 @@ jobs:
           path: deps/llvm
           key: ${{ needs.llvm.outputs.key }}
           fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: deps/ffmpeg
+          key: ${{ needs.ffmpeg.outputs.key }}
+          fail-on-cache-miss: true
       - name: Prepare and compile the Xbox executables
         run: |
           git submodule update --init --recursive --depth 1
@@ -98,13 +143,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y llvm-18 nasm ninja-build
           export PATH="/usr/lib/llvm-18/bin:$PATH"
-          git clone --depth 1 --branch n8.1 https://github.com/FFmpeg/FFmpeg.git "$RUNNER_TEMP/ffmpeg"
-          test "$(git -C "$RUNNER_TEMP/ffmpeg" rev-parse HEAD)" = 9047fa1b084f76b1b4d065af2d743df1b40dfb56
           git clone --depth 1 --branch v1.4.335 https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/vulkan"
           test "$(git -C "$RUNNER_TEMP/vulkan" rev-parse HEAD)" = 2fa203425eb4af9dfc6b03f97ef72b0b5bcb8350
-          uwp/toolchain/build-ffmpeg.sh "$RUNNER_TEMP/ffmpeg" "$RUNNER_TEMP/ffbuild" "$RUNNER_TEMP/ffinstall"
           cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$PWD/uwp/toolchain/toolchain-uwp.cmake" \
-            -DCMAKE_BUILD_TYPE=Release -DRPCS3_UWP=ON -DRPCS3_UWP_FFMPEG_LIB_DIR="$RUNNER_TEMP/ffinstall/lib" \
+            -DCMAKE_BUILD_TYPE=Release -DRPCS3_UWP=ON -DRPCS3_UWP_FFMPEG_LIB_DIR="$PWD/deps/ffmpeg/lib" \
             -DUSE_VULKAN=ON -DRPCS3_UWP_VULKAN_INCLUDE_DIR="$RUNNER_TEMP/vulkan/include" \
             -DWITH_LLVM=ON -DBUILD_LLVM=OFF -DSTATIC_LINK_LLVM=ON -DLLVM_DIR="$PWD/deps/llvm/lib/cmake/llvm" \
             -DUSE_NATIVE_INSTRUCTIONS=OFF -DUSE_PRECOMPILED_HEADERS=OFF -DUSE_SDL=OFF -DUSE_FAUDIO=OFF \
