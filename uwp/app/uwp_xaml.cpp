@@ -467,7 +467,7 @@ namespace uwp_xaml
 			com<IListViewBase> games_lv, install_lv;
 			com<IPanel> settings_panel, pause_settings_panel;
 			com<IUIElement> games_list_el, games_empty_el, details_el, install_list_el, install_empty_el, usb_hint_el, update_el, games_busy_el, install_busy_el;
-			com<ITextBlock> t_firmware, t_version, t_update, t_telemetry, t_status, t_games_empty, t_install_empty;
+			com<ITextBlock> t_firmware, t_version, t_update, t_status, t_games_empty, t_install_empty;
 			com<ITextBlock> t_detail_title, t_detail_id, t_detail_kind, t_detail_version, t_detail_source, t_detail_placeholder;
 			com<IImage> detail_icon;
 			com<ITextBlock> t_loading_title, t_loading_detail, t_job_title, t_job_detail, t_dialog_title, t_dialog_text, t_error;
@@ -485,6 +485,7 @@ namespace uwp_xaml
 			uwp_frontend::snapshot snap;
 			u64 seen_serial = 0;
 			std::string games_sig, installs_sig;
+			bool checked_initial_tab = false;
 			std::vector<com<IInspectable>> game_items, install_items_v;
 			std::unordered_map<const uwp_frontend::icon_data*, com<IImageSource>> icon_cache;
 			std::string selected_game_path;
@@ -565,7 +566,6 @@ namespace uwp_xaml
 				t_version = find_el<ITextBlock>(root, L"VersionText");
 				t_update = find_el<ITextBlock>(root, L"UpdateText");
 				update_el = find_el<IUIElement>(root, L"UpdateText");
-				t_telemetry = find_el<ITextBlock>(root, L"TelemetryIdText");
 				t_status = find_el<ITextBlock>(root, L"StatusText");
 				t_detail_title = find_el<ITextBlock>(root, L"DetailTitle");
 				t_detail_id = find_el<ITextBlock>(root, L"DetailId");
@@ -852,7 +852,7 @@ namespace uwp_xaml
 			{
 				std::wstring markup = k_xaml_install_item;
 				replace_all(markup, L"$TITLE$", xml_text(i.title));
-				replace_all(markup, L"$SUBTITLE$", xml_text(fmt::format("%s  ·  %.1f MB  ·  %s", i.kind, i.size / 1048576.0, i.path)));
+				replace_all(markup, L"$SUBTITLE$", xml_text(i.subtitle));
 				return load_xaml(markup, "install item");
 			}
 
@@ -1051,6 +1051,16 @@ namespace uwp_xaml
 						install_sel->put_SelectedIndex(0);
 				}
 
+				// Wait for the first local scan before choosing a tab. Returning players keep their game selection.
+				if (!checked_initial_tab && !snap.installs.empty())
+				{
+					checked_initial_tab = true;
+					int32_t page = -1;
+					pivot->get_SelectedIndex(&page);
+					if (page == 0 && snap.firmware.empty() && snap.select_path.empty() && menu_visible && !modal_open() && !uwp_frontend::in_game())
+						pivot->put_SelectedIndex(1);
+				}
+
 				const bool have = !snap.installs.empty();
 				set_visible(install_list_el, have);
 				set_visible(install_busy_el, !have && snap.scanning);
@@ -1061,8 +1071,7 @@ namespace uwp_xaml
 
 			void sync_header()
 			{
-				set_text(t_firmware, snap.firmware.empty() ? "Firmware: not installed (built-in libraries)" : "Firmware " + snap.firmware);
-				set_text(t_telemetry, snap.telemetry_id.empty() ? std::string() : "Anonymous ID " + snap.telemetry_id + (snap.telemetry_on ? "" : " (log sending off)"));
+				set_text(t_firmware, snap.firmware.empty() ? "Set up firmware on the Install tab" : "Firmware " + snap.firmware);
 				if (t_firmware)
 					t_firmware->put_Foreground(brush[snap.firmware.empty() ? 2 : 1].get());
 				set_text(t_version, "Version " + snap.app_version);
@@ -1235,8 +1244,6 @@ namespace uwp_xaml
 					d.on_accept();
 				else if (!accepted && d.on_cancel)
 					d.on_cancel();
-				// The first-start telemetry question changes a setting, and the Settings page was built
-				// on the first tick, before it was answered.
 				if (d.refresh_settings && settings_built)
 					build_settings(settings_panel, false, &first_setting);
 				if (!dialog_queue.empty())
@@ -1613,7 +1620,7 @@ namespace uwp_xaml
 				if (dialog)
 					close_dialog(false);
 				else if (job_visible)
-					return;
+					uwp_frontend::cancel_firmware_download();
 				else if (text_open())
 					cancel_text();
 				else if (screen_open)
@@ -1655,7 +1662,10 @@ namespace uwp_xaml
 					job_bar->put_IsIndeterminate(job.total == 0);
 					job_bar_range->put_Value(job.total ? 100.0 * std::min(job.done, job.total) / job.total : 0.0);
 				}
-				set_text(t_job_detail, job.server ? std::string("Waiting for the server...") : job.total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(job.done, job.total)} * 100 / job.total)) : std::string("Checking the file (this takes a moment)..."));
+				std::string detail = job.server ? "Waiting for the server..." : job.total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(job.done, job.total)} * 100 / job.total)) : "Checking the file...";
+				if (job.can_cancel)
+					detail += "     B  Cancel download";
+				set_text(t_job_detail, detail);
 			}
 
 			void sync_overlay()

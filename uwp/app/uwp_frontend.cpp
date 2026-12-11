@@ -14,7 +14,6 @@
 #include "uwp_update.h"
 #include "uwp_patches.h"
 #include "uwp_rpcn.h"
-#include "uwp_telemetry.h"
 #include "uwp_textinput.h"
 
 #include "Emu/System.h"
@@ -491,6 +490,7 @@ namespace uwp_frontend
 			enum class kind
 			{
 				firmware, // PS3UPDAT.PUP
+				online_firmware,
 				package,  // .pkg (games, updates, DLC)
 				license,  // .rap (license for a PSN package)
 			} type;
@@ -498,6 +498,14 @@ namespace uwp_frontend
 			u64 size = 0;
 			std::string title; // from the package header, when it has one
 		};
+
+		std::string install_subtitle(const install_entry& item)
+		{
+			if (item.type == install_entry::kind::online_firmware)
+				return "PlayStation download  ·  197 MB";
+			const char* kind = item.type == install_entry::kind::firmware ? "Firmware" : item.type == install_entry::kind::package ? "Package" : "License";
+			return fmt::format("%s  ·  %.1f MB  ·  %s", kind, item.size / 1048576.0, item.path);
+		}
 
 		enum class tab : u32
 		{
@@ -647,25 +655,6 @@ namespace uwp_frontend
 			g_data_serial++;
 		}
 
-		// The telemetry question, once, on the first start (before other messages). g_data_mutex held.
-		std::unique_ptr<modal> take_consent_prompt()
-		{
-			static bool asked = false;
-			if (asked || !g_ready || uwp_telemetry::get_consent() != uwp_telemetry::consent::unknown)
-				return nullptr;
-			asked = true;
-			const auto answer = [](bool yes)
-			{
-				uwp_telemetry::set_consent(yes);
-				g_data_serial++;
-			};
-			auto m = std::make_unique<modal>(modal{uwp_telemetry::consent_title(), uwp_telemetry::consent_text(), "Yes, send logs", [answer]() { answer(true); }});
-			m->cancel_label = "No";
-			m->on_cancel = [answer]() { answer(false); };
-			m->refresh_settings = true;
-			return m;
-		}
-
 		void post_modal(std::string title, std::string text)
 		{
 			std::lock_guard lock(g_data_mutex);
@@ -811,7 +800,9 @@ namespace uwp_frontend
 
 			games.insert(games.end(), programs.begin(), programs.end());
 
-			// Firmware first, then packages, then licenses.
+			// A discovered local PUP sorts ahead of the download. The same rows serve both menus.
+			installs.push_back({install_entry::kind::online_firmware, uwp_firmware::official_url, uwp_firmware::download_size,
+				fmt::format("Install PS3 firmware %s from PlayStation", uwp_firmware::official_version)});
 			std::stable_sort(installs.begin(), installs.end(), [](const install_entry& a, const install_entry& b) { return a.type < b.type; });
 
 			const std::string fw = utils::get_firmware_version();
@@ -1108,30 +1099,45 @@ namespace uwp_frontend
 		// ---- Firmware install ----
 		void start_firmware_install(const std::string& path)
 		{
-			if (g_installing.exchange(true))
+			if (g_in_game || g_installing.exchange(true))
 				return;
 
 			g_job = std::make_unique<uwp_firmware::progress>();
-			g_job_title = "Installing PS3 firmware...";
-			set_status("Installing firmware...", col_warn);
+			const bool online = path == uwp_firmware::official_url;
+			g_job->download = online ? uwp_firmware::download_state::receiving : uwp_firmware::download_state::idle;
+			g_job_title = "Installing PS3 firmware";
+			set_status(online ? "Downloading firmware from PlayStation" : g_job_title, col_warn);
 
-			std::thread([path, prog = g_job.get()]()
+			std::thread([path, online, prog = g_job.get()]()
 			{
-				const std::string error = uwp_firmware::install(path, *prog);
+				std::string error;
+				try
+				{
+					error = online ? uwp_firmware::download_and_install(*prog) : uwp_firmware::install(path, *prog);
+				}
+				catch (const std::exception& e)
+				{
+					ui_log.error("Firmware setup failed: %s", e.what());
+					error = "Firmware setup stopped. Check the drive and available space, then try again.";
+				}
 				const std::string version = prog->version;
 
 				// Unmount and pick the firmware up for the next boot, on the main thread.
 				g_host.run_on_main([error, version]()
 				{
-					Emu.Init();
+					if (!version.empty())
+						Emu.Init();
 					g_installing = false;
 
 					if (error.empty())
 					{
 						set_status(fmt::format("Firmware %s installed", version), col_ok);
 						post_modal("Firmware installed", fmt::format("PS3 firmware %s is installed. Games now use the firmware's libraries.", version));
-						if (g_ui)
-							g_ui->fonts_need_reload = true; // the firmware brings Japanese/Korean/Chinese fonts
+						post_ui([]() { g_ui->fonts_need_reload = true; });
+					}
+					else if (error == "Download cancelled.")
+					{
+						set_status("Firmware download cancelled", col_dim);
 					}
 					else
 					{
@@ -1872,13 +1878,6 @@ namespace uwp_frontend
 					return g_ui->rpcn_account.npid.empty() ? std::string("Not set up") : g_ui->rpcn_account.npid;
 				}},
 				{"System language", &g_cfg.sys.language, {}, {}},
-				{"Send logs to the developer", &uwp_telemetry::setting(), {"false", "true"},
-					fmt::format("Logs of game starts, exits and crashes and frame rate reports, without personal data, to help fix the emulator. Anonymous ID %s.", uwp_telemetry::install_id()),
-					{}, {}, []()
-				{
-					uwp_telemetry::set_consent(uwp_telemetry::setting().get());
-					g_data_serial++;
-				}},
 			};
 		}
 
@@ -1910,6 +1909,8 @@ namespace uwp_frontend
 		// Boots a Games-tab entry the way the menu does and remembers it as the last played game.
 		void start_game_entry(const game_entry& game)
 		{
+			if (g_installing)
+				return;
 			// A second press while the first boot is still queued would boot again over the running game.
 			if (g_in_game.exchange(true))
 			{
@@ -1943,13 +1944,16 @@ namespace uwp_frontend
 		std::unique_ptr<modal> make_install_prompt(const install_entry& item)
 		{
 			const std::string size = fmt::format("%.1f MB", item.size / 1048576.0);
-			if (item.type == install_entry::kind::firmware)
+			if (item.type == install_entry::kind::firmware || item.type == install_entry::kind::online_firmware)
 			{
 				const std::string installed = utils::get_firmware_version();
-				std::string text = fmt::format("Install the PS3 firmware from\n%s (%s)?", item.path, size);
+				const bool online = item.type == install_entry::kind::online_firmware;
+				std::string text = online
+					? fmt::format("Download %s from PlayStation and install PS3 system software %s on this Xbox?", size, uwp_firmware::official_version)
+					: fmt::format("Install the PS3 firmware from\n%s (%s)?", item.path, size);
 				if (!installed.empty())
 					text += fmt::format("\n\nFirmware %s is installed now and will be replaced.", installed);
-				return std::make_unique<modal>(modal{"Install firmware", text, "Install", [path = item.path]() { start_firmware_install(path); }});
+				return std::make_unique<modal>(modal{"Install firmware", text, online ? "Download and install" : "Install", [path = item.path]() { start_firmware_install(path); }});
 			}
 			if (item.type == install_entry::kind::package)
 			{
@@ -2277,7 +2281,11 @@ namespace uwp_frontend
 			}
 
 			if (g_installing || g_rpcn_busy)
+			{
+				if (pressed & act_back)
+					cancel_firmware_download();
 				return;
+			}
 
 			if (ui.osk)
 			{
@@ -2569,11 +2577,11 @@ namespace uwp_frontend
 
 			// Header: title, firmware state, tabs.
 			cv.fill(0, 0, canvas_width, margin_y + 120, col_header);
-			cv.text(margin_x, margin_y, "RPCS3", 48, col_text);
-			cv.text(margin_x + cv.text_width("RPCS3 ", 48), margin_y + 14, "for Xbox  (unofficial beta build)", 30, col_dim);
+			cv.text(margin_x, margin_y, "Nexia RPCS3", 48, col_text);
+			cv.text(margin_x + cv.text_width("Nexia RPCS3 ", 48), margin_y + 14, "Xbox beta", 30, col_dim);
 
 			std::unique_lock lock(g_data_mutex);
-			const std::string fw = g_fw_version.empty() ? "Firmware: not installed (built-in libraries)" : "Firmware " + g_fw_version;
+			const std::string fw = g_fw_version.empty() ? "Set up firmware on the Install tab" : "Firmware " + g_fw_version;
 			const int fw_w = cv.text_width(fw, 28);
 			cv.text(canvas_width - margin_x - fw_w, margin_y + 16, fw, 28, g_fw_version.empty() ? col_warn : col_ok);
 
@@ -2632,8 +2640,7 @@ namespace uwp_frontend
 				keep_visible(::size32(g_installs));
 				int y = top + 10;
 				y += cv.paragraph(margin_x, y,
-					"Firmware (PS3UPDAT.PUP), packages (.pkg) and licenses (.rap) from the app's LocalState, LocalState\\firmware or LocalState\\packages folder, "
-					"or from a USB drive (root, PS3\\UPDATE, PKG, packages or exdata folder).",
+					"Get firmware directly from PlayStation, or select a firmware file, package or license from USB or app storage.",
 					28, col_dim, canvas_width - margin_x * 2);
 				y += 20;
 				if (g_installs.empty())
@@ -2644,8 +2651,7 @@ namespace uwp_frontend
 				for (int i = scroll; i < std::min<int>(::size32(g_installs), scroll + list_visible); i++)
 				{
 					const install_entry& it = g_installs[i];
-					const std::string_view kind = it.type == install_entry::kind::firmware ? "Firmware" : it.type == install_entry::kind::package ? "Package" : "License";
-					draw_list_row(cv, y + (i - scroll) * row_h, row_h - 8, i == sel, it.title, fmt::format("%s  ·  %.1f MB  ·  %s", kind, it.size / 1048576.0, it.path));
+					draw_list_row(cv, y + (i - scroll) * row_h, row_h - 8, i == sel, it.title, install_subtitle(it));
 				}
 				draw_footer(cv, "A  Install      Y  Refresh      LB/RB  Tabs");
 			}
@@ -2695,13 +2701,15 @@ namespace uwp_frontend
 				const int w = 1000, h = 260, x = (canvas_width - w) / 2, y = (canvas_height - h) / 2;
 				cv.fill(x, y, w, h, col_panel);
 				cv.fill(x, y, w, 4, col_accent);
-				cv.text(x + 40, y + 36, g_job_title, 40, col_text, w - 80);
-				const u32 done = g_job->done, total = g_job->total;
+				const job_view job = get_job();
+				cv.text(x + 40, y + 36, job.title, 40, col_text, w - 80);
+				const u32 done = job.done, total = job.total;
 				const int bar_w = w - 80;
 				cv.fill(x + 40, y + 120, bar_w, 28, 0xff2c2f38);
 				if (total)
 					cv.fill(x + 40, y + 120, static_cast<int>(bar_w * u64{done} / total), 28, col_accent);
-				cv.text(x + 40, y + 170, total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(done, total)} * 100 / total)) : std::string("Checking the file (this takes a moment)..."), 28, col_dim);
+				const std::string detail = total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(done, total)} * 100 / total)) : "Checking the file...";
+				cv.text(x + 40, y + 170, job.can_cancel ? detail + "     B  Cancel download" : detail, 28, col_dim);
 			}
 
 			// Modal dialog.
@@ -2947,9 +2955,7 @@ namespace uwp_frontend
 			std::lock_guard lock(g_data_mutex);
 			if (!ui.dialog)
 			{
-				if (auto consent = take_consent_prompt())
-					ui.dialog = std::move(consent);
-				else if (g_pending_modal)
+				if (g_pending_modal)
 					ui.dialog = std::move(g_pending_modal);
 				ui.dirty = ui.dirty || ui.dialog;
 			}
@@ -2980,10 +2986,14 @@ namespace uwp_frontend
 
 		handle_input(pressed);
 
-		if (g_installing && g_job && g_job->done != ui.last_job_done)
+		if (g_installing && g_job)
 		{
-			ui.last_job_done = g_job->done;
-			ui.dirty = true;
+			const job_view job = get_job();
+			if (job.done != ui.last_job_done)
+			{
+				ui.last_job_done = job.done;
+				ui.dirty = true;
+			}
 		}
 
 		if (const u64 serial = g_data_serial; serial != ui.drawn_serial)
@@ -3155,7 +3165,7 @@ namespace uwp_frontend
 		out.installs.clear();
 		for (const install_entry& i : g_installs)
 		{
-			out.installs.push_back({i.title, i.type == install_entry::kind::firmware ? "Firmware" : i.type == install_entry::kind::package ? "Package" : "License", i.path, i.size});
+			out.installs.push_back({i.title, install_subtitle(i), i.path});
 		}
 		out.firmware = g_fw_version;
 		out.status = g_status_text;
@@ -3164,8 +3174,6 @@ namespace uwp_frontend
 		out.select_pending = g_select_pending;
 		out.scanning = g_scanning;
 		out.scanning_usb = g_scanning_usb;
-		out.telemetry_id = uwp_telemetry::install_id();
-		out.telemetry_on = uwp_telemetry::get_consent() == uwp_telemetry::consent::yes;
 		out.app_version = uwp_update::app_version();
 		const uwp_update::status upd = uwp_update::get_status();
 		out.update_checked = upd != uwp_update::status::unknown;
@@ -3191,11 +3199,28 @@ namespace uwp_frontend
 		else if (g_installing && g_job)
 		{
 			v.active = true;
-			v.title = g_job_title;
-			v.done = g_job->done;
-			v.total = g_job->total;
+			const auto state = g_job->download.load();
+			if (state == uwp_firmware::download_state::idle)
+			{
+				v.title = g_job_title;
+				v.done = g_job->done;
+				v.total = g_job->total;
+			}
+			else
+			{
+				v.can_cancel = state == uwp_firmware::download_state::receiving;
+				v.title = v.can_cancel ? "Downloading firmware from PlayStation" : "Cancelling download";
+				v.done = g_job->received;
+				v.total = uwp_firmware::download_size;
+			}
 		}
 		return v;
+	}
+
+	void cancel_firmware_download()
+	{
+		if (g_installing && g_job)
+			g_job->download.compare_and_swap_test(uwp_firmware::download_state::receiving, uwp_firmware::download_state::cancelled);
 	}
 
 	std::optional<dialog_view> take_pending_dialog()
@@ -3208,8 +3233,6 @@ namespace uwp_frontend
 			return out;
 		}
 		std::lock_guard lock(g_data_mutex);
-		if (const auto consent = take_consent_prompt())
-			return to_dialog_view(*consent);
 		if (!g_pending_modal)
 			return std::nullopt;
 		std::optional<dialog_view> out = to_dialog_view(*g_pending_modal);

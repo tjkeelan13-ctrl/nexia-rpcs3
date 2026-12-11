@@ -1,6 +1,6 @@
 #include "stdafx.h"
 #include "uwp_patches.h"
-#include "uwp_telemetry.h"
+#include "uwp_tls.h"
 #include "uwp_update.h"
 #include "Utilities/bin_patch.h"
 #include "Utilities/File.h"
@@ -44,7 +44,7 @@ namespace uwp_patches
 			if (!c)
 				return answer;
 			const std::string agent = fmt::format("RPCS3Xbox/%s", uwp_update::app_version());
-			const std::string_view roots = uwp_telemetry::tls_roots();
+			const std::string_view roots = uwp_tls::roots();
 			curl_blob blob{const_cast<char*>(roots.data()), roots.size(), CURL_BLOB_NOCOPY};
 			char error[CURL_ERROR_SIZE]{};
 			curl_easy_setopt(c, CURLOPT_URL, url.c_str());

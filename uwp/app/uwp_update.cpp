@@ -1,6 +1,6 @@
 #include "stdafx.h"
 #include "uwp_update.h"
-#include "uwp_telemetry.h"
+#include "uwp_tls.h"
 #include "util/logs.hpp"
 
 #include <windows.h>
@@ -15,7 +15,7 @@ namespace uwp_update
 	namespace
 	{
 		// "latest" skips pre-releases, which is what the port publishes, so this lists them all.
-		constexpr const char* c_url = "https://api.github.com/repos/emelin2004/rpcs3-xbox/releases?per_page=10";
+		constexpr const char* c_url = "https://api.github.com/repos/tjkeelan13-ctrl/nexia-rpcs3/releases?per_page=10";
 		constexpr usz c_max_answer = 2u << 20;
 
 		const std::string g_app_version = RPCS3_XBOX_VERSION;
@@ -77,7 +77,7 @@ namespace uwp_update
 			curl_slist* list = nullptr;
 			list = curl_slist_append(list, "Accept: application/vnd.github+json");
 			list = curl_slist_append(list, "X-GitHub-Api-Version: 2022-11-28");
-			const std::string_view roots = uwp_telemetry::tls_roots();
+			const std::string_view roots = uwp_tls::roots();
 			curl_blob blob{const_cast<char*>(roots.data()), roots.size(), CURL_BLOB_NOCOPY};
 			char error[CURL_ERROR_SIZE]{};
 			curl_easy_setopt(c, CURLOPT_URL, c_url);
@@ -141,7 +141,7 @@ namespace uwp_update
 	void start(std::function<void()> on_done)
 	{
 		auto* args = new start_args{std::move(on_done)};
-		// TLS needs more than the default stack (as the telemetry upload thread).
+		// Give the TLS handshake enough stack space.
 		if (const HANDLE h = CreateThread(nullptr, 2 * 1024 * 1024, check_thread, args, 0, nullptr))
 			CloseHandle(h);
 		else

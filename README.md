@@ -1,34 +1,16 @@
-RPCS3 for Xbox (UWP)
-====================
-Note 1:
-Please refrain from downloading this emulator from other sources! Those Version might be modified in a bad way. If you want to be 100% sure then feel free to compile this repo yourself, otherwise you can download the Package from the Release Tab of this Repo.
+# Nexia RPCS3 for Xbox
 
-Note 2:
-Could I please have a little favor from the ones who fork this Repo, either through git or by downloading it: PLEASE remove telemetry code from your forks. There is nothing hidden in how telemetry works, the code is public, but you are spamming my telemetry server with builds of yours which don’t even launch properly… If you are already using AI even for the Builds then Please at least ask it to stop sending random data to my servers. Thanks, Emelin. 
+Nexia RPCS3 is an experimental fork of Emelin's Xbox Series X|S Developer Mode port. The first run can download PS3 firmware directly from PlayStation after you confirm on the console. A local firmware file works offline. Game and firmware code is compiled on the Xbox and cached on your storage drive. [Original Xbox port](https://github.com/emelin2004/rpcs3-xbox) · [RPCS3](https://rpcs3.net)
 
-Note 3:
-Forks of this repository are not affiliated with this project, and I can't vouch for what they change. This project never downloads or distributes PS3 firmware: you have to get `PS3UPDAT.PUP` yourself from Sony's official PlayStation website. If a version of this emulator downloads the firmware for you, it is not an official build from this repo.
-
-**Proof of concept.** 
-This is an unofficial, experimental port of the [RPCS3](https://rpcs3.net)
-PlayStation 3 emulator to Xbox Series X|S as a UWP app (Developer Mode). It is **not** supported by
-the RPCS3 team, so please don't ask them for help with it. Expect crashes, slow games and rough edges.
-
-The port is about 99% vibecoded: written with AI assistance (Claude), steered and checked with my
-previous programming knowledge. :)
-
-**Video of it running on YouTube** (click the picture):
+**Upstream Xbox demonstration**
 
 [![RPCS3 for Xbox running on an Xbox Series X](https://img.youtube.com/vi/VAKe_y5I3iw/maxresdefault.jpg)](https://youtu.be/VAKe_y5I3iw)
 
-Downloads are on the [Releases](../../releases) page. Building, packaging, internals, all settings and
-known issues are in [uwp/README.md](uwp/README.md).
+Building, packaging and console installation are covered in the [Xbox build guide](uwp/README.md).
 
-## What works (October 2026)
+## Upstream compatibility observations (October 2026)
 
-Based on the developer's own tests and the opt-in telemetry from players' consoles (October 24–27,
-official builds 0.1.34.73 to 0.1.35.7). Speeds are typical averages on Series X and S; the first
-start of a game is always slower (see below).
+The following results came from the original port's builds 0.1.34.73 through 0.1.35.7. Nexia test results should include the build, console and game version.
 
 Many games below can stop with "Out of host memory". That is not real memory pressure: the Xbox's
 graphics driver rejects one frame. It is the main crash left, it affects the whole port, and it is
@@ -72,19 +54,15 @@ its code and shaders and can take several minutes; later starts use the cache.
 
 ## Installing on your Xbox
 
-You need an Xbox Series X|S in **Developer Mode**, a PC on the same network, a **USB drive or
-external hard drive** (the emulated PS3 hard drive, games and caches live there; the app's own
-storage is far too small), and your own PS3 firmware file (`PS3UPDAT.PUP`, 4.93 is tested) and games.
+Use an Xbox Series X|S in **Developer Mode**, a PC on the same network, an external storage drive and your own game dump.
 
 1. Put the console in Developer Mode (Microsoft's "Xbox Dev Mode" app and a developer account) and
    enable the Device Portal in Dev Home. Open it in a browser on your PC: `https://<your-xbox-ip>:11443/`.
-2. From the release, download the `.appx` and `Microsoft.UI.Xaml.2.8.appx`.
+2. Use the signed test package for the build you are testing and the x64 Microsoft.UI.Xaml.2.8 dependency.
 3. In Device Portal: **Home > Add**, choose the RPCS3 `.appx`, then on the next page add
    `Microsoft.UI.Xaml.2.8.appx` as a dependency, and install.
-4. In Dev Home on the Xbox, highlight **RPCS3 Xbox (Beta)**, press View > **View details** and set
-   **App type: Game** (gives the app 5 GB of RAM instead of 1 GB). Reinstalling can reset this.
-5. Plug in the USB drive and start the app. Copy `PS3UPDAT.PUP` to the root of the USB drive (or
-   `PS3/UPDATE/`), open the **Install** tab and install the firmware.
+4. In Dev Home, highlight **Nexia RPCS3 (Xbox Beta)**, open **View details** and choose the **Game** app type.
+5. Connect the drive and start the app. In **Install**, select **Install PS3 firmware 4.93 from PlayStation** and confirm. B cancels the download. For an offline install, select your own `PS3UPDAT.PUP` from the drive root or `PS3/UPDATE/`. [Sony's firmware page](https://www.playstation.com/en-us/support/hardware/ps3/system-software/)
 6. Put games on the USB drive: game folders (with `PS3_GAME` inside) or `.iso` files in `GAMES/`,
    `PS3ISO/` or the root, and `.pkg`/`.rap` files in `PKG/` or the root (install those from the
    Install tab). Press Y in the menu to look again. Boot the XMB or a game from the **Games** tab.
@@ -99,32 +77,14 @@ storage is far too small), and your own PS3 firmware file (`PS3UPDAT.PUP`, 4.93 
 
 In the app menu: D-pad or left stick to move, A select, B back, LB/RB switch tabs, Y rescan.
 
-## Privacy and log sending (telemetry)
+## Testing startup on Series X
 
-On the first start the app asks whether it may send its logs to me, the developer, to help fix the
-emulator. Nothing is sent unless you choose **Yes**, and you can turn it off at any time in
-**Settings > Send logs to the developer**.
+1. Record your build and firmware versions, the game title ID and whether this drive already has a cache.
+2. Time a launch to the first controllable screen. Stop the game through the pause menu, fully quit the app, then repeat with the same drive, game version and settings. Keep existing caches and saves.
+3. With LittleBigPlanet, check the Pod, Popit and a story level. Spend five minutes in the level with **Stats overlay** enabled. Note the FPS range, sound and the exact point of any freeze.
+4. The local `LocalState/rpcs3/RPCS3.log` records the cache path and a `startup PPU modules ready` timing. After a crash, collect the log before another boot rotates it. Use the relevant timing and error lines when reporting results.
 
-When it is on, the app sends reports to `rpcs3.emelinhabibovic.de`, automatically:
-
-- when you agree (an "install" report, so I can count consoles) and when the app starts,
-- when a game, homebrew or the XMB starts and when it stops (with the emulator log),
-- after an emulator crash or fatal error, and on the next start after a run that ended while a game
-  was running (with that run's logs).
-
-**What is sent:** the emulator log (RPCS3.log, plus Mesa's graphics log and the app's memory log
-after a crash), the app version and build commit, the console model (e.g. Xbox Series S), the Xbox
-OS version, the PS3 firmware version, the emulator settings, the title ID and name of the game that
-ran, how long it ran, and an **anonymous ID**: a random number made on your console when the app
-first starts. It is shown at the top right of the menu, above the firmware, so you can mention it
-in a bug report. Reports are grouped by that ID only.
-
-**What is not sent:** your Xbox gamertag or Microsoft account, your RPCN username, password, token
-or email, other players' names, IP or MAC addresses, your location, or the list of games you have.
-The app removes these from the logs before uploading (`uwp/app/uwp_telemetry_scrub.cpp`), and the
-server filters them again. The server doesn't store IP addresses. Reinstalling the app makes a new
-anonymous ID and asks again. To have your reports deleted, open an issue or contact me with your
-anonymous ID.
+Nexia builds leave diagnostic logs on the console. The update indicator follows this fork's GitHub releases.
 
 ## Contributing
 

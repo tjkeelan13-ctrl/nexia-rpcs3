@@ -10,8 +10,6 @@ add_executable(rpcs3_uwp WIN32
     ${CMAKE_BINARY_DIR}/uwp_xaml/uwp_xaml_pages.inc
     uwp_firmware.cpp
     uwp_rpcn.cpp
-    uwp_telemetry.cpp
-    uwp_telemetry_scrub.cpp
     uwp_update.cpp
     uwp_patches.cpp
     uwp_patches_json.cpp
@@ -50,7 +48,7 @@ target_include_directories(rpcs3_uwp PRIVATE
     ${CMAKE_BINARY_DIR}/uwp_localized
     ${CMAKE_BINARY_DIR}/uwp_xaml)
 
-# The package version (uwp/package/AppxManifest.xml), sent with telemetry reports.
+# Read the package version displayed by the shell.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/uwp/package/AppxManifest.xml)
 file(READ ${CMAKE_SOURCE_DIR}/uwp/package/AppxManifest.xml UWP_MANIFEST)
 string(REGEX MATCH "<Identity [^>]*Version=\"([0-9.]+)\"" _ "${UWP_MANIFEST}")

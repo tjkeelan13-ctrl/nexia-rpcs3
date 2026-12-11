@@ -6,6 +6,7 @@
 #include "uwp_firmware.h"
 
 #include "Crypto/key_vault.h"
+#include "Crypto/sha256.h"
 #include "Crypto/unself.h"
 #include "Emu/VFS.h"
 #include "Emu/vfs_config.h"
@@ -15,14 +16,17 @@
 #include "util/sysinfo.hpp"
 
 #include <algorithm>
+#include <array>
+#include <exception>
+#include <memory>
+#include <curl/curl.h>
 
 LOG_CHANNEL(fw_log, "UWPFW");
 
 namespace uwp_firmware
 {
-	std::string install(const std::string& path, progress& prog)
+	static std::string install_pup(fs::file pup_f, const std::string& path, progress& prog)
 	{
-		fs::file pup_f(path);
 		if (!pup_f)
 		{
 			fw_log.error("Error opening PUP file %s (%s)", path, fs::g_tls_error);
@@ -138,5 +142,103 @@ namespace uwp_firmware
 
 		fw_log.success("Installed PS3 firmware version %s", version);
 		return {};
+	}
+
+	std::string install(const std::string& path, progress& prog)
+	{
+		return install_pup(fs::file(path), path, prog);
+	}
+
+	namespace
+	{
+		// Complete retail 4.93 PUP linked by PlayStation Support. The published PS3 URL uses HTTP.
+		// Verify the entire file against this pinned SHA-256 before any firmware is extracted.
+		constexpr std::array<u8, 32> official_hash = {
+			0x15, 0x84, 0x71, 0xfd, 0x83, 0x4f, 0x8e, 0xa8, 0x03, 0x61, 0x36, 0xb6, 0xaa, 0xb4, 0x3c, 0xd8,
+			0x6c, 0x7b, 0xa7, 0x3d, 0x79, 0xca, 0x30, 0xe0, 0xaf, 0x3c, 0x0f, 0xe0, 0x00, 0x1c, 0xf3, 0x65
+		};
+
+		struct transfer
+		{
+			fs::file& file;
+			progress& prog;
+			mbedtls_sha256_context hash{};
+			bool write_failed = false;
+		};
+
+		size_t receive(char* data, size_t size, size_t count, void* opaque) noexcept
+		{
+			auto& t = *static_cast<transfer*>(opaque);
+			const u32 received = t.prog.received.load();
+			if (!size || count > (download_size - received) / size || t.prog.download.load() == download_state::cancelled)
+				return 0;
+			const size_t bytes = size * count;
+			try
+			{
+				t.write_failed = t.file.write(data, bytes) != bytes;
+			}
+			catch (const std::exception&)
+			{
+				t.write_failed = true;
+			}
+			if (t.write_failed || mbedtls_sha256_update_ret(&t.hash, reinterpret_cast<const u8*>(data), bytes))
+				return 0;
+			t.prog.received = received + static_cast<u32>(bytes);
+			return bytes;
+		}
+
+		int check_cancel(void* opaque, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
+		{
+			return static_cast<progress*>(opaque)->download.load() == download_state::cancelled ? 1 : 0;
+		}
+	}
+
+	std::string download_and_install(progress& prog)
+	{
+		const std::string& dir = fs::get_cache_dir();
+		fs::device_stat space{};
+		if (fs::statfs(dir, space) && space.avail_free < download_size)
+			return "The cache drive needs 197 MB free for the firmware download.";
+
+		// The pending file owns cleanup. The installer reads the same handle that received the verified bytes.
+		fs::pending_file temp(dir + "firmware-download");
+		if (!temp.file)
+			return "The download could not be saved. Check the cache drive or select a USB firmware file.";
+
+		std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
+		if (!curl)
+			return "The download could not start. Retry or select a USB firmware file.";
+		transfer t{temp.file, prog};
+		mbedtls_sha256_init(&t.hash);
+		mbedtls_sha256_starts_ret(&t.hash, 0);
+		curl_easy_setopt(curl.get(), CURLOPT_URL, official_url);
+		curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 0L);
+		curl_easy_setopt(curl.get(), CURLOPT_FAILONERROR, 1L);
+		curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+		curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 15L);
+		curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, 1024L);
+		curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 60L);
+		curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 1800L);
+		curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, receive);
+		curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &t);
+		curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+		curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, check_cancel);
+		curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &prog);
+		const CURLcode result = curl_easy_perform(curl.get());
+		long status = 0;
+		curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
+		std::array<u8, 32> digest{};
+		const int hash_error = mbedtls_sha256_finish_ret(&t.hash, digest.data());
+		mbedtls_sha256_free(&t.hash);
+		if (prog.download.exchange(download_state::idle) == download_state::cancelled)
+			return "Download cancelled.";
+		if (result != CURLE_OK || status != 200 || prog.received.load() != download_size || hash_error || digest != official_hash)
+		{
+			fw_log.warning("Firmware download rejected: HTTP %d, curl %d, %u bytes", status, static_cast<int>(result), prog.received.load());
+			if (t.write_failed)
+				return "The cache drive stopped accepting writes. Reconnect it or free space, then try again.";
+			return "A complete, verified firmware download was unavailable. Retry or select PS3UPDAT.PUP from USB.";
+		}
+		return install_pup(std::move(temp.file), official_url, prog);
 	}
 }

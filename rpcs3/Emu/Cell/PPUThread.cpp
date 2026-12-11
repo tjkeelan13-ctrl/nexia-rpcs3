@@ -4978,6 +4978,9 @@ extern void ppu_initialize()
 		return;
 	}
 
+#ifdef RPCS3_UWP
+	const u64 boot_start = get_system_time();
+#endif
 	auto& _main = g_fxo->get<main_ppu_module<lv2_obj>>();
 
 	std::optional<scoped_progress_dialog> progress_dialog(std::in_place, get_localized_string(localized_string_id::PROGRESS_DIALOG_ANALYZING_PPU_EXECUTABLE));
@@ -4993,13 +4996,14 @@ extern void ppu_initialize()
 
 	*progress_dialog = get_localized_string(localized_string_id::PROGRESS_DIALOG_SCANNING_PPU_MODULES);
 
-	bool compile_main = false;
-
-	// Check main module cache
-	if (!_main.segs.empty())
-	{
-		compile_main = ppu_initialize(_main, true);
-	}
+	// Only the optional game-directory scan needs this probe, which hashes fragments and reads cached objects.
+	const bool scan_game = g_cfg.core.llvm_precompilation && !Emu.GetTitleID().empty() && !Emu.IsChildProcess();
+	const bool compile_main = scan_game && !_main.segs.empty() && ppu_initialize(_main, true);
+#ifdef RPCS3_UWP
+	const bool scan_firmware = g_cfg.core.llvm_precompilation.get();
+#else
+	constexpr bool scan_firmware = true;
+#endif
 
 	std::vector<ppu_module<lv2_obj>*> module_list;
 	module_list.emplace_back(&g_fxo->get<main_ppu_module<lv2_obj>>());
@@ -5037,7 +5041,8 @@ extern void ppu_initialize()
 		{
 			if (ptr->path.starts_with(firmware_sprx_path))
 			{
-				compile_fw |= ppu_initialize(*ptr, true);
+				if (scan_firmware && !compile_fw)
+					compile_fw = ppu_initialize(*ptr, true);
 
 				// Fixup for compatibility with old savestates
 				if (Emu.DeserialManager() && ptr->name == "liblv2.sprx")
@@ -5055,7 +5060,7 @@ extern void ppu_initialize()
 
 	bool dev_flash_located = !Emu.GetCat().ends_with('P') && Emu.IsPathInsideDir(Emu.GetBoot(), mount_point) && g_cfg.core.llvm_precompilation;
 
-	if (compile_fw || dev_flash_located)
+	if ((scan_firmware && compile_fw) || dev_flash_located)
 	{
 		if (dev_flash_located)
 		{
@@ -5073,7 +5078,7 @@ extern void ppu_initialize()
 	}
 
 	// Avoid compilation if main's cache exists or it is a standalone SELF with no PARAM.SFO
-	if (compile_main && g_cfg.core.llvm_precompilation && !Emu.GetTitleID().empty() && !Emu.IsChildProcess())
+	if (compile_main)
 	{
 		// Try to add all related directories
 		const std::set<std::string> dirs = Emu.GetGameDirs();
@@ -5082,20 +5087,10 @@ extern void ppu_initialize()
 
 	progress_dialog.reset();
 
-	ppu_precompile(dir_queue, &module_list, false);
+	if (!dir_queue.empty())
+		ppu_precompile(dir_queue, &module_list, false);
 
-	if (Emu.IsStopped())
-	{
-		return;
-	}
-
-	// Initialize main module cache
-	if (!_main.segs.empty())
-	{
-		ppu_initialize(_main);
-	}
-
-	// Initialize preloaded libraries
+	// The main executable is already first in this list. Link it once, before its libraries.
 	for (auto ptr : module_list)
 	{
 		if (Emu.IsStopped())
@@ -5103,10 +5098,14 @@ extern void ppu_initialize()
 			return;
 		}
 
-		ppu_initialize(*ptr);
+		if (ptr != &_main || !_main.segs.empty())
+			ppu_initialize(*ptr);
 	}
 
 	ppu_initialize_patch_helpers();
+#ifdef RPCS3_UWP
+	ppu_log.notice("UWP: startup PPU modules ready in %.2f s (directory precompile %s)", (get_system_time() - boot_start) / 1'000'000., scan_firmware ? "enabled" : "off");
+#endif
 }
 
 template <u32 (*Estimate)(u32, bool)>

@@ -1,14 +1,12 @@
-# RPCS3 for Xbox (UWP, Dev Mode)
+# Nexia RPCS3 for Xbox Developer Mode
 
-Unofficial proof-of-concept port of the RPCS3 PlayStation 3 emulator to a UWP app for Xbox
-Series X|S in Developer Mode. Not supported by the RPCS3 team; don't ask them for help with it.
-For installing a release, see the [main README](../README.md); this page is the technical side.
+This technical guide covers the Nexia fork of the experimental RPCS3 Xbox port. The compatibility table below comes from upstream console tests.
 
 The port is one app package (`RPCS3Xbox`): a XAML controller menu (games, installs, settings) plus
 the full emulator. It is built on Linux with a zig/clang cross toolchain, needs no Qt and no Windows
 PC, and is installed through the Xbox Device Portal.
 
-## Current state (2026-10-24)
+## Upstream console results (2026-10-24)
 
 | What | Status |
 | --- | --- |
@@ -31,9 +29,7 @@ Cold first start of the XMB compiles its PPU code with LLVM (~8.5 min); later st
   diagnostics; deprioritised behind Watch Dogs performance.
 - Game mode gives the app 5 GB of RAM (App mode only 1 GB). Big games hit that limit; see PR #9.
 - The XMB "Corrupted Data" entry is normal (same on RPCS3 for PC).
-- The app's own storage (`LocalState`, drive Q:) has only a few MB free, so compiled code and caches
-  go to the drive with the most free space (normally a USB drive, `E:/RPCS3/cache/`). A new or wiped
-  USB drive means the caches are recompiled on the next start.
+- Keep the same writable cache drive connected for repeat launches. Automatic selection prefers an existing cache, remembers its location in `LocalState/cache_home` and tries other writable drives if needed. The `storage` override takes precedence. Switching drives preserves any previous LocalState cache.
 - If the app data is reset, re-check that the renderer is Vulkan (since b92d610 it is forced).
 - RPCN (online play) is set up from Settings > RPCN account; not yet tested on the console.
 - The Xbox GPU only exposes D3D12 feature level 11_0 / SM 6.4 to apps.
@@ -120,8 +116,7 @@ MAKEMSIX=/path/to/makemsix uwp/package/package.sh build-uwp RPCS3Xbox.appx cert.
    `tools/AppX/x64/Release`), install.
 3. In Dev Home, select RPCS3Xbox > View details and set **App type: Game** (5 GB RAM instead of 1 GB).
    A reinstall can reset this.
-4. Start the app. Install firmware from the Install tab (`PS3UPDAT.PUP` on a USB drive), then boot
-   the XMB or a game from the Games tab.
+4. On **Install**, confirm **Install PS3 firmware 4.93 from PlayStation**, or select a local `PS3UPDAT.PUP`. The download uses temporary cache-drive space, checks the full file against a pinned SHA-256 and passes the verified file to the existing PUP installer. Boot the XMB or a game from **Games**.
 
 ## Using the menu
 
@@ -142,46 +137,13 @@ MAKEMSIX=/path/to/makemsix uwp/package/package.sh build-uwp RPCS3Xbox.appx cert.
   A successful login sets PSN to RPCN. The login is saved in `LocalState/rpcs3/rpcn.yml` (the
   same file as desktop RPCS3's, so one can be copied over), with the password stored hashed.
 
-- **Settings > Send logs to the developer** (telemetry, asked once on the first start, Yes focused):
-  see "Telemetry" below.
+### Local diagnostics
 
-### Telemetry
-
-`uwp/app/uwp_telemetry.cpp` sends events and gzip-compressed logs to `https://rpcs3.emelinhabibovic.de`
-(API: [TELEMETRY_API.md](TELEMETRY_API.md); the server is a separate repository) on one low-priority
-thread with libcurl, only while the user's answer is Yes:
-
-| When | Event | Logs |
-| --- | --- | --- |
-| The user says Yes (first time per install) | `install`, `app_start` | RPCS3.log so far (`app_start`) |
-| Every app start | `app_start` (console model from `AnalyticsInfo.DeviceForm`, OS, firmware, build) | |
-| A game, homebrew or the XMB starts | `game_launch` (title, kind, renderer, decoders, scale, frame limit, shader mode, build) | |
-| Every 10 s while it runs (sent once a minute) | `perf` (fps, longest frame, RSX/GPU/present time, draws, new shaders, busiest PPU threads, SPU load, app memory) and up to 5 `stutter` events (frames of 100 ms or more and 2.5x the average, with the frame's own breakdown and the 1 ms RSX sampler's phases) | |
-| Every minute while it runs | | the new lines of RPCS3.log (`rpcs3_live`, `periodic`) |
-| It stops | `game_exit` (duration, avg/min fps, stutters) | the rest of RPCS3.log (`rpcs3_live`, `game_exit`); the whole RPCS3.log if the server refuses live logs |
-| A fatal error | `crash` (scrubbed message) | the rest of RPCS3.log (`rpcs3_live`, `crash`), or the whole log as above |
-| Start after a run that ended during a game | `crash` (`ended_during_game`) | RPCS3.prev.log, mesa.prev.log, memory.prev.log |
-
-LocalState files: `telemetry_id` (the anonymous UUID v4, shown above the firmware line),
-`telemetry` (`on`/`off`; missing = ask), `telemetry_installed` (the install event was sent) and
-`telemetry_session` (exists while a game runs). Every log line goes through
-`uwp_telemetry_scrub.cpp` first: the RPCN name/password hash/token from `rpcn.yml` and XMB user names
-are replaced wherever they appear, and user folders in paths, emails, IPv4/IPv6/MAC addresses,
-`password=`/`token:`-style values and other players' names in RPCN/NP lines are replaced by
-`<labels>`. Host test: `c++ -std=c++20 -I uwp/app uwp/app/uwp_telemetry_scrub.cpp uwp/app/test/telemetry_scrub_test.cpp`.
-Patch server JSON reader: `c++ -std=c++20 -I uwp/app uwp/app/uwp_patches_json.cpp uwp/app/test/patches_json_test.cpp`.
-Logs over 112 MB are sent as their first 16 and last 96 MB. Failed uploads are retried with backoff
-while the app runs (429 and 5xx; other 4xx are dropped); nothing is queued on disk. The TLS roots
-for curl are compiled in (`uwp_telemetry_roots.inc`), since the Xbox gives apps no system store.
+The Nexia app excludes the upstream log uploader from its build. The `startup PPU modules ready` line in `LocalState/rpcs3/RPCS3.log` measures startup analysis and initialization. Compare it with time to the first interactive screen on the same console and drive.
 
 ### Version and update notice
 
-The menu header shows the app's version left of the firmware line. On every app start
-`uwp/app/uwp_update.cpp` reads `https://api.github.com/repos/emelin2004/rpcs3-xbox/releases?per_page=10`
-(no login; pre-releases count, unlike `/releases/latest`) and compares the highest `vX.Y.Z.W` tag with
-the package version: green = current, orange with an "Update ... available" line = a newer release
-exists, grey = no answer (offline). It runs whether or not telemetry is on and sends nothing else.
-Publishing a GitHub release tagged `v0.1.34.xx` is all an update notice needs.
+At launch, the menu checks this fork's GitHub releases and compares `vX.Y.Z.W` tags with the package manifest. The header shows an available update or the installed version. [Release history](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/releases)
 
 ### Controls
 
@@ -249,5 +211,5 @@ app memory trend even when RPCS3.log has hit its size cap. A fatal error shows i
 
 ## Branches
 
-- `main`: console-tested work only. Packages are published on the Releases page.
-- `claude/*`: work in progress, reaches main through PRs.
+- `main` is the base for console-tested changes.
+- Experimental changes are reviewed and tested on a separate branch.

@@ -14,7 +14,6 @@
 #include "winrt_min.h"
 #include "uwp_frontend.h"
 #include "uwp_localized.h"
-#include "uwp_telemetry.h"
 #include "uwp_xaml.h"
 
 #include "Emu/System.h"
@@ -228,61 +227,112 @@ namespace
 		rsx::overlays::queue_message(std::string("Screenshot saved to " + path));
 	}
 
-	// The app's own storage on the Xbox (LocalState, drive Q:) has only a few MB free, far too
-	// little for the PPU/SPU/shader caches (hundreds of MB for the XMB alone). Put the cache on
-	// the drive with the most free space (USB or the dev drive) when one has at least 2 GB;
-	// LocalState/storage can name a folder instead, or say "local" to keep it in LocalState.
+	// The app's LocalState is often nearly full. Reuse a writable external cache before choosing another drive.
 	std::string choose_cache_dir()
 	{
-		const std::string local_cache = g_local_dir + "rpcs3/cache/";
-		g_android_cache_dir = local_cache;
+		g_android_cache_dir = g_local_dir + "rpcs3/cache/";
 		std::string note;
 		fs::device_stat st{};
 		if (fs::statfs(g_local_dir, st))
-			note += fmt::format("LocalState %llu MB free of %llu MB", st.avail_free >> 20, st.total_size >> 20);
+			note = fmt::format("LocalState %llu MB free of %llu MB", st.avail_free >> 20, st.total_size >> 20);
 
-		std::string choice;
+		std::string override_dir;
 		if (fs::file f{g_local_dir + "storage"})
 		{
-			choice = fmt::trim(f.to_string(), " \t\r\n");
-			if (choice == "local")
+			override_dir = fmt::trim(f.to_string(), " \t\r\n");
+			if (override_dir == "local")
 				return note + "; cache in LocalState (LocalState/storage says local)";
-			if (!choice.empty() && choice.back() != '/' && choice.back() != '\\')
-				choice += '/';
+			if (!override_dir.empty() && override_dir.back() != '/' && override_dir.back() != '\\')
+				override_dir += '/';
 		}
 
-		if (choice.empty())
+		struct drive
 		{
-			u64 best = 2ull << 30;
+			std::string dir;
+			u64 free;
+			bool has_cache;
+		};
+		std::vector<drive> drives;
+		const std::string marker = g_local_dir + "cache_home";
+		std::string preferred;
+		bool saved = false;
+		if (!override_dir.empty())
+		{
+			drives.push_back({override_dir, 0, false});
+		}
+		else
+		{
+			if (fs::file f{marker})
+			{
+				preferred = f.to_string();
+				saved = !preferred.empty();
+			}
+			// Existing installations recorded their original cache drive in hdd_home.
+			if (!saved)
+			{
+				if (fs::file f{g_local_dir + "hdd_home"})
+				{
+					const std::string hdd = fmt::trim(f.to_string(), " \t\r\n");
+					constexpr std::string_view suffix = "dev_hdd0/";
+					if (hdd.ends_with(suffix))
+						preferred = hdd.substr(0, hdd.size() - suffix.size());
+				}
+			}
 			for (char d = 'D'; d <= 'Z'; d++)
 			{
 				const std::string root = fmt::format("%c:/", d);
-				if (root[0] == g_local_dir[0] || !fs::is_dir(root) || !fs::statfs(root, st))
+				if (root[0] == g_local_dir[0] || !fs::is_dir(root) || !fs::statfs(root, st) || st.avail_free <= (2ull << 30))
 					continue;
-				note += fmt::format("; %s %llu MB free of %llu MB", root, st.avail_free >> 20, st.total_size >> 20);
-				if (st.avail_free > best)
-				{
-					best = st.avail_free;
-					choice = root + "RPCS3/";
-				}
+				const std::string dir = root + "RPCS3/";
+				drives.push_back({dir, st.avail_free, fs::is_dir(dir + "cache/")});
 			}
+			std::stable_sort(drives.begin(), drives.end(), [&](const drive& a, const drive& b)
+			{
+				if (a.has_cache != b.has_cache)
+					return a.has_cache;
+				if ((a.dir == preferred) != (b.dir == preferred))
+					return a.dir == preferred;
+				return a.free > b.free;
+			});
 		}
 
-		if (choice.empty())
-			return note + "; no drive with 2 GB free, cache in LocalState";
-
-		const std::string dir = choice + "cache/";
-		if (!fs::create_path(dir) || !fs::write_file(dir + "write_test", fs::rewrite, std::string_view("ok")))
-			return note + fmt::format("; cannot write to %s (%s), cache in LocalState", dir, fs::g_tls_error);
-		fs::remove_file(dir + "write_test");
-		g_android_cache_dir = dir;
-		g_storage_root = choice;
-		rpcs3::utils::g_uwp_savestates_dir = choice + "savestates/";
-
-		// The old cache in LocalState only takes the space the rest of the app needs.
-		if (fs::is_dir(local_cache))
-			fs::remove_all(local_cache, true, true);
-		return note + "; cache on " + dir;
+		for (const drive& candidate : drives)
+		{
+			const std::string dir = candidate.dir + "cache/";
+			try
+			{
+				if (!fs::create_path(dir))
+					continue;
+				// A private temporary file avoids overwriting an existing file on the user's drive.
+				fs::pending_file probe(dir + "write_test");
+				if (!probe.file || probe.file.write("ok", 2) != 2)
+					continue;
+			}
+			catch (const std::exception&)
+			{
+				note += "; write failed on " + dir;
+				continue;
+			}
+			g_android_cache_dir = dir;
+			g_storage_root = candidate.dir;
+			rpcs3::utils::g_uwp_savestates_dir = candidate.dir + "savestates/";
+			// A temporary fallback must not displace a disconnected drive.
+			if (override_dir.empty() && !saved)
+			{
+				try
+				{
+					fs::pending_file home(marker);
+					if (!home.file || home.file.write(candidate.dir.data(), candidate.dir.size()) != candidate.dir.size() || !home.commit())
+						note += "; could not remember cache drive";
+				}
+				catch (const std::exception&)
+				{
+					note += "; could not remember cache drive";
+				}
+			}
+			return note + "; cache on " + dir;
+		}
+		return note + "; no eligible writable drive, cache in LocalState";
 	}
 
 
@@ -722,7 +772,6 @@ namespace
 				g_fatal_text.clear();
 			}
 			g_state = shell_state::running;
-			uwp_telemetry::on_game_started();
 			uwp_frontend::on_emulation_started();
 		};
 		g_emu_callbacks.on_pause = []() {};
@@ -738,7 +787,6 @@ namespace
 				logs::listener::sync_all();
 				fs::copy_file(g_android_config_dir + "RPCS3.log", g_android_config_dir + "RPCS3.game.log", true);
 			}
-			uwp_telemetry::on_game_stopped();
 			uwp_frontend::on_emulation_stopped();
 		};
 		g_emu_callbacks.on_ready = []() {};
@@ -897,7 +945,6 @@ namespace
 								g_fatal_text = fmt::format("%s%s", prefix, text.substr(0, 600));
 						}
 						g_state = shell_state::failed;
-						uwp_telemetry::on_fatal(fmt::format("%s%s", prefix, text.substr(0, 600)));
 					}
 				}
 			};
@@ -1151,9 +1198,6 @@ namespace
 				sys_log.always()("UWP: removing stray %s: %s", stray_game, fs::remove_all(stray_game));
 
 			Emulator::SaveSettings(g_cfg.to_string(), {});
-
-			// Opt-in log uploads (asked on the first start); reports a previous run that ended during a game.
-			uwp_telemetry::init(g_local_dir);
 
 			uwp_frontend::init({g_local_dir, get_package_dir(), [](std::function<void()> func)
 			{
@@ -1664,17 +1708,16 @@ namespace
 			std::string title = text, detail;
 			if (compiling)
 			{
-				title = "Compiling PPU code";
+				title = "Preparing PS3 code on this Xbox";
 				if (ftotal)
 					fmt::append(detail, "File %u of %u", fdone, ftotal);
 				if (total)
 					fmt::append(detail, "%sModule %u of %u", ftotal ? ", " : "", done, total);
 				detail += ". ";
 			}
-			fmt::append(detail, "%u:%02u elapsed.\n\nThe first start of a game or the system menu compiles its code for this console. "
-				"Later starts reuse it.", secs / 60, secs % 60);
+			fmt::append(detail, "%u:%02u elapsed.\n\nCompiled code is saved for later starts. Keep the same cache drive connected.", secs / 60, secs % 60);
 			const u32* pixels = nullptr;
-			if (!uwp_frontend::loading_frame(title, detail, done, total, pixels))
+			if (!uwp_frontend::loading_frame(title, detail, total && done < total ? done : fdone, total && done < total ? total : ftotal, pixels))
 				return false;
 			ctx->UpdateSubresource(tex, 0, nullptr, pixels, uwp_frontend::canvas_width * 4, 0);
 		}
@@ -2130,22 +2173,21 @@ namespace
 		std::string title = text, detail;
 		if (compiling)
 		{
-			title = "Compiling PPU code";
+			title = "Preparing PS3 code on this Xbox";
 			if (ftotal)
 				fmt::append(detail, "File %u of %u", fdone, ftotal);
 			if (total)
 				fmt::append(detail, "%sModule %u of %u", ftotal ? ", " : "", done, total);
 			detail += ". ";
 		}
-		fmt::append(detail, "%u:%02u elapsed.\n\nThe first start of a game or the system menu compiles its code for this console. "
-			"Later starts reuse it.", secs / 60, secs % 60);
+		fmt::append(detail, "%u:%02u elapsed.\n\nCompiled code is saved for later starts. Keep the same cache drive connected.", secs / 60, secs % 60);
 
 		ov.loading = true;
 		ov.loading_over_game = have_frame;
 		ov.loading_title = std::move(title);
 		ov.loading_detail = std::move(detail);
-		ov.loading_done = done;
-		ov.loading_total = total;
+		ov.loading_done = total && done < total ? done : fdone;
+		ov.loading_total = total && done < total ? total : ftotal;
 	}
 
 	int run_xaml_app()
@@ -2161,8 +2203,8 @@ namespace
 			CloseHandle(CreateThread(nullptr, 1024 * 1024, xaml_render_thread, nullptr, 0, nullptr));
 		};
 		h.poll_overlay = [](uwp_xaml::overlay_state& ov) { fill_overlay_state(ov); };
-		h.suspending = []() { uwp_frontend::suspend_game(); uwp_telemetry::on_suspend(); };
-		h.resuming = []() { uwp_frontend::resume_game(); uwp_telemetry::on_resume(); };
+		h.suspending = []() { uwp_frontend::suspend_game(); };
+		h.resuming = []() { uwp_frontend::resume_game(); };
 		// An empty LocalState/system_styles file keeps the standard (Windows 10) control styles.
 		h.winui_styles = !fs::is_file(get_local_state_dir() + "system_styles");
 		return uwp_xaml::run(h);
