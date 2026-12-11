@@ -7,6 +7,19 @@ if(CCACHE_PATH)
   set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PATH}")
 endif()
 
+# CMake selects the release IPO archive rules when project() enables the languages.
+# The Xbox toolchain's custom driver names do not identify their matching bitcode tools.
+if(RPCS3_UWP AND CMAKE_TOOLCHAIN_FILE MATCHES "(^|/)toolchain-uwp[.]cmake$")
+    foreach(lang IN ITEMS C CXX)
+        if(NOT CMAKE_${lang}_COMPILER_AR)
+            set(CMAKE_${lang}_COMPILER_AR "${CMAKE_CURRENT_LIST_DIR}/uwp/toolchain/zig-ar" CACHE FILEPATH "UWP IPO archiver" FORCE)
+        endif()
+        if(NOT CMAKE_${lang}_COMPILER_RANLIB)
+            set(CMAKE_${lang}_COMPILER_RANLIB "${CMAKE_CURRENT_LIST_DIR}/uwp/toolchain/zig-ranlib" CACHE FILEPATH "UWP IPO archive indexer" FORCE)
+        endif()
+    endforeach()
+endif()
+
 project(rpcs3 LANGUAGES C CXX)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)

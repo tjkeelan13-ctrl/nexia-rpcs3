@@ -5,6 +5,7 @@ on:
   push:
     branches: [xbox/first-run-and-cache, main]
     paths:
+      - 'CMakeLists.txt'
       - 'uwp/package/package-beta.ps1'
       - 'uwp/package/make_layout.py'
       - 'uwp/package/AppxManifest.xml'

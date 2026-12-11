@@ -10,6 +10,12 @@ def main():
     names = {"uwp_firmware.cpp", "uwp_frontend.cpp", "uwp_main.cpp", "uwp_xaml.cpp",
              "uwp_patches.cpp", "uwp_update.cpp", "PPUThread.cpp", "BufferUtils.cpp",
              "ProgramStateCache.cpp"}
+    build = Path(sys.argv[1]).parent
+    rules = (build / "CMakeFiles" / "rules.ninja").read_text()
+    for lang in ("C", "CXX"):
+        for tool in ("AR", "RANLIB"):
+            if f"CMAKE_{lang}_COMPILER_{tool}-NOTFOUND" in rules:
+                raise SystemExit(f"Missing {lang} {tool} for release archives")
     checked = set()
     failed = []
     for entry in json.loads(Path(sys.argv[1]).read_text()):
