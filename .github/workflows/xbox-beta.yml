@@ -4,6 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [xbox/first-run-and-cache]
+    paths-ignore:
+      - 'uwp/app/test/**'
+      - '.github/workflows/firmware-source.yml'
+      - '**/*.md'
 
 permissions:
   contents: read
