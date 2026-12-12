@@ -156,7 +156,7 @@ namespace uwp_diagnostics
 
 		// Network timeouts never block a checkpoint or the emulator. Check that the file still
 		// holds the acknowledged event before removing it, since the ring may have wrapped.
-		void uploader()
+		[[noreturn]] void uploader()
 		{
 			auto next = clock_type::now();
 			for (;;)
@@ -203,7 +203,7 @@ namespace uwp_diagnostics
 				waiting, compiling, rsx_pending, read_work()};
 		}
 
-		void monitor()
+		[[noreturn]] void monitor()
 		{
 			RoInitialize(RO_INIT_MULTITHREADED);
 			const auto marker = folder + "active.txt";
