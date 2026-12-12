@@ -10,23 +10,38 @@
 
 namespace uwp_spu
 {
-	// The on-disk format is unchanged. Use the same CRC-16/CCITT recurrence
-	// as spu_cache for reading old files and appending freshly learned code.
+	// Read one complete SPU word per step using the same CRC-16 recurrence
+	// as earlier caches. No aligned loads or host byte order assumptions.
 	inline std::uint16_t crc16(const std::uint8_t* data, std::size_t length)
 	{
 		static constexpr auto table = []()
 		{
-			std::array<std::uint16_t, 256> values{};
-			for (unsigned i = 0; i < values.size(); ++i)
+			std::array<std::array<std::uint16_t, 256>, 4> values{};
+			for (unsigned i = 0; i < 256; ++i)
 			{
-				unsigned x = i ^ (i >> 4);
-				values[i] = static_cast<std::uint16_t>((x << 12) ^ (x << 5) ^ x);
+				const unsigned x = i ^ (i >> 4);
+				values[0][i] = static_cast<std::uint16_t>((x << 12) ^ (x << 5) ^ x);
+			}
+			for (unsigned shift = 1; shift < 4; ++shift)
+			{
+				for (unsigned i = 0; i < 256; ++i)
+				{
+					const auto prev = values[shift - 1][i];
+					values[shift][i] = static_cast<std::uint16_t>((prev << 8) ^ values[0][prev >> 8]);
+				}
 			}
 			return values;
 		}();
 		std::uint16_t crc = 0xffff;
+		while (length >= 4)
+		{
+			crc = table[3][(crc >> 8) ^ data[0]] ^ table[2][(crc & 255) ^ data[1]]
+				^ table[1][data[2]] ^ table[0][data[3]];
+			data += 4;
+			length -= 4;
+		}
 		while (length--)
-			crc = static_cast<std::uint16_t>((crc << 8) ^ table[(crc >> 8) ^ *data++]);
+			crc = static_cast<std::uint16_t>((crc << 8) ^ table[0][(crc >> 8) ^ *data++]);
 		return crc;
 	}
 
