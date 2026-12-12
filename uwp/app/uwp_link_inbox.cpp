@@ -193,7 +193,7 @@ button+button{background:transparent;color:#9aebdc;margin:6px 0 -10px}small{disp
 		void reply(socket_id peer, std::string_view status, std::string_view content, clock::time_point end, const std::atomic<bool>& cancel)
 		{
 			std::string message = "HTTP/1.1 " + std::string(status) + "\r\nConnection: close\r\nCache-Control: no-store\r\n"
-				"Content-Type: text/html; charset=utf-8\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n"
+				"Content-Type: text/html; charset=utf-8\r\nReferrer-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n"
 				"Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\r\n"
 				"Content-Length: " + std::to_string(page.size() + content.size()) + "\r\n\r\n";
 			message += page;
@@ -233,7 +233,7 @@ button+button{background:transparent;color:#9aebdc;margin:6px 0 -10px}small{disp
 			const bool get = line == "GET " + path + " HTTP/1.1";
 			const bool post = line == "POST " + path + " HTTP/1.1";
 			std::size_t length = 0;
-			bool valid_host = false, encoded = false, size_set = false;
+			bool valid_host = false, encoded = false, size_set = false, opaque = false, same_site = false;
 			for (auto at = first + 2; at < body_start - 2;)
 			{
 				const auto next = data.find("\r\n", at);
@@ -250,7 +250,18 @@ button+button{background:transparent;color:#9aebdc;margin:6px 0 -10px}small{disp
 					if (valid_host || value != host) return;
 					valid_host = true;
 				}
-				if (field == "origin" && value != "http://" + host) return;
+				// A privacy setting may replace Origin with "null". Only accept that
+				// when the browser also attests to a same-origin form submission.
+				if (field == "origin" && value != "http://" + host)
+				{
+					if (value != "null") return;
+					opaque = true;
+				}
+				if (field == "sec-fetch-site")
+				{
+					if (post && value != "same-origin") return;
+					same_site = value == "same-origin";
+				}
 				if (field == "transfer-encoding") return;
 				if (field == "content-type") encoded = value == "application/x-www-form-urlencoded";
 				if (field == "content-length")
@@ -265,7 +276,7 @@ button+button{background:transparent;color:#9aebdc;margin:6px 0 -10px}small{disp
 			if (!valid_host || (!get && !post))
 				return reply(peer, "404 Not Found", "<h1>Scan the code on your Xbox.</h1>", end, cancel);
 			if (get) return reply(peer, "200 OK", form, end, cancel);
-			if (!encoded || !size_set) return;
+			if (!encoded || !size_set || (opaque && !same_site)) return;
 			while (data.size() < body_start + length)
 				if (!read_more()) return;
 			auto body = std::string_view(data).substr(body_start, length);

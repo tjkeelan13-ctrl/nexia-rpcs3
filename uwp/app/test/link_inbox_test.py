@@ -53,6 +53,16 @@ def main(client):
                 else:
                     raise AssertionError("Expected rejection")
 
+            for origin, site in (("null", "cross-site"), ("https://other.example", "same-origin")):
+                req = urllib.request.Request(url, b"link=https%3A%2F%2Fexample.org%2Fother.iso",
+                                             {"Origin": origin, "Sec-Fetch-Site": site})
+                try:
+                    opener.open(req, timeout=3)
+                except (URLError, ConnectionError):
+                    pass
+                else:
+                    raise AssertionError("Cross-origin submission should be rejected")
+
             def send(addr, link, mode):
                 payload = urllib.parse.urlencode({"link": link, "mode": mode}).encode()
                 origin = addr.rsplit("/", 1)[0]

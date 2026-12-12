@@ -45,6 +45,27 @@ jobs:
           c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_game_download.cpp uwp/app/test/game_share_test.cpp -lcurl -lz -o "$RUNNER_TEMP/share-test"
           python3 -B uwp/app/test/game_share_test.py "$RUNNER_TEMP/share-test"
 
+  phone:
+    name: Test the local phone page in Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Use loopback and synthetic links only
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev zlib1g-dev
+          python3 -m venv "$RUNNER_TEMP/phone-check"
+          source "$RUNNER_TEMP/phone-check/bin/activate"
+          python3 -m pip install -q playwright==1.56.0
+          google-chrome --version
+          cc -std=c11 -c uwp/app/third_party/qrcodegen/qrcodegen.c -o /tmp/qr.o
+          c++ -std=c++20 -fno-exceptions -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_link_inbox.cpp uwp/app/uwp_game_download.cpp uwp/app/test/link_inbox_test.cpp /tmp/qr.o -lcurl -lz -o /tmp/link-inbox
+          timeout 90 python3 -B uwp/app/test/link_inbox_browser_test.py /tmp/link-inbox "$RUNNER_TEMP/qr-bytes"
+
   llvm:
     # Finish the compiler once so later revisions can share its cache.
     concurrency:
@@ -202,7 +223,7 @@ jobs:
     concurrency:
       group: xbox-package-${{ github.ref }}
       cancel-in-progress: true
-    needs: emulator
+    needs: [emulator, phone]
     runs-on: windows-2022
     timeout-minutes: 20
     steps:
