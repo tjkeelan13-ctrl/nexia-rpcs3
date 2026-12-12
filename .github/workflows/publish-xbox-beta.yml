@@ -1,0 +1,103 @@
+name: Publish signed Xbox beta
+
+on:
+  push:
+    branches: [publish/xbox-beta]
+    paths: ['.github/workflows/publish-xbox-beta.yml']
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-xbox-beta
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      TAG: v0.1.35.20
+      SOURCE_SHA: 8c01655a40ff9a3ca62cd01d8f5fdb55d599a94c
+      BUILD_RUN: '48783784614'
+      ARTIFACT_ID: '16523416667'
+      ARCHIVE_SHA256: bd1ecb6912f7f678f2f39a88798046720836bc3b68129e29204f03ccb86dc715
+    steps:
+      - name: Verify the original signed package
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GH_REPO"
+          gh api "$api/actions/runs/$BUILD_RUN" | jq -e --arg sha "$SOURCE_SHA" '
+            .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/xbox-beta.yml"' >/dev/null
+          gh api "$api/actions/artifacts/$ARTIFACT_ID" | jq -e --argjson run "$BUILD_RUN" --arg digest "sha256:$ARCHIVE_SHA256" '
+            .workflow_run.id == $run and .name == "NexiaRPCS3-Xbox-Beta" and (.expired | not) and .digest == $digest' >/dev/null
+          bundle="NexiaRPCS3-Xbox-Beta-${TAG#v}.zip"
+          gh api "$api/actions/artifacts/$ARTIFACT_ID/zip" > "$bundle"
+          printf '%s  %s\n' "$ARCHIVE_SHA256" "$bundle" | sha256sum -c -
+          unzip -q "$bundle" commit.txt NexiaRPCS3-Xbox-Beta.appx Microsoft.UI.Xaml.2.8.appx NexiaRPCS3-Dev.cer
+          test "$(tr -d '\r\n' < commit.txt)" = "$SOURCE_SHA"
+
+      - name: Publish the tested bytes as a GitHub prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GH_REPO"
+          bundle="NexiaRPCS3-Xbox-Beta-${TAG#v}.zip"
+          refs=$(gh api "$api/git/matching-refs/tags/$TAG")
+          if jq -e --arg ref "refs/tags/$TAG" 'any(.[]; .ref == $ref)' <<< "$refs" >/dev/null; then
+            test "$(gh api "$api/commits/$TAG" --jq .sha)" = "$SOURCE_SHA"
+          fi
+
+          cat > notes.md <<'NOTES'
+          Experimental PS3 emulator for Xbox Series X|S Developer Mode.
+
+          ## Install on Xbox
+
+          1. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.20.zip**.
+          2. In Xbox Device Portal, add **NexiaRPCS3-Xbox-Beta.appx**. On first install add **Microsoft.UI.Xaml.2.8.appx** as a dependency.
+          3. In Dev Home, set the app type to **Game**. Open **Install** to download and verify PS3 firmware 4.93 from PlayStation, or select a firmware file from USB.
+
+          This beta installs alongside the original Xbox port. Startup skips a duplicate PPU initialization and defers unused firmware libraries. The menu shows download and compilation progress, and the game display can reuse the last frame while it waits for a new one.
+
+          The signed package and automated checks passed. Series X boot times and gameplay FPS still need hardware testing. [Changes and Xbox test plan](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/pull/1) · [Signed build](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48783784614)
+          NOTES
+
+          release=$(gh api --paginate "$api/releases?per_page=100" | jq -cs --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | first // empty')
+          if [[ -z "$release" ]]; then
+            release=$(gh api --method POST "$api/releases" -f tag_name="$TAG" -f target_commitish="$SOURCE_SHA" \
+              -f name="Nexia RPCS3 Xbox Beta ${TAG#v}" -F body=@notes.md -F draft=true -F prerelease=true -f make_latest=false)
+          fi
+          rid=$(jq -er .id <<< "$release")
+          target=$(jq -er .target_commitish <<< "$release")
+          test "$(gh api "$api/commits/$target" --jq .sha)" = "$SOURCE_SHA"
+          jq -e '.prerelease == true' <<< "$release" >/dev/null
+
+          files=("$bundle" NexiaRPCS3-Xbox-Beta.appx Microsoft.UI.Xaml.2.8.appx NexiaRPCS3-Dev.cer)
+          assets=$(gh api "$api/releases/$rid/assets")
+          for file in "${files[@]}"; do
+            if ! jq -e --arg name "$file" 'any(.[]; .name == $name)' <<< "$assets" >/dev/null; then
+              test "$(jq -r .draft <<< "$release")" = true
+              gh release upload "$TAG" "$file"
+            fi
+          done
+          assets=$(gh api "$api/releases/$rid/assets")
+          for file in "${files[@]}"; do
+            hash=$(sha256sum "$file" | cut -d' ' -f1)
+            asset=$(jq -ce --arg name "$file" '.[] | select(.name == $name and .state == "uploaded")' <<< "$assets")
+            digest=$(jq -r '.digest // empty' <<< "$asset")
+            if [[ -z "$digest" ]]; then
+              asset_id=$(jq -er .id <<< "$asset")
+              digest="sha256:$(gh api -H 'Accept: application/octet-stream' "$api/releases/assets/$asset_id" | sha256sum | cut -d' ' -f1)"
+            fi
+            test "$digest" = "sha256:$hash"
+          done
+
+          if [[ "$(jq -r .draft <<< "$release")" == true ]]; then
+            gh api --method PATCH "$api/releases/$rid" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
+          fi
+          test "$(gh api "$api/commits/$TAG" --jq .sha)" = "$SOURCE_SHA"
+          gh api "$api/releases/tags/$TAG" | jq -e --argjson id "$rid" '.id == $id and .prerelease and (.draft | not)' >/dev/null
