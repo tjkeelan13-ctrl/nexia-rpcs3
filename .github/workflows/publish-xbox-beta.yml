@@ -46,6 +46,50 @@ jobs:
           gh api "$api/actions/runs/48961082735" | jq -e --arg sha "$SOURCE_SHA" '
             .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/firmware-source.yml"' >/dev/null
 
+      - name: Verify the app and its packaged dependencies for a fresh Xbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          from zipfile import ZipFile
+          import os
+
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+
+          def version(value):
+              parts = tuple(map(int, value.split(".")))
+              require(len(parts) == 4 and all(0 <= x <= 65535 for x in parts), "Invalid APPX version")
+              return parts
+
+          packages = {}
+          for path in sorted(Path(".").glob("*.appx")):
+              with ZipFile(path) as package:
+                  require(package.getinfo("AppxSignature.p7x").file_size > 0, f"No signature in {path}")
+                  tree = ET.fromstring(package.read("AppxManifest.xml"))
+                  identity = tree.find("{*}Identity").attrib
+                  name = identity["Name"]
+                  require(name not in packages, f"Duplicate package {name}")
+                  packages[name] = (identity, tree)
+
+          app = packages["NexiaRPCS3.Dev"][0]
+          require("v" + app["Version"] == os.environ["TAG"], "Release tag does not match the app")
+          require(app["ProcessorArchitecture"] == "x64", "Expected the x64 Xbox build")
+          require(Path("NexiaRPCS3-Dev.cer").stat().st_size > 0, "Empty development certificate")
+          for owner, (_, tree) in packages.items():
+              for dep in tree.findall("{*}Dependencies/{*}PackageDependency"):
+                  name = dep.attrib["Name"]
+                  require(name in packages, f"{owner} needs {name} in the download")
+                  actual = packages[name][0]
+                  require(actual["Publisher"] == dep.attrib["Publisher"], f"Wrong publisher for {name}")
+                  require(actual["ProcessorArchitecture"] in ("x64", "neutral"), f"Wrong architecture for {name}")
+                  require(version(actual["Version"]) >= version(dep.get("MinVersion", "0.0.0.0")), f"Outdated {name}")
+                  print(f"{owner} requires {name} {actual['Version']} ({actual['ProcessorArchitecture']}) — included")
+          PY
+
       - name: Publish the tested bytes as a GitHub prerelease
         shell: bash
         run: |
@@ -106,10 +150,16 @@ jobs:
           QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/660d4a07f4ffc735142169d7c10a801b1a48df6f/uwp/app/third_party/qrcodegen/qrcodegen.c).
           NOTES
 
+          # The complete ZIP is the primary download for updates and new consoles alike.
+          printf '**[Download the complete Xbox bundle %s](https://github.com/%s/releases/download/%s/%s)**\n\n' \
+            "$TAG" "$GH_REPO" "$TAG" "$bundle" > download.md
+          printf '%s\n\n' 'Keep this ZIP for any Xbox. It includes the signed app, its x64 WinUI dependency and the development certificate.' >> download.md
+          cat download.md notes.md > release.md
+
           release=$(gh api --paginate "$api/releases?per_page=100" | jq -cs --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | first // empty')
           if [[ -z "$release" ]]; then
             release=$(gh api --method POST "$api/releases" -f tag_name="$TAG" -f target_commitish="$SOURCE_SHA" \
-              -f name="Nexia RPCS3 Xbox Beta ${TAG#v}" -F body=@notes.md -F draft=true -F prerelease=true -f make_latest=false)
+              -f name="Nexia RPCS3 Xbox Beta ${TAG#v}" -F body=@release.md -F draft=true -F prerelease=true -f make_latest=false)
           fi
           rid=$(jq -er .id <<< "$release")
           target=$(jq -er .target_commitish <<< "$release")
@@ -136,6 +186,10 @@ jobs:
             test "$digest" = "sha256:$hash"
           done
 
+          # Upgrade legacy generated notes once. Preserve manual edits on reruns.
+          if jq -j '.body // ""' <<< "$release" | cmp -s - notes.md; then
+            gh api --method PATCH "$api/releases/$rid" -F body=@release.md --jq .html_url
+          fi
           if [[ "$(jq -r .draft <<< "$release")" == true ]]; then
             gh api --method PATCH "$api/releases/$rid" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
           fi
