@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -9,6 +11,49 @@
 
 namespace uwp_shader
 {
+	// Runs under the pipeline map lock. Lookups can only postpone expiration,
+	// so while over budget we can skip scans up to the first possible expiry.
+	struct pipeline_expiry
+	{
+		std::uint64_t next_scan = 0;
+
+		template <typename Map, typename Pipeline>
+		auto collect(Map& storage, std::size_t limit, std::uint64_t idle_us, std::uint64_t now,
+			const Pipeline* current, const Pipeline* previous)
+		{
+			std::vector<typename Map::mapped_type> retired;
+			if (!limit || storage.size() <= limit || now < next_scan) return retired;
+
+			next_scan = now + idle_us;
+			std::vector<std::pair<std::uint64_t, typename Map::iterator>> idle;
+			for (auto it = storage.begin(); it != storage.end(); ++it)
+			{
+				const auto* program = it->second.get();
+				if (!program) continue; // Pending, stamped when published.
+				const std::uint64_t last = program->uwp_last_use.load(std::memory_order_relaxed);
+				if (last + idle_us > now)
+					next_scan = std::min(next_scan, last + idle_us);
+				else if (program == current || program == previous)
+					next_scan = std::min(next_scan, now + 100'000); // Binding may change.
+				else
+					idle.emplace_back(last, it);
+			}
+
+			const auto count = std::min(idle.size(), storage.size() - (limit - limit / 8));
+			if (count < idle.size()) next_scan = 0;
+			std::partial_sort(idle.begin(), idle.begin() + count, idle.end(),
+				[](const auto& a, const auto& b) { return a.first < b.first; });
+			retired.reserve(count);
+			for (std::size_t i = 0; i < count; ++i)
+			{
+				auto it = idle[i].second;
+				retired.emplace_back(std::move(it->second));
+				storage.erase(it);
+			}
+			return retired;
+		}
+	};
+
 	// Many PSOs reference the same raw program. Keep this index only for the
 	// duration of the parallel preload. Give each consumer its own mutable copy.
 	template <typename T>

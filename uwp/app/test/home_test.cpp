@@ -11,6 +11,45 @@
 #include <thread>
 #include <vector>
 
+static void test_pipeline_expiry()
+{
+	struct program
+	{
+		unsigned id;
+		std::atomic<std::uint64_t> uwp_last_use;
+		explicit program(unsigned i) : id(i), uwp_last_use(i) {}
+	};
+	uwp_shader::pipeline_expiry expiry;
+	std::unordered_map<unsigned, std::unique_ptr<program>> map;
+	for (unsigned i = 1; i <= 12; ++i) map.emplace(i, std::make_unique<program>(i));
+	map[12].reset(); // a placeholder may still be compiling
+	auto trim = [&](std::uint64_t now, unsigned limit = 8)
+	{
+		return expiry.collect(map, limit, 10'000'000, now, map.at(1).get(), map.at(2).get());
+	};
+	assert(trim(10'000'000, 0).empty() && trim(10'000'000, 12).empty());
+	assert(trim(10'000'000).empty() && expiry.next_scan == 10'000'001);
+	map.at(3)->uwp_last_use = 10'000'001; // renewed after the previous scan
+	auto old = trim(10'000'020);
+	assert(old.size() == 5 && map.size() == 7);
+	for (unsigned i = 0; i < old.size(); ++i) assert(old[i]->id == i + 4);
+	assert(map.contains(1) && map.contains(2) && map.contains(3) && !map.at(12));
+	assert(expiry.next_scan == 0); // still eligible entries if the cache grows
+
+	// A full, young set needs one scan until the first possible expiry.
+	map.clear();
+	for (unsigned i = 1; i <= 768; ++i) map.emplace(i, std::make_unique<program>(i));
+	unsigned scans = 0;
+	for (unsigned frame = 0; frame < 600; ++frame)
+	{
+		const std::uint64_t now = frame * 1'000'000ull / 60 + 768;
+		if (now >= expiry.next_scan) ++scans;
+		assert(trim(now, 512).empty());
+	}
+	assert(scans == 1 && map.size() == 768);
+	assert(trim(10'000'768, 512).size() == 320 && map.size() == 448);
+}
+
 static void test_shader_io()
 {
 	struct file
@@ -204,6 +243,7 @@ int main()
 	generation.frame(35'000'001, 6, 4);
 	assert(generation.recent.spu_jobs == 8 && generation.recent.pipelines == 13);
 
+	test_pipeline_expiry();
 	test_shader_io();
 	test_spu_startup();
 	test_sticks();

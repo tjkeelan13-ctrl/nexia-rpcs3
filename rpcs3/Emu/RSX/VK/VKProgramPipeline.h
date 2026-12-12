@@ -6,6 +6,7 @@
 #include "vkutils/descriptors.h"
 #include "vkutils/ex.h"
 
+#include <atomic>
 #include <string>
 #include <vector>
 #include <variant>
@@ -205,7 +206,7 @@ namespace vk
 		public:
 #ifdef RPCS3_UWP
 			// Last lookup time (us), for evicting programs that have not been used for a while (Xbox memory budget).
-			u64 uwp_last_use = 0;
+			std::atomic<u64> uwp_last_use{};
 #endif
 		private:
 			VkDevice m_device = VK_NULL_HANDLE;

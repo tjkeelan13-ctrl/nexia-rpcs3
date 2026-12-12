@@ -14,6 +14,7 @@
 
 #ifdef RPCS3_UWP
 #include "Emu/Cell/timers.hpp"
+#include "uwp/app/uwp_shader_cache.h"
 #include <algorithm>
 #include <vector>
 #endif
@@ -209,11 +210,14 @@ protected:
 
 	shared_mutex m_vertex_mutex;
 	shared_mutex m_fragment_mutex;
-	shared_mutex m_pipeline_mutex;
+	mutable shared_mutex m_pipeline_mutex;
 	shared_mutex m_decompiler_mutex;
 
 	atomic_t<usz> m_next_id = 0;
-	bool m_cache_miss_flag; // Set if last lookup did not find any usable cached programs
+#ifdef RPCS3_UWP
+	uwp_shader::pipeline_expiry m_expiry;
+#endif
+	bool m_cache_miss_flag = false; // Set if last lookup did not find any usable cached programs
 
 	binary_to_vertex_program m_vertex_shader_cache;
 	binary_to_fragment_program m_fragment_shader_cache;
@@ -329,7 +333,14 @@ public:
 		const fragment_program_type& fragment_program = std::get<0>(fp_search);
 		const pipeline_key key = { vertex_program.id, fragment_program.id, pipeline_properties };
 
-		m_cache_miss_flag = true;
+		// Parallel preload lookups have no HUD and must not write the render thread's flag.
+		const auto set_miss = [&](bool missed)
+		{
+#ifdef RPCS3_UWP
+			if (!allow_notification) return;
+#endif
+			m_cache_miss_flag = missed;
+		};
 
 		if (already_existing_vertex_program && already_existing_fragment_program)
 		{
@@ -339,9 +350,9 @@ public:
 			reader_lock lock(m_pipeline_mutex);
 			if (const auto I = m_storage.find(key); I != m_storage.end())
 			{
-				m_cache_miss_flag = (I->second == __null_pipeline_handle);
+				set_miss(I->second == __null_pipeline_handle);
 #ifdef RPCS3_UWP
-				if (I->second) I->second->uwp_last_use = get_system_time();
+				if (I->second) I->second->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
 #endif
 				return { I->second.get(), &vertex_program, &fragment_program };
 			}
@@ -353,15 +364,16 @@ public:
 			// Check if another submission completed in the mean time
 			if (const auto I = m_storage.find(key); I != m_storage.end())
 			{
-				m_cache_miss_flag = (I->second == __null_pipeline_handle);
+				set_miss(I->second == __null_pipeline_handle);
 #ifdef RPCS3_UWP
-				if (I->second) I->second->uwp_last_use = get_system_time();
+				if (I->second) I->second->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
 #endif
 				return { I->second.get(), &vertex_program, &fragment_program };
 			}
 
 			// Insert a placeholder if the key still doesn't exist to avoid re-linking of the same pipeline
 			m_storage[key] = std::move(__null_pipeline_handle);
+			set_miss(true);
 		}
 
 		rsx_log.notice("Add program (vp id = %d, fp id = %d)", vertex_program.id, fragment_program.id);
@@ -386,7 +398,7 @@ public:
 				{
 					std::lock_guard lock(m_pipeline_mutex);
 #ifdef RPCS3_UWP
-					ready->uwp_last_use = get_system_time();
+					ready->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
 #endif
 					m_storage[key] = std::move(pipeline);
 				}
@@ -411,7 +423,7 @@ public:
 				auto& pipe_result = m_storage[key];
 				pipe_result = std::move(pipeline);
 #ifdef RPCS3_UWP
-				pipe_result->uwp_last_use = get_system_time();
+				pipe_result->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
 #endif
 				return pipe_result.get();
 			};
@@ -448,39 +460,22 @@ public:
 	template <typename Disposer>
 	usz evict_idle_pipelines(usz max_live, u64 min_idle_us, const pipeline_type* keep1, const pipeline_type* keep2, Disposer&& dispose)
 	{
-		if (!max_live || m_storage.size() <= max_live)
+		if (!max_live) return 0;
+
+		std::vector<pipeline_storage_type> retired;
 		{
-			return 0;
+			std::lock_guard lock(m_pipeline_mutex);
+			if (m_storage.size() <= max_live) return 0;
+			retired = m_expiry.collect(m_storage, max_live, min_idle_us, get_system_time(), keep1, keep2);
 		}
-
-		std::lock_guard lock(m_pipeline_mutex);
-
-		const u64 now = get_system_time();
-		std::vector<std::pair<u64, typename decltype(m_storage)::iterator>> idle;
-		for (auto it = m_storage.begin(); it != m_storage.end(); ++it)
-		{
-			const auto* prog = it->second.get();
-			if (prog && prog != keep1 && prog != keep2 && now - prog->uwp_last_use >= min_idle_us)
-			{
-				idle.emplace_back(prog->uwp_last_use, it);
-			}
-		}
-
-		const usz target = max_live - max_live / 8;
-		const usz count = std::min(idle.size(), m_storage.size() - std::min(m_storage.size(), target));
-		std::partial_sort(idle.begin(), idle.begin() + count, idle.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-
-		for (usz i = 0; i < count; i++)
-		{
-			dispose(idle[i].second->second);
-			m_storage.erase(idle[i].second);
-		}
-
-		return count;
+		// Defer destruction through Vulkan GC without blocking new pipeline publication.
+		for (auto& pipeline : retired) dispose(pipeline);
+		return retired.size();
 	}
 
 	usz pipeline_count() const
 	{
+		reader_lock lock(m_pipeline_mutex);
 		return m_storage.size();
 	}
 #endif
@@ -493,5 +488,8 @@ public:
 		m_fragment_shader_cache.clear();
 		m_vertex_shader_cache.clear();
 		m_storage.clear();
+#ifdef RPCS3_UWP
+		m_expiry = {};
+#endif
 	}
 };
