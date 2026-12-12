@@ -1018,10 +1018,11 @@ namespace uwp_xaml
 				{
 					set_text(t_games_empty,
 						"No games found.\n\n"
-						"Copy a game folder (with PS3_GAME inside, or PARAM.SFO + USRDIR) or an .iso into the app's LocalState\\games folder with the Device Portal's File explorer, "
-						"or put games in a GAMES folder on a USB drive. Press Y to look again.");
+						"Open Install to download your own ISO or PKG or browse a shared folder.\n\nOn USB, use PS3ISO for disc images or GAMES for folders. Press Y to refresh.");
 				}
 			}
+
+			std::vector<std::string> install_paths;
 
 			void sync_installs()
 			{
@@ -1034,6 +1035,11 @@ namespace uwp_xaml
 				if (sig != installs_sig)
 				{
 					installs_sig = std::move(sig);
+					// A late USB result may insert a firmware row above the install actions.
+					int32_t selected = -1;
+					install_sel->get_SelectedIndex(&selected);
+					const auto previous = selected >= 0 && selected < static_cast<int>(install_paths.size()) ? install_paths[selected] : std::string{};
+					install_paths.clear();
 					rebuilding = true;
 					const auto items = items_of(install_items);
 					if (items)
@@ -1041,6 +1047,7 @@ namespace uwp_xaml
 					install_items_v.clear();
 					for (const auto& i : snap.installs)
 					{
+						install_paths.push_back(i.path);
 						com<IInspectable> item = make_install_item(i);
 						if (item && items)
 							items->Append(item.get());
@@ -1048,7 +1055,10 @@ namespace uwp_xaml
 					}
 					rebuilding = false;
 					if (!snap.installs.empty())
-						install_sel->put_SelectedIndex(0);
+					{
+						const auto it = std::find(install_paths.begin(), install_paths.end(), previous);
+						install_sel->put_SelectedIndex(it == install_paths.end() ? 0 : static_cast<int32_t>(it - install_paths.begin()));
+					}
 				}
 
 				// Wait for the first local scan before choosing a tab. Returning players keep their game selection.

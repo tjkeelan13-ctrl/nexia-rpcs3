@@ -112,7 +112,7 @@
               <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
             <Border Background="#FF1C303A" BorderBrush="#FF3C5964" BorderThickness="1" CornerRadius="8" Padding="16,12" Margin="0,8,0,10">
-              <TextBlock FontSize="15" TextWrapping="Wrap">Get PS3 firmware from PlayStation, or select a firmware file, package or license from USB or app storage.</TextBlock>
+              <TextBlock FontSize="15" TextWrapping="Wrap">Install from a direct link or browse your PC with Nexia Game Share. You can also select firmware, packages and licenses from USB.</TextBlock>
             </Border>
             <StackPanel x:Name="InstallBusy" Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Top">
               <ProgressRing IsActive="True" Width="28" Height="28" Margin="0,0,14,0" VerticalAlignment="Center"/>

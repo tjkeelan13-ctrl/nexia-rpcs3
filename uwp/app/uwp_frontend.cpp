@@ -510,7 +510,7 @@ namespace uwp_frontend
 			if (item.type == install_entry::kind::game_download)
 				return "PS3 ISO or PKG  ·  Direct file link";
 			if (item.type == install_entry::kind::library)
-				return "Choose a game from a shared web folder on your network";
+				return "Nexia Game Share  ·  PS3 game folders, ISO and PKG files";
 			const char* kind = item.type == install_entry::kind::firmware ? "Firmware" : item.type == install_entry::kind::package ? "Package" : "License";
 			return fmt::format("%s  ·  %.1f MB  ·  %s", kind, item.size / 1048576.0, item.path);
 		}
@@ -1971,6 +1971,7 @@ namespace uwp_frontend
 
 		// Keep folder navigation in memory for this session. Never save or log direct links.
 		std::string g_library_address;
+		std::chrono::steady_clock::time_point g_transfer_started;
 		std::shared_ptr<const std::vector<games_net::entry>> g_library_items;
 
 		void enter_game_source(bool folder, std::string initial);
@@ -2010,7 +2011,7 @@ namespace uwp_frontend
 		void enter_game_source(bool folder, std::string initial)
 		{
 			ask_text(text_entry::kind::game_url, folder ? "Browse a shared folder" : "Install from a link",
-				folder ? "Enter an HTTP file listing on your home network, like 192.168.1.8:8000, or an HTTPS folder."
+				folder ? "Enter the address shown in Nexia Game Share on your PC, or an HTTP folder on your private network."
 					: "Enter a direct HTTPS link to your own PS3 ISO or PKG. Use trusted files only. Sign-in pages and ZIPs won't work.",
 				std::move(initial), [folder](std::string url)
 				{
@@ -2039,7 +2040,7 @@ namespace uwp_frontend
 		{
 			game_result result;
 			const auto hdd = rpcs3::utils::get_hdd0_dir();
-			const bool external = hdd.size() >= 3 && hdd[0] >= 'D' && hdd[0] <= 'Z' && hdd[1] == ':';
+			const bool external = hdd.size() >= 3 && hdd[1] == ':' && ((hdd[0] >= 'D' && hdd[0] <= 'Z') || (hdd[0] >= 'd' && hdd[0] <= 'z'));
 			const std::string dir = external ? hdd.substr(0, 2) + "/PS3ISO/" : g_host.local_dir + "games/";
 			fs::device_stat space{};
 			if ((!fs::is_dir(dir) && !fs::create_path(dir)) || !fs::statfs(dir, space))
@@ -2087,6 +2088,14 @@ namespace uwp_frontend
 						result.error = "RPCS3 could not read a PS3 game in this image. Use a complete readable ISO. For images that need a separate key, use the existing USB import.";
 						return result;
 					}
+					// Match the disc marker required by Emulator::IsValidSfb before publishing the image.
+					fs::file disc{archive.open("PS3_DISC.SFB")};
+					char marker[4]{};
+					if (!disc || disc.read(marker, 4) != 4 || std::string_view(marker, 4) != ".SFB")
+					{
+						result.error = "Disc metadata is missing or damaged. Your backup needs PS3_DISC.SFB next to PS3_GAME.";
+						return result;
+					}
 					const auto sfo = archive.open_psf("PS3_GAME/PARAM.SFO");
 					result.id = std::string(psf::get_string(sfo, "TITLE_ID"));
 					result.title = std::string(psf::get_string(sfo, "TITLE"));
@@ -2116,6 +2125,7 @@ namespace uwp_frontend
 				return;
 			g_ui->menu.reset();
 			g_job.reset();
+			g_transfer_started = std::chrono::steady_clock::now();
 			g_transfer = std::make_shared<games_net::progress>();
 			g_job_title = folder ? "Reading game library" : "Downloading game";
 			set_status(g_job_title, col_warn);
@@ -2867,8 +2877,7 @@ namespace uwp_frontend
 				{
 					cv.paragraph(margin_x, top + 20, g_scanning ? "Looking for games..." :
 						"No games found.\n\n"
-						"Copy a game folder (with PS3_GAME inside, or PARAM.SFO + USRDIR) or an .iso into the app's LocalState\\games folder with the Device Portal's File explorer, "
-						"or put games in a GAMES folder on a USB drive. Press Y to look again.", 30, col_dim, canvas_width - margin_x * 2);
+						"Open Install to download your own ISO or PKG or browse a shared folder.\n\nOn USB, use PS3ISO for disc images or GAMES for folders. Press Y to refresh.", 30, col_dim, canvas_width - margin_x * 2);
 				}
 				else
 				{
@@ -2881,7 +2890,7 @@ namespace uwp_frontend
 				keep_visible(::size32(g_installs));
 				int y = top + 10;
 				y += cv.paragraph(margin_x, y,
-					"Get firmware directly from PlayStation, or select a firmware file, package or license from USB or app storage.",
+					"Install from a direct link or browse your PC with Nexia Game Share. You can also select firmware, packages and licenses from USB.",
 					28, col_dim, canvas_width - margin_x * 2);
 				y += 20;
 				if (g_installs.empty())
@@ -3449,7 +3458,10 @@ namespace uwp_frontend
 			{
 				v.total = 1000;
 				v.done = static_cast<u32>(1000 * std::min(bytes, length) / length);
-				v.detail = fmt::format("%u%%   %.1f / %.1f MB", v.done / 10, bytes / 1048576.0, length / 1048576.0);
+				v.detail = fmt::format("%u%%   %.1f / %.1f MiB", v.done / 10, bytes / 1048576.0, length / 1048576.0);
+				const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_transfer_started).count();
+				if (elapsed >= 1.0 && bytes && bytes < length && v.can_cancel)
+					v.detail += fmt::format("   %.1f MiB/s", bytes / (1048576.0 * elapsed));
 			}
 			else
 				v.detail = "Contacting server...";

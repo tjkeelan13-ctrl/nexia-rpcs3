@@ -48,4 +48,6 @@ try {
     if (!$archive.GetEntry('AppxSignature.p7x')) { throw 'Missing package signature' }
     if ($archive.Entries | Where-Object { $_.Name -match '\.pup$' }) { throw 'Unexpected firmware in package' }
 } finally { $archive.Dispose() }
+# Optional PC companion, outside the signed Xbox application.
+Copy-Item -LiteralPath 'uwp/share/NexiaGameShare.py' -Destination $stage.FullName
 git rev-parse HEAD | Set-Content -LiteralPath (Join-Path $stage.FullName 'commit.txt')
