@@ -10,13 +10,19 @@ namespace uwp_timing
 	// are excluded. A pause ends the current interval without losing the window.
 	struct window
 	{
-		std::uint64_t time{}, longest{};
+		std::uint64_t time{}, longest{}, fence_us{}, copy_us{};
 		std::uint32_t count{}, slow{}, spu_jobs{}, pipelines{};
 
-		void add(std::uint64_t us)
+		void add(std::uint64_t us, std::uint64_t fence = 0, std::uint64_t copy = 0)
 		{
 			time += us;
-			longest = std::max(longest, us);
+			// Keep the fence and copy measurements from the same frame.
+			if (us > longest)
+			{
+				longest = us;
+				fence_us = fence;
+				copy_us = copy;
+			}
 			++count;
 			if (us > 50'000) ++slow;
 		}
@@ -32,7 +38,8 @@ namespace uwp_timing
 
 		void gap() { previous = 0; }
 
-		void frame(std::uint64_t now, std::uint32_t queued = 0, std::uint32_t made = 0)
+		void frame(std::uint64_t now, std::uint32_t queued = 0, std::uint32_t made = 0,
+			std::uint64_t fence = 0, std::uint64_t copy = 0)
 		{
 			const auto last = previous;
 			const auto added = queued < last_spu ? 0u : queued - last_spu;
@@ -44,7 +51,7 @@ namespace uwp_timing
 			current.spu_jobs += added;
 			current.pipelines += created;
 			if (first.time < 30'000'000) first.add(now - last);
-			current.add(now - last);
+			current.add(now - last, fence, copy);
 			if (current.time >= 5'000'000)
 			{
 				recent = current;

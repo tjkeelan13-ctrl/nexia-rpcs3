@@ -2300,15 +2300,18 @@ std::string uwp_timing::pause_summary()
 		return "Measuring game frames. Play for at least five seconds.";
 	std::string out;
 	if (sample.first.time >= 30'000'000)
-		fmt::append(out, "First 30 s averaged %.1f FPS, %u gaps over 50 ms.\n", sample.first.fps(), sample.first.slow);
-	fmt::append(out, "Last %.1f s   %.1f FPS   %u gaps >50 ms   Max %.1f ms   SPU queued %u   Pipelines built %u",
-		sample.recent.time / 1'000'000., sample.recent.fps(), sample.recent.slow, sample.recent.longest / 1000.,
-		sample.recent.spu_jobs, sample.recent.pipelines);
+		fmt::append(out, "First 30 s   %.1f FPS   %u gaps >50 ms\n", sample.first.fps(), sample.first.slow);
+	const auto& w = sample.recent;
+	fmt::append(out, "Last %.1f s   %.1f FPS   %u gaps >50 ms   SPU queued %u   Pipelines %u\n"
+		"Longest gap %.1f ms   GPU fence %.1f ms   Frame copy %.1f ms",
+		w.time / 1'000'000., w.fps(), w.slow, w.spu_jobs, w.pipelines,
+		w.longest / 1000., w.fence_us / 1000., w.copy_us / 1000.);
 	return out;
 }
 
-void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height)
+void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence_us)
 {
+	const u64 start = get_system_time();
 	std::lock_guard spare_lock(g_frame_spare_mutex);
 	g_frame_spare.assign(static_cast<const u8*>(bgra_pixels), static_cast<const u8*>(bgra_pixels) + usz{width} * height * 4);
 	{
@@ -2318,7 +2321,10 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height)
 		g_frame_height = height;
 		g_frame_serial++;
 		if (g_state == shell_state::running && !uwp_diagnostics::paused.load() && !uwp_diagnostics::suspended.load())
-			g_frame_timing.frame(get_system_time(), uwp_diagnostics::spu_queued.load(), uwp_work::pipeline_builds.load());
+		{
+			const u64 now = get_system_time();
+			g_frame_timing.frame(now, uwp_diagnostics::spu_queued.load(), uwp_work::pipeline_builds.load(), fence_us, now - start);
+		}
 	}
 	++uwp_diagnostics::frames;
 	g_frame_ready.notify_one();
