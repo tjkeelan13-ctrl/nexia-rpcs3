@@ -1,12 +1,97 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 
 namespace uwp_spu
 {
+	// The on-disk format is unchanged. Use the same CRC-16/CCITT recurrence
+	// as spu_cache for reading old files and appending freshly learned code.
+	inline std::uint16_t crc16(const std::uint8_t* data, std::size_t length)
+	{
+		static constexpr auto table = []()
+		{
+			std::array<std::uint16_t, 256> values{};
+			for (unsigned i = 0; i < values.size(); ++i)
+			{
+				unsigned x = i ^ (i >> 4);
+				values[i] = static_cast<std::uint16_t>((x << 12) ^ (x << 5) ^ x);
+			}
+			return values;
+		}();
+		std::uint16_t crc = 0xffff;
+		while (length--)
+			crc = static_cast<std::uint16_t>((crc << 8) ^ table[(crc >> 8) ^ *data++]);
+		return crc;
+	}
+
+	inline std::atomic<bool> standard{false}, building{false}, measured{false}, last_quick{false};
+	inline std::atomic<std::uint32_t> built{}, cached{}, elapsed_ms{}, peak{}, active{};
+
+	// The game cannot dispatch SPU code until the startup workers have joined.
+	// Build a single final dispatcher per occupied prefix instead of throwing
+	// away a partial decision tree every time a worker adds another block.
+	class startup_batch
+	{
+		static constexpr unsigned word_count = (1u << 20) / 64;
+		std::vector<std::atomic<std::uint64_t>> dirty;
+		static inline thread_local startup_batch* current = nullptr;
+
+	public:
+		explicit startup_batch(bool enabled) : dirty(enabled ? word_count : 0) {}
+
+		struct binding
+		{
+			startup_batch* previous = current;
+			explicit binding(startup_batch& batch) { current = batch.dirty.empty() ? nullptr : &batch; }
+			~binding() { current = previous; }
+			binding(const binding&) = delete;
+			binding& operator=(const binding&) = delete;
+		};
+
+		static bool quick() { return current != nullptr; }
+
+		static bool defer(std::uint32_t instruction)
+		{
+			if (!current) return false;
+			const auto slot = instruction >> 12;
+			current->dirty[slot / 64].fetch_or(std::uint64_t{1} << (slot % 64), std::memory_order_relaxed);
+			return true;
+		}
+
+		// Called after join, with all function pointers installed.
+		template <typename Build>
+		bool flush(Build build)
+		{
+			for (unsigned i = 0; i < dirty.size(); ++i)
+			{
+				auto bits = dirty[i].load(std::memory_order_relaxed);
+				for (; bits; bits &= bits - 1)
+				{
+					const auto slot = i * 64 + std::countr_zero(bits);
+					if (!build(slot << 12)) return false;
+				}
+			}
+			return true;
+		}
+	};
+
+	struct compile_job
+	{
+		compile_job()
+		{
+			const auto count = ++active;
+			auto prev = peak.load();
+			while (prev < count && !peak.compare_exchange_weak(prev, count)) {}
+		}
+		~compile_job() { --active; }
+	};
+
 	// Batch the tiny header/payload reads without mapping a potentially large USB cache.
 	template <typename Read>
 	class reader
@@ -44,6 +129,39 @@ namespace uwp_spu
 			return std::min(addresses[index + 1], end);
 		return end;
 	}
+
+	// Only the scheduler owns the vector. The profiler updates atomic counters
+	// in a node-based map whose entries stay alive until scheduler shutdown.
+	// Keep stable pointers so a burst requires no hash lookups on each scan.
+	template <typename Item, typename Counter>
+	class hot_queue
+	{
+		struct entry { Item* item; const Counter* samples; };
+		std::vector<entry> pending;
+	public:
+		bool empty() const { return pending.empty(); }
+		void push(Item* item, const Counter& samples) { pending.push_back({item, &samples}); }
+
+		Item* take()
+		{
+			if (pending.empty()) return nullptr;
+			std::size_t best = 0;
+			std::uint64_t high = 0;
+			for (std::size_t i = 0; i < pending.size(); ++i)
+			{
+				const auto score = pending[i].samples->load();
+				if (score > high)
+				{
+					high = score;
+					best = i;
+				}
+			}
+			auto* item = pending[best].item;
+			pending[best] = pending.back();
+			pending.pop_back();
+			return item;
+		}
+	};
 
 	// A worker can be busy with a private batch even when its public queue is empty.
 	template <typename Load>

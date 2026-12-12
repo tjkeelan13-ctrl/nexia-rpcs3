@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "SPURecompiler.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_spu_cache.h"
+#endif
 
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -16,6 +19,7 @@
 #include "SPUInterpreter.h"
 #include <algorithm>
 #include <thread>
+#include <optional>
 
 #include "util/v128.hpp"
 #include "util/simd.hpp"
@@ -92,8 +96,46 @@ void spu_llvm_set_compile_context(spu_llvm_compile_context* context) noexcept
 
 class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 {
-	// JIT Instance
+	struct optimization_passes
+	{
+		// Analysis managers must be destroyed in reverse proxy order.
+		llvm::LoopAnalysisManager lam;
+		llvm::FunctionAnalysisManager fam;
+		llvm::CGSCCAnalysisManager cgam;
+		llvm::ModuleAnalysisManager mam;
+		llvm::PassBuilder pb;
+		llvm::FunctionPassManager fpm;
+
+		optimization_passes()
+		{
+			using namespace llvm;
+			// Register all the basic analyses with the managers.
+			pb.registerModuleAnalyses(mam);
+			pb.registerCGSCCAnalyses(cgam);
+			pb.registerFunctionAnalyses(fam);
+			pb.registerLoopAnalyses(lam);
+			pb.crossRegisterProxies(lam, fam, cgam, mam);
+
+			// Basic optimizations
+			fpm.addPass(EarlyCSEPass(true));
+			fpm.addPass(SimplifyCFGPass());
+			fpm.addPass(InstCombinePass());
+			fpm.addPass(DSEPass());
+			fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
+			fpm.addPass(ADCEPass());
+		}
+	};
+
+#ifdef RPCS3_UWP
+	// Reuse Home's lighter backend only on explicitly bound game cache workers.
+	// The interpreter and live profiled recompiles use their usual codegen.
+	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()),
+		uwp_spu::startup_batch::quick() ? jit_compiler::home_codegen : 0u};
+	std::unique_ptr<optimization_passes> m_startup_passes =
+		uwp_spu::startup_batch::quick() ? std::make_unique<optimization_passes>() : nullptr;
+#else
 	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string())};
+#endif
 
 	// Interpreter table size power
 	const u8 m_interp_magn;
@@ -4118,36 +4160,14 @@ public:
 			m_function_table->eraseFromParent();
 		}
 
-		// Create the analysis managers.
-		// These must be declared in this order so that they are destroyed in the
-		// correct order due to inter-analysis-manager references.
-		LoopAnalysisManager lam;
-		FunctionAnalysisManager fam;
-		CGSCCAnalysisManager cgam;
-		ModuleAnalysisManager mam;
-
-		// Create the new pass manager builder.
-		// Take a look at the PassBuilder constructor parameters for more
-		// customization, e.g. specifying a TargetMachine or various debugging
-		// options.
-		PassBuilder pb;
-
-		// Register all the basic analyses with the managers.
-		pb.registerModuleAnalyses(mam);
-		pb.registerCGSCCAnalyses(cgam);
-		pb.registerFunctionAnalyses(fam);
-		pb.registerLoopAnalyses(lam);
-		pb.crossRegisterProxies(lam, fam, cgam, mam);
-
-		FunctionPassManager fpm;
-		// Basic optimizations
-		fpm.addPass(EarlyCSEPass(true));
-		fpm.addPass(SimplifyCFGPass());
-		fpm.addPass(InstCombinePass());
-		fpm.addPass(DSEPass());
-		fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
-		fpm.addPass(ADCEPass());
-
+		// Keep registration and the pass pipeline private to a startup worker.
+		// All per-module results must be gone before LLVM frees the IR.
+#ifdef RPCS3_UWP
+		std::optional<optimization_passes> one_shot;
+		auto& passes = m_startup_passes ? *m_startup_passes : one_shot.emplace();
+#else
+		optimization_passes passes;
+#endif
 		for (auto& f : *m_module)
 		{
 			run_transforms(f);
@@ -4156,8 +4176,17 @@ public:
 		for (const auto& func : m_functions)
 		{
 			const auto f = func.second.fn ? func.second.fn : func.second.chunk;
-			fpm.run(*f, fam);
+			passes.fpm.run(*f, passes.fam);
 		}
+#ifdef RPCS3_UWP
+		if (m_startup_passes)
+		{
+			passes.mam.clear();
+			passes.cgam.clear();
+			passes.fam.clear();
+			passes.lam.clear();
+		}
+#endif
 
 		if (m_test_state->use_empty())
 		{
@@ -4310,7 +4339,11 @@ public:
 		add_loc->llvm_state.notify_all();
 
 		// Rebuild trampoline if necessary
+#ifdef RPCS3_UWP
+		if (!fn || (!uwp_spu::startup_batch::defer(func.data[0]) && !m_spurt->rebuild_ubertrampoline(func.data[0])))
+#else
 		if (!m_spurt->rebuild_ubertrampoline(func.data[0]))
+#endif
 		{
 			if (auto& cache = g_fxo->get<spu_cache>())
 			{

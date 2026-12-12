@@ -742,6 +742,9 @@ extern void utilize_spu_data_segment(u32 vaddr, const void* ls_data_vaddr, u32 s
 // For SPU cache validity check
 static u16 calculate_crc16(const uchar* data, usz length)
 {
+#ifdef RPCS3_UWP
+	return uwp_spu::crc16(data, length);
+#else
 	u16 crc = umax;
 
 	while (length--)
@@ -752,6 +755,7 @@ static u16 calculate_crc16(const uchar* data, usz length)
 	}
 
 	return crc;
+#endif
 }
 
 std::deque<spu_program> spu_cache::get()
@@ -899,6 +903,23 @@ void spu_cache::initialize(bool build_existing_cache)
 		return;
 	}
 
+#ifdef RPCS3_UWP
+	const bool game_start = build_existing_cache && g_cfg.core.spu_cache &&
+		g_cfg.core.spu_decoder == spu_decoder_type::llvm && !g_cfg.core.llvm_precompilation &&
+		!Emu.IsVsh() && !is_debug && !g_cfg.core.spu_debug;
+	const bool quick_start = game_start && !uwp_spu::standard.load();
+	struct startup_display
+	{
+		bool enabled;
+		~startup_display() { if (enabled) uwp_spu::building = false; }
+	} display{game_start};
+	if (game_start)
+	{
+		uwp_spu::measured = false;
+		uwp_spu::peak = 0;
+		uwp_spu::building = true;
+	}
+#endif
 	// Read cache
 	auto func_list = cache.get();
 
@@ -1006,6 +1027,7 @@ void spu_cache::initialize(bool build_existing_cache)
 	}
 
 #ifdef RPCS3_UWP
+	uwp_spu::startup_batch dispatch(quick_start && worker_count);
 	// A soft time budget for cold starts only. Never interrupt LLVM mid-job.
 	const auto warm_until = std::chrono::steady_clock::now() + std::chrono::seconds(6);
 	const auto warm_expired = [&]() { return warm_game && std::chrono::steady_clock::now() >= warm_until; };
@@ -1023,6 +1045,10 @@ void spu_cache::initialize(bool build_existing_cache)
 		// Set low priority
 		thread_ctrl::scoped_priority low_prio(-1);
 
+#ifdef RPCS3_UWP
+		// Scope the quick backend and dispatch batching to startup workers only.
+		uwp_spu::startup_batch::binding startup_worker(dispatch);
+#endif
 		// Initialize compiler instances for parallel compilation
 		std::unique_ptr<spu_recompiler_base> compiler;
 
@@ -1058,6 +1084,7 @@ void spu_cache::initialize(bool build_existing_cache)
 		{
 #ifdef RPCS3_UWP
 			rpcs3::utils::uwp_compile_gate mem_gate;
+			uwp_spu::compile_job active_job;
 #endif
 #ifdef ARCH_ARM64
 			return compile_spu_llvm_with_retry(compiler, program);
@@ -1366,6 +1393,15 @@ void spu_cache::initialize(bool build_existing_cache)
 		built_total += workers[i];
 	}
 
+#ifdef RPCS3_UWP
+	if (!fail_flag && !Emu.IsStopped() && !dispatch.flush([](u32 key)
+	{
+		return !Emu.IsStopped() && g_fxo->get<spu_runtime>().rebuild_ubertrampoline(key) != nullptr;
+	}))
+	{
+		fail_flag |= 1;
+	}
+#endif
 	spu_log.notice("SPU Runtime: Workers built %u programs.", built_total);
 	spu_log.always()("SPU Runtime: %u workers built %u programs from %u cached functions in %.3fs", workers.size(), built_total, func_list.size(),
 		std::chrono::duration<double>(std::chrono::steady_clock::now() - init_start).count());
@@ -1387,6 +1423,17 @@ void spu_cache::initialize(bool build_existing_cache)
 		spu_log.success("SPU Runtime: Built %u functions.", func_list.size());
 	}
 
+#ifdef RPCS3_UWP
+	if (game_start)
+	{
+		uwp_spu::cached = ::narrow<u32>(func_list.size());
+		uwp_spu::built = uwp_diagnostics::spu_built.load();
+		uwp_spu::elapsed_ms = static_cast<u32>(std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - init_start).count());
+		uwp_spu::last_quick = quick_start;
+		uwp_spu::measured = true;
+	}
+#endif
 	// Initialize global cache instance
 	if (g_cfg.core.spu_cache && !spu_precompilation_enabled && cache)
 	{
@@ -9267,8 +9314,12 @@ struct spu_llvm
 			return;
 		}
 
+#ifdef RPCS3_UWP
+		uwp_spu::hot_queue<spu_item, atomic_t<u64>> enqueued;
+#else
 		// To compile (hash -> item)
 		std::unordered_multimap<u64, spu_item*, value_hash<u64>> enqueued;
+#endif
 
 		// Mini-profiler (hash -> number of occurrences)
 		std::unordered_map<u64, atomic_t<u64>, value_hash<u64>> samples;
@@ -9353,6 +9404,19 @@ struct spu_llvm
 
 		while (thread_ctrl::state() != thread_state::aborting)
 		{
+#ifdef RPCS3_UWP
+			if (auto incoming = registered.pop_all())
+			{
+				// Interrupt the profiler once per burst. Rehashing samples keeps
+				// the referenced counters valid. Equal hashes share a counter.
+				const auto lock = prof_mutex.init_always([&]{});
+				for (const auto& pair : incoming)
+				{
+					auto& count = samples.try_emplace(pair.first, 0).first->second;
+					enqueued.push(pair.second, count);
+				}
+			}
+#else
 			for (const auto& pair : registered.pop_all())
 			{
 				enqueued.emplace(pair);
@@ -9363,6 +9427,7 @@ struct spu_llvm
 				// Register new blocks to collect samples
 				samples.emplace(pair.first, 0);
 			}
+#endif
 
 			if (enqueued.empty())
 			{
@@ -9404,7 +9469,10 @@ struct spu_llvm
 				continue;
 			}
 			worker_index = available;
-#endif
+			const auto item = enqueued.take();
+			const spu_program& func = item->data;
+			const spu_function_t _old = item->compiled;
+#else
 			// Find the most used enqueued item
 			u64 sample_max = 0;
 			auto found_it  = enqueued.begin();
@@ -9428,6 +9496,7 @@ struct spu_llvm
 
 			// Remove item from the queue
 			enqueued.erase(found_it);
+#endif
 
 #ifdef RPCS3_UWP
 			auto& worker = *(workers.begin() + worker_index);
