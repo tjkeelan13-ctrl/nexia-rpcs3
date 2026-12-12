@@ -20,11 +20,11 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
-      TAG: v0.1.35.24
-      SOURCE_SHA: 05ccd045f637b9688108d76b85bccc5d4951ea44
-      BUILD_RUN: '48957541948'
-      ARTIFACT_ID: '16609218632'
-      ARCHIVE_SHA256: e7990e98441e4e51947bad1fc7afc1c79d3cda29307b6b75b04fdcf79edcead0
+      TAG: v0.1.35.25
+      SOURCE_SHA: 660d4a07f4ffc735142169d7c10a801b1a48df6f
+      BUILD_RUN: '48961082857'
+      ARTIFACT_ID: '16610983155'
+      ARCHIVE_SHA256: abdff24a758d345b8a50be827009c0a11e510ff1b74d5aabe698de633244690f
     steps:
       - name: Verify the original signed package
         shell: bash
@@ -43,7 +43,7 @@ jobs:
 
           expected=$(gh api "$api/contents/uwp/share/NexiaGameShare.py?ref=$SOURCE_SHA" --jq .sha)
           test "$(sed 's/\r$//' NexiaGameShare.py | git hash-object --stdin)" = "$expected"
-          gh api "$api/actions/runs/48957541997" | jq -e --arg sha "$SOURCE_SHA" '
+          gh api "$api/actions/runs/48961082735" | jq -e --arg sha "$SOURCE_SHA" '
             .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/firmware-source.yml"' >/dev/null
 
       - name: Publish the tested bytes as a GitHub prerelease
@@ -58,19 +58,23 @@ jobs:
           fi
 
           cat > notes.md <<'NOTES'
-          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.24.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
+          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.25.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
 
-          ## Loading freeze fix for testing
+          ## Offline firmware and smoother playback
 
-          Update your existing Nexia app in place. Keep the same game drive, caches and game settings. Download [NexiaRPCS3-Xbox-Beta.appx](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/releases/download/v0.1.35.24/NexiaRPCS3-Xbox-Beta.appx) for an existing installation.
+          **Existing install** — [Download the signed APPX](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/releases/download/v0.1.35.25/NexiaRPCS3-Xbox-Beta.appx). Update in place. Keep your game drive connected to retain games, saves and caches.
 
-          This build adapts [RPCS3 #20139 by kd-11](https://github.com/RPCS3/rpcs3/pull/20139) to the Xbox fork. If a graphics event queue fills, the sending thread releases its lock while waiting so the interrupt handler can drain the queue. After the wait it reacquires the lock and verifies that the graphics context and event port are still valid.
+          - **Firmware** — A PlayStation download now keeps a verified 4.93 PUP in `RPCS3/firmware/Nexia/` on your selected game drive. Xbox LocalState is the fallback. Already installed 4.93 on an older build? Choose **Install → Save PS3 firmware 4.93 for offline use** once if you want a backup. This leaves your installed firmware alone. The repair option checks the saved file before using it. Removing the app erases LocalState.
+          - **SPU cache** — The Xbox builds it locally. Buffered reads cut down on small disk requests. Cold starts can spend about six seconds preparing embedded SPU code before gameplay, plus any work already in flight. The full firmware scan stays off. Background work now accounts for jobs already on each worker.
+          - **Video** — Reuse compressed packet storage, limit slice decoding to two threads, copy matching planar frames directly, honor repeat timing and recover from invalid packets. No changes to render resolution or in-game clock speed.
 
-          **LittleBigPlanet test** — Load the same save twice. Check whether the Pod appears, the Popit responds and a story level loads. The change targets a possible deadlock while loading. The result for the original game still needs a console test. The fix leaves memory limits, compiler settings and game networking unchanged.
+          Includes upstream RPCS3 [SPU duplicate compile prevention](https://github.com/RPCS3/rpcs3/pull/20172), an adaptation of [SPU function bounds](https://github.com/RPCS3/rpcs3/commit/3707d20f22124ab1b43098b1561754fb84436561) and [audio queue checks](https://github.com/RPCS3/rpcs3/commit/e0ab89bfbc82391d1f95695bf25f7a2a4301f392). Keeps the previous [RSX queue fix](https://github.com/RPCS3/rpcs3/pull/20139).
+
+          **Series X test** — With the stats overlay enabled, play the same opening twice without clearing the cache. Check FPS, audio sync and whether you reach the first controllable scene. Reopen Nexia once if it closes unexpectedly. The 30 FPS goal and crash behavior need console testing.
 
           ## Optional diagnostics
 
-          The automated test suite covers queue contention, context removal and replacement, shutdown and the graphics thread's lock exemption. Report flag 2048 records a full queue retry. The [local log inspector](https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/inspect) reads an existing log in your browser without uploading the file.
+          The private inbox now shows interval FPS alongside PPU, SPU, video and memory counters. During the first three minutes, the app saves the last sample about once per second. On restart, fixed flags from the immediately preceding session can supplement the checkpoint. An abrupt exit can still leave an incomplete report. The [local log inspector](https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/inspect) runs in your browser.
 
           - A separate watchdog saves a report after 90 seconds without new frames or compiler progress. It also detects a stuck display when the game keeps producing frames. Pausing and suspending suppress stall alerts.
           - Reports record recent frame activity, PPU compilation and linking, jobs waiting for memory, memory use, and graphics error codes. The watchdog records recoveries and fatal errors. Launch Nexia again after a forced exit to recover the last active checkpoint.
@@ -95,11 +99,11 @@ jobs:
 
           No games, firmware, licenses, disc keys or public key service are included. Use only trusted sources.
 
-          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/05ccd045f637b9688108d76b85bccc5d4951ea44/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48957541948) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48957541997)
+          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/660d4a07f4ffc735142169d7c10a801b1a48df6f/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48961082857) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48961082735)
 
-          Chromium submitted both forms against the native receiver, and the QR decoder, ZIP and key-sidecar tests used synthetic files. The watchdog tests simulated a long active compile, a stall, a recovery, pause and a fatal signal. Pairing and freeze detection on Xbox hardware still need console testing.
+          Automated checks exercise padded YUV frame copies, SPU buffering and work distribution, firmware backup reads, old and new checkpoint formats, the QR flow, ZIP handling and synthetic downloads. Hardware testing is still required.
 
-          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/05ccd045f637b9688108d76b85bccc5d4951ea44/uwp/app/third_party/qrcodegen/qrcodegen.c).
+          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/660d4a07f4ffc735142169d7c10a801b1a48df6f/uwp/app/third_party/qrcodegen/qrcodegen.c).
           NOTES
 
           release=$(gh api --paginate "$api/releases?per_page=100" | jq -cs --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | first // empty')
