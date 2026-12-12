@@ -1144,7 +1144,11 @@ namespace
 			// compiled (the rest when first used). An empty LocalState/precompile file turns it on.
 			g_cfg.core.llvm_precompilation.set(fs::is_file(g_local_dir + "precompile"));
 			uwp_couch::classic_sticks = fs::is_file(g_local_dir + "classic_sticks");
-			uwp_spu::standard = fs::is_file(g_local_dir + "spu_standard");
+			{
+				fs::file setting{g_local_dir + "spu_mode"};
+				uwp_spu::selected = uwp_spu::saved_mode(setting && setting.size() <= 16 ? setting.to_string() : "",
+					fs::is_file(g_local_dir + "spu_standard"));
+			}
 			uwp_xmb::standard = fs::is_file(g_local_dir + "xmb_standard");
 			uwp_xmb::background = fs::is_file(g_local_dir + "background_compile");
 			uwp_xmb::disabled = fs::is_file(g_local_dir + "no_background_compile");

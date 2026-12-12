@@ -132,7 +132,7 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()),
 		uwp_spu::startup_batch::quick() ? jit_compiler::home_codegen : 0u};
 	std::unique_ptr<optimization_passes> m_startup_passes =
-		uwp_spu::startup_batch::quick() ? std::make_unique<optimization_passes>() : nullptr;
+		uwp_spu::startup_batch::batched() ? std::make_unique<optimization_passes>() : nullptr;
 #else
 	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string())};
 #endif

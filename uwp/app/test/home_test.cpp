@@ -70,7 +70,25 @@ static void test_shader_io()
 static void test_spu_startup()
 {
 	using batch = uwp_spu::startup_batch;
-	batch group(true), disabled(false);
+	using uwp_spu::mode;
+	static_assert(uwp_spu::saved_mode("", false) == mode::gameplay);
+	static_assert(uwp_spu::saved_mode("", true) == mode::standard);
+	static_assert(uwp_spu::saved_mode("Quick", true) == mode::quick);
+	static_assert(uwp_spu::saved_mode("Gameplay", true) == mode::gameplay);
+	static_assert(uwp_spu::saved_mode("Standard", false) == mode::standard);
+	batch group(mode::quick), disabled(mode::standard), gameplay(mode::gameplay);
+	{
+		batch::binding full(gameplay);
+		assert(batch::batched() && !batch::quick() && batch::defer(0x12345abc));
+		{
+			batch::binding quick(group);
+			assert(batch::batched() && batch::quick());
+		}
+		assert(batch::batched() && !batch::quick() && batch::defer(0x12345111));
+	}
+	unsigned built = 0;
+	assert(gameplay.flush([&](unsigned key) { ++built; return key == 0x12345000; }));
+	assert(built == 1 && !batch::batched());
 	assert(!batch::quick() && !batch::defer(0));
 	std::vector<std::thread> threads;
 	for (unsigned w = 0; w < 6; ++w)

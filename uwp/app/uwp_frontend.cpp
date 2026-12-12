@@ -2016,12 +2016,12 @@ namespace uwp_frontend
 			menu->title = "Game SPU cache";
 			menu->header = []()
 			{
-				std::string detail = "Both modes rebuild all saved SPU blocks before play. The first launch can also prepare new blocks.";
+				std::string detail = "Choose how to rebuild saved SPU code for the next game launch. All modes use the same cache.";
 				if (uwp_spu::measured.load())
 				{
 					const auto ms = uwp_spu::elapsed_ms.load();
 					fmt::append(detail, "\n\nLast game (%s)   %u.%03u s   |   %u saved   |   %u built   |   %u peak workers",
-						uwp_spu::last_quick.load() ? "Quick" : "Standard", ms / 1000, ms % 1000,
+						uwp_spu::name(uwp_spu::last_mode.load()), ms / 1000, ms % 1000,
 						uwp_spu::cached.load(), uwp_spu::built.load(), uwp_spu::peak.load());
 				}
 				return detail;
@@ -2029,11 +2029,23 @@ namespace uwp_frontend
 			menu->build = []()
 			{
 				std::vector<menu_item> items;
-				const bool standard = uwp_spu::standard.load();
-				items.push_back({standard ? "Switch to Quick" : "Switch to Standard",
-					standard ? "Quick shares compiler setup and uses lighter optimization at startup. Takes effect next launch." :
-						"Quick is on. Try Standard if gameplay is less smooth. Your existing cache works with both modes.",
-					[standard]() { set_local_option(uwp_spu::standard, "spu_standard", !standard); }});
+				using uwp_spu::mode;
+				const auto add = [&](mode choice, const char* detail)
+				{
+					std::string label = uwp_spu::name(choice);
+					if (choice == uwp_spu::selected.load()) label += "   (selected)";
+					items.push_back({label, detail, [choice]()
+					{
+						if (write_config_file(g_host.local_dir + "spu_mode", uwp_spu::name(choice)))
+							uwp_spu::selected = choice;
+						else
+							show_modal("Settings", "Could not save the SPU setting. Check the free space on this Xbox.");
+						g_ui->dirty = true;
+					}});
+				};
+				add(mode::gameplay, "Full optimization with shared compiler setup. May take longer to start than Quick.");
+				add(mode::quick, "Faster startup with lighter optimization. Some games may run slower.");
+				add(mode::standard, "Full optimization with the original startup path. Try this if a game has trouble starting.");
 				return items;
 			};
 			g_ui->menu = std::move(menu);
@@ -2090,7 +2102,7 @@ namespace uwp_frontend
 #ifdef LLVM_AVAILABLE
 				{"Game SPU cache", nullptr, {}, "Check the last SPU startup time and worker count, or change compilation mode.", open_spu_cache, []()
 				{
-					return std::string(uwp_spu::standard.load() ? "Standard" : "Quick");
+					return std::string(uwp_spu::name(uwp_spu::selected.load()));
 				}},
 				{"PS3 Home cache", nullptr, {}, "Check startup time and saved PPU modules, or prepare extra Home plugins.", open_home_cache, []()
 				{

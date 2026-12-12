@@ -907,7 +907,7 @@ void spu_cache::initialize(bool build_existing_cache)
 	const bool game_start = build_existing_cache && g_cfg.core.spu_cache &&
 		g_cfg.core.spu_decoder == spu_decoder_type::llvm && !g_cfg.core.llvm_precompilation &&
 		!Emu.IsVsh() && !is_debug && !g_cfg.core.spu_debug;
-	const bool quick_start = game_start && !uwp_spu::standard.load();
+	const auto startup_mode = game_start ? uwp_spu::selected.load() : uwp_spu::mode::standard;
 	struct startup_display
 	{
 		bool enabled;
@@ -1027,7 +1027,7 @@ void spu_cache::initialize(bool build_existing_cache)
 	}
 
 #ifdef RPCS3_UWP
-	uwp_spu::startup_batch dispatch(quick_start && worker_count);
+	uwp_spu::startup_batch dispatch(worker_count ? startup_mode : uwp_spu::mode::standard);
 	// A soft time budget for cold starts only. Never interrupt LLVM mid-job.
 	const auto warm_until = std::chrono::steady_clock::now() + std::chrono::seconds(6);
 	const auto warm_expired = [&]() { return warm_game && std::chrono::steady_clock::now() >= warm_until; };
@@ -1430,7 +1430,7 @@ void spu_cache::initialize(bool build_existing_cache)
 		uwp_spu::built = uwp_diagnostics::spu_built.load();
 		uwp_spu::elapsed_ms = static_cast<u32>(std::chrono::duration_cast<std::chrono::milliseconds>(
 			std::chrono::steady_clock::now() - init_start).count());
-		uwp_spu::last_quick = quick_start;
+		uwp_spu::last_mode = startup_mode;
 		uwp_spu::measured = true;
 	}
 #endif

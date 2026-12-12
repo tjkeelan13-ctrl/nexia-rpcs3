@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 namespace uwp_spu
@@ -46,7 +47,27 @@ namespace uwp_spu
 		return crc;
 	}
 
-	inline std::atomic<bool> standard{false}, building{false}, measured{false}, last_quick{false};
+	enum class mode { gameplay, quick, standard };
+
+	inline constexpr const char* name(mode value)
+	{
+		switch (value)
+		{
+		case mode::quick: return "Quick";
+		case mode::standard: return "Standard";
+		default: return "Gameplay";
+		}
+	}
+
+	inline constexpr mode saved_mode(std::string_view value, bool legacy_standard)
+	{
+		for (auto option : {mode::gameplay, mode::quick, mode::standard})
+			if (value == name(option)) return option;
+		return legacy_standard ? mode::standard : mode::gameplay;
+	}
+
+	inline std::atomic<mode> selected{mode::gameplay}, last_mode{mode::gameplay};
+	inline std::atomic<bool> building{false}, measured{false};
 	inline std::atomic<std::uint32_t> built{}, cached{}, elapsed_ms{}, peak{}, active{};
 
 	// The game cannot dispatch SPU code until the startup workers have joined.
@@ -57,9 +78,11 @@ namespace uwp_spu
 		static constexpr unsigned word_count = (1u << 20) / 64;
 		std::vector<std::atomic<std::uint64_t>> dirty;
 		static inline thread_local startup_batch* current = nullptr;
+		const mode policy;
 
 	public:
-		explicit startup_batch(bool enabled) : dirty(enabled ? word_count : 0) {}
+		explicit startup_batch(mode choice)
+			: dirty(choice == mode::standard ? 0 : word_count), policy(choice) {}
 
 		struct binding
 		{
@@ -70,7 +93,9 @@ namespace uwp_spu
 			binding& operator=(const binding&) = delete;
 		};
 
-		static bool quick() { return current != nullptr; }
+		// Dispatch batching and pass reuse are independent of LLVM's code quality.
+		static bool batched() { return current != nullptr; }
+		static bool quick() { return current && current->policy == mode::quick; }
 
 		static bool defer(std::uint32_t instruction)
 		{
