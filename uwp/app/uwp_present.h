@@ -1,5 +1,6 @@
 #pragma once
 
+#include "uwp_gameplay.h"
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -10,6 +11,7 @@ namespace uwp_present
 	struct frame
 	{
 		std::uint32_t image, width, height;
+		uwp_gameplay::submission source{};
 	};
 
 	// Single producer (RSX) and one outstanding readback. The producer keeps

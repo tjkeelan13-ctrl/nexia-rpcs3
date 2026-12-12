@@ -1,0 +1,71 @@
+#include "uwp_watchdog.h"
+#include "uwp_frame_timing.h"
+#include "uwp_output.h"
+#include <cassert>
+#include <cstdio>
+
+int main()
+{
+	using namespace uwp_gameplay;
+	static_assert(uwp_output::choose(true, false).height == 720);
+	static_assert(!uwp_output::choose(true, true).direct && !uwp_output::choose(false, false).direct);
+	uwp_audio::totals.target_ms = 100;
+	counters before{{1'000, 100, 200, 300}};
+	counters after{{121'100, 30, 3'300, 1'500}, 120'000, 26'000, 3, 0, 18, 3, 1, 2, 0};
+	window w;
+	w.add(121'200, 3200, 1100, before, after);
+	for (unsigned i = 0; i < 98; ++i) w.add(33'333, 0, 0, after, after);
+	w.add(50'000, 0, 0, after, after);
+	auto s = w.summarize(1);
+	assert(s[1] == 100 && s[2] == 1 && s[3] == 1 && s[4] == 34 && s[5] == 50 && s[6] == 121'200);
+	assert(s[9] == 120'100 && s[10] == 30 && s[11] == 3100 && s[12] == 1200 && s[13] == 3200 && s[14] == 1100);
+	assert(s[15] == 2 && !s[16] && s[17] == 120 && s[18] == 26000 && s[19] == 3 && !s[20]);
+	assert(s[21] == 18 && s[22] == 3 && s[23] == 1 && s[24] == 100 && s[27] == 1 && s[28] == 1);
+	window overflow;
+	overflow.add(2'001'234, 0, 0, after, before);
+	assert(overflow.percentile(99) == 1000 && !overflow.data[19] && !overflow.data[9]);
+
+	collector c;
+	c.begin();
+	c.frame(0, 0, 0, before, 720);
+	c.frame(121'200, 3200, 1100, after, 720);
+	for (unsigned i = 0; i < 896; ++i) c.frame(33'333, 0, 0, after, 720);
+	assert(!c.take());
+	c.frame(33'333, 0, 0, after, 720);
+	auto data = c.take();
+	assert(data && (*data)[29] == 1 && (*data)[1] == 898 && (*data)[18] == 26'000 && !c.take());
+	// Pauses exclude both wall time and any callbacks during the pause.
+	c.boundary(false);
+	c.frame(60'000'000, 0, 0, before, 1080);
+	for (unsigned i = 0; i < 600; ++i) c.frame(50'000, 0, 0, before, 1080);
+	c.boundary(false);
+	auto paused = c.take();
+	assert(paused && (*paused)[29] == 3 && (*paused)[0] == 30'000 && !(*paused)[2] && !(*paused)[18]);
+	c.frame(0, 0, 0, after, 1080);
+	for (unsigned i = 0; i < 6000; ++i) c.frame(50'000, 0, 0, after, 1080);
+	auto periodic = c.take();
+	assert(periodic && (*periodic)[29] == 2 && (*periodic)[26] == 1080);
+	for (unsigned i = 0; i < 100; ++i) c.frame(50'000, 0, 0, after, 1080);
+	c.boundary(true);
+	assert(c.take().value()[29] == 4);
+	c.begin();
+	for (unsigned i = 0; i < 110; ++i) c.frame(50'000, 0, 0, before, 720);
+	c.boundary(true);
+	c.clear();
+	assert(!c.take());
+
+	using namespace uwp_diagnostics;
+	const std::string id(32, 'a');
+	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.31", values); };
+	const auto body = encode_row(*data);
+	assert(valid(body) && valid(encode_row(*paused)) && valid(encode_row(*periodic)));
+	assert(!valid("1" + body.substr(1)) && !valid(body + ",1") && !valid(body + ";1") && !valid(body + "/private"));
+	assert(!valid(body.substr(0, body.size() - 1)) && !valid(encode_gameplay(id, "0.1.35.31/name", *data)));
+	for (const auto& [index, n] : {std::pair{25, 2}, {26, 480}, {4, 1001}, {27, 5}, {3, 50}, {29, 0}})
+	{
+		auto bad = *data;
+		bad[index] = n;
+		assert(!valid(encode_row(bad)));
+	}
+	std::puts(body.c_str());
+}

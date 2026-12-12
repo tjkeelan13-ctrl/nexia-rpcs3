@@ -776,7 +776,12 @@ namespace
 			uwp_diagnostics::running();
 			uwp_frontend::on_emulation_started();
 		};
-		g_emu_callbacks.on_pause = []() { uwp_diagnostics::paused = true; };
+		g_emu_callbacks.on_pause = []()
+		{
+			std::lock_guard lock(g_frame_mutex);
+			uwp_diagnostics::paused = true;
+			uwp_gameplay::reports.boundary(false);
+		};
 		g_emu_callbacks.on_resume = []()
 		{
 			std::lock_guard lock(g_frame_mutex);
@@ -2321,13 +2326,17 @@ std::string uwp_timing::pause_summary()
 		fmt::append(out, "First 30 s   %.1f FPS   %u gaps >50 ms\n", sample.first.fps(), sample.first.slow);
 	const auto& w = sample.recent;
 	fmt::append(out, "Last %.1f s   %.1f FPS   %u gaps >50 ms   SPU queued %u   Pipelines %u\n"
-		"Longest gap %.1f ms   GPU fence %.1f ms   Frame copy %.1f ms",
+		"Longest %.1f ms   GPU fence %.1f ms   Copy %.1f ms\n"
+		"Submit gap %.1f ms   RSX idle %.1f ms   GPU wait %.1f ms\n"
+		"Audio short %.1f ms in window   Buffer %u ms   %up",
 		w.time / 1'000'000., w.fps(), w.slow, w.spu_jobs, w.pipelines,
-		w.longest / 1000., w.fence_us / 1000., w.copy_us / 1000.);
+		w.longest / 1000., w.fence_us / 1000., w.copy_us / 1000.,
+		w.source_us / 1000., w.idle_us / 1000., w.wait_us / 1000.,
+		w.missing_us / 1000., uwp_audio::totals.target_ms.load(), uwp_output::active.height);
 	return out;
 }
 
-void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence_us)
+void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence_us, uwp_gameplay::submission source)
 {
 	const u64 start = get_system_time();
 	std::lock_guard spare_lock(g_frame_spare_mutex);
@@ -2341,7 +2350,11 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 		if (g_state == shell_state::running && !uwp_diagnostics::paused.load() && !uwp_diagnostics::suspended.load())
 		{
 			const u64 now = get_system_time();
-			g_frame_timing.frame(now, uwp_diagnostics::spu_queued.load(), uwp_work::pipeline_builds.load(), fence_us, now - start);
+			const auto counts = uwp_gameplay::read(source, uwp_work::pipeline_builds.load(), uwp_diagnostics::spu_queued.load());
+			const auto last = g_frame_timing.previous;
+			g_frame_timing.frame(now, counts.spu, counts.pipelines, fence_us, now - start, source, counts.missing);
+			if (uwp_diagnostics::paired())
+				uwp_gameplay::reports.frame(last && now > last ? now - last : 0, fence_us, now - start, counts, height);
 		}
 	}
 	++uwp_diagnostics::frames;

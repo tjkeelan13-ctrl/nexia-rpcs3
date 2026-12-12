@@ -13,7 +13,7 @@ LOG_CHANNEL(uwp_present_log, "UWPPRESENT");
 // copied to host memory like the other native swapchains and handed to the app shell,
 // which shows them in its own CoreWindow swapchain.
 extern void uwp_get_display_size(u32& width, u32& height);
-extern void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence_us);
+extern void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence_us, uwp_gameplay::submission source);
 
 namespace vk
 {
@@ -30,6 +30,7 @@ namespace vk
 		std::vector<VkFence> m_fences;
 		std::optional<uwp_present::worker<VkResult>> m_copier;
 		s32 m_pending = -1;
+		uwp_gameplay::submission m_pending_source{};
 		atomic_t<u64> m_copier_us = 0;
 
 		// Frame pacing stats, logged every c_stats_frames presents.
@@ -48,7 +49,7 @@ namespace vk
 			{
 				const u64 ready = get_system_time();
 				auto& buffer = swapchain_images[job.image].second;
-				uwp_present_frame(buffer->get_pixels(), job.width, job.height, ready - start);
+				uwp_present_frame(buffer->get_pixels(), job.width, job.height, ready - start, job.source);
 				buffer->free_pixels();
 				const u64 end = get_system_time();
 				g_uwp_present_wait_us += ready - start;
@@ -67,7 +68,7 @@ namespace vk
 			{
 				// Keep the legacy one-frame delay for the sync_present_copy fallback.
 				const auto previous = static_cast<u32>(m_pending);
-				const auto result = m_copier ? m_copier->finish() : copy_frame({previous, m_width, m_height});
+				const auto result = m_copier ? m_copier->finish() : copy_frame({previous, m_width, m_height, m_pending_source});
 				if (result != VK_SUCCESS)
 				{
 					// Do not recycle either image. The renderer drains the device
@@ -79,11 +80,12 @@ namespace vk
 
 			const u64 available = get_system_time();
 			m_pending = static_cast<s32>(image);
+			m_pending_source = uwp_gameplay::current_submit;
 			if (m_copier)
 			{
 				// Wait and copy this frame immediately, even if the game does
 				// not submit another one. The RSX can work on its next frame.
-				m_copier->submit({image, m_width, m_height});
+				m_copier->submit({image, m_width, m_height, m_pending_source});
 			}
 			m_wait_sum_us += available - start;
 			m_copy_sum_us += get_system_time() - available;

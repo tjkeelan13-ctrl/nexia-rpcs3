@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_diagnostics.h"
+#include "uwp_gameplay.h"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -9,7 +10,7 @@
 namespace uwp_diagnostics
 {
 	using number = std::uint32_t;
-	enum class event : number { none, stall, recovery, failure, interrupted, previous, test };
+	enum class event : number { none, stall, recovery, failure, interrupted, previous, test, gameplay };
 	struct observation
 	{
 		number frame{}, main{}, overlay{}, present{}, built{}, loaded{}, gated{}, busy{}, pending{};
@@ -144,26 +145,55 @@ namespace uwp_diagnostics
 		return result;
 	}
 
+	// Gameplay summaries have one fixed 30-counter row. Keep the original
+	// incident format and its 19/27-counter checkpoints fully compatible.
+	inline std::string encode_gameplay(std::string_view id, std::string_view version, const uwp_gameplay::row& values)
+	{
+		std::string result = "7|" + std::string(id) + "|" + std::string(version) + "|0|0|";
+		for (number value : values)
+		{
+			result += std::to_string(value);
+			result += ',';
+		}
+		result.pop_back();
+		return result;
+	}
+
 	// Revalidate files from LocalState before upload. An arbitrary log or malformed checkpoint
 	// must never become a request body, even if copied over the queue by hand.
 	inline bool valid(std::string_view s)
 	{
-		if (s.size() > 4096 || s.size() < 40 || s[0] < '1' || s[0] > '6' || s[1] != '|' ||
+		if (s.size() > 4096 || s.size() < 40 || s[0] < '1' || s[0] > '7' || s[1] != '|' ||
 			!hex_string(s.substr(2, 32), 32) || s[34] != '|') return false;
+		const bool gameplay = s.front() == '7';
 		s.remove_prefix(35);
-		const auto take = [&s](char sep, number max)
+		const auto take = [&s](char sep, number max, number* out = nullptr)
 		{
 			number v{};
 			const auto end = s.data() + s.size();
 			auto r = std::from_chars(s.data(), end, v);
 			if (r.ec != std::errc{} || v > max || (r.ptr - s.data() > 1 && s.front() == '0')) return false;
+			if (out) *out = v;
 			if (!sep) return r.ptr == end;
 			if (r.ptr == end || *r.ptr != sep) return false;
 			s.remove_prefix(r.ptr + 1 - s.data());
 			return true;
 		};
 		for (int i = 0; i < 4; ++i) if (!take(i == 3 ? '|' : '.', 65535)) return false;
-		if (!take('|', 4095) || !take('|', UINT32_MAX)) return false;
+		if (!take('|', gameplay ? 0 : 4095) || !take('|', gameplay ? 0 : UINT32_MAX)) return false;
+		if (gameplay)
+		{
+			uwp_gameplay::row counts{};
+			for (number j = 0; j < counts.size(); ++j)
+			{
+				const number max = j == 4 || j == 5 ? 1000 : j == 24 ? 250 : j == 25 ? 1 :
+					j == 26 ? 1080 : j == 29 ? 4 : UINT32_MAX;
+				if (!take(j == 29 ? '\0' : ',', max, &counts[j])) return false;
+			}
+			return counts[0] >= 5000 && counts[1] >= 2 && counts[3] <= counts[2] && counts[2] <= counts[1] &&
+				counts[4] <= counts[5] && (counts[26] == 720 || counts[26] == 1080) &&
+				counts[27] <= counts[2] && counts[28] <= counts[2] && counts[29] != 0;
+		}
 		// Preserve queued reports from earlier builds, with one consistent width per report.
 		const auto first = s.substr(0, s.find(';'));
 		const auto width = std::count(first.begin(), first.end(), ',') + 1;

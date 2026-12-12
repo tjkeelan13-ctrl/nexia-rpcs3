@@ -16,14 +16,14 @@ namespace uwp_diagnostics
 	{
 		using namespace std::chrono_literals;
 		using clock_type = std::chrono::steady_clock;
-		constexpr number slots = 8;
+		constexpr number slots = 8, performance_slots = 4;
 		constexpr char endpoint[] = "https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/api/";
 		std::string folder;
 		std::mutex queue_mutex;
 		std::string token, notice;
 		std::atomic<bool> enabled{}, wake{}, active{}, started{};
 		counter generation{};
-		number cursor{};
+		number cursor{}, perf_cursor{};
 		progress (*read_work)() = nullptr;
 
 		std::string random_id()
@@ -68,6 +68,40 @@ namespace uwp_diagnostics
 		std::string slot(number index)
 		{
 			return folder + "pending-" + std::to_string(index) + ".txt";
+		}
+
+		// Do not let routine gameplay samples evict failures during an outage.
+		// Only consoles already paired to the owner's inbox collect these.
+		void discard_gameplay_locked()
+		{
+			uwp_gameplay::reports.clear();
+			for (number i = slots; i < slots + performance_slots; ++i)
+				if (fs::is_file(slot(i))) fs::remove_file(slot(i));
+		}
+
+		void queue_gameplay(progress memory)
+		{
+			std::lock_guard guard(queue_mutex);
+			if (!enabled) return;
+			auto pending = uwp_gameplay::reports.take();
+			if (!pending) return;
+			(*pending)[7] = memory.used_mib;
+			(*pending)[8] = memory.limit_mib;
+			const auto body = encode_gameplay(random_id(), RPCS3_XBOX_VERSION, *pending);
+			if (!valid(body)) return;
+			for (number i = 0; i < performance_slots; ++i)
+			{
+				const auto index = (perf_cursor + i) % performance_slots;
+				if (!fs::is_file(slot(slots + index))) { perf_cursor = index; break; }
+			}
+			if (!save(slot(slots + perf_cursor), body))
+			{
+				notice = "Could not save gameplay counters. Check local storage.";
+				return;
+			}
+			perf_cursor = (perf_cursor + 1) % performance_slots;
+			notice = "Gameplay summary queued.";
+			wake = true;
 		}
 
 		bool enqueue(const std::string& body)
@@ -168,7 +202,7 @@ namespace uwp_diagnostics
 				std::this_thread::sleep_for(1s);
 				if (!enabled || suspended || (!wake.exchange(false) && clock_type::now() < next)) continue;
 				next = clock_type::now() + 1min;
-				for (number i = 0; i < slots; ++i)
+				for (number i = 0; i < slots + performance_slots; ++i)
 				{
 					std::string key, body;
 					{
@@ -191,6 +225,7 @@ namespace uwp_diagnostics
 					if (http == 401)
 					{
 						enabled = false;
+						discard_gameplay_locked();
 						token.clear();
 						fs::remove_file(folder + "pairing");
 						notice = "Pairing expired. Pair again to share saved reports.";
@@ -219,6 +254,7 @@ namespace uwp_diagnostics
 			while (true)
 			{
 				std::this_thread::sleep_for(500ms);
+				if (enabled) queue_gameplay(d.last.work);
 				const number session = generation;
 				const bool crash = (flags.load() & fatal) != 0;
 				if (!active && !crash)
@@ -289,6 +325,7 @@ namespace uwp_diagnostics
 
 	void begin()
 	{
+		uwp_gameplay::reports.begin();
 		paused = false;
 		flags = 0;
 		gpu_error = 0;
@@ -312,6 +349,7 @@ namespace uwp_diagnostics
 
 	void stop()
 	{
+		uwp_gameplay::reports.boundary(true);
 		active = false;
 		paused = false;
 	}
@@ -335,6 +373,7 @@ namespace uwp_diagnostics
 		{
 			std::lock_guard lock(queue_mutex);
 			if (!save(folder + "pairing", result)) return "Could not save the pairing. Check local storage.";
+			discard_gameplay_locked();
 			token = result;
 			enabled = true;
 			notice = "Paired.";
@@ -348,6 +387,7 @@ namespace uwp_diagnostics
 	{
 		std::lock_guard lock(queue_mutex);
 		enabled = false;
+		discard_gameplay_locked();
 		token.clear();
 		if (!fs::remove_file(folder + "pairing") && fs::is_file(folder + "pairing"))
 			notice = "Off for this session. Revoke the pairing on the website to block future uploads.";
@@ -358,6 +398,6 @@ namespace uwp_diagnostics
 	{
 		std::lock_guard lock(queue_mutex);
 		if (!started) return "Local storage unavailable.";
-		return std::string(enabled ? "Automatic uploads on. " : "Local reports only. ") + notice;
+		return std::string(enabled ? "Crash and gameplay reports on. " : "Local reports only. ") + notice;
 	}
 }

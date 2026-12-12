@@ -14,6 +14,8 @@
 #include "util/video_provider.h"
 
 #ifdef RPCS3_UWP
+#include "uwp/app/uwp_gameplay.h"
+namespace vk { extern atomic_t<u64> g_uwp_fence_wait_us, g_uwp_submit_us; }
 u32 g_uwp_pipeline_limit = 512; // LocalState/pipeline_limit (uwp_main.cpp)
 #endif
 #include "Emu/RSX/NV47/HW/context_accessors.define.h"
@@ -161,6 +163,10 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 
 	if (!swapchain_unavailable)
 	{
+#ifdef RPCS3_UWP
+		uwp_gameplay::current_submit = {get_system_time(), RSX(m_ctx)->performance_counters.idle_time.load(),
+			vk::g_uwp_fence_wait_us.load(), vk::g_uwp_submit_us.load()};
+#endif
 		switch (VkResult error = m_swapchain->present(ctx->present_wait_semaphore, ctx->present_image))
 		{
 		case VK_SUCCESS:

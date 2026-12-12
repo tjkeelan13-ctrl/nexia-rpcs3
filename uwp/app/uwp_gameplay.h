@@ -1,0 +1,176 @@
+#pragma once
+
+#include "uwp_audio.h"
+#include <array>
+#include <algorithm>
+#include <cstdint>
+#include <mutex>
+#include <optional>
+
+namespace uwp_gameplay
+{
+	using word = std::uint32_t;
+	using wide = std::uint64_t;
+	using row = std::array<word, 30>;
+
+	// Snapshot the work *before* the shell copy on the submitting RSX
+	// thread. It follows that image, including through the fallback path.
+	struct submission
+	{
+		wide time{}, idle{}, wait{}, submit{};
+	};
+	inline thread_local submission current_submit;
+
+	struct counters
+	{
+		submission rsx{};
+		wide requested{}, missing{};
+		word short_calls{}, rejected{}, mixed{}, empty{}, partial{}, pipelines{}, spu{};
+	};
+
+	inline counters read(submission rsx, word pipelines, word spu)
+	{
+		const auto& a = uwp_audio::totals;
+		return {rsx, a.requested_us.load(), a.missing_us.load(), a.short_callbacks.load(),
+			a.rejected.load(), a.mixed_blocks.load(), a.empty_blocks.load(), a.partial_blocks.load(), pipelines, spu};
+	}
+
+	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
+	inline constexpr wide delta(wide a, wide b) { return a >= b ? a - b : 0; }
+
+	struct window
+	{
+		wide time{}, requested{}, missing{};
+		row data{};
+		std::array<word, 1001> bins{}; // Ceiling ms, with a final overflow bucket.
+
+		void add(wide us, wide fence, wide copy, const counters& prev, const counters& now)
+		{
+			time += us;
+			++data[1];
+			++bins[std::min<wide>((us + 999) / 1000, 1000)];
+			if (us > 50'000)
+			{
+				++data[2];
+				data[3] += us > 100'000;
+				data[27] += now.short_calls > prev.short_calls;
+				data[28] += now.pipelines > prev.pipelines;
+			}
+			if (us > data[6])
+			{
+				data[6] = narrow(us);
+				const auto& a = prev.rsx;
+				const auto& b = now.rsx;
+				data[9] = a.time ? narrow(delta(b.time, a.time)) : 0;
+				// The RSX load estimator occasionally zeros idle. Report
+				// only the measured tail in a reset interval.
+				data[10] = narrow(b.idle >= a.idle ? b.idle - a.idle : b.idle);
+				data[11] = narrow(delta(b.wait, a.wait));
+				data[12] = narrow(delta(b.submit, a.submit));
+				data[13] = narrow(fence);
+				data[14] = narrow(copy);
+			}
+			data[15] += narrow(delta(now.pipelines, prev.pipelines));
+			data[16] += narrow(delta(now.spu, prev.spu));
+			requested += delta(now.requested, prev.requested);
+			missing += delta(now.missing, prev.missing);
+			data[19] += narrow(delta(now.short_calls, prev.short_calls));
+			data[20] += narrow(delta(now.rejected, prev.rejected));
+			data[21] += narrow(delta(now.mixed, prev.mixed));
+			data[22] += narrow(delta(now.empty, prev.empty));
+			data[23] += narrow(delta(now.partial, prev.partial));
+		}
+
+		word percentile(word percent) const
+		{
+			wide count = 0;
+			for (word i = 0; i < bins.size(); ++i)
+			{
+				count += bins[i];
+				if (count * 100 >= wide{data[1]} * percent) return i;
+			}
+			return 1000;
+		}
+
+		row summarize(word reason) const
+		{
+			row result = data;
+			result[0] = narrow(time / 1000);
+			result[4] = percentile(95);
+			result[5] = percentile(99);
+			result[17] = narrow(requested / 1000);
+			result[18] = narrow(missing);
+			result[24] = uwp_audio::totals.target_ms.load();
+			result[25] = uwp_audio::totals.stretching.load();
+			result[29] = reason;
+			return result;
+		}
+	};
+
+	// A bounded mailbox. Only the background monitor serializes the report.
+	// Never hold this lock while accessing the filesystem, network or queue.
+	class collector
+	{
+		std::mutex lock;
+		window current{};
+		counters previous{};
+		std::optional<row> ready;
+		bool first = true, started = false;
+
+		void finish(word reason)
+		{
+			if (current.time < 5'000'000 || current.data[1] < 2) return;
+			ready = current.summarize(reason);
+			current = {};
+			first = false;
+		}
+	public:
+		void begin()
+		{
+			std::lock_guard guard(lock);
+			first = true;
+			started = false;
+			current = {};
+		}
+
+		void frame(wide elapsed, wide fence, wide copy, const counters& values, word height)
+		{
+			std::lock_guard guard(lock);
+			if (elapsed && started)
+			{
+				current.data[26] = height;
+				current.add(elapsed, fence, copy, previous, values);
+				if (current.time >= (first ? 30'000'000u : 300'000'000u))
+					finish(first ? 1 : 2);
+			}
+			previous = values;
+			started = true;
+		}
+
+		void boundary(bool end)
+		{
+			std::lock_guard guard(lock);
+			if (end || current.time >= 30'000'000) finish(end ? 4 : 3);
+			started = false;
+		}
+
+		std::optional<row> take()
+		{
+			std::lock_guard guard(lock);
+			auto out = ready;
+			ready.reset();
+			return out;
+		}
+
+		void clear()
+		{
+			std::lock_guard guard(lock);
+			ready.reset();
+			current = {};
+			first = true;
+			started = false;
+		}
+	};
+
+	inline collector reports;
+}

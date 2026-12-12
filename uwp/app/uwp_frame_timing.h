@@ -1,5 +1,6 @@
 #pragma once
 
+#include "uwp_gameplay.h"
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -12,6 +13,7 @@ namespace uwp_timing
 	{
 		std::uint64_t time{}, longest{}, fence_us{}, copy_us{};
 		std::uint32_t count{}, slow{}, spu_jobs{}, pipelines{};
+		std::uint64_t missing_us{}, source_us{}, idle_us{}, wait_us{};
 
 		void add(std::uint64_t us, std::uint64_t fence = 0, std::uint64_t copy = 0)
 		{
@@ -32,15 +34,21 @@ namespace uwp_timing
 
 	struct meter
 	{
-		std::uint64_t previous{};
+		std::uint64_t previous{}, last_missing{};
+		uwp_gameplay::submission prior{};
 		window first, current, recent;
 		std::uint32_t last_spu{}, last_pipelines{};
 
 		void gap() { previous = 0; }
 
 		void frame(std::uint64_t now, std::uint32_t queued = 0, std::uint32_t made = 0,
-			std::uint64_t fence = 0, std::uint64_t copy = 0)
+			std::uint64_t fence = 0, std::uint64_t copy = 0,
+			uwp_gameplay::submission source = {}, std::uint64_t missing = 0)
 		{
+			const auto old = prior;
+			prior = source;
+			const auto missed = uwp_gameplay::delta(missing, last_missing);
+			last_missing = missing;
 			const auto last = previous;
 			const auto added = queued < last_spu ? 0u : queued - last_spu;
 			const auto created = made < last_pipelines ? 0u : made - last_pipelines;
@@ -51,6 +59,13 @@ namespace uwp_timing
 			current.spu_jobs += added;
 			current.pipelines += created;
 			if (first.time < 30'000'000) first.add(now - last);
+			current.missing_us += missed;
+			if (now - last > current.longest)
+			{
+				current.source_us = old.time ? uwp_gameplay::delta(source.time, old.time) : 0;
+				current.idle_us = source.idle >= old.idle ? source.idle - old.idle : source.idle;
+				current.wait_us = uwp_gameplay::delta(source.wait, old.wait);
+			}
 			current.add(now - last, fence, copy);
 			if (current.time >= 5'000'000)
 			{

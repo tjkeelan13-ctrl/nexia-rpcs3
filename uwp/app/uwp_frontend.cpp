@@ -1919,7 +1919,7 @@ namespace uwp_frontend
 			menu->header = []()
 			{
 				return uwp_diagnostics::status() + "\n\n"
-					"An independent monitor saves suspected freezes, fatal errors and interrupted games. "
+					"The Xbox saves freeze and crash reports. A paired Xbox also sends frame timing, audio shortages and compiler counters automatically. "
 					"Pair once to share saved and future counters with the project owner's private Nexia inbox for ChatGPT review. "
 					"No game files, URLs, keys or raw logs.";
 			};
@@ -2123,7 +2123,7 @@ namespace uwp_frontend
 				{
 					return g_ui->rpcn_account.npid.empty() ? std::string("Not set up") : g_ui->rpcn_account.npid;
 				}},
-				{"Crash reports", nullptr, {}, "Save freeze diagnostics locally. Pair once for private automatic uploads.", open_diagnostics, []()
+				{"Crash reports", nullptr, {}, "Pair once to send performance, audio and crash counters to your private inbox. Disconnect here to stop.", open_diagnostics, []()
 				{
 					return std::string(uwp_diagnostics::paired() ? "Paired" : "Local only");
 				}},
