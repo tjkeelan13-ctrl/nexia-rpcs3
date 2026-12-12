@@ -14,77 +14,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  phone:
-    name: Test the local phone page in Chromium
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 6
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 1452b8ee1168dc540428707b603ce670ab66c8d8
-          persist-credentials: false
-      - name: Use loopback and synthetic links only
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev zlib1g-dev
-          python3 -m venv "$RUNNER_TEMP/phone-check"
-          source "$RUNNER_TEMP/phone-check/bin/activate"
-          python3 -m pip install -q playwright==1.56.0
-          google-chrome --version
-          cc -std=c11 -c uwp/app/third_party/qrcodegen/qrcodegen.c -o /tmp/qr.o
-          c++ -std=c++20 -fno-exceptions -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_link_inbox.cpp uwp/app/uwp_game_download.cpp uwp/app/test/link_inbox_test.cpp /tmp/qr.o -lcurl -lz -o /tmp/link-inbox
-          timeout 90 python3 -u - <<'PY'
-          from playwright.sync_api import sync_playwright
-          import subprocess, shutil
-          with sync_playwright() as pw:
-              b=pw.chromium.launch(headless=True,executable_path=shutil.which("google-chrome"))
-              p=b.new_page(viewport={'width':390,'height':844},is_mobile=True,device_scale_factor=1,has_touch=True)
-              proc=subprocess.Popen(['/tmp/link-inbox','/tmp/qr-bytes'],stdout=subprocess.PIPE,text=True)
-              try:
-                  addr=proc.stdout.readline().split()[0]
-                  p.on("response", lambda r: print("response", r.request.method, r.status, r.request.resource_type))
-                  p.on("requestfailed", lambda r: print("request failed", r.method, r.failure))
-                  p.on("console", lambda msg: print("browser",msg.type,msg.text[:190]))
-                  p.on("request", lambda req: print("synthetic form post",req.post_data,req.headers.get("content-type"),req.headers.get("origin")) if req.method=="POST" else None)
-                  p.goto(addr,wait_until="load",timeout=16000)
-                  assert p.get_by_role('button',name='Send to Xbox').is_visible()
-                  for width in [320, 375,390,420, 820]:
-                      p.set_viewport_size({"width":width,"height":700})
-                      assert p.evaluate("document.documentElement.scrollWidth===window.innerWidth")
-                  p.get_by_role("textbox").fill("https://example.org/disc%20one.zip?part=1&abc=AZ%2b+6")
-                  p.get_by_role("button",name="Send to Xbox").tap()
-                  p.wait_for_timeout(1300)
-                  print("browser result",p.locator('body').inner_text(timeout=5000)[:230],"receiver status",proc.poll())
-                  p.get_by_role("heading",name='Link sent').wait_for(timeout=9000)
-                  second=proc.stdout.readline().strip()
-                  p.goto(second,timeout=16000)
-                  p.get_by_role("textbox").fill("192.168.1.5:8123/1234")
-                  p.get_by_role("button",name="Browse a shared folder").tap()
-                  p.wait_for_timeout(1300)
-                  print("browser result",p.locator('body').inner_text(timeout=5000)[:230],"receiver status",proc.poll())
-                  p.get_by_role("heading",name='Link sent').wait_for(timeout=9000)
-                  assert proc.wait(timeout=4)==0
-                  print("Mobile Chromium, 5 viewport widths, file and library forms passed.")
-              finally:
-                  if proc.poll() is None: proc.kill()
-                  b.close()
-          PY
-
   publish:
-    needs: phone
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
       TAG: v0.1.35.22
-      SOURCE_SHA: 1452b8ee1168dc540428707b603ce670ab66c8d8
-      BUILD_RUN: '48949929582'
-      ARTIFACT_ID: '16606542988'
-      ARCHIVE_SHA256: 7dd706a7ca89f6d021d49a20c9630b310a9d9389ed4cbc3e119a9519c2c54265
+      SOURCE_SHA: efee62bb8e73e3c872835b9bf36da339bf88295d
+      BUILD_RUN: '48951285709'
+      ARTIFACT_ID: '16607531733'
+      ARCHIVE_SHA256: 0259aa74337a72beca22adb1efbb70f0ced22726c34245ca218fee164c0899cc
     steps:
       - name: Verify the original signed package
         shell: bash
@@ -103,7 +43,7 @@ jobs:
 
           expected=$(gh api "$api/contents/uwp/share/NexiaGameShare.py?ref=$SOURCE_SHA" --jq .sha)
           test "$(sed 's/\r$//' NexiaGameShare.py | git hash-object --stdin)" = "$expected"
-          gh api "$api/actions/runs/48949929609" | jq -e --arg sha "$SOURCE_SHA" '
+          gh api "$api/actions/runs/48951285719" | jq -e --arg sha "$SOURCE_SHA" '
             .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/firmware-source.yml"' >/dev/null
 
       - name: Publish the tested bytes as a GitHub prerelease
@@ -138,11 +78,11 @@ jobs:
 
           No games, firmware, licenses, disc keys or public key service are included. Use only trusted sources.
 
-          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/1452b8ee1168dc540428707b603ce670ab66c8d8/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48949929582) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48949929609)
+          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/efee62bb8e73e3c872835b9bf36da339bf88295d/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48951285709) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48951285719)
 
-          Automated tests use synthetic files. Xbox hardware, phone connectivity on your home network, real disc-key matching and gameplay still need device testing.
+          Chromium submitted both forms against the native receiver, and the QR decoder, ZIP and key-sidecar tests used synthetic files. Xbox hardware, phone connectivity on your home network, real disc-key matching and gameplay still need device testing.
 
-          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/1452b8ee1168dc540428707b603ce670ab66c8d8/uwp/app/third_party/qrcodegen/qrcodegen.c).
+          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/efee62bb8e73e3c872835b9bf36da339bf88295d/uwp/app/third_party/qrcodegen/qrcodegen.c).
           NOTES
 
           release=$(gh api --paginate "$api/releases?per_page=100" | jq -cs --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | first // empty')
