@@ -57,7 +57,7 @@ namespace uwp_audio
 		std::atomic<u64_t> requested_us{}, missing_us{};
 		std::atomic<u32_t> short_callbacks{}, empty_blocks{}, partial_blocks{}, mixed_blocks{}, rejected{};
 		std::atomic<u32_t> target_ms{};
-		std::atomic<bool> stretching{};
+		std::atomic<bool> stretching{}, recovery{};
 		void output(u32_t requested, u32_t supplied, u32_t rate)
 		{
 			if (!rate) return;

@@ -17,6 +17,7 @@
 #include "cellAudio.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_audio.h"
+#include "uwp/app/uwp_recovery.h"
 #endif
 #include "util/video_provider.h"
 
@@ -120,6 +121,10 @@ void cell_audio_config::reset(bool backend_changed)
 	time_stretching_enabled = raw_time_stretching_enabled;
 	time_stretching_threshold = raw.time_stretching_threshold / 100.0f;
 #ifdef RPCS3_UWP
+	uwp_recovery_enabled = uwp_recovery::enabled(uwp_recovery::selected.load(), Emu.GetTitleID(), Emu.GetTitle(),
+		buffering_enabled, raw.enable_time_stretching, desired_buffer_duration);
+	time_stretching_enabled |= uwp_recovery_enabled;
+	uwp_audio::totals.recovery = uwp_recovery_enabled;
 	uwp_audio::totals.target_ms = buffering_enabled ? static_cast<u32>(desired_buffer_duration / 1000) : 0;
 	uwp_audio::totals.stretching = time_stretching_enabled;
 #endif
@@ -159,13 +164,21 @@ audio_ringbuffer::audio_ringbuffer(cell_audio_config& _cfg)
 	}
 
 	// Configure resampler
-	resampler.set_params(static_cast<AudioChannelCnt>(cfg.audio_channels), static_cast<AudioFreq>(cfg.audio_sampling_rate));
+#ifdef RPCS3_UWP
+	const bool low_latency = cfg.uwp_recovery_enabled;
+#else
+	constexpr bool low_latency = false;
+#endif
+	resampler.set_params(static_cast<AudioChannelCnt>(cfg.audio_channels), static_cast<AudioFreq>(cfg.audio_sampling_rate), low_latency);
 	resampler.set_tempo(RESAMPLER_MAX_FREQ_VAL);
 
 	const f64 buffer_dur_mult = [&]()
 	{
 		if (cfg.buffering_enabled)
 		{
+#ifdef RPCS3_UWP
+			if (low_latency) return uwp_recovery::capacity(cfg.desired_buffer_duration) / 1'000'000.0 + 0.02;
+#endif
 			return cfg.desired_buffer_duration / 1'000'000.0 + 0.02; // Add 20ms to buffer to keep buffering algorithm happy
 		}
 
@@ -291,7 +304,7 @@ void audio_ringbuffer::process_resampled_data()
 	if (!cfg.time_stretching_enabled) return;
 
 	const auto& [buffer, samples] = resampler.get_samples(static_cast<u32>(cb_ringbuf.get_free_size() / (cfg.audio_sample_size * cfg.backend_ch_cnt)));
-	commit_data(buffer, samples);
+	if (samples) commit_data(buffer, samples);
 }
 
 void audio_ringbuffer::commit_data(f32* buf, u32 sample_cnt)
@@ -902,6 +915,9 @@ void cell_audio_thread::operator()()
 		thread_ctrl::wait_for(5000);
 	}
 
+#ifdef RPCS3_UWP
+	uwp_recovery::reserve recovery;
+#endif
 	u32 untouched_expected = 0;
 
 	// A port the game feeds irregularly - the audio port of a movie that has just been started and whose
@@ -985,6 +1001,14 @@ void cell_audio_thread::operator()()
 				// Restart algorithm
 				cellAudio.trace("restarting audio");
 				ringbuffer->enqueue_silence(cfg.desired_full_buffers, true);
+#ifdef RPCS3_UWP
+				if (cfg.uwp_recovery_enabled)
+				{
+					ringbuffer->process_resampled_data();
+					recovery.restart(cfg.desired_buffer_duration, uwp_audio::totals.missing_us.load(), !m_counter);
+					uwp_audio::totals.target_ms = static_cast<u32>(recovery.target / 1000);
+				}
+#endif
 				finish_port_volume_stepping();
 				m_average_playtime = static_cast<f32>(ringbuffer->get_enqueued_playtime());
 				untouched_expected = 0;
@@ -1066,6 +1090,19 @@ void cell_audio_thread::operator()()
 				desired_duration_adjusted /= std::max(average_playtime_ratio, 0.25f);
 			}
 
+#ifdef RPCS3_UWP
+			if (cfg.uwp_recovery_enabled)
+			{
+				const auto before = recovery.target;
+				const f32 tempo = recovery.update(timestamp, enqueued_playtime,
+					uwp_audio::totals.missing_us.load(std::memory_order_relaxed), frequency_ratio);
+				if (before != recovery.target)
+					uwp_audio::totals.target_ms = static_cast<u32>(recovery.target / 1000);
+				if (tempo != frequency_ratio) ringbuffer->set_frequency_ratio(tempo);
+				desired_duration_adjusted = recovery.target + cfg.audio_block_period / 2.0f;
+			}
+			else
+#endif
 			if (cfg.time_stretching_enabled)
 			{
 				//  1.0 means exactly as desired
@@ -1202,6 +1239,8 @@ void cell_audio_thread::operator()()
 			expect_untouched(untouched);
 
 #ifdef RPCS3_UWP
+			if (cfg.uwp_recovery_enabled)
+				untouched_expected = uwp_recovery::after_mix(untouched_expected, active_ports);
 			if (untouched) ++uwp_audio::totals.partial_blocks;
 			++uwp_audio::totals.mixed_blocks;
 #endif

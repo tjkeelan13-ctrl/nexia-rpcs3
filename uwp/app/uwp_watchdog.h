@@ -187,12 +187,13 @@ namespace uwp_diagnostics
 			for (number j = 0; j < counts.size(); ++j)
 			{
 				const number max = j == 4 || j == 5 ? 1000 : j == 24 ? 250 : j == 25 ? 1 :
-					j == 26 ? 1080 : j == 29 ? 4 : UINT32_MAX;
+					j == 26 ? 1080 : j == 29 ? 5 : UINT32_MAX;
 				if (!take(j == 29 ? '\0' : ',', max, &counts[j])) return false;
 			}
 			return counts[0] >= 5000 && counts[1] >= 2 && counts[3] <= counts[2] && counts[2] <= counts[1] &&
 				counts[4] <= counts[5] && (counts[26] == 720 || counts[26] == 1080) &&
-				counts[27] <= counts[2] && counts[28] <= counts[2] && counts[29] != 0;
+				counts[27] <= counts[2] && counts[28] <= counts[2] && counts[29] != 0 &&
+				(counts[29] != 5 || counts[0] >= 30'000);
 		}
 		// Preserve queued reports from earlier builds, with one consistent width per report.
 		const auto first = s.substr(0, s.find(';'));

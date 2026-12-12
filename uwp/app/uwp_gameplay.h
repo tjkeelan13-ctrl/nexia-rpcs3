@@ -115,7 +115,7 @@ namespace uwp_gameplay
 		window current{};
 		counters previous{};
 		std::optional<row> ready;
-		bool first = true, started = false;
+		bool first = true, started = false, testing = false;
 
 		void finish(word reason)
 		{
@@ -123,14 +123,28 @@ namespace uwp_gameplay
 			ready = current.summarize(reason);
 			current = {};
 			first = false;
+			testing = false;
 		}
 	public:
 		void begin()
 		{
 			std::lock_guard guard(lock);
 			first = true;
+			testing = false;
 			started = false;
 			current = {};
+		}
+
+		// Keep an explicit trial separate from the startup benchmark. Split
+		// the automatic timeline here so no frame is reported twice.
+		void start_test()
+		{
+			std::lock_guard guard(lock);
+			if (!ready) finish(3);
+			current = {};
+			started = false;
+			testing = true;
+			first = false;
 		}
 
 		void frame(wide elapsed, wide fence, wide copy, const counters& values, word height)
@@ -140,8 +154,8 @@ namespace uwp_gameplay
 			{
 				current.data[26] = height;
 				current.add(elapsed, fence, copy, previous, values);
-				if (current.time >= (first ? 30'000'000u : 300'000'000u))
-					finish(first ? 1 : 2);
+				if (current.time >= (first || testing ? 30'000'000u : 300'000'000u))
+					finish(testing ? 5 : first ? 1 : 2);
 			}
 			previous = values;
 			started = true;
@@ -168,6 +182,7 @@ namespace uwp_gameplay
 			ready.reset();
 			current = {};
 			first = true;
+			testing = false;
 			started = false;
 		}
 	};

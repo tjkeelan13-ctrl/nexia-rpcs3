@@ -204,6 +204,7 @@ namespace uwp_frontend
 	std::optional<screen_view> get_screen();
 	void screen_select(u32 index);
 	void screen_close();
+	void screen_back();
 	std::optional<text_view> get_text_field();
 	// The typed text: an error to show (and the field stays), or empty when it was taken.
 	std::string text_field_done(const std::string& value);
@@ -225,6 +226,7 @@ namespace uwp_frontend
 	// The rest of RPCS3's home menu, for the pause menu (UI thread). The lists open as screens (get_screen()).
 	bool has_trophies(); // the running game has a trophy set
 	void open_trophies();
+	void open_profiles();
 	void open_friends(); // RPCN friends and requests (needs an account)
 	void save_state();   // saves and goes on playing (or quits, with the Suspend setting)
 	bool has_save_states();

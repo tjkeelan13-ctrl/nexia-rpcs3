@@ -40,7 +40,7 @@ jobs:
           "$RUNNER_TEMP/home-test"
           c++ -std=c++20 -O2 -pthread -fno-exceptions -Wall -Wextra -Werror -Iuwp/app uwp/app/test/present_test.cpp -o "$RUNNER_TEMP/present-test"
           timeout 15 "$RUNNER_TEMP/present-test"
-          for name in audio retirement gameplay; do
+          for name in audio recovery profiles retirement gameplay; do
             c++ -std=c++20 -O2 -pthread -fno-exceptions -Wall -Wextra -Werror -Iuwp/app "uwp/app/test/${name}_test.cpp" -o "$RUNNER_TEMP/$name-test"
             timeout 15 "$RUNNER_TEMP/$name-test"
           done

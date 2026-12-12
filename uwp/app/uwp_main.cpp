@@ -20,8 +20,10 @@
 #include "uwp_compile_work.h"
 #include "uwp_couch.h"
 #include "uwp_frame_timing.h"
+#include "Emu/RSX/uwp_rsx_sampler.h"
 #include "uwp_output.h"
 #include "uwp_audio.h"
+#include "uwp_recovery.h"
 #include "uwp_localized.h"
 #include "uwp_storage.h"
 #include "uwp_xaml.h"
@@ -1101,6 +1103,7 @@ namespace
 					cur_res / 10000., max_res / 10000., min_res / 10000., raised ? fmt::format(", raised to %.2f ms", new_res / 10000.) : std::string(queried ? ", left as is" : ", query unavailable"),
 					before, raised ? measure_us() : before);
 			}
+			rsx::g_uwp_rsx_trace = fs::is_file(g_local_dir + "rsx_trace");
 			// RSX thread sleeps instead of spinning while the game gives it nothing to do (us per check,
 			// default 200 in RSXFIFO.cpp; "0" spins as RPCS3 does).
 			if (fs::file f{g_local_dir + "rsx_idle_sleep"})
@@ -1147,6 +1150,10 @@ namespace
 			// compiled (the rest when first used). An empty LocalState/precompile file turns it on.
 			g_cfg.core.llvm_precompilation.set(fs::is_file(g_local_dir + "precompile"));
 			uwp_couch::classic_sticks = fs::is_file(g_local_dir + "classic_sticks");
+			{
+				fs::file setting{g_local_dir + "audio_recovery"};
+				uwp_recovery::selected = uwp_recovery::parse(setting && setting.size() <= 16 ? setting.to_string() : "");
+			}
 			{
 				fs::file setting{g_local_dir + "spu_mode"};
 				uwp_spu::selected = uwp_spu::saved_mode(setting && setting.size() <= 16 ? setting.to_string() : "",
@@ -2312,6 +2319,27 @@ void uwp_get_display_size(u32& width, u32& height)
 	height = uwp_output::active.height;
 }
 
+void uwp_timing::start_test()
+{
+	std::lock_guard lock(g_frame_mutex);
+	g_frame_timing.start_test();
+	if (uwp_diagnostics::paired()) uwp_gameplay::reports.start_test();
+}
+
+std::string uwp_timing::test_summary()
+{
+	window w;
+	{
+		std::lock_guard lock(g_frame_mutex);
+		if (!g_frame_timing.testing) return "Start here, play for 30 seconds, then pause to see results.";
+		w = g_frame_timing.trial;
+	}
+	if (w.time < 30'000'000)
+		return fmt::format("%.1f / 30 s    Resume to continue. Select to start over.", w.time / 1'000'000.);
+	return fmt::format("%.1f FPS    %u gaps >50 ms    Longest %.1f ms    Audio short %.1f ms",
+		w.fps(), w.slow, w.longest / 1000., w.missing_us / 1000.);
+}
+
 std::string uwp_timing::pause_summary()
 {
 	uwp_timing::meter sample;
@@ -2328,11 +2356,11 @@ std::string uwp_timing::pause_summary()
 	fmt::append(out, "Last %.1f s   %.1f FPS   %u gaps >50 ms   SPU queued %u   Pipelines %u\n"
 		"Longest %.1f ms   GPU fence %.1f ms   Copy %.1f ms\n"
 		"Submit gap %.1f ms   RSX idle %.1f ms   GPU wait %.1f ms\n"
-		"Audio short %.1f ms in window   Buffer %u ms   %up",
+		"Audio short %.1f ms   %s %u ms   %up",
 		w.time / 1'000'000., w.fps(), w.slow, w.spu_jobs, w.pipelines,
 		w.longest / 1000., w.fence_us / 1000., w.copy_us / 1000.,
 		w.source_us / 1000., w.idle_us / 1000., w.wait_us / 1000.,
-		w.missing_us / 1000., uwp_audio::totals.target_ms.load(), uwp_output::active.height);
+		w.missing_us / 1000., uwp_audio::totals.recovery.load() ? "Adaptive" : "Buffer", uwp_audio::totals.target_ms.load(), uwp_output::active.height);
 	return out;
 }
 

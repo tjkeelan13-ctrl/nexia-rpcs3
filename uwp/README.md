@@ -376,3 +376,21 @@ The first window ends after 30 seconds of game frames. Additional windows end af
 | 24–26 | Audio target ms (0 when disabled), time stretching flag and display height |
 | 27–28 | Intervals over 50 ms with short callbacks and with pipeline completions. These indicate overlap only |
 | 29 | Window ending at first 30 seconds (1), regular interval (2), pause (3) or stop (4) |
+
+## Xbox beta 0.1.35.32
+
+### Local PS3 profiles
+
+Update in place and keep the same storage drive. Open **Settings > Profiles > Rename Player 1** to give the original user (00000001) a name without moving any data. New names use 3–16 letters A–Z or a–z, digits, hyphens or underscores. To start with separate saves, pick **Player 1 > Create profile**. Each player has a real local PS3 user folder under `dev_hdd0/home`, including their savedata, trophies and licenses. Installing a license uses the selected Player 1. New accounts start empty. Assignments are stored beside dev_hdd0 in `nexia-players-v1`. If the selected owner becomes unavailable, check the drive and select the correct Player 1 before launching.
+
+In any game in the Xbox XAML shell, press **View + Menu > Profiles**. Hold RT to identify each controller. Assign Players 2–4, or choose Guest to remove a binding. Assignments follow the controller slots across launches. A second player pressing Start can highlight their user for the next eight seconds if a game opens the native PS3 user list, offers that user and leaves focus unspecified. Confirm the choice in the game. A slot alone cannot make a game save for a second user.
+
+Games decide when to save. The pause menu counts completed PS3 savedata writes this run. A game may store several saves in one folder or use its own filesystem. Player 1 changes during play apply only after quitting to Games and launching again. Restart keeps the current owner. New users have separate save state directories. The first user's old states stay in place.
+
+The selected username supplies PS3 user lookups, the local nickname and the simulated online display name. A title may display a saved character name or an online ID. Renaming keeps the same numeric user, existing account IDs and real RPCN identity. Profile names, controller assignments and saves stay out of diagnostic reports.
+
+### Audio and frame timing
+
+**Settings > Audio recovery** defaults to the LittleBigPlanet platform trilogy. Choose All games to try other titles, or Off to compare the standard mixer. Recovery requires buffering of at least 75 ms and yields to manual time stretching. It gives a late block another chance after a quiet stream resumes. SoundTouch temporarily lowers tempo by up to 12% while preserving pitch when the queue runs low. After 8 ms of cumulative unfilled output, a shorter target rises to 150 ms for the session. Longer settings stay unchanged. This may add audible delay or tempo changes and cannot restore missing source audio. The pause menu shows the current target as Adaptive when active.
+
+Detailed graphics thread sampling is opt-in with a LocalState/rsx_trace file. Normal pause counters and optional paired summaries remain available. For a repeatable comparison, press **View + Menu > 30-second test** at the same point in a level. Play for 30 active seconds and pause again to see the result. Do two warm runs with the same players and settings. Compare gaps over 50 ms and audio shortage alongside FPS. The same menu works during PS3 system menu testing. A paired console sends the completed test as format 7 with field 29 set to 5. Paused time is excluded. An incomplete run can still end as an ordinary stop report. No game title is transmitted. Compare runs of the same scene separately from startup and system menus.

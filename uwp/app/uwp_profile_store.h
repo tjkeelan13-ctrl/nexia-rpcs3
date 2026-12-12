@@ -1,0 +1,116 @@
+#pragma once
+
+#include "uwp_profiles.h"
+#include <map>
+
+// File operations are supplied by the shell. Tests exercise the same save
+// ownership rules on a temporary disk without starting a game or logging in.
+namespace uwp_profiles
+{
+	struct account
+	{
+		std::string name;
+		unsigned saves{};
+	};
+
+	struct catalog
+	{
+		std::map<id, account> users;
+		bindings slots = original;
+		bool valid = false;
+
+		std::string name(id user) const
+		{
+			if (!user) return "Guest";
+			const auto it = users.find(user);
+			return it == users.end() ? "Unavailable" : it->second.name;
+		}
+	};
+
+	template <class Disk>
+	struct store
+	{
+		Disk disk;
+		std::string home;
+		std::string config; // outside the emulated filesystem, on the same drive
+
+		std::string path(id user) const { return home + folder(user) + "/"; }
+
+		std::optional<bindings> load() const
+		{
+			if (!disk.directory(home)) return {};
+			const auto raw = disk.read(config, 35);
+			if (!raw && !disk.absent(config)) return {};
+			auto slots = raw ? decode(*raw) : std::optional<bindings>(original);
+			if (!slots) return {};
+			// Never silently redirect a missing account to someone else's saves.
+			for (auto& user : *slots)
+			{
+				if (!user) continue;
+				const auto dir = path(user);
+				if (disk.read(dir + "localusername", 64) && disk.directory(dir + "savedata")) continue;
+				if (user == slots->front()) return {};
+				user = 0;
+			}
+			return slots;
+		}
+
+		catalog scan() const
+		{
+			catalog result;
+			if (auto slots = load())
+			{
+				result.slots = *slots;
+				result.valid = true;
+			}
+			for (const auto& entry : disk.subdirs(home))
+			{
+				const id user = parse_id(entry);
+				if (!user) continue;
+				const auto dir = path(user);
+				const auto name = disk.read(dir + "localusername", 64);
+				if (!name) continue;
+				// Disallow control characters and invalid text from a removable
+				// drive in the menu. Keep the original username file unchanged.
+				const bool printable = !name->empty() && name->find_first_not_of(
+					"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 _-.") == std::string::npos;
+				auto& info = result.users[user];
+				info.name = printable ? *name : "User " + entry;
+				for (const auto& save : disk.subdirs(dir + "savedata/"))
+					if (!save.empty() && save.front() != '.' && disk.file(dir + "savedata/" + save + "/PARAM.SFO"))
+						++info.saves;
+			}
+			return result;
+		}
+
+		std::optional<id> create(const catalog& known, const std::string& name) const
+		{
+			if (!valid_name(name) || known.users.size() >= limit) return {};
+			const auto user = free_id([&](id n) { return !disk.absent(home + folder(n)); });
+			if (!user) return {};
+			const auto dir = path(user);
+			// A fresh directory must be created exclusively. Publish its username
+			// last. Never delete, adopt or empty a partially created directory.
+			if (!disk.mkdir(home + folder(user))) return {};
+			for (auto sub : {"savedata", "trophy", "exdata"})
+				if (!disk.mkdir(dir + sub)) return {};
+			if (!disk.write(dir + "localusername", name, false)) return {};
+			return user;
+		}
+
+		bool save(const bindings& slots) const
+		{
+			if (decode(encode(slots)) != slots) return false;
+			for (id user : slots)
+			{
+				if (!user) continue;
+				const auto dir = path(user);
+				if (!disk.read(dir + "localusername", 64)) return false;
+				// Imported users may have a username but no data yet.
+				for (auto sub : {"savedata", "trophy", "exdata"})
+					if (!disk.directory(dir + sub) && !disk.mkdir(dir + sub)) return false;
+			}
+			return disk.write(config, encode(slots), true);
+		}
+	};
+}

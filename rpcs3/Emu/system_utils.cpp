@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "system_utils.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_profiles.h"
+#endif
 #include "system_config.h"
 #include "vfs_config.h"
 #include "Emu/Io/pad_config.h"
@@ -376,10 +379,11 @@ namespace rpcs3::utils
 	std::string get_savestates_dir()
 	{
 #ifdef RPCS3_UWP
-		if (!g_uwp_savestates_dir.empty())
-			return g_uwp_savestates_dir;
-#endif
+		return uwp_profiles::state_root(g_uwp_savestates_dir.empty() ? fs::get_config_dir() + "savestates/" :
+			g_uwp_savestates_dir, uwp_profiles::active.load());
+#else
 		return fs::get_config_dir() + "savestates/";
+#endif
 	}
 
 	std::string get_captures_dir()

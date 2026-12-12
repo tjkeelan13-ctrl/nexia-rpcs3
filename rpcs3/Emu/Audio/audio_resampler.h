@@ -22,7 +22,7 @@ public:
 	audio_resampler();
 	~audio_resampler();
 
-	void set_params(AudioChannelCnt ch_cnt, AudioFreq freq);
+	void set_params(AudioChannelCnt ch_cnt, AudioFreq freq, bool low_latency = false);
 	f64 set_tempo(f64 new_tempo);
 
 	void put_samples(const f32* buf, u32 sample_cnt);

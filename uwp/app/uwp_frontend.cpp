@@ -14,6 +14,8 @@
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
 #include "uwp_couch.h"
+#include "uwp_profile_store.h"
+#include "uwp_recovery.h"
 #include "uwp_output.h"
 #include "uwp_firmware.h"
 #include "uwp_game_download.h"
@@ -607,6 +609,7 @@ namespace uwp_frontend
 			std::string title;
 			std::function<std::string()> header;
 			std::function<std::vector<menu_item>()> build;
+			std::function<void()> back;
 			int sel = 0;
 		};
 
@@ -1196,11 +1199,69 @@ namespace uwp_frontend
 			}).detach();
 		}
 
+		struct profile_disk
+		{
+			bool directory(const std::string& p) const { return fs::is_dir(p); }
+			bool file(const std::string& p) const { return fs::is_file(p); }
+			bool absent(const std::string& p) const { return !fs::exists(p) && fs::g_tls_error == fs::error::noent; }
+			bool mkdir(const std::string& p) const { return fs::create_dir(p); }
+
+			std::vector<std::string> subdirs(const std::string& p) const
+			{
+				std::vector<std::string> dirs;
+				for (const auto& item : fs::dir(p))
+					if (item.is_directory && item.name != "." && item.name != "..") dirs.push_back(item.name);
+				return dirs;
+			}
+
+			std::optional<std::string> read(const std::string& p, usz max) const
+			{
+				fs::file f{p};
+				if (!f) return {};
+				const auto size = f.size();
+				if (size > max) return {};
+				std::string value(static_cast<usz>(size), '\0');
+				if (f.read(value.data(), value.size()) != value.size()) return {};
+				return value;
+			}
+
+			bool write(const std::string& p, const std::string& text, bool overwrite) const
+			{
+				fs::pending_file next{p};
+				return uwp_storage::write_all(next.file, text.data(), text.size()) && next.commit(overwrite);
+			}
+		};
+
+		uwp_profiles::store<profile_disk> profiles()
+		{
+			const auto root = rpcs3::utils::get_hdd0_dir();
+			return {{}, root + "home/", fs::get_parent_dir(root) + "/nexia-players-v1"};
+		}
+
+		// The save owner stays fixed from here through Restart, Save state
+		// and the last background save. Only a fresh boot reads a new P1.
+		bool begin_profile()
+		{
+			const auto disk = profiles();
+			const auto slots = disk.load();
+			if (!slots || !Emu.IsStopped(true)) return false;
+			const auto user = slots->front();
+			const auto name = disk.disk.read(disk.path(user) + "localusername", 64);
+			if (!name) return false;
+			Emu.SetUsr(uwp_profiles::folder(user));
+			uwp_profiles::begin(*slots);
+			uwp_profiles::set_name(*name);
+			return true;
+		}
+
 		// ---- License (.rap) install: copied to dev_hdd0/home/<user>/exdata, like desktop RPCS3 ----
 		std::string install_license(const std::string& path)
 		{
 			const std::string name = path.substr(path.rfind('/') + 1);
-			const std::string exdata = rpcs3::utils::get_hdd0_dir() + "home/" + Emu.GetUsr() + "/exdata/";
+			const auto disk = profiles();
+			const auto selected = disk.load();
+			if (!selected) return "Choose an available Player 1 in Settings > Profiles before installing a license.";
+			const std::string exdata = disk.path(selected->front()) + "exdata/";
 			fs::file from(path);
 			if (!from || from.size() < 0x10)
 			{
@@ -2011,6 +2072,182 @@ namespace uwp_frontend
 			g_ui->dirty = true;
 		}
 
+		void show_profiles(unsigned edit = uwp_couch::ports);
+
+		void choose_user(unsigned port, u32 user)
+		{
+			auto disk = profiles();
+			const auto previous = disk.load();
+			auto next = previous.value_or(uwp_profiles::original);
+			if ((!previous && port) || !uwp_profiles::assign(next, port, user) || !disk.save(next))
+			{
+				show_modal("Profiles", "Could not save the assignment. Check your game drive and choose a valid Player 1 first.");
+				return;
+			}
+			uwp_profiles::refresh_guests(next);
+			show_profiles();
+		}
+
+		void name_user(unsigned port, u32 rename_id = 0, std::string initial = {})
+		{
+			ask_text(text_entry::kind::username, rename_id ? "Rename profile" : "Create profile",
+				"Choose a local PS3 name. Use 3 to 16 letters, numbers, - or _.", std::move(initial),
+				[port, rename_id](const std::string& name)
+				{
+					if (!uwp_profiles::valid_name(name))
+					{
+						show_modal("Profiles", "Use 3 to 16 letters, numbers, - or _.");
+						return;
+					}
+					auto disk = profiles();
+					const auto current = disk.scan();
+					for (const auto& [id, info] : current.users)
+					{
+						if (id != rename_id && fmt::to_lower(info.name) == fmt::to_lower(name))
+						{
+							show_modal("Profiles", "That name is already in use.");
+							return;
+						}
+					}
+					if (rename_id)
+					{
+						if (g_in_game || !current.users.contains(rename_id) ||
+							!disk.disk.write(disk.path(rename_id) + "localusername", name, true))
+						{
+							show_modal("Profiles", "Couldn't rename this profile. Quit the game and check your drive.");
+							return;
+						}
+						show_profiles();
+						return;
+					}
+					if (const auto user = disk.create(current, name))
+					{
+						choose_user(port, *user);
+						return;
+					}
+					show_modal("Profiles", "Couldn't create a profile. Check free space and available PS3 user slots. Existing profiles are unchanged.");
+				});
+		}
+
+		void show_profiles(unsigned edit)
+		{
+			if (!g_host.no_storage.empty() || g_installing || !fs::is_dir(profiles().home))
+			{
+				show_modal("Profiles", "Connect your game drive and finish any installation before editing profiles.");
+				return;
+			}
+
+			// XAML rebuilds the screen description every tick. Read directories
+			// once on open or after a change, never on a per-frame refresh.
+			const auto data = std::make_shared<uwp_profiles::catalog>(profiles().scan());
+			auto menu = std::make_unique<list_menu>();
+			const bool choosing = edit < uwp_couch::ports;
+			menu->title = choosing ? fmt::format("Player %u profile", edit + 1) : "Profiles";
+			if (choosing) menu->back = [] { show_profiles(); };
+			menu->header = [data, choosing, edit]()
+			{
+				if (choosing) return std::string(edit ?
+					"Press Start to join. Games with a PS3 user picker can highlight your profile. Other games save for Player 1." :
+					"Player 1 owns normal game saves and trophies. Changes apply the next time you launch from Games.");
+				if (!data->valid) return std::string("Saved assignments unavailable. Choose a valid Player 1 to continue.");
+				std::string line;
+				if (g_in_game)
+				{
+					const auto active = uwp_profiles::active.load();
+					line = "Playing as " + data->name(active);
+					if (const auto count = uwp_profiles::writes.load())
+						fmt::append(line, "    Saves this run  %u    Last  %s", count, data->name(uwp_profiles::last_write.load()));
+					else
+						line += "    Waiting for a game save";
+					if (active != data->slots[0])
+						line += "\nQuit to Games and relaunch to change Player 1. Restart keeps this user.";
+				}
+				else
+					line = "PS3 saves and trophies follow Player 1. Each game controls when it saves.";
+				const auto pads = uwp_couch::read();
+				line += "\nHold RT to identify a pad.   ";
+				for (unsigned i = 0; i < pads.size(); ++i)
+					fmt::append(line, "P%u %s    ", i + 1, !pads[i].connected ? "Off" : pads[i].identify ? "RT" : "Ready");
+				return line;
+			};
+			menu->build = [data, edit, choosing]()
+			{
+				std::vector<menu_item> items;
+				if (!choosing)
+				{
+					for (unsigned i = 0; i < data->slots.size(); ++i)
+					{
+						const auto user = data->slots[i];
+						const auto it = data->users.find(user);
+						const auto detail = it == data->users.end() ? std::string("Choose or create a profile") :
+							fmt::format("%s    %u save folders    A to change", uwp_profiles::folder(user), it->second.saves);
+						const bool pending = !i && g_in_game && user != uwp_profiles::active;
+						items.push_back({fmt::format("Player %u%s    %s", i + 1, pending ? " next launch" : "",
+							data->valid ? data->name(user) : "Choose profile"), detail, [i] { show_profiles(i); }});
+					}
+					if (!g_in_game && data->valid)
+					{
+						const auto owner = data->slots[0];
+						items.push_back({"Rename Player 1", "Change the local name while keeping the same PS3 user number and saves.",
+							[data, owner] { name_user(0, owner, data->name(owner)); }});
+					}
+					items.push_back({"Controllers", "Identify pads, swap the first pad or enable unused slots.", open_controllers});
+					return items;
+				}
+				if (!edit || data->valid)
+				{
+					items.push_back({"Create profile", "Create a new PS3 user and assign it to this slot.", [edit] { name_user(edit); }});
+					if (edit)
+						items.push_back({"Guest", "Remove this assignment. Saved progress stays on the drive.", [edit] { choose_user(edit, 0); }});
+				}
+				for (const auto& [user, info] : data->users)
+				{
+					if (edit && (!data->valid || user == data->slots[0] || (g_in_game && user == uwp_profiles::active))) continue;
+					std::string label = info.name;
+					for (unsigned i = 0; data->valid && i < data->slots.size(); ++i)
+						if (user == data->slots[i]) fmt::append(label, "    P%u", i + 1);
+					items.push_back({std::move(label), fmt::format("User %s    %u save folders", uwp_profiles::folder(user), info.saves),
+						[edit, user] { choose_user(edit, user); }});
+				}
+				items.push_back({"Back to profiles", "Keep the current assignments.", [] { show_profiles(); }});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void open_recovery()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Audio recovery";
+			menu->header = [] {
+				return std::string("Applies on launch. Requires buffering at 75 ms or more. Manual time stretching takes priority. Recovery can slow audio briefly and raise the target to 150 ms after dropouts.");
+			};
+			menu->build = []()
+			{
+				using uwp_recovery::mode;
+				std::vector<menu_item> items;
+				for (mode value : {mode::lbp, mode::all, mode::off})
+				{
+					std::string label = uwp_recovery::label(value);
+					if (value == uwp_recovery::selected.load()) label += "   (selected)";
+					items.push_back({label, value == mode::lbp ? "LittleBigPlanet 1, 2 and 3." :
+						value == mode::all ? "Try recovery with other games." : "Keep the standard mixer and buffer settings.",
+						[value]()
+						{
+							if (write_config_file(g_host.local_dir + "audio_recovery", uwp_recovery::label(value)))
+								uwp_recovery::selected = value;
+							else
+								show_modal("Audio recovery", "Could not save this setting.");
+							g_ui->dirty = true;
+						}});
+				}
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
 		void open_spu_cache()
 		{
 			auto menu = std::make_unique<list_menu>();
@@ -2090,6 +2327,9 @@ namespace uwp_frontend
 		std::vector<setting_item> make_settings()
 		{
 			return {
+				{"Profiles", nullptr, {}, "Create local PS3 users, choose the save owner and assign controllers.", [] { show_profiles(); }, [] { return std::string("Players 1 to 4"); }},
+				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,
+					[] { return std::string(uwp_recovery::label(uwp_recovery::selected.load())); }},
 				{"Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "100 ms absorbs short delays in speech and music. Try 150 ms for persistent cuts or 34 ms for lower latency."},
 				{"Xbox output", nullptr, {}, "Press A to switch between 720p and 1080p. Restart Nexia to apply. 720p reduces frame transfers. Internal resolution is unchanged.", []()
 				{
@@ -2929,7 +3169,7 @@ namespace uwp_frontend
 			const std::vector<menu_item> items = m.build();
 			if (pressed & act_back)
 			{
-				ui.menu.reset();
+				screen_back();
 				return;
 			}
 			if (pressed & act_up) move_selection(m.sel, ::size32(items), -1);
@@ -3503,6 +3743,13 @@ namespace uwp_frontend
 			return false;
 		}
 
+		if (!begin_profile())
+		{
+			set_status("Choose a Player 1 profile", col_err);
+			post_modal("Profile unavailable", "Check your game drive and open Settings > Profiles. Select the correct Player 1 before playing.");
+			return false;
+		}
+
 		// Without firmware every firmware library must use RPCS3's built-in (HLE) version,
 		// otherwise the boot stops with "firmware missing". With firmware, use the defaults.
 		if (!firmware_installed())
@@ -3752,7 +3999,7 @@ namespace uwp_frontend
 			add("Audio", "Volume", &g_cfg.audio.volume, {"0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100", "125", "150", "175", "200"}, {}, "%");
 			add("Audio", "Audio buffering", &g_cfg.audio.enable_buffering, on_off, "Smooths out crackling when the game runs below full speed.");
 			add("Audio", "Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "Longer is smoother, with more delay.", " ms");
-			add("Audio", "Time stretching", &g_cfg.audio.enable_time_stretching, on_off, "Slows the sound down with the game instead of breaking it up (needs buffering).");
+			add("Audio", "Time stretching", &g_cfg.audio.enable_time_stretching, on_off, "Manual time stretching overrides Audio recovery. Requires buffering.");
 			add("Audio", "Time stretching threshold", &g_cfg.audio.time_stretching_threshold, range(0, 100, 5), "Buffer fill below which stretching starts.", "%");
 
 			add("Stats overlay", "Stats overlay", &g_cfg.video.perf_overlay.enabled, on_off, "FPS, CPU and GPU load while a game runs.");
@@ -4608,6 +4855,14 @@ namespace uwp_frontend
 			items[index].on_select();
 	}
 
+	void screen_back()
+	{
+		if (!g_ui || !g_ui->menu || g_rpcn_busy) return;
+		auto back = g_ui->menu->back;
+		if (back) back();
+		else screen_close();
+	}
+
 	void screen_close()
 	{
 		if (g_ui && !g_rpcn_busy)
@@ -4789,6 +5044,11 @@ namespace uwp_frontend
 			}
 			Emu.Kill(false, true);
 		});
+	}
+
+	void open_profiles()
+	{
+		if (g_ui) show_profiles();
 	}
 
 	bool has_save_states()

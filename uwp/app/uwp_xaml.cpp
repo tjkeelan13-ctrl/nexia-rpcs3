@@ -12,6 +12,7 @@
 #include "stdafx.h"
 #include "uwp_xaml.h"
 #include "uwp_frame_timing.h"
+#include "uwp_profiles.h"
 #include "uwp_frontend.h"
 #include "uwp_update.h"
 #include "winrt_xaml_abi.h"
@@ -664,6 +665,12 @@ namespace uwp_xaml
 						button->add_Click(make_handler<routed_handler>([fn = std::move(fn)](IInspectable*, IRoutedEventArgs*) { fn(); }).get(), &token);
 				};
 				// The rest of RPCS3's home menu: lists open as screens over the pause menu (B goes back to it).
+				on_click(L"PauseProfiles", [this]() { screen_last = 0; uwp_frontend::open_profiles(); });
+				on_click(L"PauseTest", [this]()
+				{
+					uwp_timing::start_test();
+					close_pause();
+				});
 				on_click(L"PauseSettings", [this]() { show_pause_page(pause_page::groups); });
 				on_click(L"PauseTrophies", [this]() { screen_last = 0; uwp_frontend::open_trophies(); });
 				on_click(L"PauseFriends", [this]() { screen_last = 0; uwp_frontend::open_friends(); });
@@ -1475,6 +1482,9 @@ namespace uwp_xaml
 				{
 					set_text(t_pause_title, "Paused");
 					set_text(t_pause_subtitle, uwp_timing::pause_summary());
+					set_text(find_el<ITextBlock>(root, L"PauseProfilesDetail"), "Player 1    " + uwp_profiles::display_name() +
+						"    /    Game saves this run    " + std::to_string(uwp_profiles::writes.load()));
+					set_text(find_el<ITextBlock>(root, L"PauseTestDetail"), uwp_timing::test_summary());
 					if (const auto children = children_of(pause_settings_panel))
 						children->Clear();
 					return;
@@ -1646,7 +1656,7 @@ namespace uwp_xaml
 				else if (text_open())
 					cancel_text();
 				else if (screen_open)
-					uwp_frontend::screen_close();
+					uwp_frontend::screen_back();
 				else if (game_cfg_open && pause_at == pause_page::group)
 					show_pause_page(pause_page::groups, pause_group);
 				else if (game_cfg_open)

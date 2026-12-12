@@ -54,14 +54,40 @@ int main()
 	c.clear();
 	assert(!c.take());
 
+	// The explicit test must measure the same intervals on the Xbox and in
+	// the inbox, even when the user pauses halfway through the run.
+	c.begin();
+	c.start_test();
+	uwp_timing::meter meter;
+	meter.start_test();
+	for (unsigned part = 0; part < 2; ++part)
+	{
+		for (unsigned i = 0; i <= 300; ++i)
+		{
+			c.frame(i ? 50'000 : 60'000'000, 0, 0, before, 720);
+			meter.frame(1 + part * 75'000'000 + i * 50'000);
+		}
+		if (!part) assert(!c.take() && meter.trial.time == 15'000'000);
+		meter.gap();
+		c.boundary(false);
+	}
+	auto trial = c.take();
+	assert(trial && (*trial)[29] == 5 && (*trial)[0] == 30'000 && (*trial)[1] == 600 && !(*trial)[2]);
+	assert(meter.trial.time == 30'000'000 && meter.trial.count == 600 && meter.trial.fps() == 20.0);
+	meter.frame(99'000'000);
+	meter.frame(99'200'000);
+	assert(meter.trial.time == 30'000'000);
 	using namespace uwp_diagnostics;
 	const std::string id(32, 'a');
 	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.31", values); };
 	const auto body = encode_row(*data);
+	assert(valid(encode_gameplay(id, "0.1.35.32", *trial)));
+	(*trial)[0] = 29'999;
+	assert(!valid(encode_row(*trial)));
 	assert(valid(body) && valid(encode_row(*paused)) && valid(encode_row(*periodic)));
 	assert(!valid("1" + body.substr(1)) && !valid(body + ",1") && !valid(body + ";1") && !valid(body + "/private"));
 	assert(!valid(body.substr(0, body.size() - 1)) && !valid(encode_gameplay(id, "0.1.35.31/name", *data)));
-	for (const auto& [index, n] : {std::pair{25, 2}, {26, 480}, {4, 1001}, {27, 5}, {3, 50}, {29, 0}})
+	for (const auto& [index, n] : {std::pair{25, 2}, {26, 480}, {4, 1001}, {27, 5}, {3, 50}, {29, 0}, {29, 6}})
 	{
 		auto bad = *data;
 		bad[index] = n;

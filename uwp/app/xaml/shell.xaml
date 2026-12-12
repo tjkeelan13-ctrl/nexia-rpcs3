@@ -191,6 +191,32 @@
                   <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="16">Resume game</TextBlock>
                 </Grid>
               </Button>
+              <Button x:Name="PauseProfiles" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE77B;" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Center"/>
+                  <StackPanel Grid.Column="1">
+                    <TextBlock VerticalAlignment="Center" FontSize="16">Profiles</TextBlock>
+                    <TextBlock x:Name="PauseProfilesDetail" FontSize="13" Opacity="0.84" TextWrapping="Wrap"/>
+                  </StackPanel>
+                </Grid>
+              </Button>
+              <Button x:Name="PauseTest" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE916;" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Center"/>
+                  <StackPanel Grid.Column="1">
+                    <TextBlock VerticalAlignment="Center" FontSize="16">30-second test</TextBlock>
+                    <TextBlock x:Name="PauseTestDetail" FontSize="13" Opacity="0.84" TextWrapping="Wrap"/>
+                  </StackPanel>
+                </Grid>
+              </Button>
               <Button x:Name="PauseRestart" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
                 <Grid>
                   <Grid.ColumnDefinitions>

@@ -1,4 +1,7 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_profiles.h"
+#endif
 #include "Emu/system_config.h"
 #include "Emu/NP/np_handler.h"
 #include "Emu/Cell/PPUCallback.h"
@@ -931,7 +934,14 @@ namespace np
 			break;
 		case np_psn_status::psn_fake:
 		{
+#ifdef RPCS3_UWP
+			// Simulated display name only. Keep existing account IDs stable for
+			// save ownership and never substitute for a signed-in RPCN identity.
+			const auto name = uwp_profiles::display_name();
+			string_to_online_name(name.empty() ? "RPCS3's user" : name, online_name);
+#else
 			string_to_online_name("RPCS3's user", online_name);
+#endif
 			string_to_avatar_url("https://rpcs3.net/cdn/netplay/DefaultAvatar.png", avatar_url);
 			break;
 		}

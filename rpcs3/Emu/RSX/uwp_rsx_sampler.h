@@ -19,6 +19,9 @@ namespace rsx
 		uwp_phase_count
 	};
 
+	// Opt-in local debugging. The paired counters and timing pane do not
+	// consume these phase samples. Fixed before the first renderer starts.
+	inline bool g_uwp_rsx_trace = false;
 	extern atomic_t<u32> g_uwp_rsx_where;
 
 	// FIFO work counters, written by the RSX thread only (logged per slow frame and per 10 s).

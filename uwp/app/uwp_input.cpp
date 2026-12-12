@@ -7,6 +7,7 @@
 #include "stdafx.h"
 #include "uwp_input.h"
 #include "uwp_couch.h"
+#include "uwp_profiles.h"
 
 #include "Emu/Io/pad_config.h"
 #include "Input/xinput_pad_handler.h"
@@ -147,6 +148,7 @@ namespace
 		bool init_done = false;
 		std::array<IGamepad*, XUSER_MAX_COUNT> slots{};
 		std::array<DWORD, XUSER_MAX_COUNT> packet{};
+		std::array<bool, XUSER_MAX_COUNT> join_down{};
 		std::array<UINT64, XUSER_MAX_COUNT> last_timestamp{};
 		u64 last_refresh = 0;
 
@@ -219,6 +221,7 @@ namespace
 					uwp_input_log.notice("Controller %u disconnected", s + 1);
 					slots[s]->Release();
 					slots[s] = nullptr;
+					join_down[s] = false;
 				}
 			}
 
@@ -487,6 +490,13 @@ DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
 	gamepad_reading r{};
 	if (FAILED(pad->GetCurrentReading(&r)))
 		return ERROR_DEVICE_NOT_CONNECTED;
+
+	// Only a fresh press of Start can suggest a guest in the next PS3
+	// user picker. The View + Menu pause shortcut must never count as Join.
+	const bool menu = (r.buttons & gp_menu) != 0;
+	if (menu && !pads.join_down[user_index] && !(r.buttons & gp_view))
+		uwp_profiles::start_pressed(user_index, uwp_profiles::now_ms());
+	pads.join_down[user_index] = menu;
 
 	if (r.timestamp != pads.last_timestamp[user_index])
 	{

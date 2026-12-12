@@ -16,6 +16,9 @@
 #include "Emu/system_config.h"
 
 #include "cellSaveData.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_profiles.h"
+#endif
 #include "cellMsgDialog.h"
 
 #include "Loader/PSF.h"
@@ -2271,6 +2274,11 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 			// TODO: handle the case when only commit failed at the next save load
 			fmt::throw_exception("Failed to move directory %s (%s)", new_path, fs::g_tls_error);
 		}
+
+		// Only report a completed PS3 commit, never an attempted or failed save.
+#ifdef RPCS3_UWP
+		uwp_profiles::record_save(userId ? userId : Emu.GetUsrId());
+#endif
 
 		// Remove backup again (TODO: may be changed to persistent backup implementation)
 		fs::remove_all(old_path);

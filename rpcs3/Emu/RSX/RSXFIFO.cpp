@@ -989,6 +989,9 @@ namespace rsx
 			performance_counters.idle_time += (get_system_time() - performance_counters.FIFO_idle_timestamp);
 		}
 
+#ifdef RPCS3_UWP
+		const bool trace_commands = g_uwp_on_rsx_thread;
+#endif
 		do
 		{
 			if (capture_current_frame) [[unlikely]]
@@ -1091,7 +1094,7 @@ namespace rsx
 			const u32 value = command.value;
 
 #ifdef RPCS3_UWP
-			g_uwp_fifo.commands++;
+			if (trace_commands) [[unlikely]] ++g_uwp_fifo.commands;
 #endif
 			m_ctx->register_state->decode(reg, value);
 
@@ -1105,12 +1108,17 @@ namespace rsx
 			if (auto method = methods[reg])
 			{
 #ifdef RPCS3_UWP
-				g_uwp_rsx_where.release((u32{uwp_phase_method} << 16) | reg);
-				method(m_ctx, reg, value);
-				g_uwp_rsx_where.release(u32{uwp_phase_fifo} << 16);
-#else
-				method(m_ctx, reg, value);
+				if (trace_commands) [[unlikely]]
+				{
+					g_uwp_rsx_where.release((u32{uwp_phase_method} << 16) | reg);
+					method(m_ctx, reg, value);
+					g_uwp_rsx_where.release(u32{uwp_phase_fifo} << 16);
+				}
+				else
 #endif
+				{
+					method(m_ctx, reg, value);
+				}
 
 				if (state & cpu_flag::again)
 				{

@@ -36,7 +36,15 @@ namespace uwp_timing
 	{
 		std::uint64_t previous{}, last_missing{};
 		uwp_gameplay::submission prior{};
-		window first, current, recent;
+		window first, current, recent, trial;
+		bool testing{};
+
+		void start_test()
+		{
+			trial = {};
+			testing = true;
+			gap();
+		}
 		std::uint32_t last_spu{}, last_pipelines{};
 
 		void gap() { previous = 0; }
@@ -56,6 +64,11 @@ namespace uwp_timing
 			last_pipelines = made;
 			previous = now;
 			if (!last || now <= last) return;
+			if (testing && trial.time < 30'000'000)
+			{
+				trial.add(now - last, fence, copy);
+				trial.missing_us += missed;
+			}
 			current.spu_jobs += added;
 			current.pipelines += created;
 			if (first.time < 30'000'000) first.add(now - last);
@@ -76,4 +89,6 @@ namespace uwp_timing
 	};
 
 	std::string pause_summary();
+	void start_test();
+	std::string test_summary();
 }

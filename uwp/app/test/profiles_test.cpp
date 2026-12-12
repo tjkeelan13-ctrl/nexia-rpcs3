@@ -1,0 +1,95 @@
+#include "uwp_profile_store.h"
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <vector>
+
+namespace fs = std::filesystem;
+struct disk
+{
+	bool directory(const std::string& path) const { return fs::is_directory(path); }
+	bool file(const std::string& path) const { return fs::is_regular_file(path); }
+	bool absent(const std::string& path) const { return !fs::exists(path); }
+	bool mkdir(const std::string& path) const { return fs::create_directory(path); }
+	std::vector<std::string> subdirs(const std::string& path) const
+	{
+		std::vector<std::string> names;
+		if (directory(path))
+			for (const auto& entry : fs::directory_iterator(path))
+				if (entry.is_directory()) names.push_back(entry.path().filename().string());
+		return names;
+	}
+	std::optional<std::string> read(const std::string& path, size_t max) const
+	{
+		if (!file(path) || fs::file_size(path) > max) return {};
+		std::ifstream stream(path);
+		return std::string(std::istreambuf_iterator<char>(stream), {});
+	}
+	bool write(const std::string& path, const std::string& data, bool replace) const
+	{
+		return (replace || absent(path)) && (std::ofstream(path) << data).good();
+	}
+};
+
+int main()
+{
+	using namespace uwp_profiles;
+	static_assert(valid_name("Player_2-abc") && valid_name("1234567890123456"));
+	static_assert(!valid_name("ab") && !valid_name("a\nb") && !valid_name("../abc") && !valid_name("12345678901234567"));
+	static_assert(parse_id("00000001") == 1 && parse_id("0000000x") == 0 && parse_id("100") == 0);
+	assert(folder(2) == "00000002" && folder(100'000'000).empty());
+	assert(!decode("NX1") && !decode(encode({0,1,2,3})) && !decode(encode({1,2,1,0})));
+	assert(!decode(encode(original) + "0") && !decode(encode(original).replace(30, 1, "-")));
+	const std::string root = (fs::temp_directory_path() / ("nexia-profiles-" + std::to_string(
+		std::chrono::steady_clock::now().time_since_epoch().count()))).string() + "/";
+	assert(fs::create_directory(root));
+	const store<disk> users{{}, root + "home/", root + "mapping"};
+	assert(!users.load());
+	const auto game = users.path(1) + "savedata/GAME/";
+	fs::create_directories(game);
+	std::ofstream(game + "PARAM.SFO") << "original";
+	std::ofstream(users.path(1) + "localusername") << "User";
+	assert(users.load() == original);
+	assert(users.scan().users.at(1).saves == 1);
+	fs::create_directories(users.path(2) + "savedata/ORPHAN");
+	assert(!users.create(users.scan(), "../bad"));
+	assert(users.create(users.scan(), "Maya") == 3);
+	assert(!fs::exists(users.path(2) + "localusername"));
+	auto slots = original;
+	assert(!assign(slots, 1, 1) && !assign(slots, 0, 0) && !assign(slots, 4, 3));
+	assert(assign(slots, 1, 3) && users.save(slots) && users.load() == slots);
+	assert(users.scan().name(3) == "Maya" && users.scan().name(0) == "Guest");
+	assert(fs::is_directory(users.path(3) + "trophy") && fs::is_directory(users.path(3) + "exdata"));
+	uwp_profiles::begin(slots);
+	set_name("PlayerOne");
+	assert(display_name() == "PlayerOne");
+	const std::array<id, 2> allowed{1, 3};
+	start_pressed(1, 100);
+	assert(preferred(0, allowed, 110) == 3 && preferred(0, allowed, 120) == 0);
+	start_pressed(1, 100);
+	assert(preferred(1, allowed, 110) == 1);
+	start_pressed(1, 100);
+	assert(preferred(0, std::array<id, 1>{1}, 111) == 0);
+	start_pressed(1, 100);
+	assert(preferred(0, allowed, 8101) == 0);
+	start_pressed(1, 100);
+	assert(preferred(UINT32_MAX, allowed, 110) == 3);
+	record_save(1);
+	assert(assign(slots, 0, 3) && !slots[1] && users.save(slots));
+	refresh_guests(slots);
+	assert(active == 1 && writes == 1 && last_write == 1);
+	uwp_profiles::begin(*users.load());
+	assert(active == 3 && !writes && !last_write);
+	assert(state_root("states/", 1) == "states/" && state_root("states/", 3) == "states/profiles/00000003/");
+	fs::create_directories(users.path(3) + "savedata/GAME");
+	std::ofstream(users.path(3) + "savedata/GAME/PARAM.SFO") << "other";
+	assert(users.disk.write(users.path(1) + "localusername", "PlayerOne", true));
+	assert(users.scan().name(1) == "PlayerOne" && users.disk.read(game + "PARAM.SFO", 16) == "original");
+	assert(!users.save({1,3,3,0}) && !users.save({1,4,0,0}) && users.load() == slots);
+	fs::remove(users.path(3) + "localusername");
+	assert(!users.load());
+	assert(users.disk.write(users.config, encode({1,3,0,0}), true) && users.load() == original);
+	assert(users.disk.write(users.config, "broken", true) && !users.load());
+	assert(users.disk.write(users.config, std::string(36, 'x'), true) && !users.load());
+	fs::remove_all(root);
+}

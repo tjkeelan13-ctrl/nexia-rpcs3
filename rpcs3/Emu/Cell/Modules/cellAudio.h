@@ -291,6 +291,9 @@ struct cell_audio_config
 
 	// We need to be able to set a dynamic frequency ratio to be able to do time stretching
 	bool time_stretching_enabled = false;
+#ifdef RPCS3_UWP
+	bool uwp_recovery_enabled = false;
+#endif
 
 	f32 time_stretching_threshold = 0.0f; // we only apply time stretching below this buffer fill rate (adjusted for average period)
 	static constexpr f32 time_stretching_step = 0.1f; // will only reduce/increase the frequency ratio in steps of at least this value
