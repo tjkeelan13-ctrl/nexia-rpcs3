@@ -100,4 +100,8 @@ jobs:
             gh api --method PATCH "$api/releases/$rid" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
           fi
           test "$(gh api "$api/commits/$TAG" --jq .sha)" = "$SOURCE_SHA"
-          gh api "$api/releases/tags/$TAG" | jq -e --argjson id "$rid" '.id == $id and .prerelease and (.draft | not)' >/dev/null
+          published=$(gh api "$api/releases/tags/$TAG")
+          jq -e --argjson id "$rid" '.id == $id and .prerelease and (.draft | not)' <<< "$published" >/dev/null
+          url=$(jq -er --arg name "$bundle" '.assets[] | select(.name == $name) | .browser_download_url' <<< "$published")
+          curl --fail --silent --show-error --location --retry 4 --retry-all-errors --output "$RUNNER_TEMP/public-beta.zip" "$url"
+          printf '%s  %s\n' "$ARCHIVE_SHA256" "$RUNNER_TEMP/public-beta.zip" | sha256sum -c -
