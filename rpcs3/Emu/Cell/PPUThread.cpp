@@ -1,4 +1,7 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_diagnostics.h"
+#endif
 #include "Utilities/ppu_patch.h"
 #include "Utilities/JIT.h"
 #include "Utilities/StrUtil.h"
@@ -6006,11 +6009,18 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 
 					{
 #ifdef RPCS3_UWP
+						++uwp_diagnostics::waiting;
 						rpcs3::utils::uwp_compile_gate mem_gate;
+						--uwp_diagnostics::waiting;
+						++uwp_diagnostics::compiling;
 #endif
 						// Use another JIT instance
 						jit_compiler jit2({}, g_cfg.core.llvm_cpu.to_string(), 0x1);
 						ppu_initialize2(jit2, part, cache_path, obj_name);
+#ifdef RPCS3_UWP
+						--uwp_diagnostics::compiling;
+						++uwp_diagnostics::compiled;
+#endif
 					}
 
 					ppu_log.success("LLVM: Compiled module %s", obj_name);
@@ -6134,9 +6144,15 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 
 				if (!ok)
 				{
+#ifdef RPCS3_UWP
+					uwp_diagnostics::flags.fetch_or(uwp_diagnostics::link_error);
+#endif
 					ppu_log.error("LLVM: Failed to load module %s", entry.obj_name);
 					failed_to_load = true;
 				}
+#ifdef RPCS3_UWP
+				else ++uwp_diagnostics::linked;
+#endif
 			}
 
 			if (mod_index % increment_link_count_at == (link_workload.size() - 1) % increment_link_count_at)

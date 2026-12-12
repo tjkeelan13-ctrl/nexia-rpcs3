@@ -11,6 +11,8 @@ on:
       - 'uwp/package/AppxManifest.xml'
       - 'uwp/app/uwp_frontend.*'
       - 'uwp/app/uwp_main.cpp'
+      - 'uwp/app/uwp_diagnostics.*'
+      - 'uwp/app/uwp_watchdog.h'
       - 'uwp/app/uwp_xaml.cpp'
       - 'uwp/app/test/compile_startup.py'
       - 'rpcs3/Emu/Cell/PPUThread.cpp'

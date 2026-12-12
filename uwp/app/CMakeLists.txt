@@ -10,6 +10,7 @@ add_executable(rpcs3_uwp WIN32
     ${CMAKE_BINARY_DIR}/uwp_xaml/uwp_xaml_pages.inc
     uwp_firmware.cpp
     uwp_game_download.cpp
+    uwp_diagnostics.cpp
     uwp_link_inbox.cpp
     third_party/qrcodegen/qrcodegen.c
     uwp_rpcn.cpp

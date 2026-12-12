@@ -210,6 +210,16 @@ Logs: `LocalState/rpcs3/RPCS3.log` and `LocalState/mesa.log`; the previous run's
 `RPCS3.game.log` (written when the game stops, or at the next launch). `LocalState/memory.log` (and `memory.prev.log`) keeps the
 app memory trend even when RPCS3.log has hit its size cap. A fatal error shows its log line on the red screen.
 
+## Private Xbox crash reports
+
+The beta saves diagnostic counters in LocalState/diagnostics. Uploads are off by default. The fork owner can open [Nexia Xbox Diagnostics](https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/), sign in, and generate a single-use eight-digit code. On Xbox select **Settings → Crash reports → Pair Xbox**. A test report confirms delivery. Disconnect in the same menu to stop sending. Revoke the pairing on the site to invalidate the console credential. Keep the local pairing file private.
+
+A watchdog samples independently of the game loop. It flags 90 seconds without frames and compiler progress, or a stopped compositor while game frames continue. Pause and suspension suppress stall reports. A long load can be a false positive. The watchdog records subsequent recovery and never stops a game. A checkpoint every five seconds during active play supports recovery on a later launch. An interrupted run can also mean a forced quit. The first upgrade can summarize recognized categories from the tail of an older retained game log. That summary is historical and cannot establish a crash.
+
+Pairing sends any saved reports plus future incidents to the fork owner's private inbox. There are eight offline queue slots and one last report. The client retries pending deliveries while open. The report contains a random event identifier, app version, event type, fault flags, device removal code and up to 13 rows of numeric counters. No game names, filenames, credentials, raw logs, URLs or game data are included. The web service stores at most 100 reports and supports clearing them. As with other HTTPS requests the hosting provider handles the network connection.
+
+Each row records elapsed seconds, frames, seconds since a frame / compiler change / main loop / overlay / successful Present, used and allowed MiB, completed PPU jobs, linked objects, jobs waiting for the memory gate, jobs compiling, PPU done and total, files done and total, last RSX queue observation (0 unknown, 1 empty, 2 pending), and pause state. Timers start with the watchdog's first sample. The last RSX value comes from the existing limited stall logger and can be stale. The schema and fault bits are defined in uwp_watchdog.h and uwp_diagnostics.h.
+
 ## Branches
 
 - `main` is the base for console-tested changes.

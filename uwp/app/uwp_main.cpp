@@ -13,6 +13,7 @@
 #include <winsock2.h>
 #include "winrt_min.h"
 #include "uwp_frontend.h"
+#include "uwp_diagnostics.h"
 #include "uwp_localized.h"
 #include "uwp_storage.h"
 #include "uwp_xaml.h"
@@ -766,12 +767,14 @@ namespace
 				g_fatal_text.clear();
 			}
 			g_state = shell_state::running;
+			uwp_diagnostics::running();
 			uwp_frontend::on_emulation_started();
 		};
-		g_emu_callbacks.on_pause = []() {};
-		g_emu_callbacks.on_resume = []() {};
+		g_emu_callbacks.on_pause = []() { uwp_diagnostics::paused = true; };
+		g_emu_callbacks.on_resume = []() { uwp_diagnostics::paused = false; };
 		g_emu_callbacks.on_stop = []()
 		{
+			uwp_diagnostics::stop();
 			if (g_state != shell_state::failed)
 				g_state = shell_state::finished;
 			// The game's session so far as RPCS3.game.log (also copied at the next launch, for runs
@@ -933,6 +936,7 @@ namespace
 				{
 					if (logs::level{msg} == logs::level::fatal && !(msg->name && std::string_view{msg->name} == "PAT"))
 					{
+						uwp_diagnostics::signal_fatal(msg->name ? msg->name : "", text);
 						{
 							std::lock_guard lock(g_frame_mutex);
 							if (g_fatal_text.empty())
@@ -944,6 +948,14 @@ namespace
 			};
 			static fatal_listener s_fatal_listener;
 			logs::listener::add(&s_fatal_listener);
+			uwp_diagnostics::initialize(g_local_dir, g_android_config_dir, []() -> uwp_diagnostics::progress
+			{
+				UINT64 limit = 0;
+				const UINT64 usage = get_app_memory_usage(&limit);
+				return {static_cast<u32>(g_progr_pdone), static_cast<u32>(g_progr_ptotal),
+					static_cast<u32>(g_progr_fdone), static_cast<u32>(g_progr_ftotal),
+					static_cast<u32>(usage >> 20), static_cast<u32>(limit >> 20)};
+			});
 
 			// Mesa's own messages (shader compiler, D3D12 failures) go to stderr; keep them in LocalState.
 			if (FILE* f = std::freopen((g_local_dir + "mesa.log").c_str(), "w", stderr))
@@ -1229,6 +1241,7 @@ namespace
 			bool logged_end = false;
 			for (u32 ticks = 1;; ticks++)
 			{
+				++uwp_diagnostics::main_loop;
 				run_main_thread_queue();
 				Sleep(10);
 				run_autotest();
@@ -1573,6 +1586,7 @@ namespace
 		});
 		if (const auto render = rsx::get_current_renderer(); render && render->ctrl)
 		{
+			uwp_diagnostics::rsx_pending = +render->ctrl->get != +render->ctrl->put ? 2u : 1u;
 			fmt::append(out, "\n  RSX: get=0x%x put=0x%x last semaphore 0x%x (cmd at 0x%x)", +render->ctrl->get, +render->ctrl->put,
 				render->last_sema_addr, render->last_sema_cmd);
 		}
@@ -2093,6 +2107,7 @@ namespace
 			const HRESULT hr_present = g.sc->Present(1, 0);
 			if (hr_present == S_OK)
 			{
+				++uwp_diagnostics::presents;
 				presented_serial = display_serial;
 				refresh_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
 			}
@@ -2111,6 +2126,7 @@ namespace
 				if (hr_present != last_hr)
 				{
 					const HRESULT reason = g.dev->GetDeviceRemovedReason();
+					uwp_diagnostics::gpu_error = static_cast<u32>(reason);
 					sys_log.fatal("UWP: the GPU device was lost (%s, 0x%08x)",
 						reason == DXGI_ERROR_DEVICE_HUNG ? "device hung" : reason == DXGI_ERROR_DEVICE_RESET ? "device reset" :
 						reason == DXGI_ERROR_DRIVER_INTERNAL_ERROR ? "driver internal error" : reason == DXGI_ERROR_DEVICE_REMOVED ? "device removed" :
@@ -2223,9 +2239,9 @@ namespace
 			CloseHandle(CreateThread(nullptr, 16 * 1024 * 1024, emulator_thread, nullptr, 0, nullptr));
 			CloseHandle(CreateThread(nullptr, 1024 * 1024, xaml_render_thread, nullptr, 0, nullptr));
 		};
-		h.poll_overlay = [](uwp_xaml::overlay_state& ov) { fill_overlay_state(ov); };
-		h.suspending = []() { uwp_frontend::suspend_game(); };
-		h.resuming = []() { uwp_frontend::resume_game(); };
+		h.poll_overlay = [](uwp_xaml::overlay_state& ov) { ++uwp_diagnostics::ui; fill_overlay_state(ov); };
+		h.suspending = []() { uwp_diagnostics::suspended = true; uwp_frontend::suspend_game(); };
+		h.resuming = []() { uwp_frontend::resume_game(); uwp_diagnostics::suspended = false; };
 		// An empty LocalState/system_styles file keeps the standard (Windows 10) control styles.
 		h.winui_styles = !fs::is_file(get_local_state_dir() + "system_styles");
 		return uwp_xaml::run(h);
@@ -2250,12 +2266,14 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height)
 		g_frame_height = height;
 		g_frame_serial++;
 	}
+	++uwp_diagnostics::frames;
 	g_frame_ready.notify_one();
 }
 
 // Called by the emulator for unrecoverable errors.
 [[noreturn]] void report_fatal_error(std::string_view text, bool /*is_html*/ = false, bool /*include_help_text*/ = true)
 {
+	uwp_diagnostics::signal_fatal({}, text);
 	sys_log.fatal("%s", text);
 	g_state = shell_state::failed;
 	logs::listener::sync_all();

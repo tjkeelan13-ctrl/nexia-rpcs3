@@ -32,6 +32,8 @@ jobs:
           python3 uwp/app/gen_xaml_pages.py uwp/app/xaml "$RUNNER_TEMP/uwp_xaml_pages.inc"
           c++ -std=c++20 -Iuwp/app uwp/app/uwp_patches_json.cpp uwp/app/test/patches_json_test.cpp -o "$RUNNER_TEMP/patch-test"
           "$RUNNER_TEMP/patch-test"
+          c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -Iuwp/app uwp/app/test/watchdog_test.cpp -o "$RUNNER_TEMP/watchdog-test"
+          "$RUNNER_TEMP/watchdog-test"
           c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_game_download.cpp uwp/app/test/game_download_test.cpp -lcurl -lz -o "$RUNNER_TEMP/transfer-test"
           python3 uwp/app/test/game_download_test.py "$RUNNER_TEMP/transfer-test"
       - name: Decode the TV QR and send links through a temporary loopback receiver

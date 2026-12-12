@@ -10,6 +10,7 @@
 
 #include "stdafx.h"
 #include "uwp_frontend.h"
+#include "uwp_diagnostics.h"
 #include "uwp_firmware.h"
 #include "uwp_game_download.h"
 #include "uwp_link_inbox.h"
@@ -1892,6 +1893,51 @@ namespace uwp_frontend
 		}
 
 		// ---- Settings ----
+		void open_diagnostics()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Crash reports";
+			menu->header = []()
+			{
+				return uwp_diagnostics::status() + "\n\n"
+					"An independent monitor saves suspected freezes, fatal errors and interrupted games. "
+					"Pair once to share saved and future counters with the project owner's private Nexia inbox for ChatGPT review. "
+					"No game files, URLs, keys or raw logs.";
+			};
+			menu->build = []()
+			{
+				std::vector<menu_item> items;
+				if (!uwp_diagnostics::paired())
+				{
+					items.push_back({"Pair Xbox", "Open the Nexia Diagnostics link in the release notes on your phone.", []()
+					{
+						ask_text(text_entry::kind::token, "Pair Xbox", "Enter the 8 digits from Nexia Diagnostics to enable automatic reporting.", {}, [](std::string code)
+						{
+							run_rpcn_job("Pairing Xbox...", [code = std::move(code)]() -> std::function<void()>
+							{
+								const auto result = uwp_diagnostics::pair(code);
+								return [result]() { show_modal("Crash reports", result); };
+							});
+						});
+					}});
+				}
+				else
+				{
+					items.push_back({"Retry delivery", "Check for queued reports now.", []() { uwp_diagnostics::retry(); }});
+					items.push_back({"Disconnect Xbox", "Stop sharing and keep future reports on this Xbox.", []()
+					{
+						show_modal("Disconnect Xbox?", "Queued reports stay on this console. Any upload already in progress may finish.", "Disconnect", []()
+						{
+							uwp_diagnostics::disconnect();
+						});
+					}});
+				}
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
 		std::vector<setting_item> make_settings()
 		{
 			return {
@@ -1914,6 +1960,10 @@ namespace uwp_frontend
 				{"RPCN account", nullptr, {}, "Create an account or log in for online play (A to open).", open_rpcn_menu, []()
 				{
 					return g_ui->rpcn_account.npid.empty() ? std::string("Not set up") : g_ui->rpcn_account.npid;
+				}},
+				{"Crash reports", nullptr, {}, "Save freeze diagnostics locally. Pair once for private automatic uploads.", open_diagnostics, []()
+				{
+					return std::string(uwp_diagnostics::paired() ? "Paired" : "Local only");
 				}},
 				{"System language", &g_cfg.sys.language, {}, {}},
 			};
@@ -3281,9 +3331,11 @@ namespace uwp_frontend
 
 		ui_log.notice("UWP: booting '%s'", path);
 		const bool is_dir = fs::is_dir(path);
+		uwp_diagnostics::begin();
 		const game_boot_result result = Emu.BootGame(path, "", !is_dir);
 		if (result != game_boot_result::no_errors)
 		{
+			uwp_diagnostics::stop();
 			ui_log.error("UWP: boot failed: %s", result);
 			set_status(fmt::format("Couldn't start it: %s", result), col_err);
 			post_modal("Couldn't start the game", fmt::format("RPCS3 reported: %s\n\nDetails are in RPCS3.log (LocalState/rpcs3).", result));
