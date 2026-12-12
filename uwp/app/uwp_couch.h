@@ -1,12 +1,33 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <utility>
 
 namespace uwp_couch
 {
 	constexpr unsigned ports = 4;
+	inline std::atomic<bool> classic_sticks{false};
+
+	// Apply to the stock XInput curves, including profiles written by older
+	// releases. Never rewrite a profile or override a custom stick calibration.
+	inline constexpr bool stock_curve(unsigned maximum, unsigned deadzone, unsigned anti)
+	{
+		return maximum == 32767 && (deadzone == 7849 || deadzone == 8689) && anti == 4259;
+	}
+
+	// A small quiet center, then reach the usual DS3 13% response earlier.
+	// Remap the radius once. Keep the angle and full travel, with no filtering.
+	inline constexpr float responsive_radius(float radius, bool right)
+	{
+		const float center = right ? 0.08f : 0.07f;
+		const float knee = right ? 0.16f : 0.14f;
+		if (radius <= center) return 0.f;
+		if (radius < knee) return 0.13f * (radius - center) / (knee - center);
+		if (radius >= 1.f) return 1.f;
+		return 0.13f + 0.87f * (radius - knee) / (1.f - knee);
+	}
 
 	struct pad
 	{

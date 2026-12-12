@@ -259,3 +259,29 @@ SPU workers now keep at most one job waiting behind the active job so the profil
 Connect the pads, then open **Settings > Controllers**. Hold RT on each pad to identify its slot. Choose a connected pad to swap with P1 during this session. The default profile maps up to four pads. If an older profile has empty slots, use **Enable unused player slots**. The **Only P1 can open pause** switch restricts the shortcut. Use the game's local join prompt. Multiplayer support depends on the title.
 
 These are experimental Xbox changes. Verify the menu twice, intro playback and two-player controls on hardware before treating them as stable.
+
+## Xbox beta 0.1.35.27
+
+### Game startup and frame pacing
+
+**Settings > Game SPU cache** defaults to **Quick**. Both modes read the existing per-game SPU instructions, validate them and rebuild all valid blocks on the console. Leave the same cache drive connected. No cache wipe or firmware reinstall is required. An empty cache still has the cold preparation allowance described above.
+
+Quick uses lighter LLVM machine code generation during startup, reuses a private pass pipeline per worker, clears analysis results between blocks and builds one dispatch tree per occupied prefix after workers join. The interpreter, live LLVM optimization level, graphics quality, decoder and memory gate are unchanged. **Standard** restores the previous game startup compiler path if a title regresses. Both modes use the same cache format and the same table-based checksum. During play the optimizer registers a burst of SPU work under one profiler lock and compares the live counters directly when choosing the next block.
+
+After exiting a game, the cache menu shows the last successful game SPU setup time in this app session, saved blocks, successful builds and peak simultaneous jobs admitted by the memory gate. The timer includes the cache read, interpreter setup and dispatch work. It excludes PPU preparation and gameplay. New code can still cause pauses on a first visit.
+
+### Stick response
+
+**Settings > Controllers > Stick response** toggles **Responsive** and **Classic** for the stock Xbox stick curves on all four slots. Responsive holds the center steady through 7% of left travel and 8% of right travel. It reaches a 13% output at 14% and 16% respectively. The radial curve keeps full travel and adds no smoothing delay. Custom deadzones and anti-deadzones are preserved. The mode stays on the Xbox across launches. Use Classic for the original response.
+
+### Upstream changes
+
+These are three selected batches of five RPCS3 commits. The Xbox toolchain and renderer stay on their existing versions.
+
+- Batch 1 covers [PSF bounds](https://github.com/RPCS3/rpcs3/commit/66f94a1b616efe0d0c97b2e3f878d67e610ab040), [PSF integer comparisons](https://github.com/RPCS3/rpcs3/commit/73782cb3fae6dbc4a2ba4955129ce507d7e75af2), [partial FIFO packets](https://github.com/RPCS3/rpcs3/commit/c3e2fff0317235aefc84df45f76f372ee220728e), [neutral pad initialization](https://github.com/RPCS3/rpcs3/commit/e61d5eaf0f7135e578a5280b2bb2bd5c8a1c439f), [RSX tile bank](https://github.com/RPCS3/rpcs3/commit/9b8974d32e73c897a5fcd6bdf69413ca7e436b01).
+- Batch 2 covers [game data callback timing](https://github.com/RPCS3/rpcs3/commit/006c39a8b5520f3315d720e5782d09929aa769a5), [save flags](https://github.com/RPCS3/rpcs3/commit/3bfac607760d39dcdbe77eb137ab6dbb723b3b36), [ISO parent paths](https://github.com/RPCS3/rpcs3/commit/d264e2f19ff82d8313474549a8e78ae8f03b8060), [empty SPU thread sets](https://github.com/RPCS3/rpcs3/commit/0ca5eb0efe50ec4e8aa07892ab86d57842246eb4), [pending reboot](https://github.com/RPCS3/rpcs3/commit/36b12f94af5aae3a3c4d797b7e463393d368e0cc).
+- Batch 3 covers [JPEG output stride](https://github.com/RPCS3/rpcs3/commit/4e670cb0f8fb84f33f2d134f52795c4fce433680), [Zstandard allocation](https://github.com/RPCS3/rpcs3/commit/8382e81c45811cfc894efb692599793f7541b21d), [Zstandard cleanup](https://github.com/RPCS3/rpcs3/commit/a6f13d7e27d3a439a7c57daf287c6d7583770e2e), [Windows directory rename](https://github.com/RPCS3/rpcs3/commit/6ecaa5607ad51159291a82ba78d54fae2fcb8f35), [fragment shader control flow](https://github.com/RPCS3/rpcs3/commit/a997a0fc32ffac901efe1c93314d11c5fd644238).
+
+### Series X checks
+
+Update in place. Compare Quick and Standard on the same drive with the same settings and an already populated cache. Replay the same section twice before comparing. For LittleBigPlanet, check the intro, Pod and first playable level. Repeat for LittleBigPlanet 2 and 3 as available. Use **View + Menu** during the same stretch of gameplay to compare the recent FPS, gaps over 50 ms and longest gap. Check for idle drift, slow walks, direction changes, jumps and a second pad joining. Check that progress saves and reloads. The 30 FPS goal and title compatibility require hardware testing.

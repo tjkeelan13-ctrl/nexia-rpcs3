@@ -12,6 +12,7 @@
 #include "uwp_frontend.h"
 #include "uwp_diagnostics.h"
 #include "uwp_xmb.h"
+#include "uwp_spu_cache.h"
 #include "uwp_couch.h"
 #include "uwp_firmware.h"
 #include "uwp_game_download.h"
@@ -1954,13 +1955,13 @@ namespace uwp_frontend
 			g_ui->dirty = true;
 		}
 
-		void set_home_option(std::atomic<bool>& flag, const char* name, bool value)
+		void set_local_option(std::atomic<bool>& flag, const char* name, bool value)
 		{
 			const auto path = g_host.local_dir + name;
 			if (value ? fs::write_file(path, fs::rewrite, std::string_view{"1"}) : (!fs::is_file(path) || fs::remove_file(path)))
 				flag = value;
 			else
-				show_modal("PS3 Home cache", "Could not save this setting. Check the free space on this Xbox.");
+				show_modal("Settings", "Could not save this setting. Check the free space on this Xbox.");
 			g_ui->dirty = true;
 		}
 
@@ -1979,6 +1980,11 @@ namespace uwp_frontend
 			menu->build = []()
 			{
 				std::vector<menu_item> items;
+				const bool classic = uwp_couch::classic_sticks.load();
+				items.push_back({classic ? "Stick response   Classic" : "Stick response   Responsive",
+					classic ? "Press A for earlier movement with a quiet center. Custom deadzones stay unchanged." :
+						"Press A for the original response if the sticks feel too sensitive. Applies to all default pads.",
+					[classic]() { set_local_option(uwp_couch::classic_sticks, "classic_sticks", !classic); }});
 				const auto pads = uwp_couch::read();
 				for (unsigned i = 1; i < pads.size(); ++i)
 				{
@@ -1997,6 +2003,36 @@ namespace uwp_frontend
 					show_modal("Controllers", added ? fmt::format("Enabled %u additional player slots.", added) :
 						"No changes made. Only unused slots in the default profile can be enabled here.");
 				}});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void open_spu_cache()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Game SPU cache";
+			menu->header = []()
+			{
+				std::string detail = "Both modes rebuild all saved SPU blocks before play. The first launch can also prepare new blocks.";
+				if (uwp_spu::measured.load())
+				{
+					const auto ms = uwp_spu::elapsed_ms.load();
+					fmt::append(detail, "\n\nLast game (%s)   %u.%03u s   |   %u saved   |   %u built   |   %u peak workers",
+						uwp_spu::last_quick.load() ? "Quick" : "Standard", ms / 1000, ms % 1000,
+						uwp_spu::cached.load(), uwp_spu::built.load(), uwp_spu::peak.load());
+				}
+				return detail;
+			};
+			menu->build = []()
+			{
+				std::vector<menu_item> items;
+				const bool standard = uwp_spu::standard.load();
+				items.push_back({standard ? "Switch to Quick" : "Switch to Standard",
+					standard ? "Quick shares compiler setup and uses lighter optimization at startup. Takes effect next launch." :
+						"Quick is on. Try Standard if gameplay is less smooth. Your existing cache works with both modes.",
+					[standard]() { set_local_option(uwp_spu::standard, "spu_standard", !standard); }});
 				return items;
 			};
 			g_ui->menu = std::move(menu);
@@ -2022,14 +2058,14 @@ namespace uwp_frontend
 				items.push_back({standard ? "Use quick startup" : "Use standard compilation",
 					standard ? "Standard is on. Quick shortens first-time compilation for Home." :
 						"Quick is on. Switch to standard if Home feels slower after loading. Games keep their normal settings.",
-					[standard]() { set_home_option(uwp_xmb::standard, "xmb_standard", !standard); }});
+					[standard]() { set_local_option(uwp_xmb::standard, "xmb_standard", !standard); }});
 				if (!uwp_xmb::disabled.load() && !g_cfg.core.llvm_precompilation)
 				{
 					const bool warm = uwp_xmb::background.load();
 					items.push_back({warm ? "Turn off background preparation" : "Prepare extra plugins in the background",
 						warm ? "Up to two workers prepare extra firmware code while Home is open." :
 							"Off by default. Can reduce pauses when first opening plugins. Uses extra CPU and storage.",
-						[warm]() { set_home_option(uwp_xmb::background, "background_compile", !warm); }});
+						[warm]() { set_local_option(uwp_xmb::background, "background_compile", !warm); }});
 				}
 				return items;
 			};
@@ -2051,6 +2087,10 @@ namespace uwp_frontend
 				{"Stats overlay", &g_cfg.video.perf_overlay.enabled, {"false", "true"}, "FPS, CPU and GPU load in the top right corner while a game runs."},
 				{"Stats detail", &g_cfg.video.perf_overlay.level, {"Minimal", "Low", "Medium", "High"}, "Minimal = FPS. Low adds CPU. Medium adds PPU/SPU/RSX. High adds GPU load."},
 #ifdef LLVM_AVAILABLE
+				{"Game SPU cache", nullptr, {}, "Check the last SPU startup time and worker count, or change compilation mode.", open_spu_cache, []()
+				{
+					return std::string(uwp_spu::standard.load() ? "Standard" : "Quick");
+				}},
 				{"PS3 Home cache", nullptr, {}, "Check startup time and saved PPU modules, or prepare extra Home plugins.", open_home_cache, []()
 				{
 					return std::string(uwp_xmb::standard.load() ? "Standard" : "Quick");
@@ -2068,7 +2108,7 @@ namespace uwp_frontend
 				{
 					return std::string(uwp_diagnostics::paired() ? "Paired" : "Local only");
 				}},
-				{"Controllers", nullptr, {}, "Identify Xbox controllers and choose Player 1 for local multiplayer.", open_controllers, []() { return std::string("Check pads"); }},
+				{"Controllers", nullptr, {}, "Adjust stick response, identify controllers and choose Player 1 for local multiplayer.", open_controllers, []() { return std::string("Check pads"); }},
 				{"Only P1 can open pause", &g_cfg.io.lock_overlay_input_to_player_one, {"false", "true"}, "Restrict the pause shortcut to the first player during games."},
 				{"System language", &g_cfg.sys.language, {}, {}},
 			};

@@ -16,6 +16,8 @@
 #include "uwp_firmware.h"
 #include "uwp_diagnostics.h"
 #include "uwp_xmb.h"
+#include "uwp_spu_cache.h"
+#include "uwp_couch.h"
 #include "uwp_frame_timing.h"
 #include "uwp_localized.h"
 #include "uwp_storage.h"
@@ -1140,6 +1142,8 @@ namespace
 			// 36+ minutes on the first boot on the Xbox. Without it only the modules that load get
 			// compiled (the rest when first used). An empty LocalState/precompile file turns it on.
 			g_cfg.core.llvm_precompilation.set(fs::is_file(g_local_dir + "precompile"));
+			uwp_couch::classic_sticks = fs::is_file(g_local_dir + "classic_sticks");
+			uwp_spu::standard = fs::is_file(g_local_dir + "spu_standard");
 			uwp_xmb::standard = fs::is_file(g_local_dir + "xmb_standard");
 			uwp_xmb::background = fs::is_file(g_local_dir + "background_compile");
 			uwp_xmb::disabled = fs::is_file(g_local_dir + "no_background_compile");
@@ -1679,7 +1683,8 @@ namespace
 		const u32 total = g_progr_ptotal, done = g_progr_pdone;
 		const u32 ftotal = g_progr_ftotal, fdone = g_progr_fdone;
 		const auto home_phase = uwp_xmb::phase.load();
-		const bool compiling = home_phase != uwp_xmb::stage::idle || (total && done < total) || (ftotal && fdone < ftotal);
+		const bool spu_startup = uwp_spu::building.load();
+		const bool compiling = spu_startup || home_phase != uwp_xmb::stage::idle || (total && done < total) || (ftotal && fdone < ftotal);
 		const std::string text = !compiling && !have_frame && st == shell_state::booting ? std::string(g_progr_text) : std::string{};
 
 		// Over a picture, only when a compile has run 1.5 s (short on-demand compiles don't flash it).
@@ -1729,18 +1734,19 @@ namespace
 			std::string title = text, detail;
 			if (compiling)
 			{
-				title = uwp_xmb::title(home_phase);
+				title = spu_startup ? "Building SPU cache" : uwp_xmb::title(home_phase);
 				if (ftotal)
 					fmt::append(detail, "File %u of %u", fdone, ftotal);
 				if (total)
-					fmt::append(detail, "%sModule %u of %u", ftotal ? ", " : "", done, total);
+					fmt::append(detail, "%s%s %u of %u", ftotal ? ", " : "", spu_startup ? "Block" : "Module", done, total);
 				if (!detail.empty()) detail += ". ";
 				if (home_phase != uwp_xmb::stage::idle)
 					fmt::append(detail, "%u reused, %u new. ", uwp_xmb::hits.load(), uwp_xmb::misses.load());
-				if (const u32 active = uwp_diagnostics::compiling.load())
-					fmt::append(detail, "%u PPU worker%s. ", active, active == 1 ? "" : "s");
+				if (const u32 active = spu_startup ? uwp_spu::active.load() : uwp_diagnostics::compiling.load())
+					fmt::append(detail, "%u %s worker%s. ", active, spu_startup ? "SPU" : "PPU", active == 1 ? "" : "s");
 			}
-			fmt::append(detail, "%u:%02u elapsed.\n\nCompiled code is saved for later starts. Keep the same cache drive connected.", secs / 60, secs % 60);
+			fmt::append(detail, "%u:%02u elapsed.\n\n%s", secs / 60, secs % 60, spu_startup ?
+				"Preparing saved game instructions for this launch." : "Compiled code is saved for later starts. Keep the same cache drive connected.");
 			const u32* pixels = nullptr;
 			if (!uwp_frontend::loading_frame(title, detail, total && done < total ? done : fdone, total && done < total ? total : ftotal, pixels))
 				return false;
@@ -2196,7 +2202,8 @@ namespace
 		const u32 total = g_progr_ptotal, done = g_progr_pdone;
 		const u32 ftotal = g_progr_ftotal, fdone = g_progr_fdone;
 		const auto home_phase = uwp_xmb::phase.load();
-		const bool compiling = home_phase != uwp_xmb::stage::idle || (total && done < total) || (ftotal && fdone < ftotal);
+		const bool spu_startup = uwp_spu::building.load();
+		const bool compiling = spu_startup || home_phase != uwp_xmb::stage::idle || (total && done < total) || (ftotal && fdone < ftotal);
 		const std::string text = !compiling && !have_frame && st == shell_state::booting ? std::string(g_progr_text) : std::string{};
 
 		const auto now = std::chrono::steady_clock::now();
@@ -2225,18 +2232,19 @@ namespace
 		std::string title = text, detail;
 		if (compiling)
 		{
-			title = uwp_xmb::title(home_phase);
+			title = spu_startup ? "Building SPU cache" : uwp_xmb::title(home_phase);
 			if (ftotal)
 				fmt::append(detail, "File %u of %u", fdone, ftotal);
 			if (total)
-				fmt::append(detail, "%sModule %u of %u", ftotal ? ", " : "", done, total);
+				fmt::append(detail, "%s%s %u of %u", ftotal ? ", " : "", spu_startup ? "Block" : "Module", done, total);
 			if (!detail.empty()) detail += ". ";
 			if (home_phase != uwp_xmb::stage::idle)
 				fmt::append(detail, "%u reused, %u new. ", uwp_xmb::hits.load(), uwp_xmb::misses.load());
-			if (const u32 active = uwp_diagnostics::compiling.load())
-				fmt::append(detail, "%u PPU worker%s. ", active, active == 1 ? "" : "s");
+			if (const u32 active = spu_startup ? uwp_spu::active.load() : uwp_diagnostics::compiling.load())
+				fmt::append(detail, "%u %s worker%s. ", active, spu_startup ? "SPU" : "PPU", active == 1 ? "" : "s");
 		}
-		fmt::append(detail, "%u:%02u elapsed.\n\nCompiled code is saved for later starts. Keep the same cache drive connected.", secs / 60, secs % 60);
+		fmt::append(detail, "%u:%02u elapsed.\n\n%s", secs / 60, secs % 60, spu_startup ?
+				"Preparing saved game instructions for this launch." : "Compiled code is saved for later starts. Keep the same cache drive connected.");
 
 		ov.loading = true;
 		ov.loading_over_game = have_frame;

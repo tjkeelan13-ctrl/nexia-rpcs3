@@ -1,14 +1,110 @@
 #include "uwp_couch.h"
 #include "uwp_frame_timing.h"
 #include "uwp_xmb.h"
+#include "uwp_spu_cache.h"
+#include <unordered_map>
 
 #include <cassert>
 #include <memory>
 #include <thread>
 #include <vector>
 
+static void test_spu_startup()
+{
+	using batch = uwp_spu::startup_batch;
+	batch group(true), disabled(false);
+	assert(!batch::quick() && !batch::defer(0));
+	std::vector<std::thread> threads;
+	for (unsigned w = 0; w < 6; ++w)
+	{
+		threads.emplace_back([&, w]
+		{
+			batch::binding worker(group);
+			assert(batch::quick());
+			{
+				batch::binding off(disabled);
+				assert(!batch::quick() && !batch::defer(123u << 12));
+			}
+			for (unsigned i = 0; i < 4096; ++i)
+				assert(batch::defer(((i % 73) << 12) | w));
+			assert(batch::defer(0xffffffffu));
+		});
+	}
+	assert(!batch::quick() && !batch::defer(0x80000000));
+	for (auto& t : threads) t.join();
+	unsigned count = 0;
+	assert(group.flush([&](unsigned id)
+	{
+		assert(id == (count == 73 ? 0xfffff000u : count << 12));
+		++count;
+		return true;
+	}));
+	assert(count == 74);
+	assert(!group.flush([](unsigned) { return false; }));
+	assert(disabled.flush([](unsigned) { return false; }));
+
+	// Compare against the original byte-at-a-time checksum at every length.
+	std::uint16_t crc = 0xffff;
+	std::vector<std::uint8_t> bytes;
+	assert(uwp_spu::crc16(nullptr, 0) == crc);
+	for (unsigned i = 0; i < 2048; ++i)
+	{
+		bytes.push_back(static_cast<std::uint8_t>(i * 137u));
+		std::uint8_t x = (crc >> 8) ^ bytes.back();
+		x ^= x >> 4;
+		crc = static_cast<std::uint16_t>((crc << 8) ^ (x << 12) ^ (x << 5) ^ x);
+		assert(uwp_spu::crc16(bytes.data(), bytes.size()) == crc);
+	}
+
+	uwp_spu::hot_queue<unsigned, std::atomic<unsigned>> queue;
+	std::unordered_map<unsigned, std::atomic<unsigned>> samples;
+	unsigned a = 0, b = 1, c = 2;
+	queue.push(&a, samples[0]);
+	queue.push(&b, samples[1]);
+	queue.push(&c, samples[0]);
+	samples.rehash(4096);
+	samples[1] = 7;
+	assert(queue.take() == &b);
+	samples[0] = 9;
+	const auto next = queue.take();
+	const auto last = queue.take();
+	assert((next == &a && last == &c) || (next == &c && last == &a));
+	assert(queue.empty() && !queue.take());
+	{
+		uwp_spu::compile_job one, two;
+		assert(uwp_spu::active == 2);
+	}
+	assert(uwp_spu::peak == 2 && uwp_spu::active == 0);
+}
+
+static void test_sticks()
+{
+	using namespace uwp_couch;
+	static_assert(stock_curve(32767, 7849, 4259) && stock_curve(32767, 8689, 4259));
+	static_assert(!stock_curve(32767, 5000, 4259) && !stock_curve(32767, 7849, 0));
+	static_assert(!stock_curve(255, 7849, 4259));
+	for (bool right : {false, true})
+	{
+		const float center = right ? 0.08f : 0.07f;
+		const float knee = right ? 0.16f : 0.14f;
+		assert(responsive_radius(0.f, right) == 0.f && responsive_radius(center, right) == 0.f);
+		assert(responsive_radius(knee, right) == 0.13f);
+		assert(responsive_radius(0.20f, right) > 0.13f);
+		assert(responsive_radius(1.f, right) == 1.f);
+		float previous = 0.f;
+		for (unsigned i = 0; i <= 32767; ++i)
+		{
+			const float value = responsive_radius(i / 32767.f, right);
+			assert(value >= previous && value <= 1.f && value - previous < 0.0001f);
+			previous = value;
+		}
+	}
+}
+
 int main()
 {
+	test_spu_startup();
+	test_sticks();
 	using namespace uwp_xmb;
 	static_assert(workers(52, 6, false) == 6);
 	static_assert(workers(52, 6, true) == 2);
