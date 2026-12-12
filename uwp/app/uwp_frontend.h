@@ -102,6 +102,7 @@ namespace uwp_frontend
 	{
 		bool active = false;
 		std::string title;
+		std::string detail;
 		u32 done = 0, total = 0;
 		bool can_cancel = false;
 		bool server = false; // an RPCN server call, not an install
@@ -138,7 +139,7 @@ namespace uwp_frontend
 	void get_snapshot(snapshot& out);
 	void clear_select_pending();
 	job_view get_job();
-	void cancel_firmware_download();
+	void cancel_download();
 	std::optional<dialog_view> take_pending_dialog();
 
 	void request_rescan();

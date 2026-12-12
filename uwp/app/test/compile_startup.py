@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 def main():
-    names = {"uwp_firmware.cpp", "uwp_frontend.cpp", "uwp_main.cpp", "uwp_xaml.cpp",
+    names = {"uwp_game_download.cpp", "uwp_firmware.cpp", "uwp_frontend.cpp", "uwp_main.cpp", "uwp_xaml.cpp",
              "uwp_patches.cpp", "uwp_update.cpp", "PPUThread.cpp", "BufferUtils.cpp",
              "ProgramStateCache.cpp"}
     build = Path(sys.argv[1]).parent

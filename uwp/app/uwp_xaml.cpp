@@ -1620,7 +1620,7 @@ namespace uwp_xaml
 				if (dialog)
 					close_dialog(false);
 				else if (job_visible)
-					uwp_frontend::cancel_firmware_download();
+					uwp_frontend::cancel_download();
 				else if (text_open())
 					cancel_text();
 				else if (screen_open)
@@ -1662,7 +1662,7 @@ namespace uwp_xaml
 					job_bar->put_IsIndeterminate(job.total == 0);
 					job_bar_range->put_Value(job.total ? 100.0 * std::min(job.done, job.total) / job.total : 0.0);
 				}
-				std::string detail = job.server ? "Waiting for the server..." : job.total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(job.done, job.total)} * 100 / job.total)) : "Checking the file...";
+				std::string detail = !job.detail.empty() ? job.detail : job.server ? "Waiting for the server..." : job.total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(job.done, job.total)} * 100 / job.total)) : "Checking the file...";
 				if (job.can_cancel)
 					detail += "     B  Cancel download";
 				set_text(t_job_detail, detail);

@@ -63,9 +63,19 @@ Use an Xbox Series X|S in **Developer Mode**, a PC on the same network, an exter
    `Microsoft.UI.Xaml.2.8.appx` as a dependency, and install.
 4. In Dev Home, highlight **Nexia RPCS3 (Xbox Beta)**, open **View details** and choose the **Game** app type.
 5. Connect the drive and start the app. In **Install**, select **Install PS3 firmware 4.93 from PlayStation** and confirm. B cancels the download. For an offline install, select your own `PS3UPDAT.PUP` from the drive root or `PS3/UPDATE/`. [Sony's firmware page](https://www.playstation.com/en-us/support/hardware/ps3/system-software/)
-6. Put games on the USB drive: game folders (with `PS3_GAME` inside) or `.iso` files in `GAMES/`,
-   `PS3ISO/` or the root, and `.pkg`/`.rap` files in `PKG/` or the root (install those from the
-   Install tab). Press Y in the menu to look again. Boot the XMB or a game from the **Games** tab.
+6. Choose a game source below. Boot installed games from **Games**. Press **Y** to scan again.
+
+### Install games from the console
+
+Keep your external drive connected. Only use files you own and trust. The app does not include games, sign in to the PlayStation Store or supply licenses.
+
+- **Install → Install a game from a link** accepts a direct HTTPS URL for a single readable PS3 ISO or PS3 PKG. The server must send the file size. A store page, sign-in page, ZIP or split download will not work.
+- **Install → Browse a shared folder** lists up to 128 ISO and PKG files from a simple HTTP file index. Enter a private IPv4 address and port such as `192.168.1.8:8000` on your home network or an HTTPS folder URL. Select a file and confirm. The list stays available until you exit. Use **Change or refresh folder** to reload it.
+- **USB** works offline. Put game folders containing `PS3_GAME` or ISO files in `GAMES/`, `PS3ISO/` or the drive root. Put PKG and RAP files in `PKG/` or the root, then select them on **Install**. This is also the route for discs needing a separate key.
+
+For a temporary home library, put just the game files in a dedicated folder on a computer with Python 3. From that folder run `python -m http.server 8000 --bind 192.168.1.8`, substituting the computer's private IPv4 address. Enter that address and port on Xbox. This shares every file in that folder without a password. Use only a trusted home network, avoid port forwarding, and stop sharing with Ctrl+C when done. An ordinary Windows network share alone does not provide an HTTP index.
+
+Press **B** during download to cancel. Keep the app open. The installer checks disc metadata before adding an ISO under its title ID in `PS3ISO/` on the game drive. Existing images at that path stay intact. A downloaded PKG needs room for the download and installed files. Check the title and confirm extraction. Some digital games require importing your corresponding RAP separately. Interrupted downloads restart from the beginning.
 
 ### Controls
 

@@ -19,6 +19,7 @@ on:
       - 'rpcs3/Emu/RSX/Common/AVX512Targets.h'
       - 'rpcs3/Emu/RSX/Program/ProgramStateCache*.h'
       - 'rpcs3/Emu/RSX/Program/ProgramStateCache.cpp'
+      - 'uwp/app/uwp_game_download.*'
       - 'uwp/app/uwp_firmware.h'
       - 'uwp/app/uwp_storage.h'
       - 'uwp/app/uwp_firmware.cpp'
