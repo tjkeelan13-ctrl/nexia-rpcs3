@@ -20,11 +20,11 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
-      TAG: v0.1.35.22
-      SOURCE_SHA: efee62bb8e73e3c872835b9bf36da339bf88295d
-      BUILD_RUN: '48951285709'
-      ARTIFACT_ID: '16607531733'
-      ARCHIVE_SHA256: 0259aa74337a72beca22adb1efbb70f0ced22726c34245ca218fee164c0899cc
+      TAG: v0.1.35.23
+      SOURCE_SHA: 1155a406bdca0085f5a77c7f518b19551a9bc842
+      BUILD_RUN: '48955499633'
+      ARTIFACT_ID: '16608174981'
+      ARCHIVE_SHA256: 16b8a924c4f85f0937f5ace60a36e19d66d7cb5ab48bcf57e32985de8abc35f5
     steps:
       - name: Verify the original signed package
         shell: bash
@@ -43,7 +43,7 @@ jobs:
 
           expected=$(gh api "$api/contents/uwp/share/NexiaGameShare.py?ref=$SOURCE_SHA" --jq .sha)
           test "$(sed 's/\r$//' NexiaGameShare.py | git hash-object --stdin)" = "$expected"
-          gh api "$api/actions/runs/48951285719" | jq -e --arg sha "$SOURCE_SHA" '
+          gh api "$api/actions/runs/48955499618" | jq -e --arg sha "$SOURCE_SHA" '
             .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/firmware-source.yml"' >/dev/null
 
       - name: Publish the tested bytes as a GitHub prerelease
@@ -58,7 +58,16 @@ jobs:
           fi
 
           cat > notes.md <<'NOTES'
-          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.22.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
+          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.23.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
+
+          ## Freeze and crash diagnostics
+
+          Update the existing Nexia package in place to keep your local state. This beta improves reporting for loading stalls. The underlying cause of the LittleBigPlanet freeze is still under investigation.
+
+          - A separate watchdog saves a report after 90 seconds without new frames or compiler progress. It also detects a stuck display when the game keeps producing frames. Pausing and suspending suppress stall alerts.
+          - Reports record recent frame activity, PPU compilation and linking, jobs waiting for memory, memory use, and graphics error codes. The watchdog records recoveries and fatal errors. Launch Nexia again after a forced exit to recover the last active checkpoint.
+          - Reports stay on the console by default. The project owner can sign in at [Nexia Xbox Diagnostics](https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/), choose **Get pairing code**, then enter the eight digits at **Settings → Crash reports → Pair Xbox**. Refresh the inbox to check for a test report. Use **Disconnect Xbox** to stop uploads.
+          - Pairing sends saved and future numeric diagnostics to the owner's private inbox. No raw logs, links, game files or keys are included. A forced quit can look like an interrupted session. A suspected freeze is not proof of a crash.
 
           ## Send a link without typing on the controller
 
@@ -78,11 +87,11 @@ jobs:
 
           No games, firmware, licenses, disc keys or public key service are included. Use only trusted sources.
 
-          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/efee62bb8e73e3c872835b9bf36da339bf88295d/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48951285709) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48951285719)
+          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/1155a406bdca0085f5a77c7f518b19551a9bc842/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48955499633) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48955499618)
 
-          Chromium submitted both forms against the native receiver, and the QR decoder, ZIP and key-sidecar tests used synthetic files. Xbox hardware, phone connectivity on your home network, real disc-key matching and gameplay still need device testing.
+          Chromium submitted both forms against the native receiver, and the QR decoder, ZIP and key-sidecar tests used synthetic files. The watchdog tests simulated a long active compile, a stall, a recovery, pause and a fatal signal. Pairing and freeze detection on Xbox hardware still need console testing.
 
-          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/efee62bb8e73e3c872835b9bf36da339bf88295d/uwp/app/third_party/qrcodegen/qrcodegen.c).
+          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/1155a406bdca0085f5a77c7f518b19551a9bc842/uwp/app/third_party/qrcodegen/qrcodegen.c).
           NOTES
 
           release=$(gh api --paginate "$api/releases?per_page=100" | jq -cs --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | first // empty')
