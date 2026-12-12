@@ -14,17 +14,69 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  phone:
+    name: Test the local phone page in Chromium
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1452b8ee1168dc540428707b603ce670ab66c8d8
+          persist-credentials: false
+      - name: Use loopback and synthetic links only
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev zlib1g-dev
+          python3 -m venv "$RUNNER_TEMP/phone-check"
+          source "$RUNNER_TEMP/phone-check/bin/activate"
+          python3 -m pip install -q playwright==1.56.0
+          google-chrome --version
+          cc -std=c11 -c uwp/app/third_party/qrcodegen/qrcodegen.c -o /tmp/qr.o
+          c++ -std=c++20 -fno-exceptions -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_link_inbox.cpp uwp/app/uwp_game_download.cpp uwp/app/test/link_inbox_test.cpp /tmp/qr.o -lcurl -lz -o /tmp/link-inbox
+          timeout 90 python3 - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import subprocess, shutil
+          with sync_playwright() as pw:
+              b=pw.chromium.launch(headless=True,executable_path=shutil.which("google-chrome"))
+              p=b.new_page(viewport={'width':390,'height':844},is_mobile=True,device_scale_factor=1,has_touch=True)
+              proc=subprocess.Popen(['/tmp/link-inbox','/tmp/qr-bytes'],stdout=subprocess.PIPE,text=True)
+              try:
+                  addr=proc.stdout.readline().split()[0]
+                  p.goto(addr,wait_until="load",timeout=16000)
+                  assert p.get_by_role('button',name='Send to Xbox').is_visible()
+                  for width in [320, 375,390,420, 820]:
+                      p.set_viewport_size({"width":width,"height":700})
+                      assert p.evaluate("document.documentElement.scrollWidth===window.innerWidth")
+                  p.get_by_role("textbox").fill("https://example.org/disc%20one.zip?part=1&abc=AZ%2b+6")
+                  p.get_by_role("button",name="Send to Xbox").tap()
+                  p.get_by_role("heading",name='Link sent').wait_for(timeout=16000)
+                  second=proc.stdout.readline().strip()
+                  p.goto(second,timeout=16000)
+                  p.get_by_role("textbox").fill("192.168.1.5:8123/1234")
+                  p.get_by_role("button",name="Browse a shared folder").tap()
+                  p.get_by_role("heading",name='Link sent').wait_for(timeout=16000)
+                  assert proc.wait(timeout=4)==0
+                  print("Mobile Chromium, 5 viewport widths, file and library forms passed.")
+              finally:
+                  if proc.poll() is None: proc.kill()
+                  b.close()
+          PY
+
   publish:
+    needs: phone
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
-      TAG: v0.1.35.21
-      SOURCE_SHA: 335ce9679d3aaed9fe797ee464d2a9dd7525e3c6
-      BUILD_RUN: '48947815259'
-      ARTIFACT_ID: '16606080384'
-      ARCHIVE_SHA256: 70811f61039ceb9c4d4e75696cd9c06110e54de3898a18fb880d94ac8ed51157
+      TAG: v0.1.35.22
+      SOURCE_SHA: 1452b8ee1168dc540428707b603ce670ab66c8d8
+      BUILD_RUN: '48949929582'
+      ARTIFACT_ID: '16606542988'
+      ARCHIVE_SHA256: 7dd706a7ca89f6d021d49a20c9630b310a9d9389ed4cbc3e119a9519c2c54265
     steps:
       - name: Verify the original signed package
         shell: bash
@@ -43,7 +95,7 @@ jobs:
 
           expected=$(gh api "$api/contents/uwp/share/NexiaGameShare.py?ref=$SOURCE_SHA" --jq .sha)
           test "$(sed 's/\r$//' NexiaGameShare.py | git hash-object --stdin)" = "$expected"
-          gh api "$api/actions/runs/48947815282" | jq -e --arg sha "$SOURCE_SHA" '
+          gh api "$api/actions/runs/48949929609" | jq -e --arg sha "$SOURCE_SHA" '
             .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/firmware-source.yml"' >/dev/null
 
       - name: Publish the tested bytes as a GitHub prerelease
@@ -58,29 +110,31 @@ jobs:
           fi
 
           cat > notes.md <<'NOTES'
-          Experimental Xbox Series X|S Developer Mode build. Use the **NexiaRPCS3-Xbox-Beta-0.1.35.21.zip** download below. It contains the signed Xbox app, WinUI dependency, development certificate, build ID and optional PC helper.
+          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.22.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
 
-          ## Install on Xbox
+          ## Send a link without typing on the controller
 
-          1. Extract the ZIP. In Xbox Device Portal, add **NexiaRPCS3-Xbox-Beta.appx**. On first install, add **Microsoft.UI.Xaml.2.8.appx** as a dependency. This beta uses the same app identity as 0.1.35.20.
-          2. Set the app type to **Game** in Dev Home. Connect your external game drive before opening the app.
-          3. For first-time setup, open **Install** and confirm the PS3 firmware download from PlayStation, or select a firmware file from USB.
+          1. Open **Install → Send from phone or PC**.
+          2. Scan the QR code with your phone on the same private home network, or open the displayed address on a PC.
+          3. Paste a direct HTTPS file link for your own backup. Tap **Send to Xbox**. For a private Game Share folder, enter its address and tap **Browse a shared folder** instead.
+          4. Check the source shown on the TV and confirm. Select **Play now** after installation or return later to **Games**.
 
-          ## Add your game
+          The local page uses HTTP. Only use it on a trusted network. It closes after one submission, after three minutes or when you press **B**. The phone sends only the link. Xbox handles the download. If local connections are blocked, direct entry, USB and the optional **NexiaGameShare.py** PC helper remain available.
 
-          - **Direct download on Xbox** — Choose **Install → Install a game from a link**. Use a direct HTTPS URL to a readable PS3 ISO or PKG you own. A store page, login, ZIP or split file will not work. The server must provide the file size.
-          - **Game folder on a PC** — Open **NexiaGameShare.py** on the PC with Python 3.9+ and Tkinter. Choose the game folder containing **PS3_DISC.SFB** and **PS3_GAME**, or choose individual ISO or PKG files. Confirm sharing on your trusted home network. On Xbox select **Install → Browse a shared folder**, enter the full address shown, then select the game. The helper streams a folder as an ISO without making a second copy on the PC. Close it after the transfer. Anyone on your network with the temporary address can read the selected files while it is open.
-          - **USB** — Place your disc image in **PS3ISO/** or put the entire disc folder in **GAMES/**, then press **Y** in Games. You can play directly from that drive.
+          ## Supported files
 
-          ISO downloads go to **PS3ISO/** on the game drive under the title ID. Select **Play now** or launch later from **Games**. PKG files require confirmation before extraction and may need your own separate license. Transfer progress shows size and average speed. **B** cancels the download. A retry starts from the beginning.
+          - **Decrypted ISO** is the simplest option. The installer checks the disc metadata before adding it to **PS3ISO/** under its title ID.
+          - **ZIP** supports a single ISO, stored or deflated, including ZIP64 sizes. The installer streams it to the drive, checks the size and CRC and discards incomplete output. Passwords, split archives and sign-in pages are unsupported. Direct downloads require a server-provided file size.
+          - **Encrypted ISO** uses verified personal keys in PS3KEYS or PS3ISO on your game drive or RPCS3's key folder. A shared folder can offer your own matching sidecar. The PC helper asks before including one, and anyone with the share address on the same network can read it while sharing is active. Without a match, the installer keeps the download as an .awaitkey file. Add your own .dkey or .key and select **Install → Retry disc**.
+          - **PKG** requires confirmation before extraction. Some games also need your own license.
 
-          Only use trusted copies. No games, firmware, store account access or licenses are included.
+          No games, firmware, licenses, disc keys or public key service are included. Use only trusted sources.
 
-          ## Verification
+          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/1452b8ee1168dc540428707b603ce670ab66c8d8/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48949929582) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48949929609)
 
-          [Native transfer tests and signed package](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48947815259) · [Xbox source and packaging checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48947815282) · [Setup guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/335ce9679d3aaed9fe797ee464d2a9dd7525e3c6/README.md#install-games-from-the-console)
+          Automated tests use synthetic files. Xbox hardware, phone connectivity on your home network, real disc-key matching and gameplay still need device testing.
 
-          The automated folder test checked 154 synthetic files byte for byte. Xbox gameplay, Wi-Fi throughput and cold versus warm boot times still need hardware testing.
+          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/1452b8ee1168dc540428707b603ce670ab66c8d8/uwp/app/third_party/qrcodegen/qrcodegen.c).
           NOTES
 
           release=$(gh api --paginate "$api/releases?per_page=100" | jq -cs --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | first // empty')
