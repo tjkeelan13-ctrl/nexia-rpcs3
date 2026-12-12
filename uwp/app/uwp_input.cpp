@@ -6,6 +6,7 @@
 
 #include "stdafx.h"
 #include "uwp_input.h"
+#include "uwp_couch.h"
 
 #include "Emu/Io/pad_config.h"
 #include "Input/xinput_pad_handler.h"
@@ -181,12 +182,26 @@ namespace
 				return;
 
 			UINT32 count = 0;
-			list->get_Size(&count);
+			if (FAILED(list->get_Size(&count)))
+			{
+				list->Release();
+				return;
+			}
 
 			std::array<IGamepad*, 8> current{};
 			const UINT32 n = std::min<UINT32>(count, static_cast<UINT32>(current.size()));
+			// A transient enumeration failure is not a real disconnect. Keep
+			// stable assignments until the next complete snapshot.
 			for (UINT32 i = 0; i < n; i++)
-				list->GetAt(i, &current[i]);
+			{
+				if (FAILED(list->GetAt(i, &current[i])) || !current[i] || !identity(current[i]))
+				{
+					for (auto* pad : current)
+						if (pad) pad->Release();
+					list->Release();
+					return;
+				}
+			}
 			list->Release();
 
 			// Drop controllers that are gone.
@@ -224,6 +239,8 @@ namespace
 						if (!slots[s])
 						{
 							slots[s] = current[i];
+							last_timestamp[s] = 0;
+							++packet[s];
 							current[i] = nullptr;
 							uwp_input_log.notice("Controller %u connected", s + 1);
 							break;
@@ -559,6 +576,62 @@ void uwp_input_attach_view()
 	handler->Release();
 	nav->Release();
 	statics->Release();
+}
+
+uwp_couch::pads uwp_couch::read()
+{
+	static_assert(ports == XUSER_MAX_COUNT);
+	auto& state = get_gamepads();
+	std::lock_guard lock(state.mutex);
+	state.refresh();
+	pads result{};
+	for (unsigned i = 0; i < ports; ++i)
+	{
+		gamepad_reading r{};
+		if (state.slots[i] && SUCCEEDED(state.slots[i]->GetCurrentReading(&r)))
+			result[i] = {true, r.right_trigger > 0.6, (r.buttons & (gp_view | gp_menu)) == (gp_view | gp_menu)};
+	}
+	return result;
+}
+
+bool uwp_couch::promote(unsigned index)
+{
+	auto& state = get_gamepads();
+	std::lock_guard lock(state.mutex);
+	state.refresh();
+	return make_first(state.slots, state.packet, state.last_timestamp, index);
+}
+
+// Explicit repair for older single-pad profiles. Preserve existing assignments
+// and any custom mappings, including a slot already claimed by another player.
+unsigned uwp_couch::enable_missing()
+{
+	if (!g_cfg_input.load("", g_cfg_input_configs.default_config))
+		return 0;
+
+	xinput_pad_handler xinput;
+	unsigned added = 0;
+	for (unsigned i = 1; i < ports; ++i)
+	{
+		auto& player = *g_cfg_input.player[i];
+		if (player.handler != pad_handler::null)
+			continue;
+		const auto device = fmt::format("XInput Pad #%u", i + 1);
+		bool taken = false;
+		for (const auto* other : g_cfg_input.player)
+			if (other->handler == pad_handler::xinput && other->device.to_string() == device)
+				taken = true;
+		if (taken)
+			continue;
+		player.handler.set(pad_handler::xinput);
+		player.device.from_string(device);
+		player.buddy_device.from_string("");
+		xinput.init_config(&player.config);
+		++added;
+	}
+	if (added)
+		g_cfg_input.save("", g_cfg_input_configs.default_config);
+	return added;
 }
 
 void uwp_input_default_config()

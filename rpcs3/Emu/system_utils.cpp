@@ -41,6 +41,7 @@ namespace rpcs3::utils
 	uwp_compile_gate::uwp_compile_gate()
 	{
 		u64 wait_start = 0;
+		bool reserved = false;
 
 		while (g_uwp_app_memory && !Emu.IsStopped())
 		{
@@ -48,13 +49,18 @@ namespace rpcs3::utils
 			const u64 usage = g_uwp_app_memory(&limit);
 			s_uwp_compile_peak.fetch_op([&](u64& v) { v = std::max(v, usage); });
 
-			// Jobs already running keep growing after they start, so each one counts for a share too.
-			const u64 needed = (u64{headroom_mb} << 20) + u64{s_uwp_compiles} * (u64{job_mb} << 20);
-
-			if (!limit || usage + needed < limit || s_uwp_compiles == 0)
+			// Reserve the job as part of the check. Otherwise two workers can
+			// both see the last available slot and enter LLVM together.
+			reserved = s_uwp_compiles.fetch_op([&](u32& active)
 			{
+				const u64 needed = (u64{headroom_mb} << 20) + u64{active} * (u64{job_mb} << 20);
+				if (active && limit && (usage >= limit || limit - usage <= needed))
+					return false;
+				++active;
+				return true;
+			}).second;
+			if (reserved)
 				break;
-			}
 
 			if (!wait_start)
 			{
@@ -70,7 +76,9 @@ namespace rpcs3::utils
 			s_uwp_compile_wait += get_system_time() - wait_start;
 		}
 
-		s_uwp_compiles++;
+		// Balance the destructor even when no probe exists or shutdown interrupted a wait.
+		if (!reserved)
+			s_uwp_compiles++;
 	}
 
 	uwp_compile_gate::~uwp_compile_gate()

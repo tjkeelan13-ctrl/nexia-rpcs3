@@ -227,10 +227,34 @@ error_code cellVpostExec(u32 handle, vm::cptr<u8> inPicBuff, vm::cptr<CellVpostC
 		return CELL_VPOST_ERROR_E_ARG_HDL_INVALID;
 	}
 
+	if (!ctrlParam) return CELL_VPOST_ERROR_E_ARG_CTRL_NULL;
+	if (!picInfo) return CELL_VPOST_ERROR_E_ARG_PICINFO_NULL;
+	if (!inPicBuff) return CELL_VPOST_ERROR_E_ARG_INPICBUF_NULL;
+	if (!outPicBuff) return CELL_VPOST_ERROR_E_ARG_OUTPICBUF_NULL;
+
 	u32 w = ctrlParam->inWidth;
 	u32 h = ctrlParam->inHeight;
 	u32 ow = ctrlParam->outWidth;
 	u32 oh = ctrlParam->outHeight;
+
+	// swscale accesses the pictures through host pointers, so they must be entirely within guest memory
+	// Reject unsupported geometry before any products or signed swscale strides.
+	if (!w || !h || !ow || !oh || (w & 1) || (h & 1) ||
+		u64{w} * h > u32{umax} / 5 || ow > static_cast<u32>(s32{smax}) / 4 || u64{ow} * oh > u32{umax} / 4)
+		return CELL_VPOST_ERROR_E_ARG_CTRL_INVALID;
+	const u64 in_size = u64{w} * h * 3 / 2;
+	const u64 out_size = u64{ow} * oh * 4;
+
+
+	if (!vm::check_addr(inPicBuff.addr(), vm::page_readable, static_cast<u32>(in_size)))
+	{
+		return CELL_VPOST_ERROR_E_ARG_INPICBUF_INVALID;
+	}
+
+	if (!vm::check_addr(outPicBuff.addr(), vm::page_writable, static_cast<u32>(out_size)))
+	{
+		return CELL_VPOST_ERROR_E_ARG_OUTPICBUF_INVALID;
+	}
 
 	//ctrlParam->inWindow; // ignored
 	if (ctrlParam->inWindow.x) cellVpost.notice("*** inWindow.x = %d", ctrlParam->inWindow.x);
@@ -270,24 +294,34 @@ error_code cellVpostExec(u32 handle, vm::cptr<u8> inPicBuff, vm::cptr<CellVpostC
 	picInfo->reserved1 = 0;
 	picInfo->reserved2 = 0;
 
-	//u64 stamp0 = get_guest_system_time();
+#ifdef RPCS3_UWP
+	// The swscale context and its constant plane belong to this handle.
+	std::lock_guard scale_lock(vpost->scale_mutex);
+	const u8* alpha = vpost->alpha.prepare(w * h, ctrlParam->outAlpha);
+#else
 	std::unique_ptr<u8[]> pA(new u8[w*h]);
-
 	memset(pA.get(), ctrlParam->outAlpha, w*h);
-
-	//u64 stamp1 = get_guest_system_time();
+	const u8* alpha = pA.get();
+#endif
 
 	vpost->sws = sws_getCachedContext(vpost->sws, w, h, AV_PIX_FMT_YUVA420P, ow, oh, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
 
+	// swscale rejects picture sizes it doesn't support
+	if (!vpost->sws)
+	{
+		return { CELL_VPOST_ERROR_E_ARG_CTRL_INVALID, "in=%dx%d, out=%dx%d", w, h, ow, oh };
+	}
+
 	//u64 stamp2 = get_guest_system_time();
 
-	const u8* in_data[4] = { &inPicBuff[0], &inPicBuff[w * h], &inPicBuff[w * h * 5 / 4], pA.get() };
+	const u8* in_data[4] = { &inPicBuff[0], &inPicBuff[w * h], &inPicBuff[w * h * 5 / 4], alpha };
 	int ws = w;
 	int in_line[4] = { ws, ws/2, ws/2, ws };
 	u8* out_data[4] = { outPicBuff.get_ptr(), nullptr, nullptr, nullptr };
 	int out_line[4] = { static_cast<int>(ow * 4), 0, 0, 0 };
 
-	sws_scale(vpost->sws, in_data, in_line, 0, h, out_data, out_line);
+	if (sws_scale(vpost->sws, in_data, in_line, 0, h, out_data, out_line) != static_cast<int>(oh))
+		return CELL_VPOST_ERROR_E_ARG_CTRL_INVALID;
 
 	//ConLog.Write("cellVpostExec() perf (access=%d, getContext=%d, scale=%d, finalize=%d)",
 		//stamp1 - stamp0, stamp2 - stamp1, stamp3 - stamp2, get_guest_system_time() - stamp3);

@@ -9308,8 +9308,13 @@ struct spu_llvm
 					});
 				}
 
-				// Sleep for a short period if enabled
+				// Keep sampling as the queue drains, without polling the console
+				// at 50 kHz while all workers are occupied.
+#ifdef RPCS3_UWP
+				thread_ctrl::wait_for(200, false);
+#else
 				thread_ctrl::wait_for(20, false);
+#endif
 			}
 		});
 
@@ -9336,9 +9341,11 @@ struct spu_llvm
 #endif
 
 		u32 worker_index = 0;
+#ifndef RPCS3_UWP
 		u32 notify_compile_count = 0;
 		u32 compile_pending = 0;
 		std::vector<u8> notify_compile(worker_count);
+#endif
 
 		m_workers = make_single<named_thread_group<spu_llvm_worker>>("SPUW.", worker_count);
 		auto workers_ptr = m_workers.load();
@@ -9359,6 +9366,7 @@ struct spu_llvm
 
 			if (enqueued.empty())
 			{
+#ifndef RPCS3_UWP
 				// Send pending notifications
 				if (notify_compile_count)
 				{
@@ -9371,15 +9379,32 @@ struct spu_llvm
 					}
 				}
 
+#endif
 				// Interrupt profiler thread and put it to sleep
 				static_cast<void>(prof_mutex.reset());
 				thread_ctrl::wait_on(registered.get_wait_atomic(), 0);
+#ifndef RPCS3_UWP
 				std::fill(notify_compile.begin(), notify_compile.end(), 0); // Reset notification flags
 				notify_compile_count = 0;
 				compile_pending = 0;
+#endif
 				continue;
 			}
 
+#ifdef RPCS3_UWP
+			// Limit private batches. Previously a burst at first boot could strand a
+			// frequently executed block behind hundreds of unprofiled ones.
+			const u32 available = uwp_spu::next_worker(worker_index, worker_count,
+				[&](u32 index) { return (workers.begin() + index)->outstanding.load(); });
+			if (available == worker_count)
+			{
+				// UWP wakes an idle worker on dispatch, so no pending wake is
+				// needed to make progress here. Recheck incoming work and abort.
+				thread_ctrl::wait_for(500, false);
+				continue;
+			}
+			worker_index = available;
+#endif
 			// Find the most used enqueued item
 			u64 sample_max = 0;
 			auto found_it  = enqueued.begin();
@@ -9405,9 +9430,9 @@ struct spu_llvm
 			enqueued.erase(found_it);
 
 #ifdef RPCS3_UWP
-			worker_index = uwp_spu::least_loaded(worker_index, worker_count,
-				[&](u32 index) { return (workers.begin() + index)->outstanding.load(); });
-			++(workers.begin() + worker_index)->outstanding;
+			auto& worker = *(workers.begin() + worker_index);
+			++worker.outstanding;
+			worker.registered.push(reinterpret_cast<u64>(_old), &func);
 #else
 			// Prefer using an inactive thread
 			for (usz i = 0; i < worker_count && !!(workers.begin() + (worker_index % worker_count))->registered; i++)
@@ -9415,7 +9440,6 @@ struct spu_llvm
 				worker_index++;
 			}
 
-#endif
 			// Push the workload
 			const bool notify = (workers.begin() + (worker_index % worker_count))->registered.template push<false>(reinterpret_cast<u64>(_old), &func);
 
@@ -9445,6 +9469,7 @@ struct spu_llvm
 				compile_pending = 0;
 			}
 
+#endif
 			worker_index++;
 		}
 

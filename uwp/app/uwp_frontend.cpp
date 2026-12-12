@@ -11,6 +11,8 @@
 #include "stdafx.h"
 #include "uwp_frontend.h"
 #include "uwp_diagnostics.h"
+#include "uwp_xmb.h"
+#include "uwp_couch.h"
 #include "uwp_firmware.h"
 #include "uwp_game_download.h"
 #include "uwp_link_inbox.h"
@@ -659,8 +661,6 @@ namespace uwp_frontend
 			bool dirty = true;
 			u32 held = 0;
 			std::chrono::steady_clock::time_point repeat_at{};
-			std::chrono::steady_clock::time_point combo_since{};
-			bool combo_fired = false;
 			IGamepadStatics* gamepads = nullptr;
 			bool gamepads_tried = false;
 			u32 last_job_done = umax;
@@ -1954,6 +1954,89 @@ namespace uwp_frontend
 			g_ui->dirty = true;
 		}
 
+		void set_home_option(std::atomic<bool>& flag, const char* name, bool value)
+		{
+			const auto path = g_host.local_dir + name;
+			if (value ? fs::write_file(path, fs::rewrite, std::string_view{"1"}) : (!fs::is_file(path) || fs::remove_file(path)))
+				flag = value;
+			else
+				show_modal("PS3 Home cache", "Could not save this setting. Check the free space on this Xbox.");
+			g_ui->dirty = true;
+		}
+
+		void open_controllers()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Controllers";
+			menu->header = []()
+			{
+				const auto pads = uwp_couch::read();
+				std::string line = "Hold RT on one pad to identify it. With default bindings, each slot controls the matching PS3 player.\n\n";
+				for (unsigned i = 0; i < pads.size(); ++i)
+					fmt::append(line, "%sP%u  %s", i ? "      " : "", i + 1, !pads[i].connected ? "Off" : pads[i].identify ? "RT held" : "Ready");
+				return line;
+			};
+			menu->build = []()
+			{
+				std::vector<menu_item> items;
+				const auto pads = uwp_couch::read();
+				for (unsigned i = 1; i < pads.size(); ++i)
+				{
+					items.push_back({fmt::format("Make P%u the first player", i + 1),
+						pads[i].connected ? "Swap with P1 for this session. Other controllers keep their slots." : "Connect this controller to swap.",
+						[i]()
+						{
+							if (!uwp_couch::promote(i))
+								show_modal("Controllers", "That controller is disconnected.");
+							g_ui->dirty = true;
+						}});
+				}
+				items.push_back({"Enable unused player slots", "For older profiles. Fill empty slots 2 to 4 in the default profile.", []()
+				{
+					const auto added = uwp_couch::enable_missing();
+					show_modal("Controllers", added ? fmt::format("Enabled %u additional player slots.", added) :
+						"No changes made. Only unused slots in the default profile can be enabled here.");
+				}});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void open_home_cache()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "PS3 Home cache";
+			menu->header = []()
+			{
+				std::string detail = "Applies the next time you open PS3 Home (XMB). Keep the same cache drive connected.";
+				if (uwp_xmb::measured.load())
+					fmt::append(detail, "\n\nLast Home startup in this session took %u s for PPU setup. %u modules reused, %u needed compilation. Peak PPU workers %u.",
+						uwp_xmb::seconds.load(), uwp_xmb::hits.load(), uwp_xmb::misses.load(), uwp_xmb::peak_workers.load());
+				return detail;
+			};
+			menu->build = []()
+			{
+				std::vector<menu_item> items;
+				const bool standard = uwp_xmb::standard.load();
+				items.push_back({standard ? "Use quick startup" : "Use standard compilation",
+					standard ? "Standard is on. Quick shortens first-time compilation for Home." :
+						"Quick is on. Switch to standard if Home feels slower after loading. Games keep their normal settings.",
+					[standard]() { set_home_option(uwp_xmb::standard, "xmb_standard", !standard); }});
+				if (!uwp_xmb::disabled.load() && !g_cfg.core.llvm_precompilation)
+				{
+					const bool warm = uwp_xmb::background.load();
+					items.push_back({warm ? "Turn off background preparation" : "Prepare extra plugins in the background",
+						warm ? "Up to two workers prepare extra firmware code while Home is open." :
+							"Off by default. Can reduce pauses when first opening plugins. Uses extra CPU and storage.",
+						[warm]() { set_home_option(uwp_xmb::background, "background_compile", !warm); }});
+				}
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
 		std::vector<setting_item> make_settings()
 		{
 			return {
@@ -1968,6 +2051,10 @@ namespace uwp_frontend
 				{"Stats overlay", &g_cfg.video.perf_overlay.enabled, {"false", "true"}, "FPS, CPU and GPU load in the top right corner while a game runs."},
 				{"Stats detail", &g_cfg.video.perf_overlay.level, {"Minimal", "Low", "Medium", "High"}, "Minimal = FPS. Low adds CPU. Medium adds PPU/SPU/RSX. High adds GPU load."},
 #ifdef LLVM_AVAILABLE
+				{"PS3 Home cache", nullptr, {}, "Check startup time and saved PPU modules, or prepare extra Home plugins.", open_home_cache, []()
+				{
+					return std::string(uwp_xmb::standard.load() ? "Standard" : "Quick");
+				}},
 				{"LLVM compile threads", &g_cfg.core.llvm_threads, {"0", "1", "2", "3", "4", "6"}, "0 = automatic. Fewer threads use less memory while compiling."},
 #endif
 				{"Preferred SPU threads", &g_cfg.core.preferred_spu_threads, {"0", "1", "2", "3", "4", "5", "6"}, "0 = automatic."},
@@ -1981,6 +2068,8 @@ namespace uwp_frontend
 				{
 					return std::string(uwp_diagnostics::paired() ? "Paired" : "Local only");
 				}},
+				{"Controllers", nullptr, {}, "Identify Xbox controllers and choose Player 1 for local multiplayer.", open_controllers, []() { return std::string("Check pads"); }},
+				{"Only P1 can open pause", &g_cfg.io.lock_overlay_input_to_player_one, {"false", "true"}, "Restrict the pause shortcut to the first player during games."},
 				{"System language", &g_cfg.sys.language, {}, {}},
 			};
 		}
@@ -3447,24 +3536,9 @@ namespace uwp_frontend
 
 		if (g_in_game)
 		{
-			// Hold View + Menu for a second to stop the game.
-			const auto now = std::chrono::steady_clock::now();
-			if ((raw & (gp_view | gp_menu)) == (gp_view | gp_menu))
-			{
-				if (ui.combo_since == std::chrono::steady_clock::time_point{})
-					ui.combo_since = now;
-				else if (!ui.combo_fired && now - ui.combo_since > std::chrono::milliseconds(1000))
-				{
-					ui.combo_fired = true;
-					ui_log.notice("UI: View + Menu held, stopping the game");
-					g_host.run_on_main([]() { Emu.GracefulShutdown(false, true); });
-				}
-			}
-			else
-			{
-				ui.combo_since = {};
-				ui.combo_fired = false;
-			}
+			// Use the same single-controller chord as the XAML shell.
+			if (poll_pause_combo())
+				g_host.run_on_main([]() { Emu.GracefulShutdown(false, true); });
 
 			ui.dirty = true; // redraw when coming back
 			return false;
@@ -3484,7 +3558,7 @@ namespace uwp_frontend
 			{
 				if (g_pending_modal)
 					ui.dialog = std::move(g_pending_modal);
-				ui.dirty = ui.dirty || ui.dialog;
+				ui.dirty = ui.dirty || ui.dialog || (ui.menu && ui.menu->title == "Controllers");
 			}
 			pending_ui.swap(g_pending_ui);
 
@@ -4416,66 +4490,14 @@ namespace uwp_frontend
 
 	bool poll_pause_combo()
 	{
-		static IGamepadStatics* statics = nullptr;
-		static bool tried = false;
-		static std::chrono::steady_clock::time_point since{};
-		static bool fired = false;
-
+		static uwp_couch::pause_hold hold;
 		if (!g_in_game)
 		{
-			since = {};
-			fired = false;
+			hold = {};
 			return false;
 		}
 
-		if (!tried)
-		{
-			tried = true;
-			HSTRING_HEADER header;
-			HSTRING name;
-			const wchar_t* cls = L"Windows.Gaming.Input.Gamepad";
-			HRESULT hr = WindowsCreateStringReference(cls, static_cast<UINT32>(wcslen(cls)), &header, &name);
-			if (SUCCEEDED(hr))
-				hr = RoGetActivationFactory(name, IID_IGamepadStatics, reinterpret_cast<void**>(&statics));
-			ui_log.notice("UI: Windows.Gaming.Input gamepad statics for the pause menu: 0x%08x", static_cast<u32>(hr));
-		}
-
-		u32 raw = 0;
-		IGamepadVectorView* list = nullptr;
-		if (statics && SUCCEEDED(statics->get_Gamepads(&list)) && list)
-		{
-			UINT32 n = 0;
-			list->get_Size(&n);
-			for (UINT32 i = 0; i < n; i++)
-			{
-				IGamepad* pad = nullptr;
-				if (SUCCEEDED(list->GetAt(i, &pad)) && pad)
-				{
-					gamepad_reading r{};
-					if (SUCCEEDED(pad->GetCurrentReading(&r)))
-						raw |= r.buttons;
-					pad->Release();
-				}
-			}
-			list->Release();
-		}
-
-		if ((raw & (gp_view | gp_menu)) != (gp_view | gp_menu))
-		{
-			since = {};
-			fired = false;
-			return false;
-		}
-		const auto now = std::chrono::steady_clock::now();
-		if (since == std::chrono::steady_clock::time_point{})
-			since = now;
-		if (!fired && now - since > std::chrono::milliseconds(1000))
-		{
-			fired = true;
-			ui_log.notice("UI: View + Menu held, opening the pause menu");
-			return true;
-		}
-		return false;
+		return hold.poll(uwp_couch::read(), g_cfg.io.lock_overlay_input_to_player_one.get(), GetTickCount64());
 	}
 
 	void set_paused(bool paused)

@@ -22,7 +22,7 @@ PC, and is installed through the Xbox Device Portal.
 | Plants vs. Zombies Garden Warfare (BLES02021) | Main menu at 5-7 fps with the PS3 network off (EA servers are gone). Not playable |
 | Stats overlay | Settings > Stats overlay (FPS, CPU, GPU, top right) |
 
-Cold first start of the XMB compiles its PPU code with LLVM (~8.5 min); later starts reuse the cache.
+The first XMB launch compiles required PPU code locally with LLVM. Later starts reuse the cache. See the Home cache settings below for timing and worker counts.
 
 ### Known issues
 - ~3 s and ~2.8 s pauses right after the XMB appears (guest polling, not compile time). PR #7 has
@@ -168,9 +168,8 @@ Empty files in the app's `LocalState` folder (via Device Portal file explorer):
 - `system_styles`: keep the standard (Windows 10) control styles instead of WinUI 2's.
 - `legacy_ui`: use the earlier software-drawn menu instead of the XAML one (no pause menu; hold View + Menu stops the game).
 - `precompile`: turn LLVM precompilation back on.
-- `no_background_compile`: don't compile the firmware's PRX modules in the background once the XMB
-  has run for 30 s (on by default; `background_compile_done` remembers a finished run per app
-  version, firmware and cache folder; delete it to run again).
+- `background_compile` enables extra firmware preparation after the XMB has run for 30 seconds and produced frames. It defaults to off. The older `no_background_compile` override still takes priority. A completed pass is remembered for the firmware, cache location and compilation mode.
+- `xmb_standard` selects normal compilation for Home. Both options are available under **Settings > PS3 Home cache**.
 - `no_network`, `null_audio`, `null_renderer`, `heap_guard`, `ext_host_mem`: debugging switches.
 - `compile_headroom`, `compile_job_mb`: a new PPU/SPU compile job starts only while
   headroom + job_mb per running job is left of the app's memory (defaults 1280 and 128 MB).
@@ -240,3 +239,23 @@ This build includes the [SPU compilation race fix](https://github.com/RPCS3/rpcs
 Automatic reports keep the first 19 fields and append eight numeric counters per sample. They count cached SPU functions, successful startup builds, queued and optimized runtime SPU blocks, video packets, decoded pictures, output pictures and decoder errors. These are activity counts. A title using a different decoder can show zero. Early checkpoints are saved about once a second for three minutes. Only recognized failure flags from the last run can supplement an interrupted checkpoint. No raw text leaves the console.
 
 For a hardware comparison, leave the cache intact, run the same intro twice with the stats overlay and check both runs for sustained frame rate, A/V sync and unexpected exits. On an exit, reopen once to deliver the last checkpoint. Performance and stability still need Xbox testing.
+
+## Xbox beta 0.1.35.26
+
+### PS3 Home
+
+Open **Settings > PS3 Home cache**. Quick mode uses lighter LLVM code generation for newly compiled Home code and Home plugins. It reads compatible objects from earlier versions and stores new quick objects under separate names. Games and shared system libraries keep standard optimization. Choose Standard if menu performance regresses. It may need to compile additional code.
+
+Normal startup allows up to six workers by default, subject to hardware, the LLVM thread setting, available jobs and memory. The last Home startup measurement shows PPU setup time, cache reuse and peak active workers. It excludes time spent on later plugins. A fully cached launch may use zero workers. New objects are saved on disk. When memory allows, up to 32 MiB of the new objects are passed directly to the linker during startup.
+
+Extra background preparation is optional. One file is analyzed at a time, using up to two low-priority PPU workers for separate chunks if at least three compiler slots are available. Otherwise it uses one. Leaving this off avoids a long firmware sweep. A plugin can still pause the menu on its first use.
+
+### Performance and local multiplayer
+
+In a game, open the pause menu with **View + Menu**. It shows frame arrivals at the Xbox shell over the first 30 seconds from the first frame and the latest completed window of about five seconds. Loading screens can contribute frames. Pausing and suspending break the time interval. These measurements exclude repeated UI refreshes. They stay on the console. Compare the same point in a game on consecutive runs with the same drive and settings. Check long frame gaps as well as the 30 FPS target.
+
+SPU workers now keep at most one job waiting behind the active job so the profiler can reprioritize other blocks. The video scaler reuses its alpha plane. This build brings over RPCS3 changes for [video buffer validation](https://github.com/RPCS3/rpcs3/commit/1df616a952cafdb6d89813b0deb5cec5abff0614), [PAMF thread ownership](https://github.com/RPCS3/rpcs3/commit/13f4e0d760ddef6b0a920e36fce2282e434ec3a7), [ZCULL synchronization](https://github.com/RPCS3/rpcs3/commit/4ccbf5801cad9844d460d7b5ba35dfa6abfb4ce4), [depth format selection](https://github.com/RPCS3/rpcs3/commit/26c0f450b42c28a9fe745fdfe8ff4246543a36c5) and [Vulkan compiler shutdown](https://github.com/RPCS3/rpcs3/commit/df2dd9c3de730bb9a4044873ab94e6ca0b7de196).
+
+Connect the pads, then open **Settings > Controllers**. Hold RT on each pad to identify its slot. Choose a connected pad to swap with P1 during this session. The default profile maps up to four pads. If an older profile has empty slots, use **Enable unused player slots**. The **Only P1 can open pause** switch restricts the shortcut. Use the game's local join prompt. Multiplayer support depends on the title.
+
+These are experimental Xbox changes. Verify the menu twice, intro playback and two-player controls on hardware before treating them as stable.

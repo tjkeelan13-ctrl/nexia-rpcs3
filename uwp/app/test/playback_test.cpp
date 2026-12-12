@@ -75,6 +75,22 @@ int main()
 	assert(uwp_spu::least_loaded(2, 4, load) == 2);
 	assert(uwp_spu::least_loaded(6, 1, load) == 0);
 
+	// A new hot item stays eligible until a worker can start it soon.
+	queue.fill(2);
+	assert(uwp_spu::next_worker(1, 4, load) == 4);
+	queue[2] = 1;
+	assert(uwp_spu::next_worker(3, 4, load) == 2);
+	queue[0] = 0;
+	assert(uwp_spu::next_worker(2, 4, load) == 0);
+	assert(uwp_spu::next_worker(0, 0, load) == 0);
+
+	uwp_playback::alpha_plane plane;
+	const auto* pixels = plane.prepare(1280 * 720, 255);
+	assert(pixels && pixels[0] == 255 && pixels[1280 * 720 - 1] == 255);
+	assert(plane.prepare(1280 * 720, 255) == pixels);
+	assert(plane.prepare(1280 * 720, 0)[300] == 0);
+	assert(plane.prepare(1920 * 1080, 128)[1920 * 1080 - 1] == 128);
+
 	// A failed read, cancellation or bad length must never start extraction.
 	assert(uwp_firmware::backup_path("E:/RPCS3/", "4.93") == "E:/RPCS3/firmware/Nexia/PS3UPDAT-4.93.PUP");
 	constexpr std::uint32_t size = 524299;

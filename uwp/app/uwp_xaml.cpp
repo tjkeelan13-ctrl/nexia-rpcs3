@@ -11,6 +11,7 @@
 
 #include "stdafx.h"
 #include "uwp_xaml.h"
+#include "uwp_frame_timing.h"
 #include "uwp_frontend.h"
 #include "uwp_update.h"
 #include "winrt_xaml_abi.h"
@@ -1281,6 +1282,7 @@ namespace uwp_xaml
 			}
 
 			// ---- The menu logic's screen (RPCN account) ----
+			std::string last_screen_header;
 			void sync_screen()
 			{
 				std::optional<uwp_frontend::screen_view> sv = menu_visible || pause_open ? uwp_frontend::get_screen() : std::nullopt;
@@ -1292,6 +1294,7 @@ namespace uwp_xaml
 					if (!open)
 					{
 						screen_sig.clear();
+						last_screen_header.clear();
 						screen_buttons.clear();
 						if (const auto children = children_of(screen_items_panel))
 							children->Clear();
@@ -1308,7 +1311,13 @@ namespace uwp_xaml
 				if (!open)
 					return;
 
-				std::string sig = sv->title + '\x1f' + sv->header;
+				// Live trigger feedback should not recreate buttons or steal focus.
+				if (last_screen_header != sv->header)
+				{
+					last_screen_header = sv->header;
+					set_text(t_screen_header, sv->header);
+				}
+				std::string sig = sv->title + '\x1f';
 				for (const auto& item : sv->items)
 					sig += '\x1f' + item.label + '\x1e' + item.detail;
 				if (sig == screen_sig)
@@ -1316,7 +1325,6 @@ namespace uwp_xaml
 				screen_sig = std::move(sig);
 
 				set_text(t_screen_title, sv->title);
-				set_text(t_screen_header, sv->header);
 				const auto children = children_of(screen_items_panel);
 				if (!children)
 					return;
@@ -1466,7 +1474,7 @@ namespace uwp_xaml
 				if (page == pause_page::main)
 				{
 					set_text(t_pause_title, "Paused");
-					set_text(t_pause_subtitle, {});
+					set_text(t_pause_subtitle, uwp_timing::pause_summary());
 					if (const auto children = children_of(pause_settings_panel))
 						children->Clear();
 					return;

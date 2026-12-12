@@ -8,7 +8,8 @@ from pathlib import Path
 
 def main():
     names = {"uwp_diagnostics.cpp", "uwp_link_inbox.cpp", "qrcodegen.c", "ISO.cpp", "uwp_game_download.cpp", "uwp_firmware.cpp", "uwp_frontend.cpp", "uwp_main.cpp", "uwp_xaml.cpp",
-             "uwp_patches.cpp", "uwp_update.cpp", "PPUThread.cpp", "sys_rsx.cpp", "BufferUtils.cpp",
+             "uwp_patches.cpp", "uwp_update.cpp", "uwp_input.cpp", "system_utils.cpp", "JITLLVM.cpp", "cellDmuxPamf.cpp",
+             "cellVpost.cpp", "RSXZCULL.cpp", "VKPipelineCompiler.cpp", "PPUThread.cpp", "sys_rsx.cpp", "BufferUtils.cpp",
              "ProgramStateCache.cpp", "SPUCommonRecompiler.cpp", "SPULLVMRecompiler.cpp", "cellAdec.cpp", "cellVdec.cpp"}
     build = Path(sys.argv[1]).parent
     rules = (build / "CMakeFiles" / "rules.ninja").read_text()

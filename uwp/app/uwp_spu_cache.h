@@ -63,4 +63,14 @@ namespace uwp_spu
 		}
 		return best;
 	}
+
+	// Keep at most one waiting item behind a running compile. Leave the rest
+	// with the profiler so a newly hot block can still move ahead of cold work.
+	template <typename Load>
+	std::uint32_t next_worker(std::uint32_t start, std::uint32_t count, Load load)
+	{
+		if (!count) return 0;
+		const auto index = least_loaded(start, count, load);
+		return load(index) < 2 ? index : count;
+	}
 }

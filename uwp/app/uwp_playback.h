@@ -3,9 +3,27 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace uwp_playback
 {
+	// Reuse the constant alpha channel until either its size or value changes.
+	class alpha_plane
+	{
+		std::vector<std::uint8_t> m_bytes;
+		std::uint8_t m_value{};
+	public:
+		const std::uint8_t* prepare(std::size_t pixels, std::uint8_t alpha)
+		{
+			if (m_bytes.size() != pixels || m_value != alpha)
+			{
+				m_bytes.assign(pixels, alpha);
+				m_value = alpha;
+			}
+			return m_bytes.data();
+		}
+	};
+
 	// FFmpeg may align each source plane independently. Copy just the visible pixels,
 	// keeping the tightly packed Y, Cb, Cr layout required by cellVdecGetPicture.
 	inline bool copy_yuv420(std::uint8_t* output, const std::uint8_t* const* planes, const int* pitch, int width, int height)

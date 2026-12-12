@@ -15,6 +15,8 @@
 #include "uwp_frontend.h"
 #include "uwp_firmware.h"
 #include "uwp_diagnostics.h"
+#include "uwp_xmb.h"
+#include "uwp_frame_timing.h"
 #include "uwp_localized.h"
 #include "uwp_storage.h"
 #include "uwp_xaml.h"
@@ -121,6 +123,7 @@ namespace
 
 	// Latest frame from the Vulkan renderer, picked up by the UI thread.
 	std::mutex g_frame_mutex;
+	uwp_timing::meter g_frame_timing; // protected by g_frame_mutex
 	std::condition_variable g_frame_ready;
 	// First fatal log line since the last boot, shown on the error screen (guarded by g_frame_mutex).
 	std::string g_fatal_text;
@@ -766,13 +769,19 @@ namespace
 			{
 				std::lock_guard lock(g_frame_mutex);
 				g_fatal_text.clear();
+				g_frame_timing = {};
 			}
 			g_state = shell_state::running;
 			uwp_diagnostics::running();
 			uwp_frontend::on_emulation_started();
 		};
 		g_emu_callbacks.on_pause = []() { uwp_diagnostics::paused = true; };
-		g_emu_callbacks.on_resume = []() { uwp_diagnostics::paused = false; };
+		g_emu_callbacks.on_resume = []()
+		{
+			std::lock_guard lock(g_frame_mutex);
+			g_frame_timing.gap();
+			uwp_diagnostics::paused = false;
+		};
 		g_emu_callbacks.on_stop = []()
 		{
 			uwp_diagnostics::stop();
@@ -1131,6 +1140,9 @@ namespace
 			// 36+ minutes on the first boot on the Xbox. Without it only the modules that load get
 			// compiled (the rest when first used). An empty LocalState/precompile file turns it on.
 			g_cfg.core.llvm_precompilation.set(fs::is_file(g_local_dir + "precompile"));
+			uwp_xmb::standard = fs::is_file(g_local_dir + "xmb_standard");
+			uwp_xmb::background = fs::is_file(g_local_dir + "background_compile");
+			uwp_xmb::disabled = fs::is_file(g_local_dir + "no_background_compile");
 			// Measured on the Xbox XMB: Mega SPU blocks are safe and marginally faster.
 			g_cfg.core.spu_block_size.set(spu_block_size_type::mega);
 			// The shader interpreter costs ~1.5 GB of the 5 GB and ~20 s of XMB load on the Xbox,
@@ -1248,11 +1260,11 @@ namespace
 				run_main_thread_queue();
 				Sleep(10);
 				run_autotest();
+				start_background_precompile(ticks);
 
 				if (g_state == shell_state::booting || g_state == shell_state::running)
 				{
 					watch_app_memory(ticks);
-					start_background_precompile(ticks);
 					report_stall(ticks);
 				}
 				else if (!logged_end && Emu.IsStopped(true))
@@ -1468,28 +1480,23 @@ namespace
 		b->running = true;
 	}
 
-	// With LLVM precompilation off, XMB modules compile the first time they load: the XMB freezes for
-	// 2-12 s per plugin (telemetry, 0.1.35.0: up to 5 min of frozen XMB in a first session after an
-	// update). Once the XMB has drawn frames for 30 s, compile the rest of dev_flash in the background
-	// at low priority (cached modules are skipped), so later visits hit the cache. One worker on one
-	// JIT core. The XMB's plugins go first, then the libraries it loads. A finished run is remembered
-	// in LocalState/background_compile_done (app version, firmware, cache folder), so it runs once per
-	// update. LocalState/no_background_compile turns it off (0.1.31.4's version with every core
-	// starved the XMB; this one has been one worker since 0.1.32.1).
+	// Cold boot only needs the code Home actually loads. Users can opt in to a
+	// low-priority sweep of other plugins after Home has been running for 30 s.
 	void start_background_precompile(u32 ticks)
 	{
 		static u32 since = 0;
 		static u64 serial0 = 0;
 		static bool started = false;
 
-		if (Emu.IsStopped(true))
+		if (g_state != shell_state::running || !uwp_xmb::background.load() || Emu.IsStopped(true))
 		{
 			since = 0;
 			started = false;
 			return;
 		}
 
-		if (started || g_state != shell_state::running || !Emu.IsVsh() || g_cfg.core.ppu_decoder != ppu_decoder_type::llvm || g_cfg.core.llvm_precompilation)
+		if (started || !Emu.IsVsh() || g_cfg.core.ppu_decoder != ppu_decoder_type::llvm ||
+			!uwp_xmb::background_enabled(uwp_xmb::background.load(), uwp_xmb::disabled.load(), g_cfg.core.llvm_precompilation.get()))
 			return;
 
 		u64 serial;
@@ -1509,11 +1516,10 @@ namespace
 			return;
 
 		started = true;
-		if (fs::is_file(g_local_dir + "no_background_compile"))
-			return;
 
 		const std::string done_path = g_local_dir + "background_compile_done";
-		std::string stamp = fmt::format("%s|%s|%s", RPCS3_XBOX_VERSION, utils::get_firmware_version(), fs::get_cache_dir());
+		// Package updates alone do not change the cache format.
+		std::string stamp = fmt::format("v9|%s|%s|%s", uwp_xmb::standard.load() ? "std" : "xmb1", utils::get_firmware_version(), fs::get_cache_dir());
 		if (fs::file f{done_path}; f && f.to_string() == stamp)
 			return;
 
@@ -1672,7 +1678,8 @@ namespace
 		// still hold an older message (e.g. the shader cache's "pipeline object N of N").
 		const u32 total = g_progr_ptotal, done = g_progr_pdone;
 		const u32 ftotal = g_progr_ftotal, fdone = g_progr_fdone;
-		const bool compiling = (total && done < total) || (ftotal && fdone < ftotal);
+		const auto home_phase = uwp_xmb::phase.load();
+		const bool compiling = home_phase != uwp_xmb::stage::idle || (total && done < total) || (ftotal && fdone < ftotal);
 		const std::string text = !compiling && !have_frame && st == shell_state::booting ? std::string(g_progr_text) : std::string{};
 
 		// Over a picture, only when a compile has run 1.5 s (short on-demand compiles don't flash it).
@@ -1722,12 +1729,16 @@ namespace
 			std::string title = text, detail;
 			if (compiling)
 			{
-				title = "Preparing PS3 code on this Xbox";
+				title = uwp_xmb::title(home_phase);
 				if (ftotal)
 					fmt::append(detail, "File %u of %u", fdone, ftotal);
 				if (total)
 					fmt::append(detail, "%sModule %u of %u", ftotal ? ", " : "", done, total);
-				detail += ". ";
+				if (!detail.empty()) detail += ". ";
+				if (home_phase != uwp_xmb::stage::idle)
+					fmt::append(detail, "%u reused, %u new. ", uwp_xmb::hits.load(), uwp_xmb::misses.load());
+				if (const u32 active = uwp_diagnostics::compiling.load())
+					fmt::append(detail, "%u PPU worker%s. ", active, active == 1 ? "" : "s");
 			}
 			fmt::append(detail, "%u:%02u elapsed.\n\nCompiled code is saved for later starts. Keep the same cache drive connected.", secs / 60, secs % 60);
 			const u32* pixels = nullptr;
@@ -2184,7 +2195,8 @@ namespace
 		const bool have_frame = g_xaml_have_frame, frame_live = g_xaml_frame_live;
 		const u32 total = g_progr_ptotal, done = g_progr_pdone;
 		const u32 ftotal = g_progr_ftotal, fdone = g_progr_fdone;
-		const bool compiling = (total && done < total) || (ftotal && fdone < ftotal);
+		const auto home_phase = uwp_xmb::phase.load();
+		const bool compiling = home_phase != uwp_xmb::stage::idle || (total && done < total) || (ftotal && fdone < ftotal);
 		const std::string text = !compiling && !have_frame && st == shell_state::booting ? std::string(g_progr_text) : std::string{};
 
 		const auto now = std::chrono::steady_clock::now();
@@ -2213,12 +2225,16 @@ namespace
 		std::string title = text, detail;
 		if (compiling)
 		{
-			title = "Preparing PS3 code on this Xbox";
+			title = uwp_xmb::title(home_phase);
 			if (ftotal)
 				fmt::append(detail, "File %u of %u", fdone, ftotal);
 			if (total)
 				fmt::append(detail, "%sModule %u of %u", ftotal ? ", " : "", done, total);
-			detail += ". ";
+			if (!detail.empty()) detail += ". ";
+			if (home_phase != uwp_xmb::stage::idle)
+				fmt::append(detail, "%u reused, %u new. ", uwp_xmb::hits.load(), uwp_xmb::misses.load());
+			if (const u32 active = uwp_diagnostics::compiling.load())
+				fmt::append(detail, "%u PPU worker%s. ", active, active == 1 ? "" : "s");
 		}
 		fmt::append(detail, "%u:%02u elapsed.\n\nCompiled code is saved for later starts. Keep the same cache drive connected.", secs / 60, secs % 60);
 
@@ -2244,7 +2260,13 @@ namespace
 		};
 		h.poll_overlay = [](uwp_xaml::overlay_state& ov) { ++uwp_diagnostics::ui; fill_overlay_state(ov); };
 		h.suspending = []() { uwp_diagnostics::suspended = true; uwp_frontend::suspend_game(); };
-		h.resuming = []() { uwp_frontend::resume_game(); uwp_diagnostics::suspended = false; };
+		h.resuming = []()
+		{
+			uwp_frontend::resume_game();
+			std::lock_guard lock(g_frame_mutex);
+			g_frame_timing.gap();
+			uwp_diagnostics::suspended = false;
+		};
 		// An empty LocalState/system_styles file keeps the standard (Windows 10) control styles.
 		h.winui_styles = !fs::is_file(get_local_state_dir() + "system_styles");
 		return uwp_xaml::run(h);
@@ -2258,6 +2280,23 @@ void uwp_get_display_size(u32& width, u32& height)
 	height = c_display_height;
 }
 
+std::string uwp_timing::pause_summary()
+{
+	uwp_timing::meter sample;
+	{
+		std::lock_guard lock(g_frame_mutex);
+		sample = g_frame_timing;
+	}
+	if (!sample.recent.count)
+		return "Measuring game frames. Play for at least five seconds.";
+	std::string out;
+	if (sample.first.time >= 30'000'000)
+		fmt::append(out, "First 30 s averaged %.1f FPS, %u gaps over 50 ms.\n", sample.first.fps(), sample.first.slow);
+	fmt::append(out, "Last %.1f s sample averaged %.1f FPS, %u gaps over 50 ms. Longest %.1f ms.",
+		sample.recent.time / 1'000'000., sample.recent.fps(), sample.recent.slow, sample.recent.longest / 1000.);
+	return out;
+}
+
 void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height)
 {
 	std::lock_guard spare_lock(g_frame_spare_mutex);
@@ -2268,6 +2307,8 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height)
 		g_frame_width = width;
 		g_frame_height = height;
 		g_frame_serial++;
+		if (g_state == shell_state::running && !uwp_diagnostics::paused.load() && !uwp_diagnostics::suspended.load())
+			g_frame_timing.frame(get_system_time());
 	}
 	++uwp_diagnostics::frames;
 	g_frame_ready.notify_one();
