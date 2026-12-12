@@ -98,7 +98,7 @@ namespace rsx
 		return {};
 	}
 
-	// Samples g_uwp_rsx_where every 1 ms. Frames of 60 ms or more are logged with their most common
+	// Samples g_uwp_rsx_where every 4 ms. Frames of 60 ms or more are logged with their most common
 	// samples and the RSX thread's CPU time (low CPU time = it was waiting or not scheduled).
 	// A fatal error ends the RSX thread without unwinding its stack, so the stop flag is shared on the
 	// heap, and the sampler also ends when the next RSX run starts (the old thread object is gone then).
@@ -108,7 +108,8 @@ namespace rsx
 			"zcull", "fifo wait", "external pause", "semaphore", "frame limit", "submit", "query", "fence", "invalidate",
 			"fifo fetch", "fifo spin" };
 
-		thread_ctrl::set_native_priority(1);
+		// A diagnostic wake should not preempt the mixer or the game.
+		thread_ctrl::set_native_priority(-1);
 
 		std::vector<std::pair<u32, u32>> hist;
 		u32 frame = g_uwp_rsx_frame.observe(), samples = 0, logged = 0;
@@ -116,7 +117,7 @@ namespace rsx
 
 		while (!stop->observe() && g_uwp_rsx_runs.observe() == run)
 		{
-			std::this_thread::sleep_for(1ms);
+			std::this_thread::sleep_for(4ms);
 
 			if (const u32 f = g_uwp_rsx_frame.observe(); f != frame)
 			{

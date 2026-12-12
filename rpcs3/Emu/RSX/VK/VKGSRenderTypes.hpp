@@ -11,6 +11,10 @@
 #include "Utilities/mutex.h"
 #include "util/asm.hpp"
 
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_retirement.h"
+#endif
+
 #include <optional>
 #include <thread>
 
@@ -89,11 +93,11 @@ namespace vk
 		// when it reuses the buffer, up to 512 submissions later. A scene with many copies piles up
 		// gigabytes that way (GTA V). Resetting finished command buffers early returns that memory.
 		// Must run on the thread that records into this chain's pool.
-		void trim()
+		bool trim()
 		{
 			if (!poke())
 			{
-				return;
+				return false;
 			}
 
 			std::lock_guard lock(guard_mutex);
@@ -103,6 +107,7 @@ namespace vk
 				vk::command_buffer::reset();
 				needs_trim = false;
 			}
+			return !is_pending && !needs_trim && !is_open;
 		}
 #endif
 
@@ -355,6 +360,9 @@ namespace vk
 
 		void create(command_pool& pool, vk::command_buffer::access_type_hint access)
 		{
+#ifdef RPCS3_UWP
+			m_retirement = {};
+#endif
 			for (auto& cb : m_cb_list)
 			{
 				cb.create(pool);
@@ -405,19 +413,23 @@ namespace vk
 		}
 
 #ifdef RPCS3_UWP
-		// Reset every finished command buffer except the current one (see command_buffer_chunk::trim)
+		// Every switch of the primary pool passes here, including hard syncs.
+		// Secondary buffers can be used from other threads and still use next().
+		command_buffer_chunk* next_primary()
+		{
+			const u32 old = m_current_index % Count;
+			auto* result = next();
+			m_retirement.advance(old, m_current_index % Count);
+			return result;
+		}
+
 		void trim()
 		{
-			const u32 current = m_current_index % Count;
-
-			for (u32 i = 0; i < Count; i++)
-			{
-				if (i != current)
-				{
-					m_cb_list[i].trim();
-				}
-			}
+			m_retirement.visit([this](usz i) { return m_cb_list[i].trim(); });
 		}
+
+	private:
+		uwp_vk::retirement<Count> m_retirement;
 #endif
 	};
 }

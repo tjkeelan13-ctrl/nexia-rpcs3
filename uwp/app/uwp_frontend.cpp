@@ -14,6 +14,7 @@
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
 #include "uwp_couch.h"
+#include "uwp_output.h"
 #include "uwp_firmware.h"
 #include "uwp_game_download.h"
 #include "uwp_link_inbox.h"
@@ -2089,6 +2090,10 @@ namespace uwp_frontend
 		std::vector<setting_item> make_settings()
 		{
 			return {
+				{"Xbox output", nullptr, {}, "Press A to switch between 720p and 1080p. Restart Nexia to apply. 720p reduces frame transfers. Internal resolution is unchanged.", []()
+				{
+					set_local_option(uwp_output::prefer_1080p, "output_1080p", !uwp_output::prefer_1080p.load());
+				}, []() { return std::string(uwp_output::prefer_1080p.load() ? "1080p" : "720p"); }},
 				{"Resolution scale", &g_cfg.video.resolution_scale_percent, {"50", "75", "100", "150", "200", "300"}, "Internal rendering resolution in percent of 720p."},
 				{"Frame limit", &g_cfg.video.frame_limit, {}, "Auto follows the game's refresh rate."},
 				{"VSync", &g_cfg.video.vsync, {}, {}},

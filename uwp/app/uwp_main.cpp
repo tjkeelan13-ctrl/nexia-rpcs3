@@ -20,6 +20,7 @@
 #include "uwp_compile_work.h"
 #include "uwp_couch.h"
 #include "uwp_frame_timing.h"
+#include "uwp_output.h"
 #include "uwp_localized.h"
 #include "uwp_storage.h"
 #include "uwp_xaml.h"
@@ -120,10 +121,6 @@ namespace
 
 	atomic_t<shell_state> g_state{shell_state::booting};
 
-	// Output size of the emulated display; matches the CoreWindow swapchain.
-	constexpr u32 c_display_width = 1920;
-	constexpr u32 c_display_height = 1080;
-
 	// Latest frame from the Vulkan renderer, picked up by the UI thread.
 	std::mutex g_frame_mutex;
 	uwp_timing::meter g_frame_timing; // protected by g_frame_mutex
@@ -162,8 +159,8 @@ namespace
 		draw_context_t make_context() override { return nullptr; }
 		void set_current(draw_context_t) override {}
 		void flip(draw_context_t, bool) override {}
-		int client_width() override { return c_display_width; }
-		int client_height() override { return c_display_height; }
+		int client_width() override { return uwp_output::active.width; }
+		int client_height() override { return uwp_output::active.height; }
 		f64 client_display_rate() override { return 60.0; }
 		bool has_alpha() override { return false; }
 
@@ -1619,6 +1616,7 @@ namespace
 		bool frame_live = false; // a frame counts as live until it has gone a second without changing
 		ID3D11Texture2D* texture = nullptr;
 		u64 serial = 0; // Last submitted image observed under g_frame_mutex.
+		const u8* pixels = nullptr; // Owned by the render thread until its next update.
 	};
 
 	game_frame update_game_frame(ID3D11Device* dev, ID3D11DeviceContext* ctx, shell_state st, bool new_game = false)
@@ -1638,13 +1636,13 @@ namespace
 				shown_serial = 0;
 			}
 			serial = g_frame_serial;
-			if (g_frame_serial && g_frame_width == c_display_width && g_frame_height == c_display_height)
+			if (g_frame_serial && g_frame_width == uwp_output::active.width && g_frame_height == uwp_output::active.height)
 			{
-				if (!frame_tex)
+				if (!uwp_output::active.direct && !frame_tex)
 				{
 					D3D11_TEXTURE2D_DESC td{};
-					td.Width = c_display_width;
-					td.Height = c_display_height;
+					td.Width = uwp_output::active.width;
+					td.Height = uwp_output::active.height;
 					td.MipLevels = 1;
 					td.ArraySize = 1;
 					td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -1652,22 +1650,22 @@ namespace
 					td.Usage = D3D11_USAGE_DEFAULT;
 					dev->CreateTexture2D(&td, nullptr, &frame_tex);
 				}
-				if (frame_tex && shown_serial != g_frame_serial)
+				if ((uwp_output::active.direct || frame_tex) && shown_serial != g_frame_serial)
 				{
 					g_frame_pixels.swap(shown_pixels);
 					shown_serial = g_frame_serial;
 					upload = true;
 				}
-				have_frame = frame_tex != nullptr;
+				have_frame = uwp_output::active.direct ? !shown_pixels.empty() : frame_tex != nullptr;
 			}
 		}
-		if (upload)
-			ctx->UpdateSubresource(frame_tex, 0, nullptr, shown_pixels.data(), c_display_width * 4, 0);
+		if (upload && frame_tex)
+			ctx->UpdateSubresource(frame_tex, 0, nullptr, shown_pixels.data(), uwp_output::active.width * 4, 0);
 
 		static auto last_new_frame = std::chrono::steady_clock::now();
 		if (upload)
 			last_new_frame = std::chrono::steady_clock::now();
-		return {have_frame, have_frame && std::chrono::steady_clock::now() - last_new_frame < std::chrono::seconds(1), frame_tex, serial};
+		return {have_frame, have_frame && std::chrono::steady_clock::now() - last_new_frame < std::chrono::seconds(1), frame_tex, serial, shown_pixels.data()};
 	}
 
 	// While a game boots without a frame (first boots compile PPU code for minutes), or while
@@ -2046,8 +2044,8 @@ namespace
 		dxdev->GetAdapter(&adapter);
 		adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory));
 		DXGI_SWAP_CHAIN_DESC1 desc{};
-		desc.Width = c_display_width;
-		desc.Height = c_display_height;
+		desc.Width = uwp_output::active.width;
+		desc.Height = uwp_output::active.height;
 		desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
 		desc.SampleDesc.Count = 1;
 		desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -2056,6 +2054,7 @@ namespace
 		desc.Scaling = DXGI_SCALING_STRETCH;
 		desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 		const HRESULT hr_sc = factory->CreateSwapChainForComposition(g.dev, &desc, nullptr, &g.sc);
+		sys_log.notice("UWP: XAML output %ux%u", desc.Width, desc.Height);
 		sys_log.notice("UWP: CreateSwapChainForComposition: 0x%08x", static_cast<u32>(hr_sc));
 		if (SUCCEEDED(hr_sc))
 		{
@@ -2122,7 +2121,12 @@ namespace
 			{
 				ID3D11Resource* target = nullptr;
 				g.rtv->GetResource(&target);
-				g.ctx->CopyResource(target, game.texture);
+				// In 720p mode upload directly to the current flip buffer. The
+				// retained CPU frame also covers the once-a-second idle redraw.
+				if (uwp_output::active.direct)
+					g.ctx->UpdateSubresource(target, 0, nullptr, game.pixels, uwp_output::active.width * 4, 0);
+				else
+					g.ctx->CopyResource(target, game.texture);
 				target->Release();
 			}
 			else
@@ -2289,8 +2293,8 @@ namespace
 // Used by the Vulkan renderer's UWP swapchain (Emu/RSX/VK/vkutils/swapchain_uwp.hpp).
 void uwp_get_display_size(u32& width, u32& height)
 {
-	width = c_display_width;
-	height = c_display_height;
+	width = uwp_output::active.width;
+	height = uwp_output::active.height;
 }
 
 std::string uwp_timing::pause_summary()
@@ -2352,10 +2356,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 
 	// The menu is XAML. An empty LocalState/legacy_ui file selects the software-drawn menu of the
 	// earlier builds instead (a way back while the XAML shell is new on the console).
-	if (!fs::is_file(get_local_state_dir() + "legacy_ui"))
+	const auto local = get_local_state_dir();
+	uwp_output::prefer_1080p = fs::is_file(local + "output_1080p");
+	if (!fs::is_file(local + "legacy_ui"))
 	{
+		uwp_output::active = uwp_output::choose(true, uwp_output::prefer_1080p.load());
 		if (run_xaml_app() == 0)
 			return 0;
+		uwp_output::active = uwp_output::choose(false, true);
 		// Application.Start failed before any window: fall through to the software-drawn menu.
 		sys_log.error("UWP: the XAML shell didn't start, using the software-drawn menu");
 	}

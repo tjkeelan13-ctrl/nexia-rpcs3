@@ -9,7 +9,7 @@
 namespace rsx
 {
 #ifdef RPCS3_UWP
-	// Xbox hitch sampler (RSXThread.cpp): a helper thread reads every 1 ms what the RSX thread is
+	// Xbox hitch sampler (RSXThread.cpp): a helper thread reads every 4 ms what the RSX thread is
 	// doing, as phase << 16 | the FIFO method being run, and logs where slow frames spent their time.
 	enum uwp_rsx_phase : u32
 	{
@@ -71,7 +71,7 @@ namespace rsx
 		f64 setup_ms = 0, vertex_ms = 0, texture_ms = 0, draw_ms = 0;
 		u32 draws = 0, submits = 0;
 		f64 mem_poll_ago_ms = -1;
-		std::string rsx_phases; // the 1 ms sampler's top phases, e.g. "fifo idle 61%; semaphore 22%;"
+		std::string rsx_phases; // the 4 ms sampler's top phases, e.g. "fifo idle 61%; semaphore 22%;"
 	};
 
 	struct uwp_perf_window
