@@ -210,6 +210,12 @@ Logs: `LocalState/rpcs3/RPCS3.log` and `LocalState/mesa.log`; the previous run's
 `RPCS3.game.log` (written when the game stops, or at the next launch). `LocalState/memory.log` (and `memory.prev.log`) keeps the
 app memory trend even when RPCS3.log has hit its size cap. A fatal error shows its log line on the red screen.
 
+## Xbox graphics event queue
+
+Beta 0.1.35.24 backports [RPCS3 #20139](https://github.com/RPCS3/rpcs3/pull/20139) to this fork's context API. A full graphics event queue used to leave the sender holding the context lock during the retry delay. The interrupt handler can now acquire it to drain the queue. Before resending, the sender reacquires the lock and checks the context ID, driver and event port. A lost or replaced context cancels the retry.
+
+Report bit 2048 indicates that a full queue triggered this path at least once during a session. A retry can be normal. The intended hardware test is to launch the same game with the same settings, keep the cache, and confirm whether loading completes. This does not change SPU settings, networking or the memory limit.
+
 ## Private Xbox crash reports
 
 The beta saves diagnostic counters in LocalState/diagnostics. Uploads are off by default. The fork owner can open [Nexia Xbox Diagnostics](https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/), sign in, and generate a single-use eight-digit code. On Xbox select **Settings → Crash reports → Pair Xbox**. A test report confirms delivery. Disconnect in the same menu to stop sending. Revoke the pairing on the site to invalidate the console credential. Keep the local pairing file private.

@@ -135,7 +135,7 @@ namespace uwp_diagnostics
 			return true;
 		};
 		for (int i = 0; i < 4; ++i) if (!take(i == 3 ? '|' : '.', 65535)) return false;
-		if (!take('|', 2047) || !take('|', UINT32_MAX)) return false;
+		if (!take('|', 4095) || !take('|', UINT32_MAX)) return false;
 		for (int i = 0; i < 13; ++i)
 		{
 			for (int j = 0; j < 18; ++j) if (!take(',', UINT32_MAX)) return false;

@@ -36,8 +36,8 @@ int main()
 	assert(!valid(body.substr(0, 18)));
 	assert(!valid(encode(event::test, id, "0.1.35.23|user", 0, 0, d)));
 	assert(!valid(encode(event::stall, "https://example.com/path?secret=1", "0.1.35.23", 0, 0, d)));
-	assert(!valid(encode(event::stall, id, "0.1.35.23", 2048, 0, d)));
-	assert(valid(encode(event::interrupted, id, "0.1.35.23", 2047, UINT32_MAX, d)));
+	assert(!valid(encode(event::stall, id, "0.1.35.24", 4096, 0, d)));
+	assert(valid(encode(event::interrupted, id, "0.1.35.24", 4095, UINT32_MAX, d)));
 	assert(valid(encode(event::previous, id, "0.0.0.0", 64, 0, detector{})));
 	std::cout << body << '\n';
 	++o.frame;

@@ -16,7 +16,8 @@ namespace uwp_diagnostics
 	enum fault : std::uint32_t
 	{
 		fatal = 1, device_lost = 2, memory_error = 4, ppu = 8, graphics = 16,
-		stop_timeout = 32, frame_gap = 64, resumed = 128, heap_error = 256, spu = 512, link_error = 1024
+		stop_timeout = 32, frame_gap = 64, resumed = 128, heap_error = 256, spu = 512, link_error = 1024,
+		rsx_queue_busy = 2048
 	};
 
 	struct progress
