@@ -1,4 +1,7 @@
 #pragma once
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_compile_work.h"
+#endif
 #include "Utilities/lockless.h"
 #include "VKProgramPipeline.h"
 #include "vkutils/graphics_pipeline_state.hpp"
@@ -219,6 +222,10 @@ namespace vk
 
 		const vk::render_device* m_device = nullptr;
 		lf_queue<pipe_compiler_job> m_work_queue;
+#ifdef RPCS3_UWP
+		uwp_work::pipeline_load m_load;
+		friend pipe_compiler* get_pipe_compiler();
+#endif
 		VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
 
 		std::unique_ptr<glsl::program> int_compile_compute_pipe(

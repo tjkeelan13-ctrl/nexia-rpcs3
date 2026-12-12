@@ -1,5 +1,6 @@
 #pragma once
 
+#include "uwp_compile_work.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -178,32 +179,15 @@ namespace uwp_spu
 		}
 	};
 
-	// A worker can be busy with a private batch even when its public queue is empty.
-	template <typename Load>
-	std::uint32_t least_loaded(std::uint32_t start, std::uint32_t count, Load load)
-	{
-		std::uint32_t best = start % count;
-		auto min_work = load(best);
-		for (std::uint32_t i = 1; i < count && min_work; ++i)
-		{
-			const auto candidate = (start + i) % count;
-			const auto work = load(candidate);
-			if (work < min_work)
-			{
-				best = candidate;
-				min_work = work;
-			}
-		}
-		return best;
-	}
+	using uwp_work::least_loaded;
 
-	// Keep at most one waiting item behind a running compile. Leave the rest
-	// with the profiler so a newly hot block can still move ahead of cold work.
+	// Leave waiting work in the profiler. The next free worker can take the
+	// hottest block even if another worker is busy with a long compile.
 	template <typename Load>
 	std::uint32_t next_worker(std::uint32_t start, std::uint32_t count, Load load)
 	{
 		if (!count) return 0;
 		const auto index = least_loaded(start, count, load);
-		return load(index) < 2 ? index : count;
+		return load(index) == 0 ? index : count;
 	}
 }

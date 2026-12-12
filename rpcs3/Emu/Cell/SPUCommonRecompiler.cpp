@@ -9457,15 +9457,15 @@ struct spu_llvm
 			}
 
 #ifdef RPCS3_UWP
-			// Limit private batches. Previously a burst at first boot could strand a
-			// frequently executed block behind hundreds of unprofiled ones.
+			// Do not strand a newly hot block behind a long compile. Keep
+			// profiling until a worker is free to take the next assignment.
 			const u32 available = uwp_spu::next_worker(worker_index, worker_count,
 				[&](u32 index) { return (workers.begin() + index)->outstanding.load(); });
 			if (available == worker_count)
 			{
 				// UWP wakes an idle worker on dispatch, so no pending wake is
 				// needed to make progress here. Recheck incoming work and abort.
-				thread_ctrl::wait_for(500, false);
+				thread_ctrl::wait_for(200, false);
 				continue;
 			}
 			worker_index = available;

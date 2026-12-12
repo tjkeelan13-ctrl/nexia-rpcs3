@@ -103,6 +103,31 @@ static void test_sticks()
 
 int main()
 {
+	// In-flight and private batches are counted until the callback returns.
+	uwp_work::pipeline_load worker;
+	worker.reserve();
+	worker.reserve();
+	{
+		uwp_work::pipeline_load::running active(worker);
+		assert(worker.count == 2 && uwp_work::busy == 1);
+	}
+	assert(worker.count == 1 && !uwp_work::busy);
+	{ uwp_work::pipeline_load::running active(worker); }
+	assert(!worker.count && !uwp_work::busy);
+	static_assert(!uwp_work::save_due(false, true, false, 140'000'000));
+	static_assert(!uwp_work::save_due(true, true, true, 60'000'000));
+	static_assert(uwp_work::save_due(true, false, true, 120'000'000));
+	static_assert(uwp_work::save_due(true, true, false, 10'000'000));
+
+	uwp_timing::meter generation;
+	generation.frame(1, 10, 20);
+	generation.frame(2'000'001, 13, 30);
+	generation.gap();
+	generation.frame(32'000'001, 600, 700);
+	generation.frame(33'000'001, 1, 1);
+	generation.frame(35'000'001, 6, 4);
+	assert(generation.recent.spu_jobs == 8 && generation.recent.pipelines == 13);
+
 	test_spu_startup();
 	test_sticks();
 	using namespace uwp_xmb;

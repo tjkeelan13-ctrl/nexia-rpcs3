@@ -154,6 +154,9 @@ namespace vk
 					break;
 				}
 
+#ifdef RPCS3_UWP
+				uwp_work::pipeline_load::running account(m_load);
+#endif
 				if (!job.is_graphics_job)
 				{
 					auto compiled = int_compile_compute_pipe(job.compute_data, job.inputs, job.flags);
@@ -345,6 +348,9 @@ namespace vk
 			return int_compile_compute_pipe(create_info, cs_inputs, flags);
 		}
 
+#ifdef RPCS3_UWP
+		m_load.reserve();
+#endif
 		m_work_queue.push(create_info, cs_inputs, flags, callback);
 		return {};
 	}
@@ -374,6 +380,9 @@ namespace vk
 			return int_compile_graphics_pipe(create_info, modules, vs_inputs, fs_inputs, flags);
 		}
 
+#ifdef RPCS3_UWP
+		m_load.reserve();
+#endif
 		m_work_queue.push(create_info, modules, vs_inputs, fs_inputs, flags, callback);
 		return {};
 	}
@@ -394,6 +403,9 @@ namespace vk
 		}
 
 		glsl::shader* shaders[] = { vs, fs };
+#ifdef RPCS3_UWP
+		m_load.reserve();
+#endif
 		m_work_queue.push(create_info, shaders, vs_inputs, fs_inputs, flags, callback);
 		return {};
 	}
@@ -410,6 +422,9 @@ namespace vk
 			return int_compile_graphics_pipe(get_create_info, vs_inputs, fs_inputs, flags);
 		}
 
+#ifdef RPCS3_UWP
+		m_load.reserve();
+#endif
 		m_work_queue.push(get_create_info, vs_inputs, fs_inputs, flags, callback);
 		return {};
 	}
@@ -488,7 +503,7 @@ namespace vk
 				g_uwp_pipelines_saved = g_uwp_pipelines_created.load();
 				uwp_saver_set_phase(uwp_saver_waiting);
 
-				// Save 10 s after the last new pipeline, or every minute while they keep coming
+				// Save after a quiet interval. Delay snapshots during heavy scene changes.
 				g_uwp_cache_saver = std::make_unique<named_thread<std::function<void()>>>("VK Pipeline Cache Saver", []()
 				{
 					u64 saved = g_uwp_pipelines_created, seen = saved, last_save = get_system_time();
@@ -512,11 +527,12 @@ namespace vk
 						const bool quiet = now_count == seen;
 						seen = now_count;
 
-						if (now_count != saved && (quiet || get_system_time() - last_save >= 60'000'000))
+						if (uwp_work::save_due(now_count != saved, quiet, uwp_work::busy.load() != 0, get_system_time() - last_save))
 						{
 							uwp_save_pipeline_cache();
 							uwp_saver_set_phase(uwp_saver_waiting);
-							saved = now_count;
+							// A busy driver can decline the snapshot. Keep dirty data eligible.
+							saved = g_uwp_pipelines_saved.load();
 							last_save = get_system_time();
 						}
 					}
@@ -621,8 +637,18 @@ namespace vk
 	pipe_compiler* get_pipe_compiler()
 	{
 		ensure(g_pipe_compilers);
+#ifdef RPCS3_UWP
+		auto* const workers = g_pipe_compilers->begin();
+		const auto index = uwp_work::least_loaded(static_cast<u32>(g_compiler_index++),
+			static_cast<u32>(g_num_pipe_compilers), [workers](u32 i)
+			{
+				return (workers + i)->m_load.count.load(std::memory_order_relaxed);
+			});
+		return workers + index;
+#else
 		int thread_index = g_compiler_index++;
 
 		return g_pipe_compilers.get()->begin() + (thread_index % g_num_pipe_compilers);
+#endif
 	}
 }

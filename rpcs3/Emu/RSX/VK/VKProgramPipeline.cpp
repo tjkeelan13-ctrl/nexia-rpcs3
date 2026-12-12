@@ -1,4 +1,7 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_compile_work.h"
+#endif
 #include "VKProgramPipeline.h"
 #include "VKResourceManager.h"
 #include "vkutils/descriptors.h"
@@ -311,6 +314,7 @@ namespace vk
 				const u64 n = ++s_count, total = s_us += us;
 #ifdef RPCS3_UWP
 				g_uwp_pipelines_created++;
+				++uwp_work::pipeline_builds;
 #endif
 
 				if (us >= 50'000 || (n & (n - 1)) == 0)

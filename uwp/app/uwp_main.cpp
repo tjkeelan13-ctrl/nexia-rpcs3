@@ -17,6 +17,7 @@
 #include "uwp_diagnostics.h"
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
+#include "uwp_compile_work.h"
 #include "uwp_couch.h"
 #include "uwp_frame_timing.h"
 #include "uwp_localized.h"
@@ -2300,8 +2301,9 @@ std::string uwp_timing::pause_summary()
 	std::string out;
 	if (sample.first.time >= 30'000'000)
 		fmt::append(out, "First 30 s averaged %.1f FPS, %u gaps over 50 ms.\n", sample.first.fps(), sample.first.slow);
-	fmt::append(out, "Last %.1f s sample averaged %.1f FPS, %u gaps over 50 ms. Longest %.1f ms.",
-		sample.recent.time / 1'000'000., sample.recent.fps(), sample.recent.slow, sample.recent.longest / 1000.);
+	fmt::append(out, "Last %.1f s   %.1f FPS   %u gaps >50 ms   Max %.1f ms   SPU queued %u   Pipelines built %u",
+		sample.recent.time / 1'000'000., sample.recent.fps(), sample.recent.slow, sample.recent.longest / 1000.,
+		sample.recent.spu_jobs, sample.recent.pipelines);
 	return out;
 }
 
@@ -2316,7 +2318,7 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height)
 		g_frame_height = height;
 		g_frame_serial++;
 		if (g_state == shell_state::running && !uwp_diagnostics::paused.load() && !uwp_diagnostics::suspended.load())
-			g_frame_timing.frame(get_system_time());
+			g_frame_timing.frame(get_system_time(), uwp_diagnostics::spu_queued.load(), uwp_work::pipeline_builds.load());
 	}
 	++uwp_diagnostics::frames;
 	g_frame_ready.notify_one();

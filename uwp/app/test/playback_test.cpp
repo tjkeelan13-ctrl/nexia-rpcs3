@@ -79,7 +79,10 @@ int main()
 	queue.fill(2);
 	assert(uwp_spu::next_worker(1, 4, load) == 4);
 	queue[2] = 1;
+	assert(uwp_spu::next_worker(3, 4, load) == 4); // one busy worker is still busy
+	queue[2] = 0;
 	assert(uwp_spu::next_worker(3, 4, load) == 2);
+	queue[2] = 1;
 	queue[0] = 0;
 	assert(uwp_spu::next_worker(2, 4, load) == 0);
 	assert(uwp_spu::next_worker(0, 0, load) == 0);
