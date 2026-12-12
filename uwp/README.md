@@ -346,3 +346,33 @@ This build includes ten selected changes from RPCS3 through December 9. The Xbox
 Keep the game update, cache drive and graphics settings fixed. In LittleBigPlanet, replay the same section of a story level twice after visiting the Pod. Hold **View + Menu** during the same stretch of steady play on each run. Check the picture during pauses, scene transitions and after restarting the game. Compare Quick on .29 and .30 first, then repeat on .30 with Gameplay.
 
 The pause menu shows the last completed window of about five seconds. Compare gaps over 50 ms and the longest gap alongside FPS. **GPU fence** and **Frame copy** show the readback wait and the copy into the shell for the frame ending that longest gap. They can overlap other work. They do not cover the whole rendering process. SPU jobs queued and pipelines completed cover the full window. The extra timings stay on the console. Hardware tests are needed to measure the effect on gameplay.
+
+## Xbox beta 0.1.35.31
+
+### Speech, music and frame pacing
+
+**Settings > Audio buffer length** now defaults to 100 ms. On the first launch this replaces the old global 34 ms value when buffering is enabled, including a manually selected 34 ms. Other values, per-game overrides, disabled buffering and time stretching preferences are preserved. A larger reserve adds sound delay. Try 75 ms if you hear a delay or 150 ms if you still hear gaps and the pause menu shows a shortage. You can return to 34 ms. The mixer gives a silent port less time to hold back ready audio on other ports. The XAudio2 backend retains each submitted buffer until playback releases it and fades the edges of short callbacks.
+
+**Settings > Xbox output** defaults to 720p in the XAML shell. This cuts the final BGRA transfer from 8,294,400 to 3,686,400 bytes per frame and uploads directly to the display buffer. The internal resolution setting stays the same. The image may look softer. Select 1080p and restart Nexia to use the previous path. The legacy shell stays at 1080p. The Xbox Vulkan renderer checks only outstanding primary command buffers for cleanup, and the background RSX sampler runs less often.
+
+The host tests model an initially full audio reserve, a 48 kHz producer with 256-sample blocks and a 10 ms output callback. A simulated 121.2 ms interruption produced 92 ms of missing output at 34 ms and 26 ms at 100 ms. The command-buffer test compared 24,000 queue switches with variable completion delays and identical outstanding work. It visited 101,608 candidates versus 12,264,000 previously. These results cover isolated components. Xbox gameplay, multi-controller load and audio latency still need console measurements.
+
+For a repeatable comparison, replay the same tutorial section with warm caches and the same players. Compare the number of gaps over 50 ms per minute, p95/p99 frame times and audio shortage per minute. The pause menu shows a five-second sample and the worst interval in it. A long submit gap points to work before delivery. RSX idle can include deliberate waiting. CPU and GPU timings can overlap. Audio short measures unfilled output time before fading. A decoded track can still be silent even when that counter is zero.
+
+### Private reports
+
+**Settings > Crash reports** shows Paired or Local only. Pairing is optional. Paired installations, including existing pairings, automatically send numeric summaries of all games to the owner's private inbox. Use Disconnect to stop and clear pending gameplay summaries. Unpaired installations have no gameplay uploads. Raw logs, recordings, images, titles, save data, usernames and paths are excluded. Reports contain a random per-report ID, build number and counters. The background monitor can queue four gameplay summaries separately from eight incident reports while offline.
+
+The first window ends after 30 seconds of game frames. Additional windows end after five minutes of active frames, at a pause with 30 or more new seconds, or on normal stop with at least five new seconds. Pauses are excluded. A hard exit may lose an unfinished window. Format 7 contains one row of 30 unsigned integers and zero fault flags and GPU error.
+
+| Zero-based fields | Meaning in order |
+| --- | --- |
+| 0–6 | Elapsed ms, frame intervals, gaps over 50 and 100 ms, p95 and p99 rounded up to ms (capped at 1000), longest interval in µs |
+| 7–8 | Last sampled memory use and limit in MiB |
+| 9–14 | Worst interval in µs for submit spacing, RSX idle, renderer fence waits, queue submissions, final frame fence and shell copy |
+| 15–16 | Completed pipelines and queued SPU jobs |
+| 17–20 | XAudio requested ms, unfilled µs, short callbacks and rejected requests |
+| 21–23 | Mixed, untouched and partially untouched guest blocks. Untouched blocks can be intentional silence |
+| 24–26 | Audio target ms (0 when disabled), time stretching flag and display height |
+| 27–28 | Intervals over 50 ms with short callbacks and with pipeline completions. These indicate overlap only |
+| 29 | Window ending at first 30 seconds (1), regular interval (2), pause (3) or stop (4) |
