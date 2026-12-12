@@ -153,6 +153,10 @@ void XAudio2Backend::CloseUnlocked()
 		}
 
 		m_source_voice->DestroyVoice();
+#ifdef RPCS3_UWP
+		m_slots.reset();
+		m_edges = {};
+#endif
 		m_source_voice = nullptr;
 	}
 
@@ -195,6 +199,9 @@ void XAudio2Backend::Pause()
 		std::lock_guard lock(m_cb_mutex);
 		m_playing = false;
 		m_last_sample.fill(0);
+#ifdef RPCS3_UWP
+		m_edges = {};
+#endif
 	}
 
 	if (HRESULT hr = m_source_voice->FlushSourceBuffers(); FAILED(hr))
@@ -301,7 +308,12 @@ bool XAudio2Backend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSi
 		XAudio.error("SetVolume() failed: %s (0x%08x)", std::system_category().message(hr), static_cast<u32>(hr));
 	}
 
-	m_data_buf.resize(get_sampling_rate() * get_sample_size() * get_channels() * INTERNAL_BUF_SIZE_MS / 1000);
+	const auto capacity = get_sampling_rate() * get_sample_size() * get_channels() * INTERNAL_BUF_SIZE_MS / 1000;
+#ifdef RPCS3_UWP
+	m_data_buf.resize(capacity * uwp_audio::slot_pool::count);
+#else
+	m_data_buf.resize(capacity);
+#endif
 
 	if (use_default_device)
 	{
@@ -347,6 +359,42 @@ void XAudio2Backend::OnVoiceProcessingPassStart(UINT32 BytesRequired) noexcept
 	std::unique_lock lock(m_cb_mutex, std::defer_lock);
 	if (BytesRequired && !m_reset_req.observe() && lock.try_lock_for(std::chrono::microseconds{50}) && m_write_callback && m_playing)
 	{
+#ifdef RPCS3_UWP
+		const auto capacity = m_data_buf.size() / uwp_audio::slot_pool::count;
+		const u32 stride = get_sample_size() * get_channels();
+		if (BytesRequired > capacity || !stride || BytesRequired % stride)
+		{
+			++uwp_audio::totals.rejected;
+			return;
+		}
+		const auto index = m_slots.claim();
+		if (index == uwp_audio::slot_pool::count)
+		{
+			++uwp_audio::totals.rejected;
+			return;
+		}
+		u8* data = m_data_buf.data() + index * capacity;
+		const u32 requested = BytesRequired / stride;
+		const u32 supplied = std::min(m_write_callback(BytesRequired, data), BytesRequired) / stride;
+		if (get_convert_to_s16())
+			m_edges.finish<s16>(data, m_last_sample.data(), get_channels(), get_sampling_rate(), requested, supplied);
+		else
+			m_edges.finish<f32>(data, m_last_sample.data(), get_channels(), get_sampling_rate(), requested, supplied);
+
+		XAUDIO2_BUFFER buffer{};
+		buffer.AudioBytes = BytesRequired;
+		buffer.pAudioData = data;
+		buffer.pContext = &m_slots.taken[index];
+		if (FAILED(m_source_voice->SubmitSourceBuffer(&buffer)))
+		{
+			uwp_audio::slot_pool::release(buffer.pContext);
+			++uwp_audio::totals.rejected;
+		}
+		else
+		{
+			uwp_audio::totals.output(requested, supplied, get_sampling_rate());
+		}
+#else
 		ensure(BytesRequired <= m_data_buf.size(), "XAudio internal buffer is too small. Report to developers!");
 
 		const u32 sample_size = get_sample_size() * get_channels();
@@ -368,6 +416,7 @@ void XAudio2Backend::OnVoiceProcessingPassStart(UINT32 BytesRequired) noexcept
 		buffer.pAudioData = static_cast<const BYTE*>(m_data_buf.data());
 		// Avoid logging in callback and assume that this always succeeds, all errors are caught by error callback anyway
 		m_source_voice->SubmitSourceBuffer(&buffer);
+#endif
 	}
 }
 

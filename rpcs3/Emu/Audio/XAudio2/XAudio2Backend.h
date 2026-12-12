@@ -5,6 +5,9 @@
 #endif
 
 #include "Emu/Audio/AudioBackend.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_audio.h"
+#endif
 
 #include <initguid.h>
 #include <xaudio2.h>
@@ -49,6 +52,10 @@ private:
 	bool m_default_dev_changed = false;
 
 	std::vector<u8> m_data_buf{};
+#ifdef RPCS3_UWP
+	uwp_audio::slot_pool m_slots;
+	uwp_audio::edges m_edges;
+#endif
 	std::array<u8, sizeof(float) * static_cast<u32>(AudioChannelCnt::SURROUND_7_1)> m_last_sample{};
 
 	atomic_t<bool> m_reset_req = false;
@@ -58,7 +65,11 @@ private:
 	void OnVoiceProcessingPassEnd() noexcept override {}
 	void OnStreamEnd() noexcept override {}
 	void OnBufferStart(void* /* pBufferContext */) noexcept override {}
+#ifdef RPCS3_UWP
+	void OnBufferEnd(void* context) noexcept override { uwp_audio::slot_pool::release(context); }
+#else
 	void OnBufferEnd(void* /* pBufferContext*/) noexcept override {}
+#endif
 	void OnLoopEnd(void* /* pBufferContext */) noexcept override {}
 	void OnVoiceError(void* /* pBufferContext */, HRESULT /* Error */) noexcept override {}
 

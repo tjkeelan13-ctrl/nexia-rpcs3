@@ -2090,6 +2090,7 @@ namespace uwp_frontend
 		std::vector<setting_item> make_settings()
 		{
 			return {
+				{"Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "100 ms absorbs short delays in speech and music. Try 150 ms for persistent cuts or 34 ms for lower latency."},
 				{"Xbox output", nullptr, {}, "Press A to switch between 720p and 1080p. Restart Nexia to apply. 720p reduces frame transfers. Internal resolution is unchanged.", []()
 				{
 					set_local_option(uwp_output::prefer_1080p, "output_1080p", !uwp_output::prefer_1080p.load());

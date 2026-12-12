@@ -15,6 +15,9 @@
 #include "util/vm.hpp"
 #include "sysPrxForUser.h"
 #include "cellAudio.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_audio.h"
+#endif
 #include "util/video_provider.h"
 
 #include <cmath>
@@ -116,6 +119,10 @@ void cell_audio_config::reset(bool backend_changed)
 
 	time_stretching_enabled = raw_time_stretching_enabled;
 	time_stretching_threshold = raw.time_stretching_threshold / 100.0f;
+#ifdef RPCS3_UWP
+	uwp_audio::totals.target_ms = buffering_enabled ? static_cast<u32>(desired_buffer_duration / 1000) : 0;
+	uwp_audio::totals.stretching = time_stretching_enabled;
+#endif
 
 	// Warn if audio backend does not support all requested features
 	if (raw.buffering_enabled && !buffering_enabled)
@@ -1041,6 +1048,14 @@ void cell_audio_thread::operator()()
 			const u32 untouched    = std::get<2>(tag_info);
 			const u32 incomplete   = std::get<3>(tag_info);
 
+#ifdef RPCS3_UWP
+			// Poll tags as usual while the mixer is waiting, without making a
+			// single missing stream hold the remaining ports for 4 periods.
+			const u64 partial_timeout = untouched < active_ports ?
+				uwp_audio::partial_deadline(cfg.audio_block_period, enqueued_playtime) : cfg.partially_untouched_timeout;
+#else
+			const u64 partial_timeout = cfg.partially_untouched_timeout;
+#endif
 			// Ratio between the rolling average of the audio period, and the desired audio period
 			const f32 average_playtime_ratio = m_average_playtime / cfg.audio_buffer_length;
 
@@ -1122,7 +1137,7 @@ void cell_audio_thread::operator()()
 				// As such, if the game doesn't touch buffers for too long we stop waiting for them
 				if (
 					(untouched == active_ports && time_since_last_period > cfg.fully_untouched_timeout) ||
-					(time_since_last_period > cfg.partially_untouched_timeout) || g_cfg.audio.disable_sampling_skip
+					(time_since_last_period > partial_timeout) || g_cfg.audio.disable_sampling_skip
 				   )
 				{
 					expect_untouched(untouched);
@@ -1130,6 +1145,9 @@ void cell_audio_thread::operator()()
 					if (untouched >= active_ports)
 					{
 						// There's no audio in any buffer, simply advance time and hope the game recovers
+#ifdef RPCS3_UWP
+						++uwp_audio::totals.empty_blocks;
+#endif
 						cellAudio.trace("advancing time: untouched=%u/%u (expected=%u), enqueued_buffers=%llu", untouched, active_ports, untouched_expected, enqueued_buffers);
 						advance(timestamp);
 						continue;
@@ -1155,6 +1173,9 @@ void cell_audio_thread::operator()()
 			if (untouched == active_ports)
 			{
 				// There's no audio in the buffers, simply advance time
+#ifdef RPCS3_UWP
+				++uwp_audio::totals.empty_blocks;
+#endif
 				cellAudio.trace("enqueuing silence: untouched=%u/%u (expected=%u), enqueued_buffers=%llu", untouched, active_ports, untouched_expected, enqueued_buffers);
 				ringbuffer->enqueue_silence();
 				expect_untouched(untouched);
@@ -1163,7 +1184,12 @@ void cell_audio_thread::operator()()
 			}
 
 			// Wait for buffer(s) to be completely filled
+#ifdef RPCS3_UWP
+			// The shorter partial deadline never overrides a port still being written.
+			if (in_progress > 0 && (!waited_long_enough || time_since_last_period <= cfg.partially_untouched_timeout))
+#else
 			if (!waited_long_enough && in_progress > 0)
+#endif
 			{
 				cellAudio.trace("waiting: in_progress=%u/%u, enqueued_buffers=%u", in_progress, active_ports, enqueued_buffers);
 				thread_ctrl::wait_for(500);
@@ -1175,6 +1201,10 @@ void cell_audio_thread::operator()()
 			// Store number of untouched buffers for future reference
 			expect_untouched(untouched);
 
+#ifdef RPCS3_UWP
+			if (untouched) ++uwp_audio::totals.partial_blocks;
+			++uwp_audio::totals.mixed_blocks;
+#endif
 			// Log if we enqueued untouched/incomplete buffers
 			if (untouched > 0 || incomplete > 0)
 			{

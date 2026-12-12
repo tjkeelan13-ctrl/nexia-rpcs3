@@ -21,6 +21,7 @@
 #include "uwp_couch.h"
 #include "uwp_frame_timing.h"
 #include "uwp_output.h"
+#include "uwp_audio.h"
 #include "uwp_localized.h"
 #include "uwp_storage.h"
 #include "uwp_xaml.h"
@@ -1216,6 +1217,15 @@ namespace
 			{
 				g_cfg.video.perf_overlay.level.set(detail_level::high);
 				fs::write_file(g_local_dir + "stats_overlay_defaults", fs::rewrite, std::string_view{"1"});
+			}
+
+			// Migrate the old default once. Keep explicit non-default latency,
+			// disabled buffering and game-specific overrides. 34 ms remains selectable.
+			if (!fs::is_file(g_local_dir + "audio_buffer_v31"))
+			{
+				if (g_cfg.audio.enable_buffering && g_cfg.audio.desired_buffer_duration == 34)
+					g_cfg.audio.desired_buffer_duration.set(uwp_audio::default_ms);
+				fs::write_file(g_local_dir + "audio_buffer_v31", fs::rewrite, std::string_view{"1"});
 			}
 
 			// An early PPU test wrote dev_hdd0/game/TEST12345 without a PARAM.SFO, which the

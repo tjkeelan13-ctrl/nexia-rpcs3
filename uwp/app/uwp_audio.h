@@ -1,0 +1,110 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+
+namespace uwp_audio
+{
+	using u32_t = std::uint32_t;
+	using u64_t = std::uint64_t;
+	inline constexpr u32_t default_ms = 100;
+
+	// With two ports a newly silent stream must not stall music on the
+	// other port for four blocks. Give it half a block past the normal
+	// deadline, or mix now if the next output callback is already at risk.
+	inline constexpr u64_t partial_deadline(u64_t period, u64_t queued_us)
+	{
+		return queued_us <= 10'000 ? period : period + period / 2;
+	}
+
+	// XAudio owns submitted storage until OnBufferEnd, even across callbacks.
+	// No allocation, waiting, logging or I/O on the audio thread.
+	struct slot_pool
+	{
+		static constexpr unsigned count = 4;
+		std::array<std::atomic<bool>, count> taken{};
+		unsigned next = 0;
+		unsigned claim()
+		{
+			for (unsigned i = 0; i < count; ++i)
+			{
+				const unsigned index = (next + i) % count;
+				if (!taken[index].exchange(true, std::memory_order_acquire))
+				{
+					next = (index + 1) % count;
+					return index;
+				}
+			}
+			return count;
+		}
+		static void release(void* context)
+		{
+			if (context) static_cast<std::atomic<bool>*>(context)->store(false, std::memory_order_release);
+		}
+		void reset()
+		{
+			for (auto& slot : taken) slot.store(false, std::memory_order_relaxed);
+			next = 0;
+		}
+	};
+
+	// Counters are lifetime totals. The monitor takes differences, so a
+	// session reset never races the XAudio callback or a mixer reconfiguration.
+	struct stats
+	{
+		std::atomic<u64_t> requested_us{}, missing_us{};
+		std::atomic<u32_t> short_callbacks{}, empty_blocks{}, partial_blocks{}, mixed_blocks{}, rejected{};
+		std::atomic<u32_t> target_ms{};
+		std::atomic<bool> stretching{};
+		void output(u32_t requested, u32_t supplied, u32_t rate)
+		{
+			if (!rate) return;
+			requested_us.fetch_add(1'000'000ull * requested / rate, std::memory_order_relaxed);
+			if (supplied >= requested) return;
+			missing_us.fetch_add(1'000'000ull * (requested - supplied) / rate, std::memory_order_relaxed);
+			short_callbacks.fetch_add(1, std::memory_order_relaxed);
+		}
+	};
+	inline stats totals;
+
+	// Fade a truncated quantum to zero and the next one back in over 1 ms.
+	// The normal, complete callback goes through unchanged. Avoid holding a
+	// nonzero constant voltage for a long dropout or inventing new speech.
+	struct edges
+	{
+		bool resume = false;
+		template<class Sample>
+		void finish(std::uint8_t* data, std::uint8_t* last, unsigned channels, unsigned rate,
+			unsigned frames, unsigned filled)
+		{
+			const unsigned stride = channels * sizeof(Sample);
+			const unsigned fade = std::max(1u, rate / 1000u);
+			auto scale = [=](auto* dst, const auto* src, float gain)
+			{
+				for (unsigned ch = 0; ch < channels; ++ch)
+				{
+					Sample v;
+					std::memcpy(&v, src + ch * sizeof(Sample), sizeof(v));
+					v = static_cast<Sample>(v * gain);
+					std::memcpy(dst + ch * sizeof(Sample), &v, sizeof(v));
+				}
+			};
+			if (resume && filled)
+			{
+				const unsigned n = std::min(fade, filled);
+				for (unsigned i = 0; i < n; ++i)
+					scale(data + i * stride, data + i * stride, float(i + 1) / n);
+			}
+			if (filled) std::memcpy(last, data + (filled - 1) * stride, stride);
+			resume = filled < frames;
+			if (!resume) return;
+			const unsigned n = std::min(fade, frames - filled);
+			for (unsigned i = 0; i < n; ++i)
+				scale(data + (filled + i) * stride, last, float(n - 1 - i) / n);
+			std::memset(data + (filled + n) * stride, 0, (frames - filled - n) * stride);
+			std::memset(last, 0, stride);
+		}
+	};
+}
