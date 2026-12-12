@@ -323,3 +323,26 @@ The QR codes are static HTTPS addresses. They contain no account or game data. T
 ### Series X test
 
 Keep the same cache drive and settings. Time the game from launch to the first interactive scene twice, without clearing caches. For LittleBigPlanet, use the Pod. Enter a new area and then replay the same route. Hold **View + Menu** immediately after each pass to compare the latest five seconds of gameplay, especially gaps over 50 ms, longest gap, FPS and new pipelines. Check the intro and effects for visual changes. A faster repeat pass can also come from an already warm cache. Compare the same populated cache on both builds when measuring a version change.
+
+## Xbox beta 0.1.35.30
+
+### Gameplay and frame delivery
+
+**Settings > Game SPU cache > Gameplay** uses full LLVM optimization for saved game code while keeping the shared compiler setup and batched dispatch from Quick. This is the default on new installs and upgrades from Quick. An existing Standard selection stays on Standard. A launch can take longer with Gameplay. Select Quick for lighter startup compilation or Standard for the original unbatched path. Changes take effect on the next game launch. All three modes read the same cache.
+
+The frame copy worker now waits for the GPU to finish the current image and sends it to the Xbox shell immediately. Previously it needed another game frame before it could start. The renderer keeps one copy in flight and waits before reusing its buffer. A failed GPU wait skips the readback. For a comparison, an empty `LocalState/sync_present_copy` file retains the earlier synchronous path. Restart the app after adding or removing this file.
+
+When the graphics pipeline cache is over budget, the renderer records when a pipeline could next become eligible for eviction. It can skip full scans until then. The default 512-pipeline budget and ten-second idle threshold are unchanged.
+
+### Upstream changes
+
+This build includes ten selected changes from RPCS3 through December 9. The Xbox port still uses its own Vulkan integration and toolchain.
+
+- [Guest memory cleanup](https://github.com/RPCS3/rpcs3/commit/a90588e7ee8dc10aeaaa9441df674edd48d0d271), [video format pointer](https://github.com/RPCS3/rpcs3/commit/0cf5fa5777a88597a754643abf9629fbf2804a0f), [game data status](https://github.com/RPCS3/rpcs3/commit/46be76f751026674bd5dd0b0842ab9d9656c5538), [parallel patch application](https://github.com/RPCS3/rpcs3/commit/67d376314e61f6505b59cbe63734dacbac8528b4) and [serialization buffer reuse](https://github.com/RPCS3/rpcs3/commit/df28607d0bab0a298fc35bc07bbe7d40e01e7e38).
+- [Vulkan adapter fallback](https://github.com/RPCS3/rpcs3/commit/37ef930888784724fbf59a77efe4139c2ef523af), [3D texture scale](https://github.com/RPCS3/rpcs3/commit/10714e5f6158ae72c1cd444dda3d524ce29b156b) with the Xbox cubemap fallback, [fragment interpreter branches](https://github.com/RPCS3/rpcs3/commit/746c8b694fefc7bf654f77dc5abcabbcd24eaaad) and [loops](https://github.com/RPCS3/rpcs3/commit/07fc5bc0117c754782df3bf52bb89802b9e55d75), plus only the shared [SPU stop notification](https://github.com/RPCS3/rpcs3/commit/b42e424bfda29b12c35a9f7f704d5a4edb304e01) from the ARM64 update. The default shader mode remains the asynchronous recompiler.
+
+### Comparing builds on Xbox
+
+Keep the game update, cache drive and graphics settings fixed. In LittleBigPlanet, replay the same section of a story level twice after visiting the Pod. Hold **View + Menu** during the same stretch of steady play on each run. Check the picture during pauses, scene transitions and after restarting the game. Compare Quick on .29 and .30 first, then repeat on .30 with Gameplay.
+
+The pause menu shows the last completed window of about five seconds. Compare gaps over 50 ms and the longest gap alongside FPS. **GPU fence** and **Frame copy** show the readback wait and the copy into the shell for the frame ending that longest gap. They can overlap other work. They do not cover the whole rendering process. SPU jobs queued and pipelines completed cover the full window. The extra timings stay on the console. Hardware tests are needed to measure the effect on gameplay.
