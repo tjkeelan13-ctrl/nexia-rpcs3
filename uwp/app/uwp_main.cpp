@@ -13,6 +13,7 @@
 #include <winsock2.h>
 #include "winrt_min.h"
 #include "uwp_frontend.h"
+#include "uwp_firmware.h"
 #include "uwp_diagnostics.h"
 #include "uwp_localized.h"
 #include "uwp_storage.h"
@@ -865,10 +866,11 @@ namespace
 				if (wsa_res != 0)
 					OutputDebugStringA("UWP: WSAStartup failed\n");
 			}
+			uwp_diagnostics::rotated_logs rotated{};
 			{
 				const std::string guard_log = g_local_dir + "heap_guard.log";
 				// Kept for telemetry: the guard fails fast, so its log is the only record of such an end.
-				fs::rename(guard_log, g_local_dir + "heap_guard.prev.log", true);
+				rotated.heap = fs::rename(guard_log, g_local_dir + "heap_guard.prev.log", true);
 				std::wstring wpath(guard_log.size() + 1, L'\0');
 				wpath.resize(::MultiByteToWideChar(CP_UTF8, 0, guard_log.c_str(), -1, wpath.data(), static_cast<int>(wpath.size())));
 				uwp_heap_guard_open_log(wpath.c_str());
@@ -876,6 +878,7 @@ namespace
 			g_android_executable_dir = get_package_dir();
 			g_android_config_dir = g_local_dir + "rpcs3/";
 			const std::string storage_note = choose_cache_dir();
+			uwp_firmware::set_storage(g_local_dir, g_storage_root);
 			fs::create_path(g_android_config_dir);
 			fs::create_path(g_android_cache_dir);
 
@@ -891,8 +894,8 @@ namespace
 
 			// Keep the previous run's logs: after a crash the app is usually started again, which used
 			// to overwrite the only record of it.
-			fs::rename(g_android_config_dir + "RPCS3.log", g_android_config_dir + "RPCS3.prev.log", true);
-			fs::rename(g_local_dir + "mesa.log", g_local_dir + "mesa.prev.log", true);
+			rotated.core = fs::rename(g_android_config_dir + "RPCS3.log", g_android_config_dir + "RPCS3.prev.log", true);
+			rotated.mesa = fs::rename(g_local_dir + "mesa.log", g_local_dir + "mesa.prev.log", true);
 			fs::rename(g_local_dir + "memory.log", g_local_dir + "memory.prev.log", true);
 			// The last run that booted a game is also kept as RPCS3.game.log, so app restarts and
 			// menu-only runs after a play session don't rotate its log away.
@@ -948,7 +951,7 @@ namespace
 			};
 			static fatal_listener s_fatal_listener;
 			logs::listener::add(&s_fatal_listener);
-			uwp_diagnostics::initialize(g_local_dir, g_android_config_dir, []() -> uwp_diagnostics::progress
+			uwp_diagnostics::initialize(g_local_dir, g_android_config_dir, rotated, []() -> uwp_diagnostics::progress
 			{
 				UINT64 limit = 0;
 				const UINT64 usage = get_app_memory_usage(&limit);

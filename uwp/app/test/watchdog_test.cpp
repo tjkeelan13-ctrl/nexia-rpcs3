@@ -58,4 +58,35 @@ int main()
 	assert((classify("LLVM: Failed to load module E:/private") & link_error) != 0);
 	assert((classify("UWP stall: no new frame") & frame_gap) != 0);
 	assert(classify("unrelated game message https://private") == 0);
+	// Newly supported startup counters are appended after the original pause flag.
+	detector startup;
+	observation playing{};
+	playing.cached = 140;
+	playing.prepared = 40;
+	playing.queued = 25;
+	playing.optimized = 20;
+	playing.packets = 121;
+	playing.decoded = 119;
+	playing.output = 118;
+	playing.errors = 1;
+	assert(startup.tick(80, playing, false, false) == event::none);
+	assert(startup.current[19] == 140 && startup.current[24] == 119 && startup.current[26] == 1);
+	++playing.prepared;
+	assert(startup.tick(160, playing, false, false) == event::none);
+	assert(startup.current[3] == 0);
+	const auto v25 = encode(event::interrupted, id, "0.1.35.25", 2048, 0, startup);
+	const auto old = "4|" + id + "|0.1.35.24|0|0|75,541,0,61,0,0,0,2345,5120,0,104,0,0,19,19,0,0,0,0";
+	assert(valid(old) && valid(v25));
+	assert(!valid(v25 + ";" + old.substr(old.rfind('|') + 1)));
+	assert(!valid(old + ",1,2,3,4,5,6,7,8,9"));
+	assert(!valid(old.substr(0, old.size() - 1) + "2"));
+	assert(!valid(v25 + ",file"));
+	assert(recovered_faults("·! SYS: SPU Runtime: 6 workers\n·F PAT: bad patch\n", "", "") == 0);
+	assert(recovered_faults("·F {SPU} Compilation failed\n", "", "") == (fatal | spu));
+	assert(recovered_faults("", "DXGI_ERROR_DEVICE_REMOVED", "") == (device_lost | graphics));
+	assert(recovered_faults("", "", "heap guard: out of memory: details") == (heap_error | memory_error));
+	assert(with_faults(v25, 5) == encode(event::interrupted, id, "0.1.35.25", 2053, 0, startup));
+	assert(with_faults(old, fatal).find("|0.1.35.24|1|0|") != std::string::npos);
+	assert(with_faults("4|bad", 1) == "4|bad");
+	assert(with_faults(body, 1) == body);
 }

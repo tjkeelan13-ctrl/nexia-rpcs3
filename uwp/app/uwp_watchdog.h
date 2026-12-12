@@ -14,9 +14,10 @@ namespace uwp_diagnostics
 	{
 		number frame{}, main{}, overlay{}, present{}, built{}, loaded{}, gated{}, busy{}, pending{};
 		progress work{};
+		number cached{}, prepared{}, queued{}, optimized{}, packets{}, decoded{}, output{}, errors{};
 	};
 	// One sample per ten seconds, plus the most recent instant. All clocks are relative to game start.
-	using sample = std::array<number, 19>;
+	using sample = std::array<number, 27>;
 	struct detector
 	{
 		observation last{};
@@ -32,7 +33,8 @@ namespace uwp_diagnostics
 			const bool frame = last.frame != o.frame;
 			const bool advanced = last.built != o.built || last.loaded != o.loaded ||
 				last.work.pdone != o.work.pdone || last.work.ptotal != o.work.ptotal ||
-				last.work.fdone != o.work.fdone || last.work.ftotal != o.work.ftotal;
+				last.work.fdone != o.work.fdone || last.work.ftotal != o.work.ftotal ||
+				last.prepared != o.prepared || last.optimized != o.optimized;
 			if (frame || hold) frame_at = now;
 			if (advanced || hold) progress_at = now;
 			if (last.main != o.main || hold) main_at = now;
@@ -42,7 +44,8 @@ namespace uwp_diagnostics
 			last = o;
 			current = {now, o.frame, now - frame_at, now - progress_at, now - main_at, now - overlay_at,
 				now - present_at, o.work.used_mib, o.work.limit_mib, o.built, o.loaded, o.gated, o.busy,
-				o.work.pdone, o.work.ptotal, o.work.fdone, o.work.ftotal, o.pending, number(hold)};
+				o.work.pdone, o.work.ptotal, o.work.fdone, o.work.ftotal, o.pending, number(hold),
+				o.cached, o.prepared, o.queued, o.optimized, o.packets, o.decoded, o.output, o.errors};
 			if (history.empty() || now - sampled_at >= 10)
 			{
 				sampled_at = now;
@@ -91,6 +94,31 @@ namespace uwp_diagnostics
 		return bits;
 	}
 
+	// Only classify explicit failures in the just-rotated logs. Ordinary boot
+	// settings, shader/cache progress and unrelated historical logs are not faults.
+	inline number recovered_faults(std::string_view core, std::string_view mesa, std::string_view heap)
+	{
+		number bits = 0;
+		while (!core.empty())
+		{
+			const auto nl = core.find('\n');
+			const auto line = core.substr(0, nl);
+			if (line.starts_with("·F ") && line.find("PAT:") == line.npos)
+				bits |= fatal | classify(line);
+			else if (line.starts_with("·E "))
+				bits |= classify(line) & (memory_error | device_lost | link_error | stop_timeout);
+			if (nl == core.npos) break;
+			core.remove_prefix(nl + 1);
+		}
+		if (mesa.find("DXGI_ERROR_DEVICE_REMOVED") != mesa.npos || mesa.find("VK_ERROR_DEVICE_LOST") != mesa.npos)
+			bits |= device_lost | graphics;
+		if (mesa.find("E_OUTOFMEMORY") != mesa.npos || mesa.find("VK_ERROR_OUT_OF_DEVICE_MEMORY") != mesa.npos)
+			bits |= memory_error | graphics;
+		if (heap.starts_with("heap guard: "))
+			bits |= heap_error | (classify(heap) & memory_error);
+		return bits;
+	}
+
 	inline bool hex_string(std::string_view s, std::size_t n)
 	{
 		return s.size() == n && s.find_first_not_of("0123456789abcdef") == s.npos;
@@ -136,12 +164,31 @@ namespace uwp_diagnostics
 		};
 		for (int i = 0; i < 4; ++i) if (!take(i == 3 ? '|' : '.', 65535)) return false;
 		if (!take('|', 4095) || !take('|', UINT32_MAX)) return false;
+		// Preserve queued reports from earlier builds, with one consistent width per report.
+		const auto first = s.substr(0, s.find(';'));
+		const auto width = std::count(first.begin(), first.end(), ',') + 1;
+		if (width != 19 && width != 27) return false;
 		for (int i = 0; i < 13; ++i)
 		{
-			for (int j = 0; j < 18; ++j) if (!take(',', UINT32_MAX)) return false;
-			if (s.size() == 1) return take(0, 1);
-			if (!take(';', 1)) return false;
+			const bool last_row = s.find(';') == s.npos;
+			for (int j = 0; j < width; ++j)
+			{
+				const char sep = j + 1 < width ? ',' : last_row ? '\0' : ';';
+				if (!take(sep, j == 18 ? 1u : j == 17 ? 2u : UINT32_MAX)) return false;
+			}
+			if (last_row) return true;
 		}
 		return false;
+	}
+	// Keep the interrupted event, original ID, build and samples. Only merge flag bits.
+	inline std::string with_faults(std::string checkpoint, number extra)
+	{
+		if (!extra || !valid(checkpoint) || checkpoint.front() != '4') return checkpoint;
+		const auto from = checkpoint.find('|', 35) + 1;
+		const auto to = checkpoint.find('|', from);
+		number bits{};
+		std::from_chars(checkpoint.data() + from, checkpoint.data() + to, bits);
+		checkpoint.replace(from, to - from, std::to_string(bits | (extra & 4095u)));
+		return checkpoint;
 	}
 }

@@ -1032,6 +1032,8 @@ namespace uwp_xaml
 				for (const auto& i : snap.installs)
 				{
 					sig += i.path;
+					sig += '\x1f';
+					sig += i.title;
 					sig += '\x1e';
 				}
 				if (sig != installs_sig)

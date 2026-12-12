@@ -34,6 +34,8 @@ jobs:
           "$RUNNER_TEMP/patch-test"
           c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -Iuwp/app uwp/app/test/watchdog_test.cpp -o "$RUNNER_TEMP/watchdog-test"
           "$RUNNER_TEMP/watchdog-test"
+          c++ -std=c++20 -O2 -fno-exceptions -Wall -Wextra -Werror -Iuwp/app uwp/app/test/playback_test.cpp -o "$RUNNER_TEMP/playback-test"
+          "$RUNNER_TEMP/playback-test"
           c++ -std=c++20 -pthread -fno-exceptions -Wall -Wextra -Werror -I. uwp/app/test/rsx_event_wait_test.cpp -o "$RUNNER_TEMP/rsx-event-test"
           timeout 15 "$RUNNER_TEMP/rsx-event-test"
           c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_game_download.cpp uwp/app/test/game_download_test.cpp -lcurl -lz -o "$RUNNER_TEMP/transfer-test"

@@ -94,14 +94,18 @@ namespace uwp_diagnostics
 
 		// Read only bounded tails, converting recognized phrases into fixed counters. No strings from
 		// the old log, even a fault message, are retained. Older versions did not have a watchdog.
-		void recover(const std::string& local, const std::string& config)
+		void recover(const std::string& local, const std::string& config, rotated_logs rotated)
 		{
 			const auto marker = folder + "active.txt";
 			const auto checkpoint = tail(marker, 4096);
 			if (valid(checkpoint) && checkpoint.front() == '4')
 			{
 				// Preserve the last live sample even if the console terminated us without a callback.
-				if (enqueue(checkpoint)) fs::remove_file(marker);
+				const number extra = recovered_faults(
+					rotated.core ? tail(config + "RPCS3.prev.log", 256 * 1024, true) : std::string{},
+					rotated.mesa ? tail(local + "mesa.prev.log", 64 * 1024, true) : std::string{},
+					rotated.heap ? tail(local + "heap_guard.prev.log", 4096, true) : std::string{});
+				if (enqueue(with_faults(checkpoint, extra))) fs::remove_file(marker);
 			}
 			const auto seen = folder + "initialized";
 			if (fs::is_file(seen)) return;
@@ -200,7 +204,8 @@ namespace uwp_diagnostics
 		observation observe(number frame_base, number compile_base, number link_base)
 		{
 			return {frames - frame_base, main_loop, ui, presents, compiled - compile_base, linked - link_base,
-				waiting, compiling, rsx_pending, read_work()};
+				waiting, compiling, rsx_pending, read_work(), spu_cached, spu_built, spu_queued, spu_optimized,
+				video_packets, video_decoded, video_output, video_errors};
 		}
 
 		[[noreturn]] void monitor()
@@ -237,7 +242,10 @@ namespace uwp_diagnostics
 				if (!tracking || d.failed) continue;
 				const bool hold = paused || suspended;
 				const auto elapsed = static_cast<number>(std::chrono::duration_cast<std::chrono::seconds>(clock_type::now() - start).count());
-				const auto kind = d.tick(elapsed, observe(base, built, loaded), hold || held, crash);
+				const auto current = observe(base, built, loaded);
+				const bool video_started = !d.last.packets && current.packets;
+				const bool error_seen = d.last.errors != current.errors;
+				const auto kind = d.tick(elapsed, current, hold || held, crash);
 				const bool changed = held != hold;
 				held = hold;
 				if (session != generation) continue;
@@ -253,7 +261,9 @@ namespace uwp_diagnostics
 					if (changed || first) fs::remove_file(marker);
 					continue;
 				}
-				if (first || changed || kind == event::recovery || elapsed - last_write >= 5)
+				// Capture the first minutes and decoder transitions more closely on the monitor thread.
+				if (first || changed || video_started || error_seen || kind == event::recovery ||
+					elapsed - last_write >= (elapsed <= 180 ? 1u : 5u))
 				{
 					const auto body = encode(event::interrupted, random_id(), RPCS3_XBOX_VERSION, flags, gpu_error, d);
 					if (valid(body) && save(marker, body)) last_write = elapsed;
@@ -262,7 +272,7 @@ namespace uwp_diagnostics
 		}
 	}
 
-	void initialize(std::string local, std::string config, progress (*probe)())
+	void initialize(std::string local, std::string config, rotated_logs rotated, progress (*probe)())
 	{
 		if (local.empty()) return;
 		folder = local + "diagnostics/";
@@ -271,7 +281,7 @@ namespace uwp_diagnostics
 		token = tail(folder + "pairing", 64);
 		enabled = hex_string(token, 64);
 		if (!enabled) token.clear();
-		recover(local, config);
+		recover(local, config, rotated);
 		started = true;
 		std::thread(monitor).detach();
 		std::thread(uploader).detach();
@@ -283,6 +293,14 @@ namespace uwp_diagnostics
 		flags = 0;
 		gpu_error = 0;
 		rsx_pending = 0;
+		spu_cached = 0;
+		spu_built = 0;
+		spu_queued = 0;
+		spu_optimized = 0;
+		video_packets = 0;
+		video_decoded = 0;
+		video_output = 0;
+		video_errors = 0;
 		++generation;
 		active = true;
 	}

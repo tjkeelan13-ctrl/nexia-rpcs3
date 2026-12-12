@@ -494,6 +494,7 @@ namespace uwp_frontend
 			enum class kind
 			{
 				firmware, // PS3UPDAT.PUP
+				saved_firmware,
 				online_firmware,
 				link_inbox,
 				pending_disc,
@@ -509,6 +510,8 @@ namespace uwp_frontend
 
 		std::string install_subtitle(const install_entry& item)
 		{
+			if (item.type == install_entry::kind::saved_firmware)
+				return "Saved on this drive  ·  Verified again before installation";
 			if (item.type == install_entry::kind::online_firmware)
 				return "PlayStation download  ·  197 MB";
 			if (item.type == install_entry::kind::link_inbox)
@@ -821,15 +824,20 @@ namespace uwp_frontend
 
 			games.insert(games.end(), programs.begin(), programs.end());
 
-			// A discovered local PUP sorts ahead of the download. The same rows serve both menus.
-			installs.push_back({install_entry::kind::online_firmware, uwp_firmware::official_url, uwp_firmware::download_size,
-				fmt::format("Install PS3 firmware %s from PlayStation", uwp_firmware::official_version)});
+			const std::string fw = fs::is_file(g_cfg_vfs.get_dev_flash() + "sys/external/liblv2.sprx") ? utils::get_firmware_version() : std::string{};
+			const bool current = fw == uwp_firmware::official_version;
+			if (auto saved = uwp_firmware::saved_copy(); !saved.empty())
+				installs.push_back({install_entry::kind::saved_firmware, std::move(saved), uwp_firmware::download_size,
+					fmt::format("%s PS3 firmware %s from saved copy", current ? "Repair" : "Install", uwp_firmware::official_version)});
+			else
+				installs.push_back({install_entry::kind::online_firmware, uwp_firmware::official_url, uwp_firmware::download_size,
+					current ? fmt::format("Save PS3 firmware %s for offline use", uwp_firmware::official_version)
+						: fmt::format("Install PS3 firmware %s from PlayStation", uwp_firmware::official_version)});
 			installs.push_back({install_entry::kind::link_inbox, "nexia:inbox", 0, "Send from phone or PC"});
 			installs.push_back({install_entry::kind::game_download, "nexia:game", 0, "Install a game from a link"});
 			installs.push_back({install_entry::kind::library, "nexia:library", 0, "Browse a shared folder"});
 			std::stable_sort(installs.begin(), installs.end(), [](const install_entry& a, const install_entry& b) { return a.type < b.type; });
 
-			const std::string fw = utils::get_firmware_version();
 			ui_log.notice("UI: %u games/programs, %u installable files, installed firmware '%s'%s", games.size(), installs.size(), fw, final_pass ? "" : " (USB drives not scanned yet)");
 
 			std::lock_guard lock(g_data_mutex);
@@ -1134,33 +1142,41 @@ namespace uwp_frontend
 		}
 
 		// ---- Firmware install ----
-		void start_firmware_install(const std::string& path)
+		void start_firmware_install(const std::string& path, bool saved, bool save_only)
 		{
 			if (g_in_game || g_installing.exchange(true))
 				return;
 
 			g_job = std::make_unique<uwp_firmware::progress>();
 			const bool online = path == uwp_firmware::official_url;
-			g_job->download = online ? uwp_firmware::download_state::receiving : uwp_firmware::download_state::idle;
-			g_job_title = "Installing PS3 firmware";
-			set_status(online ? "Downloading firmware from PlayStation" : g_job_title, col_warn);
+			g_job->download = online ? uwp_firmware::download_state::receiving :
+				saved ? uwp_firmware::download_state::verifying : uwp_firmware::download_state::idle;
+			g_job_title = save_only ? "Saving offline firmware" : "Installing PS3 firmware";
+			set_status(online ? "Downloading firmware from PlayStation" : saved ? "Checking saved firmware" : g_job_title, col_warn);
 
-			std::thread([path, online, prog = g_job.get()]()
+			std::thread([path, online, saved, save_only, prog = g_job.get()]()
 			{
-				const std::string error = online ? uwp_firmware::download_and_install(*prog) : uwp_firmware::install(path, *prog);
+				const std::string error = online ? uwp_firmware::download_and_install(*prog, save_only) :
+					saved ? uwp_firmware::restore(path, *prog) : uwp_firmware::install(path, *prog);
 				const std::string version = prog->version;
 
 				// Unmount and pick the firmware up for the next boot, on the main thread.
-				g_host.run_on_main([error, version]()
+				g_host.run_on_main([error, version, save_only, online]()
 				{
 					if (!version.empty())
 						Emu.Init();
 					g_installing = false;
 
-					if (error.empty())
+					if (error.empty() && save_only)
+					{
+						set_status("Firmware saved for offline use", col_ok);
+						post_modal("Firmware saved", "Your installed firmware is unchanged. You can repair it offline from the Install tab.");
+					}
+					else if (error.empty())
 					{
 						set_status(fmt::format("Firmware %s installed", version), col_ok);
-						post_modal("Firmware installed", fmt::format("PS3 firmware %s is installed. Games now use the firmware's libraries.", version));
+						post_modal("Firmware installed", fmt::format("PS3 firmware %s is installed.%s", version,
+							online ? " A copy is saved for offline repair." : ""));
 						post_ui([]() { g_ui->fonts_need_reload = true; });
 					}
 					else if (error == "Download cancelled.")
@@ -2432,16 +2448,27 @@ namespace uwp_frontend
 				return {};
 			}
 			const std::string size = fmt::format("%.1f MB", item.size / 1048576.0);
-			if (item.type == install_entry::kind::firmware || item.type == install_entry::kind::online_firmware)
+			if (item.type == install_entry::kind::firmware || item.type == install_entry::kind::online_firmware ||
+				item.type == install_entry::kind::saved_firmware)
 			{
-				const std::string installed = utils::get_firmware_version();
+				const auto installed = firmware_installed() ? utils::get_firmware_version() : std::string{};
 				const bool online = item.type == install_entry::kind::online_firmware;
-				std::string text = online
-					? fmt::format("Download %s from PlayStation and install PS3 system software %s on this Xbox?", size, uwp_firmware::official_version)
-					: fmt::format("Install the PS3 firmware from\n%s (%s)?", item.path, size);
-				if (!installed.empty())
+				const bool saved = item.type == install_entry::kind::saved_firmware;
+				const bool save_only = online && installed == uwp_firmware::official_version;
+				std::string text;
+				if (save_only)
+					text = fmt::format("Download %s from PlayStation for offline repair? Your installed firmware will stay in place.", size);
+				else if (online)
+					text = fmt::format("Download %s from PlayStation, keep an offline copy and install PS3 firmware %s?", size, uwp_firmware::official_version);
+				else if (saved)
+					text = fmt::format("Verify and install PS3 firmware %s from the saved copy? No internet connection is needed.", uwp_firmware::official_version);
+				else
+					text = fmt::format("Install the PS3 firmware from\n%s (%s)?", item.path, size);
+				if (!installed.empty() && !save_only)
 					text += fmt::format("\n\nFirmware %s is installed now and will be replaced.", installed);
-				return std::make_unique<modal>(modal{"Install firmware", text, online ? "Download and install" : "Install", [path = item.path]() { start_firmware_install(path); }});
+				return std::make_unique<modal>(modal{save_only ? "Save firmware" : "Install firmware", text,
+					save_only ? "Save offline" : online ? "Download and install" : "Install",
+					[path = item.path, saved, save_only]() { start_firmware_install(path, saved, save_only); }});
 			}
 			if (item.type == install_entry::kind::package)
 			{
@@ -3739,8 +3766,9 @@ namespace uwp_frontend
 			}
 			else
 			{
-				v.can_cancel = state == uwp_firmware::download_state::receiving;
-				v.title = v.can_cancel ? "Downloading firmware from PlayStation" : "Cancelling download";
+				v.can_cancel = state == uwp_firmware::download_state::receiving || state == uwp_firmware::download_state::verifying;
+				v.title = state == uwp_firmware::download_state::verifying ? "Verifying saved firmware" :
+					v.can_cancel ? "Downloading firmware from PlayStation" : "Cancelling download";
 				v.done = g_job->received;
 				v.total = uwp_firmware::download_size;
 			}
@@ -3755,7 +3783,10 @@ namespace uwp_frontend
 		else if (g_installing && g_transfer)
 			g_transfer->cancel();
 		else if (g_installing && g_job)
+		{
 			g_job->download.compare_and_swap_test(uwp_firmware::download_state::receiving, uwp_firmware::download_state::cancelled);
+			g_job->download.compare_and_swap_test(uwp_firmware::download_state::verifying, uwp_firmware::download_state::cancelled);
+		}
 	}
 
 	std::optional<dialog_view> take_pending_dialog()

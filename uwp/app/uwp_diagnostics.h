@@ -11,6 +11,8 @@ namespace uwp_diagnostics
 	using counter = std::atomic<std::uint32_t>;
 	inline counter frames{}, main_loop{}, ui{}, presents{}, linked{}, compiled{}, waiting{}, compiling{}, rsx_pending{};
 	inline counter flags{}, gpu_error{};
+	inline counter spu_cached{}, spu_built{}, spu_queued{}, spu_optimized{};
+	inline counter video_packets{}, video_decoded{}, video_output{}, video_errors{};
 	inline std::atomic<bool> paused{}, suspended{};
 
 	enum fault : std::uint32_t
@@ -25,7 +27,8 @@ namespace uwp_diagnostics
 		std::uint32_t pdone{}, ptotal{}, fdone{}, ftotal{}, used_mib{}, limit_mib{};
 	};
 
-	void initialize(std::string local, std::string config, progress (*probe)());
+	struct rotated_logs { bool core{}, mesa{}, heap{}; };
+	void initialize(std::string local, std::string config, rotated_logs rotated, progress (*probe)());
 	void begin();
 	void running();
 	void stop();

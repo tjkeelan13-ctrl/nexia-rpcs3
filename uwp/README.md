@@ -115,7 +115,7 @@ Download and extract the **NexiaRPCS3-Xbox-Beta** artifact from a successful [Xb
 2. In **Home > Add**, select `NexiaRPCS3-Xbox-Beta.appx`. On first install add the included `Microsoft.UI.Xaml.2.8.appx` as a dependency, then install.
 3. In Dev Home, select Nexia RPCS3 > View details and set **App type: Game** (5 GB RAM instead of 1 GB).
    A reinstall can reset this.
-4. On **Install**, confirm **Install PS3 firmware 4.93 from PlayStation**, or select a local `PS3UPDAT.PUP`. The download uses temporary cache-drive space, checks the full file against a pinned SHA-256 and passes the verified file to the existing PUP installer. Boot the XMB or a game from **Games**.
+4. On **Install**, confirm **Install PS3 firmware 4.93 from PlayStation**, or select a local `PS3UPDAT.PUP`. The download is checked against a pinned size and SHA-256, then stored in `RPCS3/firmware/Nexia/PS3UPDAT-4.93.PUP` on the selected game drive. LocalState is the fallback. When 4.93 is already installed, **Save PS3 firmware 4.93 for offline use** only saves a copy. Select **Repair** to reinstall from a verified backup. Keep the drive connected and update the app in place to preserve settings and pairing. Removing the app erases its LocalState. Boot the XMB or a game from **Games**.
 
 ## Using the menu
 
@@ -230,3 +230,13 @@ Each row records elapsed seconds, frames, seconds since a frame / compiler chang
 
 - `main` is the base for console-tested changes.
 - Experimental changes are reviewed and tested on a separate branch.
+
+## Xbox beta 0.1.35.25
+
+The Xbox builds SPU code locally. A cold game cache can use up to about six seconds of speculative compilation for embedded functions, plus time for in-flight work. The full firmware scan stays off. A warm start replays existing per-game records with buffered reads, retaining CRC and analyzer checks. Background workers account for private batches when distributing new blocks.
+
+This build includes the [SPU compilation race fix](https://github.com/RPCS3/rpcs3/pull/20172) and [audio queue checks](https://github.com/RPCS3/rpcs3/commit/e0ab89bfbc82391d1f95695bf25f7a2a4301f392) from upstream RPCS3. It adapts the [SPU function bounds fix](https://github.com/RPCS3/rpcs3/commit/3707d20f22124ab1b43098b1561754fb84436561) for Xbox. The Xbox video decoder uses padded packets, bounded slice threading, direct planar copies when formats match, and repeat-field timing. Its invalid-data recovery still acknowledges input to the guest.
+
+Automatic reports keep the first 19 fields and append eight numeric counters per sample. They count cached SPU functions, successful startup builds, queued and optimized runtime SPU blocks, video packets, decoded pictures, output pictures and decoder errors. These are activity counts. A title using a different decoder can show zero. Early checkpoints are saved about once a second for three minutes. Only recognized failure flags from the last run can supplement an interrupted checkpoint. No raw text leaves the console.
+
+For a hardware comparison, leave the cache intact, run the same intro twice with the stats overlay and check both runs for sustained frame rate, A/V sync and unexpected exits. On an exit, reopen once to deliver the last checkpoint. Performance and stability still need Xbox testing.
