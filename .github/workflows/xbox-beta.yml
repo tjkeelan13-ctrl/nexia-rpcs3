@@ -22,6 +22,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Install native HTTP test headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
       - name: Check UWP resources, the patch parser and game transfers
         run: |
           python3 -c 'from pathlib import Path; from xml.etree import ElementTree as ET; [ET.parse(p) for p in Path("uwp/app/xaml").glob("*.xaml")]; ET.parse("uwp/package/AppxManifest.xml")'
