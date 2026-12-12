@@ -20,11 +20,11 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
-      TAG: v0.1.35.26
-      SOURCE_SHA: 7080b0411d953b0a3d8a129849b260807532f972
-      BUILD_RUN: '48965452003'
-      ARTIFACT_ID: '16613606626'
-      ARCHIVE_SHA256: 342d6cc681135fbffe25fe467fd6153e2407a212a05600cc55bc1abd8171bc97
+      TAG: v0.1.35.28
+      SOURCE_SHA: a5fe5b96ff7df4ac7b442dedd603e2fe75e3cc61
+      BUILD_RUN: '48970958209'
+      ARTIFACT_ID: '16615786469'
+      ARCHIVE_SHA256: 813b0128026af0af2a951380a50c74d8fa714d4d23483902db8ac5e4e5c0efed
     steps:
       - name: Verify the original signed package
         shell: bash
@@ -43,7 +43,7 @@ jobs:
 
           expected=$(gh api "$api/contents/uwp/share/NexiaGameShare.py?ref=$SOURCE_SHA" --jq .sha)
           test "$(sed 's/\r$//' NexiaGameShare.py | git hash-object --stdin)" = "$expected"
-          gh api "$api/actions/runs/48965452027" | jq -e --arg sha "$SOURCE_SHA" '
+          gh api "$api/actions/runs/48970958206" | jq -e --arg sha "$SOURCE_SHA" '
             .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/firmware-source.yml"' >/dev/null
 
       - name: Verify the app and its packaged dependencies for a fresh Xbox
@@ -102,21 +102,26 @@ jobs:
           fi
 
           cat > notes.md <<'NOTES'
-          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.26.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
+          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.28.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
 
-          ## PS3 Home, frame timing and local multiplayer
+          ## SPU startup, new areas and controls
 
-          **Update in place** and keep the same cache drive connected. Keep the ZIP for fresh installations. Games, saves and firmware stay on your console or external drive.
+          **Update in place** with the same cache drive connected. Keep your existing firmware, games, saves and caches. This release includes the 0.1.35.27 changes.
 
-          - **PS3 Home** prepares required code at launch. Quick mode uses lighter LLVM optimization for new Home code and keeps compatible cache entries. Switch back to Standard under **Settings → PS3 Home cache** if the menu runs slower after loading. Game code keeps its usual optimization.
-          - **PPU compilation** uses up to six workers by default for required code, depending on available jobs and memory. The optional firmware scan is off by default. Enable it under **PS3 Home cache** to prepare additional plugins with up to two low-priority workers. A first visit to an unprepared plugin can still pause the menu.
-          - **Game performance** keeps newly active SPU work eligible for earlier compilation and reuses video conversion buffers. Open the pause menu with **View + Menu** for average game FPS and gaps over 50 ms. The first 30 seconds can include loading. The latest completed sample covers about five seconds. These counters measure game frames reaching the Xbox shell.
-          - **Local multiplayer** uses the existing four controller slots. Open **Settings → Controllers** and hold RT to identify each pad before launch. Swap a connected controller into P1 or enable unused slots on an older default profile. **Only P1 can open pause** restricts the shortcut. Follow the game's own join prompt.
-          - **Firmware** saved by 0.1.35.25 is still supported. The Install tab can save a verified offline backup of PlayStation firmware 4.93 on your drive.
+          - **Settings → Game SPU cache** defaults to Quick. It reuses compiler setup, uses lighter code generation at startup and builds shared dispatch paths once. Quick and Standard both validate and rebuild all valid saved blocks before play. Try Standard on the next launch if gameplay is slower. The menu shows startup time, blocks built and peak workers.
+          - **New scenes** can still pause while game code and graphics pipelines are prepared. Idle workers now get work first. Waiting SPU blocks can move up in priority until a worker is free. The graphics cache writer can defer a snapshot during a busy scene. The video decoder and resolution are unchanged.
+          - **Settings → Controllers → Stick response** defaults to Responsive for stock Xbox stick settings. A quiet center helps with drift, both sticks reach the usual movement threshold earlier and full travel is preserved. Classic restores the previous response. Custom deadzones are preserved.
+          - This update includes [three groups of five upstream RPCS3 fixes](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/a5fe5b96ff7df4ac7b442dedd603e2fe75e3cc61/uwp/README.md#xbox-beta-013527) covering controller initialization, commands for the graphics processor, saves, ISO paths, shader parsing and other compatibility fixes.
 
-          This build adapts upstream RPCS3 changes for [video input validation](https://github.com/RPCS3/rpcs3/commit/1df616a952cafdb6d89813b0deb5cec5abff0614), [PAMF thread handling](https://github.com/RPCS3/rpcs3/commit/13f4e0d760ddef6b0a920e36fce2282e434ec3a7), [graphics synchronization](https://github.com/RPCS3/rpcs3/commit/4ccbf5801cad9844d460d7b5ba35dfa6abfb4ce4), [depth formats](https://github.com/RPCS3/rpcs3/commit/26c0f450b42c28a9fe745fdfe8ff4246543a36c5) and [Vulkan shutdown](https://github.com/RPCS3/rpcs3/commit/df2dd9c3de730bb9a4044873ab94e6ca0b7de196).
+          **Series X check** — Play the same section twice without clearing caches. Press **View + Menu** after steady gameplay. Compare recent FPS, gaps over 50 ms and the longest gap. New SPU jobs and completed pipelines refer to that same window. Pipeline counts include cache hits. Overlap with stutter alone does not establish the cause. Stable 30 FPS remains a hardware test goal.
 
-          **Hardware check** — Open Home twice without clearing the cache. Compare startup time, peak PPU workers and reused modules in Home cache settings. For games, compare the same intro twice and check the pause menu during gameplay. Stable 30 FPS remains a target. Controller hot-plugging, local co-op and timing still need console testing.
+          ## LittleBigPlanet Online
+
+          Highlight a recognized LittleBigPlanet 1, 2 or 3 title in **Games**, press **Menu** and open **Network → LittleBigPlanet Online**. You can enable RPCN for just that title, check the saved RPCN login, inspect file presence and scan the [Beacon](https://www.lbpunion.com/beacon/) or [Bonsai](https://docs.lbpbonsai.com/rpcs3.html) guides on your phone.
+
+          Install the matching game updates and back up the drive first. Follow the community server guide for registration and Patchwork. Quit Nexia before moving the drive to a computer. Choose the drive's **dev_hdd0** in [Refresher](https://github.com/LittleBigRefresh/Refresher/releases) using its LBP1/2/3 RPCS3 mode. Reconnect the drive before launching Nexia. Keep the community server URL separate from your RPCN host. Never enter a Sony password.
+
+          The Xbox checks file presence and RPCN login separately. It cannot verify the game patch or guarantee matchmaking. [Setup and test details](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/a5fe5b96ff7df4ac7b442dedd603e2fe75e3cc61/uwp/README.md#xbox-beta-013528)
 
           ## Optional diagnostics
 
@@ -145,11 +150,11 @@ jobs:
 
           No games, firmware, licenses, disc keys or public key service are included. Use only trusted sources.
 
-          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/7080b0411d953b0a3d8a129849b260807532f972/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48965452003) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48965452027)
+          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/a5fe5b96ff7df4ac7b442dedd603e2fe75e3cc61/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48970958209) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48970958206)
 
           Automated checks exercise worker limits, parallel cache budgeting, controller swaps, pause shortcuts, frame timing, padded YUV frame copies, SPU buffering and work distribution, firmware backup reads, old and new checkpoint formats, the QR flow, ZIP handling and synthetic downloads. Hardware testing is still required.
 
-          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/7080b0411d953b0a3d8a129849b260807532f972/uwp/app/third_party/qrcodegen/qrcodegen.c).
+          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/a5fe5b96ff7df4ac7b442dedd603e2fe75e3cc61/uwp/app/third_party/qrcodegen/qrcodegen.c).
           NOTES
 
           # The complete ZIP is the primary download for updates and new consoles alike.
