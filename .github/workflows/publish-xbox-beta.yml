@@ -36,7 +36,7 @@ jobs:
           google-chrome --version
           cc -std=c11 -c uwp/app/third_party/qrcodegen/qrcodegen.c -o /tmp/qr.o
           c++ -std=c++20 -fno-exceptions -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_link_inbox.cpp uwp/app/uwp_game_download.cpp uwp/app/test/link_inbox_test.cpp /tmp/qr.o -lcurl -lz -o /tmp/link-inbox
-          timeout 90 python3 - <<'PY'
+          timeout 90 python3 -u - <<'PY'
           from playwright.sync_api import sync_playwright
           import subprocess, shutil
           with sync_playwright() as pw:
@@ -45,6 +45,10 @@ jobs:
               proc=subprocess.Popen(['/tmp/link-inbox','/tmp/qr-bytes'],stdout=subprocess.PIPE,text=True)
               try:
                   addr=proc.stdout.readline().split()[0]
+                  p.on("response", lambda r: print("response", r.request.method, r.status, r.request.resource_type))
+                  p.on("requestfailed", lambda r: print("request failed", r.method, r.failure))
+                  p.on("console", lambda msg: print("browser",msg.type,msg.text[:190]))
+                  p.on("request", lambda req: print("synthetic form post",req.post_data,req.headers.get("content-type"),req.headers.get("origin")) if req.method=="POST" else None)
                   p.goto(addr,wait_until="load",timeout=16000)
                   assert p.get_by_role('button',name='Send to Xbox').is_visible()
                   for width in [320, 375,390,420, 820]:
@@ -52,12 +56,16 @@ jobs:
                       assert p.evaluate("document.documentElement.scrollWidth===window.innerWidth")
                   p.get_by_role("textbox").fill("https://example.org/disc%20one.zip?part=1&abc=AZ%2b+6")
                   p.get_by_role("button",name="Send to Xbox").tap()
-                  p.get_by_role("heading",name='Link sent').wait_for(timeout=16000)
+                  p.wait_for_timeout(1300)
+                  print("browser result",p.locator('body').inner_text(timeout=5000)[:230],"receiver status",proc.poll())
+                  p.get_by_role("heading",name='Link sent').wait_for(timeout=9000)
                   second=proc.stdout.readline().strip()
                   p.goto(second,timeout=16000)
                   p.get_by_role("textbox").fill("192.168.1.5:8123/1234")
                   p.get_by_role("button",name="Browse a shared folder").tap()
-                  p.get_by_role("heading",name='Link sent').wait_for(timeout=16000)
+                  p.wait_for_timeout(1300)
+                  print("browser result",p.locator('body').inner_text(timeout=5000)[:230],"receiver status",proc.poll())
+                  p.get_by_role("heading",name='Link sent').wait_for(timeout=9000)
                   assert proc.wait(timeout=4)==0
                   print("Mobile Chromium, 5 viewport widths, file and library forms passed.")
               finally:
