@@ -12,6 +12,7 @@
 #include "uwp_frontend.h"
 #include "uwp_firmware.h"
 #include "uwp_game_download.h"
+#include "uwp_link_inbox.h"
 #include "uwp_storage.h"
 #include "uwp_update.h"
 #include "uwp_patches.h"
@@ -493,6 +494,8 @@ namespace uwp_frontend
 			{
 				firmware, // PS3UPDAT.PUP
 				online_firmware,
+				link_inbox,
+				pending_disc,
 				game_download,
 				library,
 				package,  // .pkg (games, updates, DLC)
@@ -507,10 +510,14 @@ namespace uwp_frontend
 		{
 			if (item.type == install_entry::kind::online_firmware)
 				return "PlayStation download  ·  197 MB";
+			if (item.type == install_entry::kind::link_inbox)
+				return "Scan the QR code  ·  Paste your link on another device";
+			if (item.type == install_entry::kind::pending_disc)
+				return fmt::format("Waiting for a personal disc key  ·  %.2f GiB  ·  Retry without downloading", item.size / 1073741824.0);
 			if (item.type == install_entry::kind::game_download)
-				return "PS3 ISO or PKG  ·  Direct file link";
+				return "ISO, single-disc ZIP or PKG  ·  Enter a direct file link";
 			if (item.type == install_entry::kind::library)
-				return "Nexia Game Share  ·  PS3 game folders, ISO and PKG files";
+				return "Nexia Game Share  ·  PS3 game folders, ISO, ZIP and PKG files";
 			const char* kind = item.type == install_entry::kind::firmware ? "Firmware" : item.type == install_entry::kind::package ? "Package" : "License";
 			return fmt::format("%s  ·  %.1f MB  ·  %s", kind, item.size / 1048576.0, item.path);
 		}
@@ -816,6 +823,7 @@ namespace uwp_frontend
 			// A discovered local PUP sorts ahead of the download. The same rows serve both menus.
 			installs.push_back({install_entry::kind::online_firmware, uwp_firmware::official_url, uwp_firmware::download_size,
 				fmt::format("Install PS3 firmware %s from PlayStation", uwp_firmware::official_version)});
+			installs.push_back({install_entry::kind::link_inbox, "nexia:inbox", 0, "Send from phone or PC"});
 			installs.push_back({install_entry::kind::game_download, "nexia:game", 0, "Install a game from a link"});
 			installs.push_back({install_entry::kind::library, "nexia:library", 0, "Browse a shared folder"});
 			std::stable_sort(installs.begin(), installs.end(), [](const install_entry& a, const install_entry& b) { return a.type < b.type; });
@@ -867,6 +875,8 @@ namespace uwp_frontend
 					continue;
 				if (e.is_directory)
 					add_game_folder(games, games_dir + e.name, "games folder");
+				else if (e.name.starts_with("Nexia-") && e.name.ends_with(".awaitkey"))
+					installs.push_back({install_entry::kind::pending_disc, games_dir + e.name, e.size, "Retry disc  " + e.name});
 				else if (upper_ext(e.name) == ".ISO")
 					add_iso(games, games_dir + e.name, "games folder");
 				else if (is_program_file(e.name))
@@ -916,6 +926,8 @@ namespace uwp_frontend
 							continue;
 						if (e.is_directory && dir != root)
 							add_game_folder(games, dir + e.name, drive);
+						else if (!e.is_directory && dir == root + "PS3ISO/" && e.name.starts_with("Nexia-") && e.name.ends_with(".awaitkey"))
+							installs.push_back({install_entry::kind::pending_disc, dir + e.name, e.size, "Retry disc  " + e.name});
 						else if (!e.is_directory && upper_ext(e.name) == ".ISO")
 							add_iso(games, dir + e.name, drive);
 					}
@@ -1975,7 +1987,64 @@ namespace uwp_frontend
 		std::shared_ptr<const std::vector<games_net::entry>> g_library_items;
 
 		void enter_game_source(bool folder, std::string initial);
-		void start_transfer(std::string url, bool folder);
+		void start_transfer(std::string url, bool folder, std::string key_url = {}, std::string pending = {});
+
+		// The listener exists only while this screen is open. Its worker returns a
+		// proposed source. Only an explicit controller confirmation starts a transfer.
+		struct link_prompt
+		{
+			std::string address;
+			std::shared_ptr<icon_data> code;
+		};
+		std::shared_ptr<link_prompt> g_link_prompt;
+		std::atomic<bool> g_stop_link{false};
+
+		void start_link_prompt()
+		{
+			if (g_in_game || g_installing.exchange(true)) return;
+			g_job.reset();
+			g_stop_link = false;
+			g_link_prompt = std::make_shared<link_prompt>();
+			set_status("Waiting for a game link", col_dim);
+			std::thread([session = g_link_prompt]()
+			{
+				const auto source = uwp_link_inbox::receive(g_stop_link, [session](std::string address, uwp_link_inbox::qr_image image)
+				{
+					auto icon = std::make_shared<icon_data>();
+					icon->w = icon->h = image.side;
+					icon->px.assign(image.pixels.begin(), image.pixels.end());
+					post_ui([session, address, icon]()
+					{
+						if (g_link_prompt != session || g_stop_link.load()) return;
+						session->address = address;
+						if (icon->w) session->code = icon;
+						g_ui->dirty = true;
+					});
+				});
+				post_ui([session, source]()
+				{
+					if (g_link_prompt != session) return;
+					g_link_prompt.reset();
+					g_installing = false;
+					if (g_stop_link.load())
+					{
+						set_status("Link receiver closed", col_dim);
+						return;
+					}
+					if (!source.error.empty() || source.url.empty())
+					{
+						set_status("Link receiver closed", col_warn);
+						show_modal("Send from phone or PC", source.error, "Try again", []() { start_link_prompt(); });
+						return;
+					}
+					set_status("Link received", col_ok);
+					show_modal(source.folder ? "Browse this folder?" : "Download to your game drive?",
+						"Source  " + source.host + "\n\nContinue only if you sent this link and trust the source.",
+						source.folder ? "Browse" : "Download", [source]() { start_transfer(source.url, source.folder); });
+				});
+			}).detach();
+		}
+
 
 		void open_library()
 		{
@@ -1998,8 +2067,10 @@ namespace uwp_frontend
 				{
 					rows.push_back({game.name, "Download to Xbox", [game]()
 					{
-						show_modal("Download game?", game.name + "\n\nKeep the game drive connected until the transfer finishes.", "Download",
-							[game]() { start_transfer(game.url, false); });
+						show_modal("Download game?", game.name + (game.key_url.empty()
+							? "\n\nKeep the game drive connected until the transfer finishes."
+							: "\n\nThis shared folder includes a disc key. If your ISO needs it, Nexia will retrieve and verify it before saving it."), "Download",
+							[game]() { start_transfer(game.url, false, game.key_url); });
 					}});
 				}
 				return rows;
@@ -2012,7 +2083,7 @@ namespace uwp_frontend
 		{
 			ask_text(text_entry::kind::game_url, folder ? "Browse a shared folder" : "Install from a link",
 				folder ? "Enter the address shown in Nexia Game Share on your PC, or an HTTP folder on your private network."
-					: "Enter a direct HTTPS link to your own PS3 ISO or PKG. Use trusted files only. Sign-in pages and ZIPs won't work.",
+					: "Enter a direct HTTPS link to your own ISO, single-disc ZIP or PKG. For long links use Send from phone or PC.",
 				std::move(initial), [folder](std::string url)
 				{
 					start_transfer(std::move(url), folder);
@@ -2034,11 +2105,141 @@ namespace uwp_frontend
 		{
 			std::string title, id, path, error;
 			std::shared_ptr<staged_game> package;
+			bool waiting = false, key_installed = false;
 		};
 
-		game_result receive_game(const std::string& url, games_net::progress& prog)
+		// A decrypted ISO never needs a sidecar. Only check local key folders or
+		// the same-name file explicitly offered with this user's shared game.
+		std::string match_game_key(iso_archive& archive, const std::string& dir, const std::string& key_url, staged_game& temporary)
+		{
+			std::vector<std::string> candidates;
+			const auto collect = [&](const std::string& folder)
+			{
+				for (const auto& file : fs::dir(folder))
+				{
+					if (file.is_directory || (file.size != 16 && (file.size < 32 || file.size > 34))) continue;
+					const auto ext = upper_ext(file.name);
+					if (ext == ".KEY" || ext == ".DKEY") candidates.push_back(folder + file.name);
+					if (candidates.size() >= 4096) return;
+				}
+			};
+			if (dir.size() > 2 && dir[1] == ':') collect(dir.substr(0, 2) + "/PS3KEYS/");
+			collect(dir);
+			collect(rpcs3::utils::get_redump_key_dir());
+			if (const auto key = archive.match_disc_key(candidates); !key.empty()) return key;
+			if (key_url.empty()) return {};
+			const auto bytes = games_net::read_sidecar(key_url);
+			if (bytes.empty()) return {};
+			const auto path = fs::generate_neighboring_path(dir + "sidecar", 0);
+			fs::file out(path, fs::write_new);
+			if (!out) return {};
+			temporary.path = path;
+			if (!uwp_storage::write_all(out, bytes.data(), bytes.size())) return {};
+			out.close();
+			return archive.match_disc_key(std::span<const std::string>(&temporary.path, 1));
+		}
+
+		void finish_disc(game_result& result, const std::string& path, const std::string& dir, const std::string& key_url, bool retry)
+		{
+			staged_game temporary;
+			std::string match;
+			bool missing = false;
+			{
+				iso_archive archive(path);
+				if (!archive.is_valid() || !archive.is_file("PS3_GAME/USRDIR/EBOOT.BIN"))
+				{
+					result.error = "RPCS3 could not read a complete PS3 game in this image. Check your disc backup.";
+					return;
+				}
+				if (archive.get_key_status() == iso_key_status::MISSING)
+					match = match_game_key(archive, dir, key_url, temporary);
+				missing = archive.get_key_status() != iso_key_status::OK;
+				if (!missing)
+				{
+					fs::file disc{archive.open("PS3_DISC.SFB")};
+					char marker[4]{};
+					if (!disc || disc.read(marker, 4) != 4 || std::string_view(marker, 4) != ".SFB")
+					{
+						result.error = "Disc metadata is missing or damaged. Your backup needs PS3_DISC.SFB next to PS3_GAME.";
+						return;
+					}
+					const auto sfo = archive.open_psf("PS3_GAME/PARAM.SFO");
+					result.id = std::string(psf::get_string(sfo, "TITLE_ID"));
+					result.title = std::string(psf::get_string(sfo, "TITLE"));
+				}
+			}
+
+			if (missing)
+			{
+				// A later retry never starts a second download. Keep incomplete installs
+				// out of Games and never include the URL or a remote filename on disk.
+				const auto pending = retry ? path : dir + "Nexia-" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + ".awaitkey";
+				if (!retry && !fs::rename(path, pending, false))
+				{
+					result.error = "A key is required and the game drive could not keep the pending disc.";
+					return;
+				}
+				result.waiting = true;
+				result.path = pending;
+				return;
+			}
+			if (result.id.size() != 9 || result.id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos)
+			{
+				result.error = "The disc has no valid PS3 title ID. Check your copy or use the USB scanner.";
+				return;
+			}
+			result.path = dir + result.id + ".iso";
+			if (fs::is_file(result.path))
+			{
+				result.error = "This disc is already on the game drive. Open it from Games. No files were replaced.";
+				return;
+			}
+			staged_game new_key;
+			if (!match.empty())
+			{
+				// RPCS3 reads the key beside the renamed disc on every subsequent boot.
+				const auto base = dir + result.id;
+				const auto dest = fs::is_file(base + ".dkey") ? base + ".dkey" : fs::is_file(base + ".key") ? base + ".key" : std::string{};
+				if (!dest.empty())
+				{
+					// Preserve a pre-existing sidecar even if the user keeps duplicates.
+					if (fs::file old{dest}, selected{match}; !old || !selected || old.size() > 34 || selected.size() > 34 || old.to_string() != selected.to_string())
+					{
+						result.error = "A different key already exists for this title ID. Check the files on your game drive. Nothing was replaced.";
+						return;
+					}
+				}
+				else
+				{
+					const std::string output = base + ".dkey";
+					if (!fs::copy_file(match, output, false))
+					{
+						result.error = "Could not save the verified key on the game drive.";
+						return;
+					}
+					new_key.path = output;
+				}
+				result.key_installed = true;
+			}
+			if (!fs::rename(path, result.path, false))
+			{
+				result.error = "Could not save the disc image. Check the game drive.";
+				return;
+			}
+			new_key.path.clear();
+		}
+
+		game_result receive_game(const std::string& url, games_net::progress& prog, const std::string& key_url, const std::string& pending)
 		{
 			game_result result;
+			if (!pending.empty())
+			{
+				prog.state = games_net::phase::checking;
+				finish_disc(result, pending, pending.substr(0, pending.rfind('/') + 1), {}, true);
+				std::replace(result.title.begin(), result.title.end(), '\n', ' ');
+				if (result.title.empty()) result.title = result.id;
+				return result;
+			}
 			const auto hdd = rpcs3::utils::get_hdd0_dir();
 			const bool external = hdd.size() >= 3 && hdd[1] == ':' && ((hdd[0] >= 'D' && hdd[0] <= 'Z') || (hdd[0] >= 'd' && hdd[0] <= 'z'));
 			const std::string dir = external ? hdd.substr(0, 2) + "/PS3ISO/" : g_host.local_dir + "games/";
@@ -2081,37 +2282,8 @@ namespace uwp_frontend
 			}
 			else
 			{
-				{
-					iso_archive archive(path);
-					if (!archive.is_valid() || !archive.is_file("PS3_GAME/USRDIR/EBOOT.BIN"))
-					{
-						result.error = "RPCS3 could not read a PS3 game in this image. Use a complete readable ISO. For images that need a separate key, use the existing USB import.";
-						return result;
-					}
-					// Match the disc marker required by Emulator::IsValidSfb before publishing the image.
-					fs::file disc{archive.open("PS3_DISC.SFB")};
-					char marker[4]{};
-					if (!disc || disc.read(marker, 4) != 4 || std::string_view(marker, 4) != ".SFB")
-					{
-						result.error = "Disc metadata is missing or damaged. Your backup needs PS3_DISC.SFB next to PS3_GAME.";
-						return result;
-					}
-					const auto sfo = archive.open_psf("PS3_GAME/PARAM.SFO");
-					result.id = std::string(psf::get_string(sfo, "TITLE_ID"));
-					result.title = std::string(psf::get_string(sfo, "TITLE"));
-				}
-				if (result.id.size() != 9 || result.id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos)
-				{
-					result.error = "The disc has no valid PS3 title ID. Check your copy or use the USB scanner.";
-					return result;
-				}
-				result.path = dir + result.id + ".iso";
-				if (!fs::rename(path, result.path, false))
-				{
-					result.error = fs::is_file(result.path) ? "This disc is already on the game drive. Open it from Games. No files were replaced."
-						: "Cannot save the disc image. Check the game drive.";
-					return result;
-				}
+				finish_disc(result, path, dir, key_url, false);
+				if (!result.error.empty()) return result;
 				stage->path.clear();
 			}
 			std::replace(result.title.begin(), result.title.end(), '\n', ' ');
@@ -2119,7 +2291,7 @@ namespace uwp_frontend
 			return result;
 		}
 
-		void start_transfer(std::string url, bool folder)
+		void start_transfer(std::string url, bool folder, std::string key_url, std::string pending)
 		{
 			if (g_in_game || g_installing.exchange(true))
 				return;
@@ -2127,16 +2299,16 @@ namespace uwp_frontend
 			g_job.reset();
 			g_transfer_started = std::chrono::steady_clock::now();
 			g_transfer = std::make_shared<games_net::progress>();
-			g_job_title = folder ? "Reading game library" : "Downloading game";
+			g_job_title = folder ? "Reading game library" : pending.empty() ? "Downloading game" : "Checking disc keys";
 			set_status(g_job_title, col_warn);
-			std::thread([url = std::move(url), folder, prog = g_transfer]()
+			std::thread([url = std::move(url), folder, key_url = std::move(key_url), pending = std::move(pending), prog = g_transfer]()
 			{
 				game_result result;
 				auto items = std::make_shared<std::vector<games_net::entry>>();
 				if (folder)
 					result.error = games_net::browse(url, *prog, *items);
 				else
-					result = receive_game(url, *prog);
+					result = receive_game(url, *prog, key_url, pending);
 
 				post_ui([url, folder, items, result = std::move(result)]()
 				{
@@ -2146,6 +2318,8 @@ namespace uwp_frontend
 					{
 						if (result.error == "Download cancelled.")
 							set_status(result.error, col_dim);
+						else if (url.empty())
+							show_modal("Disc not installed", result.error);
 						else
 							transfer_error(result.error, url, folder);
 						return;
@@ -2156,6 +2330,13 @@ namespace uwp_frontend
 						g_library_items = items;
 						set_status("Game library ready", col_ok);
 						open_library();
+						return;
+					}
+					if (result.waiting)
+					{
+						rescan();
+						set_status("Disc saved, waiting for a key", col_warn);
+						show_modal("Encrypted disc saved", "No matching key was found. Place your own .dkey or .key in PS3KEYS on the game drive. Choose Retry disc under Install to finish without downloading again.");
 						return;
 					}
 					if (result.package)
@@ -2173,7 +2354,7 @@ namespace uwp_frontend
 					}
 					rescan();
 					set_status("Added " + result.title, col_ok);
-					show_modal("Game added", result.title + "  " + result.id + "\n\nReady in Games. Start playing now?", "Play now", [result]()
+					show_modal("Game added", result.title + "  " + result.id + (result.key_installed ? "\n\nDisc key verified and saved. Start playing now?" : "\n\nReady in Games. Start playing now?"), "Play now", [result]()
 					{
 						start_game_entry({result.title, result.id + "  ·  ISO", result.path, nullptr, result.id, {}, "Disc image (ISO)", "game drive"});
 					});
@@ -2184,11 +2365,17 @@ namespace uwp_frontend
 		// The confirmation for an Install-tab entry. Licenses install at once and answer with a result.
 		std::unique_ptr<modal> make_install_prompt(const install_entry& item)
 		{
-			if (item.type == install_entry::kind::game_download || item.type == install_entry::kind::library)
+			if (item.type == install_entry::kind::link_inbox || item.type == install_entry::kind::pending_disc ||
+				item.type == install_entry::kind::game_download || item.type == install_entry::kind::library)
 			{
 				if (!g_host.no_storage.empty())
 					return std::make_unique<modal>(modal{"Connect a game drive", g_host.no_storage, {}, {}});
-				if (item.type == install_entry::kind::library)
+				if (item.type == install_entry::kind::pending_disc)
+					return std::make_unique<modal>(modal{"Retry saved disc?", "Check personal keys in PS3KEYS and PS3ISO on the game drive. Only a verified key will be saved.", "Retry",
+						[path = item.path]() { start_transfer({}, false, {}, path); }});
+				if (item.type == install_entry::kind::link_inbox)
+					start_link_prompt();
+				else if (item.type == install_entry::kind::library)
 					open_library();
 				else
 					enter_game_source(false, {});
@@ -2944,8 +3131,19 @@ namespace uwp_frontend
 				cv.text(x + 40, y + 120, "This takes a few seconds.", 28, col_dim, w - 80);
 			}
 
-			// Firmware install progress.
-			if (g_installing && (g_job || g_transfer))
+			if (g_installing && g_link_prompt)
+			{
+				const auto job = get_job();
+				const int x = (canvas_width - 1100) / 2, y = (canvas_height - 480) / 2;
+				cv.fill(0, 0, canvas_width, canvas_height, col_shade);
+				cv.fill(x, y, 1100, 480, col_panel);
+				cv.fill(x, y, 1100, 4, col_accent);
+				if (job.code) cv.image(*job.code, x + 36, y + 60, 360, 360);
+				cv.text(x + 440, y + 56, job.title, 38, col_text, 620);
+				cv.paragraph(x + 440, y + 132, job.detail, 25, col_dim, 615);
+				cv.text(x + 440, y + 395, "B  Close", 27, col_accent);
+			}
+			else if (g_installing && (g_job || g_transfer))
 			{
 				cv.fill(0, 0, canvas_width, canvas_height, col_shade);
 				const int w = 1000, h = 260, x = (canvas_width - w) / 2, y = (canvas_height - h) / 2;
@@ -3446,12 +3644,23 @@ namespace uwp_frontend
 			v.server = true;
 			v.title = g_rpcn_busy_text;
 		}
+		else if (g_installing && g_link_prompt)
+		{
+			v.active = true;
+			v.receiving_link = true;
+			v.can_cancel = true;
+			v.title = "Send from phone or PC";
+			v.code = g_link_prompt->code;
+			v.detail = g_link_prompt->address.empty() ? "Opening a local page..." :
+				"Scan on the same Wi-Fi or open this address on your PC.\n" + g_link_prompt->address + "\nPaste your link, then confirm on Xbox. Valid for 3 minutes.";
+		}
 		else if (g_installing && g_transfer)
 		{
 			v.active = true;
 			const auto state = g_transfer->state.load();
 			v.can_cancel = state == games_net::phase::receiving;
 			v.title = state == games_net::phase::cancelled ? "Cancelling download" : state == games_net::phase::checking ? "Checking download" : g_job_title;
+			if (v.can_cancel && g_transfer->unpacking.load()) v.title = "Downloading and unpacking ISO";
 			const u64 bytes = g_transfer->received.load();
 			const u64 length = g_transfer->total.load();
 			if (length)
@@ -3464,7 +3673,7 @@ namespace uwp_frontend
 					v.detail += fmt::format("   %.1f MiB/s", bytes / (1048576.0 * elapsed));
 			}
 			else
-				v.detail = "Contacting server...";
+				v.detail = v.can_cancel ? "Contacting server..." : "Checking the disc and personal keys...";
 		}
 		else if (g_installing && g_job)
 		{
@@ -3489,7 +3698,9 @@ namespace uwp_frontend
 
 	void cancel_download()
 	{
-		if (g_installing && g_transfer)
+		if (g_installing && g_link_prompt)
+			g_stop_link = true;
+		else if (g_installing && g_transfer)
 			g_transfer->cancel();
 		else if (g_installing && g_job)
 			g_job->download.compare_and_swap_test(uwp_firmware::download_state::receiving, uwp_firmware::download_state::cancelled);
@@ -4205,6 +4416,7 @@ namespace uwp_frontend
 	// suspend. Stop it first so no RSX work is in flight while the app is frozen.
 	void suspend_game()
 	{
+		g_stop_link = true;
 		std::shared_ptr<atomic_t<bool>> done = std::make_shared<atomic_t<bool>>(false);
 		g_host.run_on_main([done]()
 		{

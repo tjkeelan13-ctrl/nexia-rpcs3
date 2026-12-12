@@ -17,6 +17,11 @@ int main(int argc, char** argv)
 	assert(error.empty() && games.size() == 2);
 	assert(games[0].name == "Demo Disc.ISO" && games[1].name == "Update.pkg");
 	assert(games[0].url == "http://" + base + "/Demo%20Disc.ISO");
+	assert(games[0].key_url == "http://" + base + "/Demo%20Disc.dkey");
+	assert(games[1].key_url.empty());
+	assert(read_sidecar(games[0].key_url) == "00112233445566778899AABBCCDDEEFF");
+	assert(read_sidecar(base + "/invalid.key").empty());
+	assert(read_sidecar(base + "/oversize.key").empty());
 	progress large;
 	std::vector<entry> bad;
 	assert(!browse(base + "/too-large", large, bad).empty() && bad.empty());
@@ -41,12 +46,14 @@ int main(int argc, char** argv)
 	assert(type == format::pkg && output.size() == 512);
 	output.clear();
 
-	for (const std::string path : {"/partial", "/truncated", "/wrong-size", "/wrong-platform", "/web", "/redirect", "/empty", "/missing", "/no-size"})
+	for (const std::string path : {"/badcrc.zip", "/damaged.zip", "/multi.zip", "/text.zip", "/partial", "/truncated", "/wrong-size", "/wrong-platform", "/web", "/redirect", "/empty", "/missing", "/no-size"})
 	{
 		progress p;
 		const auto failure = download(base + path + "?secret", p, plenty, save, type);
 		assert(!failure.empty() && failure.find("secret") == std::string::npos && type == format::unknown);
-		assert(output.empty());
+		if (path == "/badcrc.zip" || path == "/damaged.zip") assert(failure.find("checksum") != std::string::npos);
+		if (!path.ends_with(".zip")) assert(output.empty());
+		output.clear();
 	}
 	for (const auto* url : {"ftp://server/game", "http://example.com/file", "http://172.32.0.1/", "http://192.168.1.1@evil.com",
 		"https://user:password@example.com/game", "file:///game", "http://10.0.0.1\\@example.org", "http://169.254.1.1/x"})
@@ -54,6 +61,17 @@ int main(int argc, char** argv)
 		progress p;
 		assert(download(url, p, plenty, save, type).starts_with("Enter an HTTPS"));
 	}
+	for (const auto* archive : {"/stored.zip", "/deflated.zip", "/zip64.zip", "/full.zip", "/streamed.zip"})
+	{
+		progress zip;
+		output.clear();
+		const auto result = download(base + archive, zip, plenty, save, type);
+		if (!result.empty()) std::cerr << archive << " " << result << '\n';
+		assert(result.empty() && zip.unpacking && type == format::iso);
+		assert(output.size() == 1048576 && output.substr(0x8001, 5) == "CD001" && output.back() == 'W');
+	}
+	progress too_big;
+	assert(!download(base + "/deflated.zip", too_big, (128ull << 20) + 30000, save, type).empty());
 	progress space;
 	assert(download(base + "/large", space, 4ull << 30, save, type).find("free space") != std::string::npos);
 	progress pkg_space;

@@ -104,6 +104,8 @@ namespace uwp_frontend
 		std::string title;
 		std::string detail;
 		u32 done = 0, total = 0;
+		bool receiving_link = false;
+		std::shared_ptr<const icon_data> code;
 		bool can_cancel = false;
 		bool server = false; // an RPCN server call, not an install
 	};

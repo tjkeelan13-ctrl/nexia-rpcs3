@@ -47,13 +47,16 @@ def send_file(out, path, expected):
 
 
 class File:
-    def __init__(self, path):
+    def __init__(self, path, sidecar=False):
         self.path = path
         self.name = path.name
         self.info = snapshot(path)
         self.size = self.info[2]
-        if path.suffix.lower() not in {".iso", ".pkg"} or not 0 < self.size <= LIMIT:
-            raise ValueError("Choose a complete ISO or PKG up to 64 GiB.")
+        if sidecar:
+            if path.suffix.lower() not in {".key", ".dkey"} or self.size not in (16, 32, 33, 34):
+                raise ValueError("Choose a matching personal disc key.")
+        elif path.suffix.lower() not in {".iso", ".pkg", ".zip"} or not 0 < self.size <= LIMIT:
+            raise ValueError("Choose an ISO, PKG or single-disc ZIP up to 64 GiB.")
 
     def send(self, out):
         send_file(out, self.path, self.info)
@@ -281,7 +284,7 @@ def main():
     network.grid(sticky="ew", pady=(4, 14))
     buttons = ttk.Frame(card)
     buttons.grid(sticky="ew")
-    label = tk.StringVar(value="Select the folder containing PS3_GAME and PS3_DISC.SFB,\nor choose individual .iso and .pkg files.")
+    label = tk.StringVar(value="Select the folder containing PS3_GAME and PS3_DISC.SFB,\nor choose individual ISO, ZIP or PKG files.")
     ttk.Label(card, textvariable=label, justify="left", wraplength=440).grid(sticky="w", pady=(18, 8))
     code = tk.StringVar()
     ttk.Label(card, textvariable=code, font=("Consolas", 18, "bold")).grid(sticky="w")
@@ -311,10 +314,22 @@ def main():
                     return
                 items = [Disc(Path(selected))]
             else:
-                names = filedialog.askopenfilenames(title="Choose PS3 games", filetypes=[("PS3 files", "*.iso *.pkg")])
+                names = filedialog.askopenfilenames(title="Choose PS3 games", filetypes=[("PS3 files", "*.iso *.pkg *.zip")])
                 if not names:
                     return
                 items = [File(Path(name)) for name in names]
+            keys = []
+            if not folder:
+                for item in items:
+                    if item.path.suffix.lower() not in {".iso", ".zip"}:
+                        continue
+                    for ext in (".dkey", ".key"):
+                        key = item.path.with_suffix(ext)
+                        if key.is_file() and key.stat().st_size in (16, 32, 33, 34):
+                            keys.append(File(key, sidecar=True))
+                            break
+            if keys and messagebox.askyesno("Include your disc keys?", f"Found {len(keys)} same-name key file(s). Share these too? Anyone with the address on this network could read them. Choose No for decrypted games.", default="no"):
+                items.extend(keys)
             if not messagebox.askokcancel("Start sharing?", f"Share {len(items)} selection(s) over HTTP on {host} until this window closes? Only continue on your private home network."):
                 return
             server = Library(host, items)
@@ -328,7 +343,7 @@ def main():
             messagebox.showerror("Could not share games", str(exc))
 
     ttk.Button(buttons, text="Choose a game folder", command=lambda: start(True)).pack(side="left")
-    ttk.Button(buttons, text="Choose ISO or PKG files", command=lambda: start(False)).pack(side="left", padx=10)
+    ttk.Button(buttons, text="Choose ISO, ZIP or PKG files", command=lambda: start(False)).pack(side="left", padx=10)
     close = ttk.Button(card, text="Close", command=stop)
     close.grid(sticky="e")
     root.protocol("WM_DELETE_WINDOW", stop)

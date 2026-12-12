@@ -25,18 +25,24 @@ jobs:
       - name: Install native HTTP test headers
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libarchive-dev
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libarchive-dev zlib1g-dev libzbar-dev
       - name: Check UWP resources, the patch parser and game transfers
         run: |
           python3 -c 'from pathlib import Path; from xml.etree import ElementTree as ET; [ET.parse(p) for p in Path("uwp/app/xaml").glob("*.xaml")]; ET.parse("uwp/package/AppxManifest.xml")'
           python3 uwp/app/gen_xaml_pages.py uwp/app/xaml "$RUNNER_TEMP/uwp_xaml_pages.inc"
           c++ -std=c++20 -Iuwp/app uwp/app/uwp_patches_json.cpp uwp/app/test/patches_json_test.cpp -o "$RUNNER_TEMP/patch-test"
           "$RUNNER_TEMP/patch-test"
-          c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_game_download.cpp uwp/app/test/game_download_test.cpp -lcurl -o "$RUNNER_TEMP/transfer-test"
+          c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_game_download.cpp uwp/app/test/game_download_test.cpp -lcurl -lz -o "$RUNNER_TEMP/transfer-test"
           python3 uwp/app/test/game_download_test.py "$RUNNER_TEMP/transfer-test"
+      - name: Decode the TV QR and send links through a temporary loopback receiver
+        timeout-minutes: 2
+        run: |
+          cc -std=c11 -c uwp/app/third_party/qrcodegen/qrcodegen.c -o "$RUNNER_TEMP/qr.o"
+          c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_link_inbox.cpp uwp/app/uwp_game_download.cpp uwp/app/test/link_inbox_test.cpp "$RUNNER_TEMP/qr.o" -lcurl -lz -o "$RUNNER_TEMP/inbox-test"
+          timeout 45 python3 -B uwp/app/test/link_inbox_test.py "$RUNNER_TEMP/inbox-test"
       - name: Round-trip a synthetic PS3 folder through Game Share and the native Xbox downloader
         run: |
-          c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_game_download.cpp uwp/app/test/game_share_test.cpp -lcurl -o "$RUNNER_TEMP/share-test"
+          c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_game_download.cpp uwp/app/test/game_share_test.cpp -lcurl -lz -o "$RUNNER_TEMP/share-test"
           python3 -B uwp/app/test/game_share_test.py "$RUNNER_TEMP/share-test"
 
   llvm:

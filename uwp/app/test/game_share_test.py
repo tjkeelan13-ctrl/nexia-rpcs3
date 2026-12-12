@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "share"))
-from NexiaGameShare import Disc, Library, Node, EXTENT, SECTOR, records
+from NexiaGameShare import Disc, File, Library, Node, EXTENT, SECTOR, records
 
 
 def read_iso(path):
@@ -76,6 +76,15 @@ def run(client):
         else:
             raise AssertionError("Followed a symlink")
         (game / "PS3_GAME/link").unlink()
+        test_key = game / "Demo & Friends.dkey"
+        test_key.write_bytes(b"0" * 32)
+        assert File(test_key, sidecar=True).size == 32
+        try:
+            File(test_key)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Key exposed without opt-in")
         image = Disc(game / "PS3_GAME")
         received = Path(tmp) / "received.iso"
         with Library("127.0.0.1", [image]) as server:

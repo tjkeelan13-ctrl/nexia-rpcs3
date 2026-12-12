@@ -1,5 +1,6 @@
 #include "uwp_game_download.h"
 #include "uwp_tls.h"
+#include "uwp_disc_zip.h"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +17,7 @@ namespace uwp_game_download
 		constexpr std::uint64_t reserve = 128ull << 20;
 		constexpr std::size_t max_listing = 512 * 1024;
 		constexpr std::size_t batch = 256 * 1024;
-		constexpr auto invalid_file = "Expected a direct link to a complete PS3 ISO or PKG. Web pages, split files and ZIP archives cannot be installed.";
+		constexpr auto invalid_file = "Use a direct file link to a PS3 ISO, PKG or ZIP containing one ISO. Web pages and split files cannot be installed.";
 		constexpr auto invalid_url = "Enter an HTTPS link or a private address like 192.168.1.8:8000. Leave out any username or password.";
 
 		bool private_address(std::string_view host)
@@ -73,7 +74,8 @@ namespace uwp_game_download
 		// follow an index's external links, or use a remote filename for local storage.
 		void read_index(std::string_view page, const std::string& base, std::vector<entry>& games)
 		{
-			while (games.size() < 128)
+			std::vector<entry> keys;
+			while (!page.empty())
 			{
 				const auto pos = page.find("href="sv);
 				if (pos == page.npos)
@@ -109,14 +111,31 @@ namespace uwp_game_download
 					name += static_cast<char>(c);
 					if (i + 1 != n || name.size() < 5)
 						continue;
-					std::string ext = name.substr(name.size() - 4);
+					const auto dot = name.rfind('.');
+					if (dot == name.npos) continue;
+					std::string ext = name.substr(dot);
 					for (char& ch : ext)
 						if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-					if (ext != ".iso" && ext != ".pkg")
+					const bool key = ext == ".dkey" || ext == ".key";
+					if (!key && ext != ".iso" && ext != ".pkg" && ext != ".zip")
 						continue;
+					auto& dest = key ? keys : games;
+					if (dest.size() >= 128) continue;
 					std::string url = base + std::string(link);
-					if (prepare(url, false) && std::none_of(games.begin(), games.end(), [&](const entry& e) { return e.url == url; }))
-						games.push_back({std::move(name), std::move(url)});
+					if (prepare(url, false) && std::none_of(dest.begin(), dest.end(), [&](const entry& e) { return e.url == url; }))
+						dest.push_back({std::move(name), std::move(url)});
+				}
+			}
+			for (auto& game : games)
+			{
+				const auto stem = game.name.substr(0, game.name.rfind('.'));
+				for (const auto& key : keys)
+				{
+					if (key.name.substr(0, key.name.rfind('.')) == stem)
+					{
+						game.key_url = key.url;
+						break;
+					}
 				}
 			}
 			std::sort(games.begin(), games.end(), [](const entry& a, const entry& b) { return a.name < b.name; });
@@ -128,10 +147,12 @@ namespace uwp_game_download
 			const sink& write;
 			std::uint64_t free_bytes;
 			bool listing;
+			bool sidecar = false;
 			CURL* curl = nullptr;
 			format type = format::unknown;
 			std::string buffer{};
 			std::string error{};
+			std::unique_ptr<disc_zip> archive{};
 
 			bool identify()
 			{
@@ -164,6 +185,17 @@ namespace uwp_game_download
 			{
 				if (buffer.empty())
 					return true;
+				if (type == format::unknown && buffer.starts_with("PK\x03\x04"))
+				{
+					archive = std::make_unique<disc_zip>(prog, write, free_bytes - reserve);
+					type = format::iso;
+				}
+				if (archive)
+				{
+					error = archive->feed(buffer);
+					buffer.clear();
+					return error.empty();
+				}
 				if (type == format::unknown && !identify())
 				{
 					if (error.empty()) error = invalid_file;
@@ -203,7 +235,7 @@ namespace uwp_game_download
 					}
 					prog.total = length > 0 ? static_cast<std::uint64_t>(length) : 0;
 				}
-				if (done + count > (listing ? max_listing : prog.total.load()))
+				if (done + count > (sidecar ? 34 : listing ? max_listing : prog.total.load()))
 				{
 					error = listing ? "That folder is too large. Share a folder containing only your PS3 games." : invalid_file;
 					return 0;
@@ -228,7 +260,7 @@ namespace uwp_game_download
 
 		std::string fetch(std::string& url, transfer& t)
 		{
-			if (!prepare(url, t.listing))
+			if (!prepare(url, t.listing && !t.sidecar))
 				return invalid_url;
 			std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
 			CURL* c = t.curl = handle.get();
@@ -259,7 +291,7 @@ namespace uwp_game_download
 			curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
 			curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
 			curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 45L);
-			curl_easy_setopt(c, CURLOPT_TIMEOUT, t.listing ? 30L : 0L);
+			curl_easy_setopt(c, CURLOPT_TIMEOUT, t.sidecar ? 8L : t.listing ? 30L : 0L);
 			curl_easy_setopt(c, CURLOPT_BUFFERSIZE, static_cast<long>(batch));
 			curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, receive);
 			curl_easy_setopt(c, CURLOPT_WRITEDATA, &t);
@@ -283,6 +315,24 @@ namespace uwp_game_download
 		}
 	}
 
+	std::string read_sidecar(std::string url)
+	{
+		if (url.empty()) return {};
+		progress state;
+		const sink unused;
+		transfer t{state, unused, 0, true, true};
+		if (!fetch(url, t).empty()) return {};
+		if (t.buffer.size() == 16) return t.buffer;
+		while (t.buffer.size() > 32 && (t.buffer.back() == '\r' || t.buffer.back() == '\n')) t.buffer.pop_back();
+		if (t.buffer.size() != 32 || t.buffer.find_first_not_of("0123456789abcdefABCDEF") != t.buffer.npos) return {};
+		return t.buffer;
+	}
+
+	bool validate_source(std::string& url, bool folder)
+	{
+		return prepare(url, folder);
+	}
+
 	std::string browse(std::string url, progress& prog, std::vector<entry>& games)
 	{
 		games.clear();
@@ -291,7 +341,7 @@ namespace uwp_game_download
 		if (auto error = fetch(url, t); !error.empty())
 			return error;
 		read_index(t.buffer, url, games);
-		return games.empty() ? "No games found. Use a folder with a web file listing that links directly to .iso or .pkg files." : std::string{};
+		return games.empty() ? "No games found. Use a folder with a web file listing that links directly to .iso, .pkg or .zip files." : std::string{};
 	}
 
 	std::string download(std::string url, progress& prog, std::uint64_t free_bytes, const sink& write, format& type)
@@ -300,6 +350,8 @@ namespace uwp_game_download
 		transfer t{prog, write, free_bytes, false};
 		if (auto error = fetch(url, t); !error.empty())
 			return error;
+		if (t.archive)
+			if (auto error = t.archive->finish(); !error.empty()) return error;
 		type = t.type;
 		return {};
 	}

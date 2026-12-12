@@ -13,6 +13,7 @@ namespace uwp_game_download
 
 	struct progress
 	{
+		std::atomic<bool> unpacking{false};
 		std::atomic<phase> state{phase::receiving};
 		std::atomic<std::uint64_t> received{0}, total{0};
 
@@ -26,11 +27,15 @@ namespace uwp_game_download
 	struct entry
 	{
 		std::string name, url;
+		std::string key_url{};
 	};
 
 	using sink = std::function<bool(const char*, std::size_t)>;
 
 	// The source stays in memory. Errors are safe to display without exposing signed URLs.
+	// Optional personal sidecar supplied by a shared directory listing.
+	std::string read_sidecar(std::string url);
+	bool validate_source(std::string& url, bool folder);
 	std::string browse(std::string url, progress& prog, std::vector<entry>& games);
 	std::string download(std::string url, progress& prog, std::uint64_t free_bytes, const sink& write, format& type);
 }

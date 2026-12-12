@@ -69,14 +69,21 @@ Use an Xbox Series X|S in **Developer Mode**, a PC on the same network, an exter
 
 Keep your external drive connected. Only use files you own and trust. The app does not include games, sign in to the PlayStation Store or supply licenses.
 
-- **Install → Install a game from a link** accepts a direct HTTPS URL for a single readable PS3 ISO or PS3 PKG. The server must send the file size. A store page, sign-in page, ZIP or split download will not work.
-- **Install → Browse a shared folder** works with [Nexia Game Share](uwp/share/NexiaGameShare.py) on your PC or a simple HTTP file index. It lists up to 128 ISO and PKG files. Enter a private IPv4 address and port such as `192.168.1.8:8000` on your home network or an HTTPS folder URL. Select a file and confirm. The list stays available until you exit. Use **Change or refresh folder** to reload it.
-- **USB** works offline. Put game folders containing `PS3_GAME` or ISO files in `GAMES/`, `PS3ISO/` or the drive root. Put PKG and RAP files in `PKG/` or the root, then select them on **Install**. This is also the route for discs needing a separate key.
+- **Install → Send from phone or PC** opens a one-time local page. Scan the TV code with your phone on the same home network, or open the address on your PC. Paste a direct link and tap **Send to Xbox**. Verify the source on the console and confirm. You can also send a Game Share folder address. The receiver closes after one submission, after three minutes or when you press B. The page uses local HTTP. Only use it on a trusted private network, never forward ports, and keep account credentials out of links. If local connections are blocked, the manual link, shared folder and USB options still work.
+- **Install → Install a game from a link** accepts a direct HTTPS URL for an ISO, PS3 PKG or ZIP with a single ISO. The server must send the file size. Sign-in pages, split archives and password-protected files are unsupported. The built-in ZIP reader streams a stored or deflated ISO to the drive and verifies its size and CRC, including ZIP64 sizes. Use a simple single-disc archive. Extract unusual archives first.
+- **Install → Browse a shared folder** works with [Nexia Game Share](uwp/share/NexiaGameShare.py) on your PC or a simple HTTP file index. It lists up to 128 ISO, ZIP and PKG files. Enter a private IPv4 address and port such as `192.168.1.8:8000` on your home network or an HTTPS folder URL. Select a file and confirm. The list stays available until you exit. Use **Change or refresh folder** to reload it.
+- **USB** works offline. Put game folders containing `PS3_GAME` or ISO files in `GAMES/`, `PS3ISO/` or the drive root. Put PKG and RAP files in `PKG/` or the root, then select them on **Install**. Keep matching keys beside encrypted USB images.
+
+#### Personal disc keys
+
+A decrypted ISO needs no disc key. For encrypted downloads the installer checks your own .dkey or .key files in PS3KEYS and PS3ISO on the game drive and in RPCS3’s keys directory. When you choose an ISO or ZIP from Game Share you can explicitly include a same-name key in the share. People with the local share address can read it. Xbox only requests it when a key is needed and checks it against the image before saving it. This does not search public key collections.
+
+An encrypted image without a matching key remains on the drive as a .awaitkey file. Put your key in PS3KEYS, then choose **Install → Retry disc**. The completed image is reused. No key files are included with the app.
 
 #### Using a game folder on your PC
 
 1. Extract **NexiaGameShare.py** from the beta ZIP. Open it on your PC with Python 3.9 or later and Tkinter. Windows users with the Python launcher can run `py NexiaGameShare.py`.
-2. Select **Choose a game folder** and pick the folder containing **PS3_DISC.SFB** and **PS3_GAME**. You can also choose individual ISO or PKG files. Only share trusted backups over a private home network.
+2. Select **Choose a game folder** and pick the folder containing **PS3_DISC.SFB** and **PS3_GAME**. You can also choose individual ISO, ZIP or PKG files. Only share trusted backups over a private home network.
 3. Confirm the share. In the Xbox app select **Install → Browse a shared folder** and enter the full address shown, including the port and number after the slash. Choose your game and confirm. A folder appears as an ISO because the helper creates a readable disc image as it transfers, without storing another copy on your PC.
 4. Keep both devices awake until the transfer completes, then close the PC window. The temporary HTTP address allows devices on the network with the link to read your selection. The helper does not change firewall settings. For disc folders it includes PS3_GAME, PS3_DISC.SFB and PS3_EXTRA if present.
 5. Select **Play now** or launch the game later from **Games**. For USB-only play, use a layout such as `GAMES/LittleBigPlanet/PS3_GAME/` with `PS3_DISC.SFB` beside PS3_GAME, or `PS3ISO/LittleBigPlanet.iso`. No PC helper is needed for USB or a direct link.
@@ -112,6 +119,8 @@ Pull requests are very welcome, and so are compatibility reports: if you try a g
 with the game's name and title ID, what happened (fps, crashes, glitches) and the app version.
 
 ## License and credits
+
+The local sharing screen uses [Project Nayuki’s QR Code generator v1.8.0](https://github.com/nayuki/QR-Code-generator/tree/v1.8.0/c). Its MIT license is included in the [vendored source](uwp/app/third_party/qrcodegen/qrcodegen.c).
 
 This port is based on [RPCS3](https://github.com/RPCS3/rpcs3) and keeps its license (GPL-2.0, see
 [LICENSE](LICENSE)); all emulation credit goes to the RPCS3 team and contributors. Graphics run on

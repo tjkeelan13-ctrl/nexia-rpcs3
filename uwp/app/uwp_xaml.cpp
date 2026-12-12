@@ -469,7 +469,8 @@ namespace uwp_xaml
 			com<IUIElement> games_list_el, games_empty_el, details_el, install_list_el, install_empty_el, usb_hint_el, update_el, games_busy_el, install_busy_el;
 			com<ITextBlock> t_firmware, t_version, t_update, t_status, t_games_empty, t_install_empty;
 			com<ITextBlock> t_detail_title, t_detail_id, t_detail_kind, t_detail_version, t_detail_source, t_detail_placeholder;
-			com<IImage> detail_icon;
+			com<IImage> detail_icon, job_code;
+			std::shared_ptr<const uwp_frontend::icon_data> shown_code;
 			com<ITextBlock> t_loading_title, t_loading_detail, t_job_title, t_job_detail, t_dialog_title, t_dialog_text, t_error;
 			com<IRangeBase> loading_bar_range, job_bar_range;
 			com<IProgressBar> loading_bar, job_bar;
@@ -580,6 +581,7 @@ namespace uwp_xaml
 				loading_bar_range = find_el<IRangeBase>(root, L"LoadingBar");
 				loading_bar = find_el<IProgressBar>(root, L"LoadingBar");
 				t_job_title = find_el<ITextBlock>(root, L"JobTitle");
+				job_code = find_el<IImage>(root, L"JobCode");
 				t_job_detail = find_el<ITextBlock>(root, L"JobDetail");
 				job_bar_range = find_el<IRangeBase>(root, L"JobBar");
 				job_bar = find_el<IProgressBar>(root, L"JobBar");
@@ -1664,8 +1666,16 @@ namespace uwp_xaml
 					if (!job.active && !dialog && !pause_open && !loading_shown && !error_shown)
 						focus_top();
 				}
+				if (job_code && shown_code != job.code)
+				{
+					shown_code = job.code;
+					const auto image = shown_code ? make_bitmap(*shown_code) : com<IImageSource>{};
+					job_code->put_Source(image.get());
+					set_visible(job_code.as<IUIElement>(), !!image);
+				}
 				if (!job.active)
 					return;
+				set_visible(job_bar.as<IUIElement>(), !job.receiving_link);
 				set_text(t_job_title, job.title);
 				if (job_bar_range && job_bar)
 				{
@@ -1674,7 +1684,7 @@ namespace uwp_xaml
 				}
 				std::string detail = !job.detail.empty() ? job.detail : job.server ? "Waiting for the server..." : job.total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(job.done, job.total)} * 100 / job.total)) : "Checking the file...";
 				if (job.can_cancel)
-					detail += "     B  Cancel download";
+					detail += job.receiving_link ? "\nB  Close" : "     B  Cancel download";
 				set_text(t_job_detail, detail);
 			}
 
