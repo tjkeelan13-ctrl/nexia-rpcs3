@@ -285,3 +285,21 @@ These are three selected batches of five RPCS3 commits. The Xbox toolchain and r
 ### Series X checks
 
 Update in place. Compare Quick and Standard on the same drive with the same settings and an already populated cache. Replay the same section twice before comparing. For LittleBigPlanet, check the intro, Pod and first playable level. Repeat for LittleBigPlanet 2 and 3 as available. Use **View + Menu** during the same stretch of gameplay to compare the recent FPS, gaps over 50 ms and longest gap. Check for idle drift, slow walks, direction changes, jumps and a second pad joining. Check that progress saves and reloads. The 30 FPS goal and title compatibility require hardware testing.
+
+## Xbox beta 0.1.35.28
+
+### Stutter when entering new areas
+
+This build includes the Quick SPU startup mode and stick settings above. The Xbox distributes graphics work according to queued and active jobs. Waiting SPU blocks stay eligible for priority changes until a worker is free. The graphics cache writer can delay its snapshot during a burst, up to two minutes between save attempts.
+
+Play through the same scene twice with the same settings and cache drive. After at least five seconds of steady play, hold **View + Menu**. Compare the latest FPS, gaps over 50 ms and longest gap. The same window now counts newly queued SPU blocks and completed graphics or compute pipelines. A pipeline can finish using cached data. Overlap with a long frame is a lead for investigation. The counts alone cannot identify a cause. These extra measurements stay on the console.
+
+### LittleBigPlanet Online
+
+1. Highlight LittleBigPlanet, LittleBigPlanet 2 or LittleBigPlanet 3 under **Games**. Press **Menu**, then choose **Network → LittleBigPlanet Online**. The shortcut recognizes the standard English titles and common editions. Other titles still have the regular network settings.
+2. Install the matching game updates in order from the **Install** tab and check that the updated game boots. Keep a backup of your saves and game data.
+3. Use **RPCN account** to set up an emulator account. Signing in from that account screen can enable RPCN globally. **Enable RPCN for this game** sets Connected and RPCN only for this title. **Check RPCN login** tests the saved account without changing settings. A successful login confirms RPCN authentication only. Do not enter Sony account credentials.
+4. Pick one community server. Scan the [Beacon](https://www.lbpunion.com/beacon/) or [Bonsai](https://docs.lbpbonsai.com/rpcs3.html) guide and follow its registration and Patchwork instructions. Quit Nexia before disconnecting the drive. **Prepare the game drive** shows which dev_hdd0 folder to select in [Refresher](https://github.com/LittleBigRefresh/Refresher/releases) on a computer. Choose its LBP1/2/3 RPCS3 mode. Keep the community server address separate from the RPCN account host.
+5. Reconnect the drive before restarting Nexia. Reopen the screen to check the game version and presence of game files, the Patchwork plugin and server file. These checks cannot verify the game patch, update level or live service. Test community level browsing before multiplayer. Follow the chosen provider's instructions again after an update if necessary.
+
+The QR codes are static HTTPS addresses. They contain no account or game data. The Xbox does not install Patchwork or sign up for a community service automatically. Neither server is operated by Nexia. Reachability and matchmaking on Series X need hardware testing.

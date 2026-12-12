@@ -17,6 +17,7 @@
 #include "uwp_firmware.h"
 #include "uwp_game_download.h"
 #include "uwp_link_inbox.h"
+#include "uwp_lbp_online.h"
 #include "uwp_storage.h"
 #include "uwp_update.h"
 #include "uwp_patches.h"
@@ -2190,9 +2191,29 @@ namespace uwp_frontend
 		{
 			std::string address;
 			std::shared_ptr<icon_data> code;
+			std::string guide_title;
 		};
 		std::shared_ptr<link_prompt> g_link_prompt;
 		std::atomic<bool> g_stop_link{false};
+
+		// A static guide uses the existing QR display without starting the
+		// local transfer server or putting account or game data in the URL.
+		void show_online_guide(uwp_lbp::guide page)
+		{
+			if (g_in_game || g_installing.exchange(true)) return;
+			auto qr = uwp_link_inbox::guide_code(page.address);
+			g_link_prompt = std::make_shared<link_prompt>();
+			g_link_prompt->guide_title = page.label;
+			g_link_prompt->address = page.address;
+			if (qr.side)
+			{
+				auto icon = std::make_shared<icon_data>();
+				icon->w = icon->h = qr.side;
+				icon->px.assign(qr.pixels.begin(), qr.pixels.end());
+				g_link_prompt->code = std::move(icon);
+			}
+			g_ui->dirty = true;
+		}
 
 		void start_link_prompt()
 		{
@@ -3842,8 +3863,14 @@ namespace uwp_frontend
 			v.active = true;
 			v.receiving_link = true;
 			v.can_cancel = true;
-			v.title = "Send from phone or PC";
 			v.code = g_link_prompt->code;
+			if (!g_link_prompt->guide_title.empty())
+			{
+				v.title = g_link_prompt->guide_title;
+				v.detail = "Open on your phone\n" + g_link_prompt->address + "\nUse a separate community account. Never enter a Sony password.";
+				return v;
+			}
+			v.title = "Send from phone or PC";
 			v.detail = g_link_prompt->address.empty() ? "Opening a local page..." :
 				"Scan on the same Wi-Fi or open this address on your PC.\n" + g_link_prompt->address + "\nPaste your link, then confirm on Xbox. Valid for 3 minutes.";
 		}
@@ -3892,7 +3919,13 @@ namespace uwp_frontend
 
 	void cancel_download()
 	{
-		if (g_installing && g_link_prompt)
+		if (g_installing && g_link_prompt && !g_link_prompt->guide_title.empty())
+		{
+			g_link_prompt.reset();
+			g_installing = false;
+			g_ui->dirty = true;
+		}
+		else if (g_installing && g_link_prompt)
 			g_stop_link = true;
 		else if (g_installing && g_transfer)
 			g_transfer->cancel();
@@ -4007,6 +4040,7 @@ namespace uwp_frontend
 			std::unique_ptr<cfg_root> cfg;
 			YAML::Node own;   // the game's own settings: its custom config, or the built-in ones until something is changed
 			bool own_file = false; // the custom config exists
+			bool online_editable = true; // protect an unreadable existing config from the shortcut
 			bool built_in = false; // `own` came from the built-in settings (get_database_config)
 			std::vector<setting_item> items;
 			// Community patches (patches/patch.yml, on or off in patch_config.yml) for the game's version.
@@ -4014,7 +4048,7 @@ namespace uwp_frontend
 			uwp_patches::game_patches patches;
 			bool patches_listed = false;
 			// What get_game_settings() returned last, in its order: an item, the download row or a patch.
-			enum class row_kind { item, download, patch };
+			enum class row_kind { item, download, patch, online };
 			std::vector<std::pair<row_kind, u32>> rows;
 		};
 
@@ -4060,13 +4094,16 @@ namespace uwp_frontend
 		{
 			game_settings_state& gs = *g_game_settings;
 			gs.own_file = false;
+			gs.online_editable = true;
 			gs.built_in = false;
 			gs.own.reset(YAML::Node(YAML::NodeType::Map));
 			fs::file f;
 			if (from_file && f.open(gs.path))
 			{
-				gs.own.reset(load_yaml_map(f.to_string()));
+				const auto text = f.to_string();
+				gs.own.reset(load_yaml_map(text));
 				gs.own_file = true;
+				gs.online_editable = gs.own.size() != 0 || text.empty() || text == "{}";
 			}
 			else if (const std::string db = g_emu_callbacks.get_database_config ? g_emu_callbacks.get_database_config(gs.title_id) : std::string(); !db.empty())
 			{
@@ -4076,8 +4113,12 @@ namespace uwp_frontend
 			}
 			gs.cfg = std::make_unique<cfg_root>();
 			gs.cfg->from_string(g_cfg.to_string());
+			if (from_file && !gs.own_file && fs::is_file(gs.path)) gs.online_editable = false;
 			if (gs.own.size() && !gs.cfg->from_string(yaml_text(gs.own)))
+			{
+				gs.online_editable = false;
 				ui_log.error("UI: could not apply the settings of %s", gs.title_id);
+			}
 			gs.items = make_game_settings();
 		}
 
@@ -4096,7 +4137,8 @@ namespace uwp_frontend
 					return;
 				}
 				fs::create_path(rpcs3::utils::get_custom_config_dir());
-				write_config_file(path, text);
+				if (!write_config_file(path, text))
+					post_ui([]() { show_modal("Game settings", "Could not save these changes. Check free space and reopen the game settings before trying again."); });
 			});
 		}
 	}
@@ -4119,6 +4161,89 @@ namespace uwp_frontend
 				}
 			}
 			return version;
+		}
+
+		bool game_uses_rpcn()
+		{
+			return g_game_settings && g_game_settings->cfg->net.net_active == np_internet_status::enabled &&
+				g_game_settings->cfg->net.psn_status == np_psn_status::psn_rpcn;
+		}
+
+		void set_game_online(const std::string& id, bool enable)
+		{
+			if (g_in_game || !g_game_settings || g_game_settings->title_id != id ||
+				!uwp_lbp::supported(id, g_game_settings->title)) return;
+			auto& gs = *g_game_settings;
+			if (!gs.online_editable)
+			{
+				show_modal("LittleBigPlanet Online", "The existing game configuration could not be read. No settings were changed.");
+				return;
+			}
+			// Both keys travel together in one pending-file commit. Leave the
+			// global profile, server, DNS, port mapping and all other keys alone.
+			auto& net = gs.cfg->net;
+			net.net_active.set(enable ? np_internet_status::enabled : np_internet_status::disabled);
+			net.psn_status.set(enable ? np_psn_status::psn_rpcn : np_psn_status::disabled);
+			yaml_set(gs.own, node_path(&net.net_active), 0, net.net_active.to_string());
+			yaml_set(gs.own, node_path(&net.psn_status), 0, net.psn_status.to_string());
+			save_game_settings();
+			++g_game_settings_serial;
+			g_ui->dirty = true;
+		}
+
+		void open_lbp_online()
+		{
+			if (!g_game_settings || g_in_game) return;
+			const auto& gs = *g_game_settings;
+			if (!uwp_lbp::supported(gs.title_id, gs.title)) return;
+			const std::string hdd = rpcs3::utils::get_hdd0_dir();
+			const std::string base = hdd + "game/" + gs.title_id + "/";
+			const bool installed = fs::is_file(base + "PARAM.SFO") && fs::is_file(base + "USRDIR/EBOOT.BIN");
+			const bool plugin = fs::is_file(hdd + "plugins/patchwork.sprx");
+			const bool target = fs::is_file(hdd + "plugins/patchwork/patchwork_url.txt");
+			refresh_rpcn_account();
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "LittleBigPlanet Online";
+			const std::string status = fmt::format("%s   Version %s   HDD game files %s   Patchwork %s   Server file %s",
+				gs.title_id, gs.app_version.empty() ? "unknown" : gs.app_version, installed ? "found" : "missing",
+				plugin ? "found" : "missing", target ? "found" : "missing");
+			menu->header = [status]()
+			{
+				return status + (game_uses_rpcn() ? "\nConnected + RPCN selected." : "\nOnline settings incomplete.") +
+					" File checks cannot confirm patch compatibility or server access.\nUpdate this game, then use Refresher on a PC to configure one community server. Keep the RPCN host separate.";
+			};
+			menu->build = [id = gs.title_id, hdd]()
+			{
+				std::vector<menu_item> items;
+				const bool enable = !game_uses_rpcn();
+				items.push_back({enable ? "Enable RPCN for this game" : "Set this game offline",
+					enable ? "Set Network to Connected and PSN to RPCN for this title only." : "Disconnect Network and PSN for this title only.",
+					[id, enable]() { set_game_online(id, enable); }});
+				items.push_back({"RPCN account", "Create or manage your emulator account. Signing in here can also enable RPCN globally.", open_rpcn_menu});
+				items.push_back({"Check RPCN login", "Test the saved emulator account without changing settings.", []()
+				{
+					run_rpcn_job("Checking RPCN...", []() -> std::function<void()>
+					{
+						const auto result = uwp_rpcn::check_login();
+						return [result]()
+						{
+							show_modal("RPCN login", result.ok ? "RPCN accepted the account. Check community access separately in the game." : result.message);
+						};
+					});
+				}});
+				items.push_back({"Prepare the game drive", "Show the folder to choose in Refresher on a computer.", [hdd]()
+				{
+					show_modal("Prepare the game drive",
+						"Install the latest game updates in order and check that the game opens. Close Nexia before unplugging the drive. Back up the game data.\n\n"
+						"On the PC choose Patch LBP1/2/3 for RPCS3 in Refresher. Select this folder on the drive (its letter may change)\n" + hdd +
+						"\n\nFollow your server guide, then reconnect the drive before opening Nexia. Recheck Patchwork after a game update.");
+				}});
+				for (const auto& guide : uwp_lbp::guides)
+					items.push_back({guide.label, guide.detail, [guide]() { show_online_guide(guide); }});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
 		}
 
 		void list_game_patches()
@@ -4296,6 +4421,7 @@ namespace uwp_frontend
 		using kind = game_settings_state::row_kind;
 		gs.rows.clear();
 		bool patches_added = false;
+		bool online = uwp_lbp::supported(gs.title_id, gs.title);
 		for (u32 i = 0; i <= gs.items.size(); i++)
 		{
 			// The Patches section before Debug (or last).
@@ -4311,6 +4437,18 @@ namespace uwp_frontend
 			}
 			if (i == gs.items.size())
 				break;
+			if (online && gs.items[i].section == "Network")
+			{
+				online = false;
+				setting_view v;
+				v.section = "Network";
+				v.in_game = v.pause_only = v.action = true;
+				v.label = "LittleBigPlanet Online";
+				v.value = "Setup";
+				v.note = "Check RPCN, game files and Patchwork, or scan the Beacon and Bonsai guides.";
+				gs.rows.emplace_back(kind::online, 0);
+				out.push_back(std::move(v));
+			}
 			gs.rows.emplace_back(kind::item, i);
 			out.push_back(to_setting_view(gs.items[i]));
 		}
@@ -4319,9 +4457,10 @@ namespace uwp_frontend
 
 	void open_game_setting(u32 index)
 	{
-		if (!g_game_settings || index >= g_game_settings->rows.size() || g_game_settings->rows[index].first != game_settings_state::row_kind::download)
-			return;
-		start_patch_download(true);
+		if (!g_game_settings || index >= g_game_settings->rows.size()) return;
+		const auto kind = g_game_settings->rows[index].first;
+		if (kind == game_settings_state::row_kind::online) open_lbp_online();
+		else if (kind == game_settings_state::row_kind::download) start_patch_download(true);
 	}
 
 	u64 game_settings_serial()

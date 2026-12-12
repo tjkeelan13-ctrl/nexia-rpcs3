@@ -295,6 +295,11 @@ button+button{background:transparent;color:#9aebdc;margin:6px 0 -10px}small{disp
 		}
 	}
 
+	qr_image guide_code(const std::string& address)
+	{
+		return make_code(address);
+	}
+
 	result receive(const std::atomic<bool>& cancel, const display& ready)
 	{
 		const auto end = clock::now() + 3min;

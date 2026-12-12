@@ -14,6 +14,9 @@ namespace uwp_link_inbox
 		std::vector<std::uint32_t> pixels;
 	};
 
+	// Static QR generation only. No sockets, pairing or transfer session.
+	qr_image guide_code(const std::string& address);
+
 	struct result
 	{
 		std::string url, host, error;

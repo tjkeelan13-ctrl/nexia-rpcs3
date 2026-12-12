@@ -151,20 +151,6 @@
     </Border>
   </Grid>
 
-  <!-- Firmware / package install progress. -->
-  <Grid x:Name="JobLayer" Visibility="Collapsed">
-    <Rectangle Fill="#99000000"/>
-    <Border Background="#FF1A2834" BorderBrush="#FF395561" BorderThickness="1" CornerRadius="10"
-            HorizontalAlignment="Stretch" VerticalAlignment="Center" Padding="24" MaxWidth="560" Margin="40,0">
-      <StackPanel>
-        <TextBlock x:Name="JobTitle" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap"/>
-        <Image x:Name="JobCode" Visibility="Collapsed" Width="260" Height="260" Margin="0,14,0,14" Stretch="Uniform" HorizontalAlignment="Center"/>
-        <ProgressBar x:Name="JobBar" Maximum="100" Foreground="#FF61DCC6" Margin="0,18,0,12"/>
-        <TextBlock x:Name="JobDetail" FontSize="15" Opacity="0.9" TextWrapping="Wrap"/>
-      </StackPanel>
-    </Border>
-  </Grid>
-
   <!-- In-game pause menu (View + Menu, the PS button): a pane that slides in from the left over the
        dimmed game. Main page: the actions; Settings opens a page of groups, each group its settings. -->
   <Grid x:Name="PauseLayer" Visibility="Collapsed">
@@ -356,6 +342,20 @@
           <Button x:Name="TextOk" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Margin="0,0,4,0" Content="Done"/>
           <Button x:Name="TextCancel" Grid.Column="1" HorizontalAlignment="Stretch" Margin="4,0,0,0" Content="Cancel"/>
         </Grid>
+      </StackPanel>
+    </Border>
+  </Grid>
+
+  <!-- Job progress and guide QR codes above the screen that opened them. -->
+  <Grid x:Name="JobLayer" Visibility="Collapsed">
+    <Rectangle Fill="#99000000"/>
+    <Border Background="#FF1A2834" BorderBrush="#FF395561" BorderThickness="1" CornerRadius="10"
+            HorizontalAlignment="Stretch" VerticalAlignment="Center" Padding="24" MaxWidth="560" Margin="40,0">
+      <StackPanel>
+        <TextBlock x:Name="JobTitle" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <Image x:Name="JobCode" Visibility="Collapsed" Width="260" Height="260" Margin="0,14,0,14" Stretch="Uniform" HorizontalAlignment="Center"/>
+        <ProgressBar x:Name="JobBar" Maximum="100" Foreground="#FF61DCC6" Margin="0,18,0,12"/>
+        <TextBlock x:Name="JobDetail" FontSize="15" Opacity="0.9" TextWrapping="Wrap"/>
       </StackPanel>
     </Border>
   </Grid>
