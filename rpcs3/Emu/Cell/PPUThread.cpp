@@ -1,4 +1,8 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_xmb.h"
+#endif
 #include "Utilities/ppu_patch.h"
 #include "Utilities/JIT.h"
 #include "Utilities/StrUtil.h"
@@ -41,6 +45,7 @@
 #pragma GCC diagnostic ignored "-Wstrict-aliasing"
 #endif
 #include <llvm/IR/Verifier.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
@@ -4137,8 +4142,7 @@ extern void ppu_finalize(const ppu_module<lv2_obj>& info, bool force_mem_release
 // precompiled by swapping out the main module, which must not happen under a running program.
 thread_local bool g_ppu_precompile_prx_only = false;
 
-// Set on background compile workers: compile on the calling thread only, holding one JIT core,
-// so the running game's own compiles are never starved of cores.
+// Set on the directory worker so optional jobs leave capacity for foreground code.
 static thread_local bool g_ppu_compile_background = false;
 
 extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_module<lv2_obj>*>* loaded_modules, bool is_fast_compilation)
@@ -4978,6 +4982,10 @@ extern void ppu_initialize()
 		return;
 	}
 
+#ifdef RPCS3_UWP
+	const u64 boot_start = get_system_time();
+	uwp_xmb::startup home(Emu.IsVsh() && g_cfg.core.ppu_decoder == ppu_decoder_type::llvm && !g_cfg.core.llvm_precompilation);
+#endif
 	auto& _main = g_fxo->get<main_ppu_module<lv2_obj>>();
 
 	std::optional<scoped_progress_dialog> progress_dialog(std::in_place, get_localized_string(localized_string_id::PROGRESS_DIALOG_ANALYZING_PPU_EXECUTABLE));
@@ -4993,13 +5001,14 @@ extern void ppu_initialize()
 
 	*progress_dialog = get_localized_string(localized_string_id::PROGRESS_DIALOG_SCANNING_PPU_MODULES);
 
-	bool compile_main = false;
-
-	// Check main module cache
-	if (!_main.segs.empty())
-	{
-		compile_main = ppu_initialize(_main, true);
-	}
+	// Only the optional game-directory scan needs this probe, which hashes fragments and reads cached objects.
+	const bool scan_game = g_cfg.core.llvm_precompilation && !Emu.GetTitleID().empty() && !Emu.IsChildProcess();
+	const bool compile_main = scan_game && !_main.segs.empty() && ppu_initialize(_main, true);
+#ifdef RPCS3_UWP
+	const bool scan_firmware = g_cfg.core.llvm_precompilation.get();
+#else
+	constexpr bool scan_firmware = true;
+#endif
 
 	std::vector<ppu_module<lv2_obj>*> module_list;
 	module_list.emplace_back(&g_fxo->get<main_ppu_module<lv2_obj>>());
@@ -5037,7 +5046,8 @@ extern void ppu_initialize()
 		{
 			if (ptr->path.starts_with(firmware_sprx_path))
 			{
-				compile_fw |= ppu_initialize(*ptr, true);
+				if (scan_firmware && !compile_fw)
+					compile_fw = ppu_initialize(*ptr, true);
 
 				// Fixup for compatibility with old savestates
 				if (Emu.DeserialManager() && ptr->name == "liblv2.sprx")
@@ -5055,7 +5065,7 @@ extern void ppu_initialize()
 
 	bool dev_flash_located = !Emu.GetCat().ends_with('P') && Emu.IsPathInsideDir(Emu.GetBoot(), mount_point) && g_cfg.core.llvm_precompilation;
 
-	if (compile_fw || dev_flash_located)
+	if ((scan_firmware && compile_fw) || dev_flash_located)
 	{
 		if (dev_flash_located)
 		{
@@ -5073,7 +5083,7 @@ extern void ppu_initialize()
 	}
 
 	// Avoid compilation if main's cache exists or it is a standalone SELF with no PARAM.SFO
-	if (compile_main && g_cfg.core.llvm_precompilation && !Emu.GetTitleID().empty() && !Emu.IsChildProcess())
+	if (compile_main)
 	{
 		// Try to add all related directories
 		const std::set<std::string> dirs = Emu.GetGameDirs();
@@ -5082,20 +5092,10 @@ extern void ppu_initialize()
 
 	progress_dialog.reset();
 
-	ppu_precompile(dir_queue, &module_list, false);
+	if (!dir_queue.empty())
+		ppu_precompile(dir_queue, &module_list, false);
 
-	if (Emu.IsStopped())
-	{
-		return;
-	}
-
-	// Initialize main module cache
-	if (!_main.segs.empty())
-	{
-		ppu_initialize(_main);
-	}
-
-	// Initialize preloaded libraries
+	// The main executable is already first in this list. Link it once, before its libraries.
 	for (auto ptr : module_list)
 	{
 		if (Emu.IsStopped())
@@ -5103,10 +5103,16 @@ extern void ppu_initialize()
 			return;
 		}
 
-		ppu_initialize(*ptr);
+		if (ptr != &_main || !_main.segs.empty())
+			ppu_initialize(*ptr);
 	}
 
 	ppu_initialize_patch_helpers();
+#ifdef RPCS3_UWP
+	if (!Emu.IsStopped())
+		home.finish(static_cast<u32>((get_system_time() - boot_start) / 1'000'000));
+	ppu_log.notice("UWP: startup PPU modules ready in %.2f s (directory precompile %s)", (get_system_time() - boot_start) / 1'000'000., scan_firmware ? "enabled" : "off");
+#endif
 }
 
 template <u32 (*Estimate)(u32, bool)>
@@ -5558,6 +5564,17 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	}
 
 	const auto all_funcs = info.get_funcs();
+	const auto target_cpu = jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string());
+#ifdef RPCS3_UWP
+	// Don't change codegen for a game's main executable or shared system libraries.
+	const bool home_startup = !check_only && is_being_used_in_emulation && uwp_xmb::phase.load() != uwp_xmb::stage::idle;
+	const bool vsh = Emu.IsVsh();
+	const bool home_module = vsh && (&info == g_fxo->try_get<main_ppu_module<lv2_obj>>() ||
+		info.path.starts_with(vfs::get("/dev_flash/vsh/module/")));
+	const bool quick_home = uwp_xmb::quick_mode(vsh, home_module, g_cfg.core.ppu_debug.get(), uwp_xmb::standard.load());
+	if (home_startup)
+		uwp_xmb::phase = uwp_xmb::stage::reading;
+#endif
 
 	while (!jit_mod.init && fpos < all_funcs.size())
 	{
@@ -5825,7 +5842,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				settings += ppu_settings::accurate_vest;
 
 			// Write version, hash, CPU, settings
-			fmt::append(obj_name, "v9-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
+			fmt::append(obj_name, "v9-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), target_cpu);
 		}
 
 		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())
@@ -5859,7 +5876,12 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			link_entry& entry = ::at32(link_workload, index);
 
 			// Check object file
+#ifdef RPCS3_UWP
+			if (auto object = uwp_xmb::load_object(entry.obj_name, quick_home, [&](const std::string& name)
+				{ return jit_compiler::load_object(cache_path + name); }))
+#else
 			if (auto object = jit_compiler::load_object(cache_path + entry.obj_name))
+#endif
 			{
 				if (!check_only)
 				{
@@ -5904,20 +5926,31 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	// Remove dropped entries
 	std::erase_if(link_workload, [](const link_entry& entry) { return entry.drop; });
 
-	// Fill workload list for compilation
-	std::vector<std::pair<std::string, ppu_module<lv2_obj>>> workload;
+	// The link list is stable until all workers join. Sort pointers so a worker
+	// can hand its own fresh object directly to the linker, in original order.
+	std::vector<link_entry*> workload;
 
 	for (link_entry& entry : link_workload)
 	{
 		if (entry.is_compiled)
 		{
-			workload.emplace_back(entry.obj_name, std::move(entry.part));
+			workload.push_back(&entry);
 		}
 	}
 
 	// Compile the parts containing a symbol resolver first (only those have jit_bounds).
 	// They take by far the longest, so starting them last would leave a long single-threaded tail.
-	std::stable_partition(workload.begin(), workload.end(), FN(!!x.second.jit_bounds));
+	std::stable_partition(workload.begin(), workload.end(), FN(!!x->part.jit_bounds));
+
+#ifdef RPCS3_UWP
+	if (home_startup)
+	{
+		uwp_xmb::hits += ::size32(link_workload) - ::size32(workload);
+		uwp_xmb::misses += ::size32(workload);
+		if (!workload.empty())
+			uwp_xmb::phase = uwp_xmb::stage::compiling;
+	}
+#endif
 
 	if (g_progr_ftotal_bits && file_size)
 	{
@@ -5936,7 +5969,12 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 
 		*progress_dialog = get_localized_string(localized_string_id::PROGRESS_DIALOG_COMPILING_PPU_MODULES);
 
+#ifdef RPCS3_UWP
+		// The caller is also a worker. All jobs still acquire a JIT core and pass the memory gate.
+		const u32 thread_count = uwp_xmb::workers(::size32(workload), rpcs3::utils::get_max_threads(), g_ppu_compile_background) - 1;
+#else
 		const u32 thread_count = g_ppu_compile_background ? 0 : std::max<u32>(std::min<u32>(::size32(workload), rpcs3::utils::get_max_threads()), 1) - 1;
+#endif
 
 		struct thread_index_allocator
 		{
@@ -5947,14 +5985,14 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		{
 			const std::add_pointer_t<atomic_t<u64>> work_cv;
 			const std::add_pointer_t<atomic_t<u64>> work_done;
-			std::vector<std::pair<std::string, ppu_module<lv2_obj>>>& workload;
+			std::vector<link_entry*>& workload;
 			const ppu_module<lv2_obj>& main_module;
 			const std::string& cache_path;
 			const cpu_thread* cpu;
 
 			std::unique_lock<decltype(jit_core_allocator::sem)> core_lock;
 
-			thread_op(atomic_t<u64>* _work_cv, atomic_t<u64>* _work_done, std::vector<std::pair<std::string, ppu_module<lv2_obj>>>& workload
+			thread_op(atomic_t<u64>* _work_cv, atomic_t<u64>* _work_done, std::vector<link_entry*>& workload
 				, const cpu_thread* cpu, const ppu_module<lv2_obj>& main_module, const std::string& cache_path, decltype(jit_core_allocator::sem)& sem) noexcept
 
 				: work_cv(_work_cv)
@@ -6001,17 +6039,53 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 					}
 
 					// Keep allocating workload
-					const auto& [obj_name, part] = std::as_const(workload)[i];
+					auto& entry = *workload[i];
+					const auto& obj_name = entry.obj_name;
+					const auto& part = entry.part;
 
 					ppu_log.warning("LLVM: Compiling module %s%s", cache_path, obj_name);
 
 					{
 #ifdef RPCS3_UWP
+						++uwp_diagnostics::waiting;
 						rpcs3::utils::uwp_compile_gate mem_gate;
-#endif
+						--uwp_diagnostics::waiting;
+						if (Emu.IsStopped())
+							continue;
+						const u32 active = ++uwp_diagnostics::compiling;
+						if (uwp_xmb::phase.load() != uwp_xmb::stage::idle)
+							uwp_xmb::record_workers(active);
+
 						// Use another JIT instance
+						const bool home = obj_name.starts_with(uwp_xmb::prefix);
+						jit_compiler jit2({}, g_cfg.core.llvm_cpu.to_string(), 0x1u | (home ? jit_compiler::home_codegen : 0u));
+						if (home && uwp_xmb::phase.load() != uwp_xmb::stage::idle && rpcs3::utils::g_uwp_app_memory)
+						{
+							// LLVM owns the source buffer. Copy only after a successful disk
+							// commit, within the shared launch budget and the existing gate.
+							jit2.on_cached = [&entry](const char* data, usz size)
+							{
+								u64 limit = 0;
+								const u64 usage = rpcs3::utils::g_uwp_app_memory(&limit);
+								const u64 headroom = u64{rpcs3::utils::uwp_compile_gate::headroom_mb} << 20;
+								if (uwp_xmb::budget.reserve(size, usage, limit, headroom))
+								{
+									if (auto copy = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(size))
+									{
+										std::memcpy(copy->getBufferStart(), data, size);
+										entry.object = std::move(copy);
+									}
+								}
+							};
+						}
+#else
 						jit_compiler jit2({}, g_cfg.core.llvm_cpu.to_string(), 0x1);
+#endif
 						ppu_initialize2(jit2, part, cache_path, obj_name);
+#ifdef RPCS3_UWP
+						--uwp_diagnostics::compiling;
+						++uwp_diagnostics::compiled;
+#endif
 					}
 
 					ppu_log.success("LLVM: Compiled module %s", obj_name);
@@ -6101,6 +6175,10 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			return compiled_new;
 		}
 
+#ifdef RPCS3_UWP
+		if (home_startup)
+			uwp_xmb::phase = uwp_xmb::stage::linking;
+#endif
 		*progress_dialog = get_localized_string(localized_string_id::PROGRESS_DIALOG_LINKING_PPU_MODULES);
 
 		// Because linking is faster than compiling, consider each module linkages as a single module compilation in time
@@ -6135,9 +6213,15 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 
 				if (!ok)
 				{
+#ifdef RPCS3_UWP
+					uwp_diagnostics::flags.fetch_or(uwp_diagnostics::link_error);
+#endif
 					ppu_log.error("LLVM: Failed to load module %s", entry.obj_name);
 					failed_to_load = true;
 				}
+#ifdef RPCS3_UWP
+				else ++uwp_diagnostics::linked;
+#endif
 			}
 
 			if (mod_index % increment_link_count_at == (link_workload.size() - 1) % increment_link_count_at)

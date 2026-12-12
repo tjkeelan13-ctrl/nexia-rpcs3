@@ -103,6 +103,7 @@ public:
 	static iso_type_status check_type(const std::string& path, std::string* key_path = nullptr, aes_context* aes_ctx = nullptr);
 
 	bool init(const std::string& path, iso_archive* archive = nullptr);
+	std::string try_key_files(iso_archive& archive, std::span<const std::string> paths);
 
 	// Sets the decryption key out of the "D1" of the disc, for an encrypted image no key file was found for
 	// (an IRD file stores that very field, so a game checked against one can be read back without a ".dkey").
@@ -235,6 +236,13 @@ public:
 	// Hands the decryption the "D1" of the disc, so that an encrypted image whose key file is missing can still
 	// be read back. Only worth calling when the image turned out to be unreadable as it is
 	bool set_disc_key(const std::array<u8, 16>& disc_key);
+
+	// For an installer with a temporary, unrelated image name. Only use a key
+	// after checking the actual disc, never because a sidecar filename matched.
+	std::string match_disc_key(std::span<const std::string> paths)
+	{
+		return m_dec ? m_dec->try_key_files(*this, paths) : std::string{};
+	}
 
 	const std::string& path() const { return m_path; }
 	const iso_fs_node& root() const { return m_root; }

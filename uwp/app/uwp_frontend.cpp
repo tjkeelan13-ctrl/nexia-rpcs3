@@ -10,11 +10,16 @@
 
 #include "stdafx.h"
 #include "uwp_frontend.h"
+#include "uwp_diagnostics.h"
+#include "uwp_xmb.h"
+#include "uwp_couch.h"
 #include "uwp_firmware.h"
+#include "uwp_game_download.h"
+#include "uwp_link_inbox.h"
+#include "uwp_storage.h"
 #include "uwp_update.h"
 #include "uwp_patches.h"
 #include "uwp_rpcn.h"
-#include "uwp_telemetry.h"
 #include "uwp_textinput.h"
 
 #include "Emu/System.h"
@@ -491,6 +496,12 @@ namespace uwp_frontend
 			enum class kind
 			{
 				firmware, // PS3UPDAT.PUP
+				saved_firmware,
+				online_firmware,
+				link_inbox,
+				pending_disc,
+				game_download,
+				library,
 				package,  // .pkg (games, updates, DLC)
 				license,  // .rap (license for a PSN package)
 			} type;
@@ -498,6 +509,24 @@ namespace uwp_frontend
 			u64 size = 0;
 			std::string title; // from the package header, when it has one
 		};
+
+		std::string install_subtitle(const install_entry& item)
+		{
+			if (item.type == install_entry::kind::saved_firmware)
+				return "Saved on this drive  ·  Verified again before installation";
+			if (item.type == install_entry::kind::online_firmware)
+				return "PlayStation download  ·  197 MB";
+			if (item.type == install_entry::kind::link_inbox)
+				return "Scan the QR code  ·  Paste your link on another device";
+			if (item.type == install_entry::kind::pending_disc)
+				return fmt::format("Waiting for a personal disc key  ·  %.2f GiB  ·  Retry without downloading", item.size / 1073741824.0);
+			if (item.type == install_entry::kind::game_download)
+				return "ISO, single-disc ZIP or PKG  ·  Enter a direct file link";
+			if (item.type == install_entry::kind::library)
+				return "Nexia Game Share  ·  PS3 game folders, ISO, ZIP and PKG files";
+			const char* kind = item.type == install_entry::kind::firmware ? "Firmware" : item.type == install_entry::kind::package ? "Package" : "License";
+			return fmt::format("%s  ·  %.1f MB  ·  %s", kind, item.size / 1048576.0, item.path);
+		}
 
 		enum class tab : u32
 		{
@@ -547,6 +576,7 @@ namespace uwp_frontend
 				email,
 				token,    // 16 characters, digits and capital letters
 				host,     // server address (host or host:port)
+				game_url,
 			} type;
 			std::string title;
 			std::string prompt;
@@ -592,6 +622,7 @@ namespace uwp_frontend
 		u32 g_status_color = col_dim;
 		atomic_t<u64> g_data_serial{1};
 		atomic_t<bool> g_scanning{false};
+		bool g_scan_again = false; // guarded by g_data_mutex
 		atomic_t<bool> g_scanning_usb{false}; // local entries are listed, USB drives still being read
 
 		std::unique_ptr<modal> g_pending_modal; // from worker threads, guarded by g_data_mutex
@@ -608,6 +639,7 @@ namespace uwp_frontend
 
 		// Running install job (firmware or package); done/total drive the progress bar.
 		std::unique_ptr<uwp_firmware::progress> g_job;
+		std::shared_ptr<uwp_game_download::progress> g_transfer;
 		std::string g_job_title; // set on the UI thread before the job starts
 		atomic_t<bool> g_installing{false};
 
@@ -629,8 +661,6 @@ namespace uwp_frontend
 			bool dirty = true;
 			u32 held = 0;
 			std::chrono::steady_clock::time_point repeat_at{};
-			std::chrono::steady_clock::time_point combo_since{};
-			bool combo_fired = false;
 			IGamepadStatics* gamepads = nullptr;
 			bool gamepads_tried = false;
 			u32 last_job_done = umax;
@@ -645,25 +675,6 @@ namespace uwp_frontend
 			g_status_text = std::move(text);
 			g_status_color = color;
 			g_data_serial++;
-		}
-
-		// The telemetry question, once, on the first start (before other messages). g_data_mutex held.
-		std::unique_ptr<modal> take_consent_prompt()
-		{
-			static bool asked = false;
-			if (asked || !g_ready || uwp_telemetry::get_consent() != uwp_telemetry::consent::unknown)
-				return nullptr;
-			asked = true;
-			const auto answer = [](bool yes)
-			{
-				uwp_telemetry::set_consent(yes);
-				g_data_serial++;
-			};
-			auto m = std::make_unique<modal>(modal{uwp_telemetry::consent_title(), uwp_telemetry::consent_text(), "Yes, send logs", [answer]() { answer(true); }});
-			m->cancel_label = "No";
-			m->on_cancel = [answer]() { answer(false); };
-			m->refresh_settings = true;
-			return m;
 		}
 
 		void post_modal(std::string title, std::string text)
@@ -800,6 +811,8 @@ namespace uwp_frontend
 			return true;
 		}
 
+		void rescan();
+
 		// Publishes a scan result: sorted games (XMB on top), then loose and bundled programs.
 		void publish_scan(std::vector<game_entry> games, const std::vector<game_entry>& programs, std::vector<install_entry> installs, bool final_pass)
 		{
@@ -811,10 +824,20 @@ namespace uwp_frontend
 
 			games.insert(games.end(), programs.begin(), programs.end());
 
-			// Firmware first, then packages, then licenses.
+			const std::string fw = fs::is_file(g_cfg_vfs.get_dev_flash() + "sys/external/liblv2.sprx") ? utils::get_firmware_version() : std::string{};
+			const bool current = fw == uwp_firmware::official_version;
+			if (auto saved = uwp_firmware::saved_copy(); !saved.empty())
+				installs.push_back({install_entry::kind::saved_firmware, std::move(saved), uwp_firmware::download_size,
+					fmt::format("%s PS3 firmware %s from saved copy", current ? "Repair" : "Install", uwp_firmware::official_version)});
+			else
+				installs.push_back({install_entry::kind::online_firmware, uwp_firmware::official_url, uwp_firmware::download_size,
+					current ? fmt::format("Save PS3 firmware %s for offline use", uwp_firmware::official_version)
+						: fmt::format("Install PS3 firmware %s from PlayStation", uwp_firmware::official_version)});
+			installs.push_back({install_entry::kind::link_inbox, "nexia:inbox", 0, "Send from phone or PC"});
+			installs.push_back({install_entry::kind::game_download, "nexia:game", 0, "Install a game from a link"});
+			installs.push_back({install_entry::kind::library, "nexia:library", 0, "Browse a shared folder"});
 			std::stable_sort(installs.begin(), installs.end(), [](const install_entry& a, const install_entry& b) { return a.type < b.type; });
 
-			const std::string fw = utils::get_firmware_version();
 			ui_log.notice("UI: %u games/programs, %u installable files, installed firmware '%s'%s", games.size(), installs.size(), fw, final_pass ? "" : " (USB drives not scanned yet)");
 
 			std::lock_guard lock(g_data_mutex);
@@ -825,6 +848,11 @@ namespace uwp_frontend
 			{
 				g_scanning = false;
 				g_scanning_usb = false;
+				if (g_scan_again)
+				{
+					g_scan_again = false;
+					g_pending_ui.emplace_back(rescan);
+				}
 			}
 			g_data_serial++;
 		}
@@ -856,6 +884,8 @@ namespace uwp_frontend
 					continue;
 				if (e.is_directory)
 					add_game_folder(games, games_dir + e.name, "games folder");
+				else if (e.name.starts_with("Nexia-") && e.name.ends_with(".awaitkey"))
+					installs.push_back({install_entry::kind::pending_disc, games_dir + e.name, e.size, "Retry disc  " + e.name});
 				else if (upper_ext(e.name) == ".ISO")
 					add_iso(games, games_dir + e.name, "games folder");
 				else if (is_program_file(e.name))
@@ -905,6 +935,8 @@ namespace uwp_frontend
 							continue;
 						if (e.is_directory && dir != root)
 							add_game_folder(games, dir + e.name, drive);
+						else if (!e.is_directory && dir == root + "PS3ISO/" && e.name.starts_with("Nexia-") && e.name.ends_with(".awaitkey"))
+							installs.push_back({install_entry::kind::pending_disc, dir + e.name, e.size, "Retry disc  " + e.name});
 						else if (!e.is_directory && upper_ext(e.name) == ".ISO")
 							add_iso(games, dir + e.name, drive);
 					}
@@ -918,8 +950,12 @@ namespace uwp_frontend
 
 		void rescan()
 		{
+			std::lock_guard lock(g_data_mutex);
 			if (g_scanning.exchange(true))
+			{
+				g_scan_again = true;
 				return;
+			}
 			std::thread(scan_worker).detach();
 		}
 
@@ -1106,32 +1142,46 @@ namespace uwp_frontend
 		}
 
 		// ---- Firmware install ----
-		void start_firmware_install(const std::string& path)
+		void start_firmware_install(const std::string& path, bool saved, bool save_only)
 		{
-			if (g_installing.exchange(true))
+			if (g_in_game || g_installing.exchange(true))
 				return;
 
 			g_job = std::make_unique<uwp_firmware::progress>();
-			g_job_title = "Installing PS3 firmware...";
-			set_status("Installing firmware...", col_warn);
+			const bool online = path == uwp_firmware::official_url;
+			g_job->download = online ? uwp_firmware::download_state::receiving :
+				saved ? uwp_firmware::download_state::verifying : uwp_firmware::download_state::idle;
+			g_job_title = save_only ? "Saving offline firmware" : "Installing PS3 firmware";
+			set_status(online ? "Downloading firmware from PlayStation" : saved ? "Checking saved firmware" : g_job_title, col_warn);
 
-			std::thread([path, prog = g_job.get()]()
+			std::thread([path, online, saved, save_only, prog = g_job.get()]()
 			{
-				const std::string error = uwp_firmware::install(path, *prog);
+				const std::string error = online ? uwp_firmware::download_and_install(*prog, save_only) :
+					saved ? uwp_firmware::restore(path, *prog) : uwp_firmware::install(path, *prog);
 				const std::string version = prog->version;
 
 				// Unmount and pick the firmware up for the next boot, on the main thread.
-				g_host.run_on_main([error, version]()
+				g_host.run_on_main([error, version, save_only, online]()
 				{
-					Emu.Init();
+					if (!version.empty())
+						Emu.Init();
 					g_installing = false;
 
-					if (error.empty())
+					if (error.empty() && save_only)
+					{
+						set_status("Firmware saved for offline use", col_ok);
+						post_modal("Firmware saved", "Your installed firmware is unchanged. You can repair it offline from the Install tab.");
+					}
+					else if (error.empty())
 					{
 						set_status(fmt::format("Firmware %s installed", version), col_ok);
-						post_modal("Firmware installed", fmt::format("PS3 firmware %s is installed. Games now use the firmware's libraries.", version));
-						if (g_ui)
-							g_ui->fonts_need_reload = true; // the firmware brings Japanese/Korean/Chinese fonts
+						post_modal("Firmware installed", fmt::format("PS3 firmware %s is installed.%s", version,
+							online ? " A copy is saved for offline repair." : ""));
+						post_ui([]() { g_ui->fonts_need_reload = true; });
+					}
+					else if (error == "Download cancelled.")
+					{
+						set_status("Firmware download cancelled", col_dim);
 					}
 					else
 					{
@@ -1165,8 +1215,19 @@ namespace uwp_frontend
 			return {};
 		}
 
+		// Hold the downloaded file until validation, confirmation and extraction are all done.
+		struct staged_game
+		{
+			std::string path;
+			~staged_game()
+			{
+				if (!path.empty())
+					fs::remove_file(path);
+			}
+		};
+
 		// ---- Package (.pkg) install ----
-		void start_package_install(const std::string& path, const std::string& title)
+		void start_package_install(const std::string& path, const std::string& title, std::shared_ptr<staged_game> download = {})
 		{
 			if (!g_host.no_storage.empty())
 			{
@@ -1183,7 +1244,7 @@ namespace uwp_frontend
 			g_job_title = "Installing " + title;
 			set_status(g_job_title + "...", col_warn);
 
-			std::thread([path, title, prog = g_job.get()]()
+			std::thread([path, title, download, prog = g_job.get()]()
 			{
 				std::string error;
 				std::deque<package_reader> readers;
@@ -1227,9 +1288,9 @@ namespace uwp_frontend
 						error = "The package couldn't be installed.";
 				}
 
-				// Licenses that sit next to the package (common for PSN packages on USB drives).
+				// Only a user-selected local package may import adjacent licenses.
 				u32 licenses = 0;
-				if (error.empty())
+				if (!download && error.empty())
 				{
 					const std::string dir = path.substr(0, path.rfind('/') + 1);
 					for (const auto& e : fs::dir(dir))
@@ -1275,7 +1336,7 @@ namespace uwp_frontend
 
 		void ask_text(text_entry::kind type, std::string title, std::string prompt, std::string initial, std::function<void(std::string)> on_done, bool allow_empty = false)
 		{
-			const usz max_len = type == text_entry::kind::username || type == text_entry::kind::token ? 16 : type == text_entry::kind::host ? 128 : 64;
+			const usz max_len = type == text_entry::kind::game_url ? 2048 : type == text_entry::kind::username || type == text_entry::kind::token ? 16 : type == text_entry::kind::host ? 128 : 64;
 			auto osk = std::make_unique<text_entry>(text_entry{type, std::move(title), std::move(prompt), std::move(initial), max_len, allow_empty, std::move(on_done)});
 			osk->layer = type == text_entry::kind::token ? 1 : 0;
 			static u64 s_text_serial = 0;
@@ -1848,6 +1909,134 @@ namespace uwp_frontend
 		}
 
 		// ---- Settings ----
+		void open_diagnostics()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Crash reports";
+			menu->header = []()
+			{
+				return uwp_diagnostics::status() + "\n\n"
+					"An independent monitor saves suspected freezes, fatal errors and interrupted games. "
+					"Pair once to share saved and future counters with the project owner's private Nexia inbox for ChatGPT review. "
+					"No game files, URLs, keys or raw logs.";
+			};
+			menu->build = []()
+			{
+				std::vector<menu_item> items;
+				if (!uwp_diagnostics::paired())
+				{
+					items.push_back({"Pair Xbox", "Open the Nexia Diagnostics link in the release notes on your phone.", []()
+					{
+						ask_text(text_entry::kind::token, "Pair Xbox", "Enter the 8 digits from Nexia Diagnostics to enable automatic reporting.", {}, [](std::string code)
+						{
+							run_rpcn_job("Pairing Xbox...", [code = std::move(code)]() -> std::function<void()>
+							{
+								const auto result = uwp_diagnostics::pair(code);
+								return [result]() { show_modal("Crash reports", result); };
+							});
+						});
+					}});
+				}
+				else
+				{
+					items.push_back({"Retry delivery", "Check for queued reports now.", []() { uwp_diagnostics::retry(); }});
+					items.push_back({"Disconnect Xbox", "Stop sharing and keep future reports on this Xbox.", []()
+					{
+						show_modal("Disconnect Xbox?", "Queued reports stay on this console. Any upload already in progress may finish.", "Disconnect", []()
+						{
+							uwp_diagnostics::disconnect();
+						});
+					}});
+				}
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void set_home_option(std::atomic<bool>& flag, const char* name, bool value)
+		{
+			const auto path = g_host.local_dir + name;
+			if (value ? fs::write_file(path, fs::rewrite, std::string_view{"1"}) : (!fs::is_file(path) || fs::remove_file(path)))
+				flag = value;
+			else
+				show_modal("PS3 Home cache", "Could not save this setting. Check the free space on this Xbox.");
+			g_ui->dirty = true;
+		}
+
+		void open_controllers()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Controllers";
+			menu->header = []()
+			{
+				const auto pads = uwp_couch::read();
+				std::string line = "Hold RT on one pad to identify it. With default bindings, each slot controls the matching PS3 player.\n\n";
+				for (unsigned i = 0; i < pads.size(); ++i)
+					fmt::append(line, "%sP%u  %s", i ? "      " : "", i + 1, !pads[i].connected ? "Off" : pads[i].identify ? "RT held" : "Ready");
+				return line;
+			};
+			menu->build = []()
+			{
+				std::vector<menu_item> items;
+				const auto pads = uwp_couch::read();
+				for (unsigned i = 1; i < pads.size(); ++i)
+				{
+					items.push_back({fmt::format("Make P%u the first player", i + 1),
+						pads[i].connected ? "Swap with P1 for this session. Other controllers keep their slots." : "Connect this controller to swap.",
+						[i]()
+						{
+							if (!uwp_couch::promote(i))
+								show_modal("Controllers", "That controller is disconnected.");
+							g_ui->dirty = true;
+						}});
+				}
+				items.push_back({"Enable unused player slots", "For older profiles. Fill empty slots 2 to 4 in the default profile.", []()
+				{
+					const auto added = uwp_couch::enable_missing();
+					show_modal("Controllers", added ? fmt::format("Enabled %u additional player slots.", added) :
+						"No changes made. Only unused slots in the default profile can be enabled here.");
+				}});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void open_home_cache()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "PS3 Home cache";
+			menu->header = []()
+			{
+				std::string detail = "Applies the next time you open PS3 Home (XMB). Keep the same cache drive connected.";
+				if (uwp_xmb::measured.load())
+					fmt::append(detail, "\n\nLast Home startup in this session took %u s for PPU setup. %u modules reused, %u needed compilation. Peak PPU workers %u.",
+						uwp_xmb::seconds.load(), uwp_xmb::hits.load(), uwp_xmb::misses.load(), uwp_xmb::peak_workers.load());
+				return detail;
+			};
+			menu->build = []()
+			{
+				std::vector<menu_item> items;
+				const bool standard = uwp_xmb::standard.load();
+				items.push_back({standard ? "Use quick startup" : "Use standard compilation",
+					standard ? "Standard is on. Quick shortens first-time compilation for Home." :
+						"Quick is on. Switch to standard if Home feels slower after loading. Games keep their normal settings.",
+					[standard]() { set_home_option(uwp_xmb::standard, "xmb_standard", !standard); }});
+				if (!uwp_xmb::disabled.load() && !g_cfg.core.llvm_precompilation)
+				{
+					const bool warm = uwp_xmb::background.load();
+					items.push_back({warm ? "Turn off background preparation" : "Prepare extra plugins in the background",
+						warm ? "Up to two workers prepare extra firmware code while Home is open." :
+							"Off by default. Can reduce pauses when first opening plugins. Uses extra CPU and storage.",
+						[warm]() { set_home_option(uwp_xmb::background, "background_compile", !warm); }});
+				}
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
 		std::vector<setting_item> make_settings()
 		{
 			return {
@@ -1862,6 +2051,10 @@ namespace uwp_frontend
 				{"Stats overlay", &g_cfg.video.perf_overlay.enabled, {"false", "true"}, "FPS, CPU and GPU load in the top right corner while a game runs."},
 				{"Stats detail", &g_cfg.video.perf_overlay.level, {"Minimal", "Low", "Medium", "High"}, "Minimal = FPS. Low adds CPU. Medium adds PPU/SPU/RSX. High adds GPU load."},
 #ifdef LLVM_AVAILABLE
+				{"PS3 Home cache", nullptr, {}, "Check startup time and saved PPU modules, or prepare extra Home plugins.", open_home_cache, []()
+				{
+					return std::string(uwp_xmb::standard.load() ? "Standard" : "Quick");
+				}},
 				{"LLVM compile threads", &g_cfg.core.llvm_threads, {"0", "1", "2", "3", "4", "6"}, "0 = automatic. Fewer threads use less memory while compiling."},
 #endif
 				{"Preferred SPU threads", &g_cfg.core.preferred_spu_threads, {"0", "1", "2", "3", "4", "5", "6"}, "0 = automatic."},
@@ -1871,14 +2064,13 @@ namespace uwp_frontend
 				{
 					return g_ui->rpcn_account.npid.empty() ? std::string("Not set up") : g_ui->rpcn_account.npid;
 				}},
-				{"System language", &g_cfg.sys.language, {}, {}},
-				{"Send logs to the developer", &uwp_telemetry::setting(), {"false", "true"},
-					fmt::format("Logs of game starts, exits and crashes and frame rate reports, without personal data, to help fix the emulator. Anonymous ID %s.", uwp_telemetry::install_id()),
-					{}, {}, []()
+				{"Crash reports", nullptr, {}, "Save freeze diagnostics locally. Pair once for private automatic uploads.", open_diagnostics, []()
 				{
-					uwp_telemetry::set_consent(uwp_telemetry::setting().get());
-					g_data_serial++;
+					return std::string(uwp_diagnostics::paired() ? "Paired" : "Local only");
 				}},
+				{"Controllers", nullptr, {}, "Identify Xbox controllers and choose Player 1 for local multiplayer.", open_controllers, []() { return std::string("Check pads"); }},
+				{"Only P1 can open pause", &g_cfg.io.lock_overlay_input_to_player_one, {"false", "true"}, "Restrict the pause shortcut to the first player during games."},
+				{"System language", &g_cfg.sys.language, {}, {}},
 			};
 		}
 
@@ -1910,6 +2102,8 @@ namespace uwp_frontend
 		// Boots a Games-tab entry the way the menu does and remembers it as the last played game.
 		void start_game_entry(const game_entry& game)
 		{
+			if (g_installing)
+				return;
 			// A second press while the first boot is still queued would boot again over the running game.
 			if (g_in_game.exchange(true))
 			{
@@ -1939,17 +2133,431 @@ namespace uwp_frontend
 			});
 		}
 
+		// ---- Install directly from a personal library or file link ----
+		namespace games_net = uwp_game_download;
+
+		// Keep folder navigation in memory for this session. Never save or log direct links.
+		std::string g_library_address;
+		std::chrono::steady_clock::time_point g_transfer_started;
+		std::shared_ptr<const std::vector<games_net::entry>> g_library_items;
+
+		void enter_game_source(bool folder, std::string initial);
+		void start_transfer(std::string url, bool folder, std::string key_url = {}, std::string pending = {});
+
+		// The listener exists only while this screen is open. Its worker returns a
+		// proposed source. Only an explicit controller confirmation starts a transfer.
+		struct link_prompt
+		{
+			std::string address;
+			std::shared_ptr<icon_data> code;
+		};
+		std::shared_ptr<link_prompt> g_link_prompt;
+		std::atomic<bool> g_stop_link{false};
+
+		void start_link_prompt()
+		{
+			if (g_in_game || g_installing.exchange(true)) return;
+			g_job.reset();
+			g_stop_link = false;
+			g_link_prompt = std::make_shared<link_prompt>();
+			set_status("Waiting for a game link", col_dim);
+			std::thread([session = g_link_prompt]()
+			{
+				const auto source = uwp_link_inbox::receive(g_stop_link, [session](std::string address, uwp_link_inbox::qr_image image)
+				{
+					auto icon = std::make_shared<icon_data>();
+					icon->w = icon->h = image.side;
+					icon->px.assign(image.pixels.begin(), image.pixels.end());
+					post_ui([session, address, icon]()
+					{
+						if (g_link_prompt != session || g_stop_link.load()) return;
+						session->address = address;
+						if (icon->w) session->code = icon;
+						g_ui->dirty = true;
+					});
+				});
+				post_ui([session, source]()
+				{
+					if (g_link_prompt != session) return;
+					g_link_prompt.reset();
+					g_installing = false;
+					if (g_stop_link.load())
+					{
+						set_status("Link receiver closed", col_dim);
+						return;
+					}
+					if (!source.error.empty() || source.url.empty())
+					{
+						set_status("Link receiver closed", col_warn);
+						show_modal("Send from phone or PC", source.error, "Try again", []() { start_link_prompt(); });
+						return;
+					}
+					set_status("Link received", col_ok);
+					show_modal(source.folder ? "Browse this folder?" : "Download to your game drive?",
+						"Source  " + source.host + "\n\nContinue only if you sent this link and trust the source.",
+						source.folder ? "Browse" : "Download", [source]() { start_transfer(source.url, source.folder); });
+				});
+			}).detach();
+		}
+
+
+		void open_library()
+		{
+			if (!g_library_items)
+			{
+				enter_game_source(true, g_library_address);
+				return;
+			}
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "My game library";
+			menu->header = []() { return "Choose a file to download to your game drive. Only install copies you trust."; };
+			menu->build = []()
+			{
+				std::vector<menu_item> rows;
+				rows.push_back({"Change or refresh folder", "Enter a web folder address", []()
+				{
+					enter_game_source(true, g_library_address);
+				}});
+				for (const auto& game : *g_library_items)
+				{
+					rows.push_back({game.name, "Download to Xbox", [game]()
+					{
+						show_modal("Download game?", game.name + (game.key_url.empty()
+							? "\n\nKeep the game drive connected until the transfer finishes."
+							: "\n\nThis shared folder includes a disc key. If your ISO needs it, Nexia will retrieve and verify it before saving it."), "Download",
+							[game]() { start_transfer(game.url, false, game.key_url); });
+					}});
+				}
+				return rows;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void enter_game_source(bool folder, std::string initial)
+		{
+			ask_text(text_entry::kind::game_url, folder ? "Browse a shared folder" : "Install from a link",
+				folder ? "Enter the address shown in Nexia Game Share on your PC, or an HTTP folder on your private network."
+					: "Enter a direct HTTPS link to your own ISO, single-disc ZIP or PKG. For long links use Send from phone or PC.",
+				std::move(initial), [folder](std::string url)
+				{
+					start_transfer(std::move(url), folder);
+				});
+		}
+
+		void transfer_error(std::string error, std::string url, bool folder)
+		{
+			set_status("Transfer stopped", col_warn);
+			show_modal("Transfer stopped", std::move(error), "Edit address", [url = std::move(url), folder]()
+			{
+				enter_game_source(folder, url);
+			});
+		}
+
+		// The drive's PS3ISO folder is already scanned. Never trust a server-supplied
+		// filename, overwrite an existing game, or publish a half-written file.
+		struct game_result
+		{
+			std::string title, id, path, error;
+			std::shared_ptr<staged_game> package;
+			bool waiting = false, key_installed = false;
+		};
+
+		// A decrypted ISO never needs a sidecar. Only check local key folders or
+		// the same-name file explicitly offered with this user's shared game.
+		std::string match_game_key(iso_archive& archive, const std::string& dir, const std::string& key_url, staged_game& temporary)
+		{
+			std::vector<std::string> candidates;
+			const auto collect = [&](const std::string& folder)
+			{
+				for (const auto& file : fs::dir(folder))
+				{
+					if (file.is_directory || (file.size != 16 && (file.size < 32 || file.size > 34))) continue;
+					const auto ext = upper_ext(file.name);
+					if (ext == ".KEY" || ext == ".DKEY") candidates.push_back(folder + file.name);
+					if (candidates.size() >= 4096) return;
+				}
+			};
+			if (dir.size() > 2 && dir[1] == ':') collect(dir.substr(0, 2) + "/PS3KEYS/");
+			collect(dir);
+			collect(rpcs3::utils::get_redump_key_dir());
+			if (const auto key = archive.match_disc_key(candidates); !key.empty()) return key;
+			if (key_url.empty()) return {};
+			const auto bytes = games_net::read_sidecar(key_url);
+			if (bytes.empty()) return {};
+			const auto path = fs::generate_neighboring_path(dir + "sidecar", 0);
+			fs::file out(path, fs::write_new);
+			if (!out) return {};
+			temporary.path = path;
+			if (!uwp_storage::write_all(out, bytes.data(), bytes.size())) return {};
+			out.close();
+			return archive.match_disc_key(std::span<const std::string>(&temporary.path, 1));
+		}
+
+		void finish_disc(game_result& result, const std::string& path, const std::string& dir, const std::string& key_url, bool retry)
+		{
+			staged_game temporary;
+			std::string match;
+			bool missing = false;
+			{
+				iso_archive archive(path);
+				if (!archive.is_valid() || !archive.is_file("PS3_GAME/USRDIR/EBOOT.BIN"))
+				{
+					result.error = "RPCS3 could not read a complete PS3 game in this image. Check your disc backup.";
+					return;
+				}
+				if (archive.get_key_status() == iso_key_status::MISSING)
+					match = match_game_key(archive, dir, key_url, temporary);
+				missing = archive.get_key_status() != iso_key_status::OK;
+				if (!missing)
+				{
+					fs::file disc{archive.open("PS3_DISC.SFB")};
+					char marker[4]{};
+					if (!disc || disc.read(marker, 4) != 4 || std::string_view(marker, 4) != ".SFB")
+					{
+						result.error = "Disc metadata is missing or damaged. Your backup needs PS3_DISC.SFB next to PS3_GAME.";
+						return;
+					}
+					const auto sfo = archive.open_psf("PS3_GAME/PARAM.SFO");
+					result.id = std::string(psf::get_string(sfo, "TITLE_ID"));
+					result.title = std::string(psf::get_string(sfo, "TITLE"));
+				}
+			}
+
+			if (missing)
+			{
+				// A later retry never starts a second download. Keep incomplete installs
+				// out of Games and never include the URL or a remote filename on disk.
+				const auto pending = retry ? path : dir + "Nexia-" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + ".awaitkey";
+				if (!retry && !fs::rename(path, pending, false))
+				{
+					result.error = "A key is required and the game drive could not keep the pending disc.";
+					return;
+				}
+				result.waiting = true;
+				result.path = pending;
+				return;
+			}
+			if (result.id.size() != 9 || result.id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos)
+			{
+				result.error = "The disc has no valid PS3 title ID. Check your copy or use the USB scanner.";
+				return;
+			}
+			result.path = dir + result.id + ".iso";
+			if (fs::is_file(result.path))
+			{
+				result.error = "This disc is already on the game drive. Open it from Games. No files were replaced.";
+				return;
+			}
+			staged_game new_key;
+			if (!match.empty())
+			{
+				// RPCS3 reads the key beside the renamed disc on every subsequent boot.
+				const auto base = dir + result.id;
+				const auto dest = fs::is_file(base + ".dkey") ? base + ".dkey" : fs::is_file(base + ".key") ? base + ".key" : std::string{};
+				if (!dest.empty())
+				{
+					// Preserve a pre-existing sidecar even if the user keeps duplicates.
+					if (fs::file old{dest}, selected{match}; !old || !selected || old.size() > 34 || selected.size() > 34 || old.to_string() != selected.to_string())
+					{
+						result.error = "A different key already exists for this title ID. Check the files on your game drive. Nothing was replaced.";
+						return;
+					}
+				}
+				else
+				{
+					const std::string output = base + ".dkey";
+					if (!fs::copy_file(match, output, false))
+					{
+						result.error = "Could not save the verified key on the game drive.";
+						return;
+					}
+					new_key.path = output;
+				}
+				result.key_installed = true;
+			}
+			if (!fs::rename(path, result.path, false))
+			{
+				result.error = "Could not save the disc image. Check the game drive.";
+				return;
+			}
+			new_key.path.clear();
+		}
+
+		game_result receive_game(const std::string& url, games_net::progress& prog, const std::string& key_url, const std::string& pending)
+		{
+			game_result result;
+			if (!pending.empty())
+			{
+				prog.state = games_net::phase::checking;
+				finish_disc(result, pending, pending.substr(0, pending.rfind('/') + 1), {}, true);
+				std::replace(result.title.begin(), result.title.end(), '\n', ' ');
+				if (result.title.empty()) result.title = result.id;
+				return result;
+			}
+			const auto hdd = rpcs3::utils::get_hdd0_dir();
+			const bool external = hdd.size() >= 3 && hdd[1] == ':' && ((hdd[0] >= 'D' && hdd[0] <= 'Z') || (hdd[0] >= 'd' && hdd[0] <= 'z'));
+			const std::string dir = external ? hdd.substr(0, 2) + "/PS3ISO/" : g_host.local_dir + "games/";
+			fs::device_stat space{};
+			if ((!fs::is_dir(dir) && !fs::create_path(dir)) || !fs::statfs(dir, space))
+			{
+				result.error = "Cannot check the game drive. Check its connection or restart with your USB drive attached.";
+				return result;
+			}
+
+			auto stage = std::make_shared<staged_game>();
+			const auto path = fs::generate_neighboring_path(dir + "nexia", 0);
+			fs::file output(path, fs::write_new);
+			if (!output)
+			{
+				result.error = "Cannot create a download on this drive. Check write access and free space.";
+				return result;
+			}
+			stage->path = path;
+			games_net::format type{};
+			result.error = games_net::download(url, prog, space.avail_free, [&](const char* data, std::size_t size)
+			{
+				return uwp_storage::write_all(output, data, size);
+			}, type);
+			output.close();
+			if (!result.error.empty())
+				return result;
+
+			if (type == games_net::format::pkg)
+			{
+				package_reader reader(path);
+				if (!reader.is_valid())
+				{
+					result.error = "RPCS3 could not read this PS3 package.";
+					return result;
+				}
+				result.title = std::string(psf::get_string(reader.get_psf(), "TITLE", "PS3 package"));
+				result.id = std::string(psf::get_string(reader.get_psf(), "TITLE_ID"));
+				result.package = std::move(stage);
+			}
+			else
+			{
+				finish_disc(result, path, dir, key_url, false);
+				if (!result.error.empty()) return result;
+				stage->path.clear();
+			}
+			std::replace(result.title.begin(), result.title.end(), '\n', ' ');
+			if (result.title.empty()) result.title = result.id;
+			return result;
+		}
+
+		void start_transfer(std::string url, bool folder, std::string key_url, std::string pending)
+		{
+			if (g_in_game || g_installing.exchange(true))
+				return;
+			g_ui->menu.reset();
+			g_job.reset();
+			g_transfer_started = std::chrono::steady_clock::now();
+			g_transfer = std::make_shared<games_net::progress>();
+			g_job_title = folder ? "Reading game library" : pending.empty() ? "Downloading game" : "Checking disc keys";
+			set_status(g_job_title, col_warn);
+			std::thread([url = std::move(url), folder, key_url = std::move(key_url), pending = std::move(pending), prog = g_transfer]()
+			{
+				game_result result;
+				auto items = std::make_shared<std::vector<games_net::entry>>();
+				if (folder)
+					result.error = games_net::browse(url, *prog, *items);
+				else
+					result = receive_game(url, *prog, key_url, pending);
+
+				post_ui([url, folder, items, result = std::move(result)]()
+				{
+					g_transfer.reset();
+					g_installing = false;
+					if (!result.error.empty())
+					{
+						if (result.error == "Download cancelled.")
+							set_status(result.error, col_dim);
+						else if (url.empty())
+							show_modal("Disc not installed", result.error);
+						else
+							transfer_error(result.error, url, folder);
+						return;
+					}
+					if (folder)
+					{
+						g_library_address = url;
+						g_library_items = items;
+						set_status("Game library ready", col_ok);
+						open_library();
+						return;
+					}
+					if (result.waiting)
+					{
+						rescan();
+						set_status("Disc saved, waiting for a key", col_warn);
+						show_modal("Encrypted disc saved", "No matching key was found. Place your own .dkey or .key in PS3KEYS on the game drive. Choose Retry disc under Install to finish without downloading again.");
+						return;
+					}
+					if (result.package)
+					{
+						set_status("Package ready", col_ok);
+						show_modal("Install this package?", result.title + "  " + result.id +
+							"\n\nUpdates may change installed files. Digital games may also need your own license. The temporary copy is removed when done.", "Install",
+							[pkg = result.package, title = result.title]() { start_package_install(pkg->path, title, pkg); });
+						return;
+					}
+					{
+						std::lock_guard lock(g_data_mutex);
+						g_select_path = result.path;
+						g_select_pending = true;
+					}
+					rescan();
+					set_status("Added " + result.title, col_ok);
+					show_modal("Game added", result.title + "  " + result.id + (result.key_installed ? "\n\nDisc key verified and saved. Start playing now?" : "\n\nReady in Games. Start playing now?"), "Play now", [result]()
+					{
+						start_game_entry({result.title, result.id + "  ·  ISO", result.path, nullptr, result.id, {}, "Disc image (ISO)", "game drive"});
+					});
+				});
+			}).detach();
+		}
+
 		// The confirmation for an Install-tab entry. Licenses install at once and answer with a result.
 		std::unique_ptr<modal> make_install_prompt(const install_entry& item)
 		{
-			const std::string size = fmt::format("%.1f MB", item.size / 1048576.0);
-			if (item.type == install_entry::kind::firmware)
+			if (item.type == install_entry::kind::link_inbox || item.type == install_entry::kind::pending_disc ||
+				item.type == install_entry::kind::game_download || item.type == install_entry::kind::library)
 			{
-				const std::string installed = utils::get_firmware_version();
-				std::string text = fmt::format("Install the PS3 firmware from\n%s (%s)?", item.path, size);
-				if (!installed.empty())
+				if (!g_host.no_storage.empty())
+					return std::make_unique<modal>(modal{"Connect a game drive", g_host.no_storage, {}, {}});
+				if (item.type == install_entry::kind::pending_disc)
+					return std::make_unique<modal>(modal{"Retry saved disc?", "Check personal keys in PS3KEYS and PS3ISO on the game drive. Only a verified key will be saved.", "Retry",
+						[path = item.path]() { start_transfer({}, false, {}, path); }});
+				if (item.type == install_entry::kind::link_inbox)
+					start_link_prompt();
+				else if (item.type == install_entry::kind::library)
+					open_library();
+				else
+					enter_game_source(false, {});
+				return {};
+			}
+			const std::string size = fmt::format("%.1f MB", item.size / 1048576.0);
+			if (item.type == install_entry::kind::firmware || item.type == install_entry::kind::online_firmware ||
+				item.type == install_entry::kind::saved_firmware)
+			{
+				const auto installed = firmware_installed() ? utils::get_firmware_version() : std::string{};
+				const bool online = item.type == install_entry::kind::online_firmware;
+				const bool saved = item.type == install_entry::kind::saved_firmware;
+				const bool save_only = online && installed == uwp_firmware::official_version;
+				std::string text;
+				if (save_only)
+					text = fmt::format("Download %s from PlayStation for offline repair? Your installed firmware will stay in place.", size);
+				else if (online)
+					text = fmt::format("Download %s from PlayStation, keep an offline copy and install PS3 firmware %s?", size, uwp_firmware::official_version);
+				else if (saved)
+					text = fmt::format("Verify and install PS3 firmware %s from the saved copy? No internet connection is needed.", uwp_firmware::official_version);
+				else
+					text = fmt::format("Install the PS3 firmware from\n%s (%s)?", item.path, size);
+				if (!installed.empty() && !save_only)
 					text += fmt::format("\n\nFirmware %s is installed now and will be replaced.", installed);
-				return std::make_unique<modal>(modal{"Install firmware", text, "Install", [path = item.path]() { start_firmware_install(path); }});
+				return std::make_unique<modal>(modal{save_only ? "Save firmware" : "Install firmware", text,
+					save_only ? "Save offline" : online ? "Download and install" : "Install",
+					[path = item.path, saved, save_only]() { start_firmware_install(path, saved, save_only); }});
 			}
 			if (item.type == install_entry::kind::package)
 			{
@@ -2090,7 +2698,7 @@ namespace uwp_frontend
 			case text_entry::kind::username: return utils::isalnum(c) || c == '-' || c == '_';
 			case text_entry::kind::token: return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z');
 			case text_entry::kind::email:
-			case text_entry::kind::host: return c != ' ';
+			case text_entry::kind::game_url: case text_entry::kind::host: return c != ' ';
 			case text_entry::kind::password: return true;
 			}
 			return true;
@@ -2119,7 +2727,7 @@ namespace uwp_frontend
 			case text_entry::kind::password: sc = uwp_textinput::scope::password; break;
 			case text_entry::kind::email: sc = uwp_textinput::scope::email; break;
 			case text_entry::kind::token: sc = uwp_textinput::scope::code; break;
-			case text_entry::kind::host: sc = uwp_textinput::scope::url; break;
+			case text_entry::kind::game_url: case text_entry::kind::host: sc = uwp_textinput::scope::url; break;
 			}
 			const text_entry::kind type = e.type;
 			// Passwords may use any character (desktop RPCS3 takes the UTF-8 bytes); the other fields are ASCII.
@@ -2277,7 +2885,11 @@ namespace uwp_frontend
 			}
 
 			if (g_installing || g_rpcn_busy)
+			{
+				if (pressed & act_back)
+					cancel_download();
 				return;
+			}
 
 			if (ui.osk)
 			{
@@ -2569,11 +3181,11 @@ namespace uwp_frontend
 
 			// Header: title, firmware state, tabs.
 			cv.fill(0, 0, canvas_width, margin_y + 120, col_header);
-			cv.text(margin_x, margin_y, "RPCS3", 48, col_text);
-			cv.text(margin_x + cv.text_width("RPCS3 ", 48), margin_y + 14, "for Xbox  (unofficial beta build)", 30, col_dim);
+			cv.text(margin_x, margin_y, "Nexia RPCS3", 48, col_text);
+			cv.text(margin_x + cv.text_width("Nexia RPCS3 ", 48), margin_y + 14, "Xbox beta", 30, col_dim);
 
 			std::unique_lock lock(g_data_mutex);
-			const std::string fw = g_fw_version.empty() ? "Firmware: not installed (built-in libraries)" : "Firmware " + g_fw_version;
+			const std::string fw = g_fw_version.empty() ? "Set up firmware on the Install tab" : "Firmware " + g_fw_version;
 			const int fw_w = cv.text_width(fw, 28);
 			cv.text(canvas_width - margin_x - fw_w, margin_y + 16, fw, 28, g_fw_version.empty() ? col_warn : col_ok);
 
@@ -2618,8 +3230,7 @@ namespace uwp_frontend
 				{
 					cv.paragraph(margin_x, top + 20, g_scanning ? "Looking for games..." :
 						"No games found.\n\n"
-						"Copy a game folder (with PS3_GAME inside, or PARAM.SFO + USRDIR) or an .iso into the app's LocalState\\games folder with the Device Portal's File explorer, "
-						"or put games in a GAMES folder on a USB drive. Press Y to look again.", 30, col_dim, canvas_width - margin_x * 2);
+						"Open Install to download your own ISO or PKG or browse a shared folder.\n\nOn USB, use PS3ISO for disc images or GAMES for folders. Press Y to refresh.", 30, col_dim, canvas_width - margin_x * 2);
 				}
 				else
 				{
@@ -2632,8 +3243,7 @@ namespace uwp_frontend
 				keep_visible(::size32(g_installs));
 				int y = top + 10;
 				y += cv.paragraph(margin_x, y,
-					"Firmware (PS3UPDAT.PUP), packages (.pkg) and licenses (.rap) from the app's LocalState, LocalState\\firmware or LocalState\\packages folder, "
-					"or from a USB drive (root, PS3\\UPDATE, PKG, packages or exdata folder).",
+					"Install from a direct link or browse your PC with Nexia Game Share. You can also select firmware, packages and licenses from USB.",
 					28, col_dim, canvas_width - margin_x * 2);
 				y += 20;
 				if (g_installs.empty())
@@ -2644,8 +3254,7 @@ namespace uwp_frontend
 				for (int i = scroll; i < std::min<int>(::size32(g_installs), scroll + list_visible); i++)
 				{
 					const install_entry& it = g_installs[i];
-					const std::string_view kind = it.type == install_entry::kind::firmware ? "Firmware" : it.type == install_entry::kind::package ? "Package" : "License";
-					draw_list_row(cv, y + (i - scroll) * row_h, row_h - 8, i == sel, it.title, fmt::format("%s  ·  %.1f MB  ·  %s", kind, it.size / 1048576.0, it.path));
+					draw_list_row(cv, y + (i - scroll) * row_h, row_h - 8, i == sel, it.title, install_subtitle(it));
 				}
 				draw_footer(cv, "A  Install      Y  Refresh      LB/RB  Tabs");
 			}
@@ -2688,20 +3297,33 @@ namespace uwp_frontend
 				cv.text(x + 40, y + 120, "This takes a few seconds.", 28, col_dim, w - 80);
 			}
 
-			// Firmware install progress.
-			if (g_installing && g_job)
+			if (g_installing && g_link_prompt)
+			{
+				const auto job = get_job();
+				const int x = (canvas_width - 1100) / 2, y = (canvas_height - 480) / 2;
+				cv.fill(0, 0, canvas_width, canvas_height, col_shade);
+				cv.fill(x, y, 1100, 480, col_panel);
+				cv.fill(x, y, 1100, 4, col_accent);
+				if (job.code) cv.image(*job.code, x + 36, y + 60, 360, 360);
+				cv.text(x + 440, y + 56, job.title, 38, col_text, 620);
+				cv.paragraph(x + 440, y + 132, job.detail, 25, col_dim, 615);
+				cv.text(x + 440, y + 395, "B  Close", 27, col_accent);
+			}
+			else if (g_installing && (g_job || g_transfer))
 			{
 				cv.fill(0, 0, canvas_width, canvas_height, col_shade);
 				const int w = 1000, h = 260, x = (canvas_width - w) / 2, y = (canvas_height - h) / 2;
 				cv.fill(x, y, w, h, col_panel);
 				cv.fill(x, y, w, 4, col_accent);
-				cv.text(x + 40, y + 36, g_job_title, 40, col_text, w - 80);
-				const u32 done = g_job->done, total = g_job->total;
+				const job_view job = get_job();
+				cv.text(x + 40, y + 36, job.title, 40, col_text, w - 80);
+				const u32 done = job.done, total = job.total;
 				const int bar_w = w - 80;
 				cv.fill(x + 40, y + 120, bar_w, 28, 0xff2c2f38);
 				if (total)
 					cv.fill(x + 40, y + 120, static_cast<int>(bar_w * u64{done} / total), 28, col_accent);
-				cv.text(x + 40, y + 170, total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(done, total)} * 100 / total)) : std::string("Checking the file (this takes a moment)..."), 28, col_dim);
+				const std::string detail = !job.detail.empty() ? job.detail : total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(done, total)} * 100 / total)) : "Checking the file...";
+				cv.text(x + 40, y + 170, job.can_cancel ? detail + "     B  Cancel download" : detail, 28, col_dim);
 			}
 
 			// Modal dialog.
@@ -2825,9 +3447,11 @@ namespace uwp_frontend
 
 		ui_log.notice("UWP: booting '%s'", path);
 		const bool is_dir = fs::is_dir(path);
+		uwp_diagnostics::begin();
 		const game_boot_result result = Emu.BootGame(path, "", !is_dir);
 		if (result != game_boot_result::no_errors)
 		{
+			uwp_diagnostics::stop();
 			ui_log.error("UWP: boot failed: %s", result);
 			set_status(fmt::format("Couldn't start it: %s", result), col_err);
 			post_modal("Couldn't start the game", fmt::format("RPCS3 reported: %s\n\nDetails are in RPCS3.log (LocalState/rpcs3).", result));
@@ -2912,24 +3536,9 @@ namespace uwp_frontend
 
 		if (g_in_game)
 		{
-			// Hold View + Menu for a second to stop the game.
-			const auto now = std::chrono::steady_clock::now();
-			if ((raw & (gp_view | gp_menu)) == (gp_view | gp_menu))
-			{
-				if (ui.combo_since == std::chrono::steady_clock::time_point{})
-					ui.combo_since = now;
-				else if (!ui.combo_fired && now - ui.combo_since > std::chrono::milliseconds(1000))
-				{
-					ui.combo_fired = true;
-					ui_log.notice("UI: View + Menu held, stopping the game");
-					g_host.run_on_main([]() { Emu.GracefulShutdown(false, true); });
-				}
-			}
-			else
-			{
-				ui.combo_since = {};
-				ui.combo_fired = false;
-			}
+			// Use the same single-controller chord as the XAML shell.
+			if (poll_pause_combo())
+				g_host.run_on_main([]() { Emu.GracefulShutdown(false, true); });
 
 			ui.dirty = true; // redraw when coming back
 			return false;
@@ -2947,11 +3556,9 @@ namespace uwp_frontend
 			std::lock_guard lock(g_data_mutex);
 			if (!ui.dialog)
 			{
-				if (auto consent = take_consent_prompt())
-					ui.dialog = std::move(consent);
-				else if (g_pending_modal)
+				if (g_pending_modal)
 					ui.dialog = std::move(g_pending_modal);
-				ui.dirty = ui.dirty || ui.dialog;
+				ui.dirty = ui.dirty || ui.dialog || (ui.menu && ui.menu->title == "Controllers");
 			}
 			pending_ui.swap(g_pending_ui);
 
@@ -2980,10 +3587,14 @@ namespace uwp_frontend
 
 		handle_input(pressed);
 
-		if (g_installing && g_job && g_job->done != ui.last_job_done)
+		if (g_installing && (g_job || g_transfer))
 		{
-			ui.last_job_done = g_job->done;
-			ui.dirty = true;
+			const job_view job = get_job();
+			if (job.done != ui.last_job_done)
+			{
+				ui.last_job_done = job.done;
+				ui.dirty = true;
+			}
 		}
 
 		if (const u64 serial = g_data_serial; serial != ui.drawn_serial)
@@ -3155,7 +3766,7 @@ namespace uwp_frontend
 		out.installs.clear();
 		for (const install_entry& i : g_installs)
 		{
-			out.installs.push_back({i.title, i.type == install_entry::kind::firmware ? "Firmware" : i.type == install_entry::kind::package ? "Package" : "License", i.path, i.size});
+			out.installs.push_back({i.title, install_subtitle(i), i.path});
 		}
 		out.firmware = g_fw_version;
 		out.status = g_status_text;
@@ -3164,8 +3775,6 @@ namespace uwp_frontend
 		out.select_pending = g_select_pending;
 		out.scanning = g_scanning;
 		out.scanning_usb = g_scanning_usb;
-		out.telemetry_id = uwp_telemetry::install_id();
-		out.telemetry_on = uwp_telemetry::get_consent() == uwp_telemetry::consent::yes;
 		out.app_version = uwp_update::app_version();
 		const uwp_update::status upd = uwp_update::get_status();
 		out.update_checked = upd != uwp_update::status::unknown;
@@ -3188,14 +3797,70 @@ namespace uwp_frontend
 			v.server = true;
 			v.title = g_rpcn_busy_text;
 		}
+		else if (g_installing && g_link_prompt)
+		{
+			v.active = true;
+			v.receiving_link = true;
+			v.can_cancel = true;
+			v.title = "Send from phone or PC";
+			v.code = g_link_prompt->code;
+			v.detail = g_link_prompt->address.empty() ? "Opening a local page..." :
+				"Scan on the same Wi-Fi or open this address on your PC.\n" + g_link_prompt->address + "\nPaste your link, then confirm on Xbox. Valid for 3 minutes.";
+		}
+		else if (g_installing && g_transfer)
+		{
+			v.active = true;
+			const auto state = g_transfer->state.load();
+			v.can_cancel = state == games_net::phase::receiving;
+			v.title = state == games_net::phase::cancelled ? "Cancelling download" : state == games_net::phase::checking ? "Checking download" : g_job_title;
+			if (v.can_cancel && g_transfer->unpacking.load()) v.title = "Downloading and unpacking ISO";
+			const u64 bytes = g_transfer->received.load();
+			const u64 length = g_transfer->total.load();
+			if (length)
+			{
+				v.total = 1000;
+				v.done = static_cast<u32>(1000 * std::min(bytes, length) / length);
+				v.detail = fmt::format("%u%%   %.1f / %.1f MiB", v.done / 10, bytes / 1048576.0, length / 1048576.0);
+				const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_transfer_started).count();
+				if (elapsed >= 1.0 && bytes && bytes < length && v.can_cancel)
+					v.detail += fmt::format("   %.1f MiB/s", bytes / (1048576.0 * elapsed));
+			}
+			else
+				v.detail = v.can_cancel ? "Contacting server..." : "Checking the disc and personal keys...";
+		}
 		else if (g_installing && g_job)
 		{
 			v.active = true;
-			v.title = g_job_title;
-			v.done = g_job->done;
-			v.total = g_job->total;
+			const auto state = g_job->download.load();
+			if (state == uwp_firmware::download_state::idle)
+			{
+				v.title = g_job_title;
+				v.done = g_job->done;
+				v.total = g_job->total;
+			}
+			else
+			{
+				v.can_cancel = state == uwp_firmware::download_state::receiving || state == uwp_firmware::download_state::verifying;
+				v.title = state == uwp_firmware::download_state::verifying ? "Verifying saved firmware" :
+					v.can_cancel ? "Downloading firmware from PlayStation" : "Cancelling download";
+				v.done = g_job->received;
+				v.total = uwp_firmware::download_size;
+			}
 		}
 		return v;
+	}
+
+	void cancel_download()
+	{
+		if (g_installing && g_link_prompt)
+			g_stop_link = true;
+		else if (g_installing && g_transfer)
+			g_transfer->cancel();
+		else if (g_installing && g_job)
+		{
+			g_job->download.compare_and_swap_test(uwp_firmware::download_state::receiving, uwp_firmware::download_state::cancelled);
+			g_job->download.compare_and_swap_test(uwp_firmware::download_state::verifying, uwp_firmware::download_state::cancelled);
+		}
 	}
 
 	std::optional<dialog_view> take_pending_dialog()
@@ -3208,8 +3873,6 @@ namespace uwp_frontend
 			return out;
 		}
 		std::lock_guard lock(g_data_mutex);
-		if (const auto consent = take_consent_prompt())
-			return to_dialog_view(*consent);
 		if (!g_pending_modal)
 			return std::nullopt;
 		std::optional<dialog_view> out = to_dialog_view(*g_pending_modal);
@@ -3248,6 +3911,7 @@ namespace uwp_frontend
 			item = *it;
 		}
 		const std::unique_ptr<modal> m = make_install_prompt(item);
+		if (!m) return std::nullopt;
 		return to_dialog_view(*m);
 	}
 
@@ -3771,7 +4435,7 @@ namespace uwp_frontend
 		case text_entry::kind::password: v.input_scope = "Password"; break;
 		case text_entry::kind::email: v.input_scope = "EmailSmtpAddress"; break;
 		case text_entry::kind::token: v.input_scope = "Default"; break;
-		case text_entry::kind::host: v.input_scope = "Url"; break;
+		case text_entry::kind::game_url: case text_entry::kind::host: v.input_scope = "Url"; break;
 		}
 		return v;
 	}
@@ -3826,66 +4490,14 @@ namespace uwp_frontend
 
 	bool poll_pause_combo()
 	{
-		static IGamepadStatics* statics = nullptr;
-		static bool tried = false;
-		static std::chrono::steady_clock::time_point since{};
-		static bool fired = false;
-
+		static uwp_couch::pause_hold hold;
 		if (!g_in_game)
 		{
-			since = {};
-			fired = false;
+			hold = {};
 			return false;
 		}
 
-		if (!tried)
-		{
-			tried = true;
-			HSTRING_HEADER header;
-			HSTRING name;
-			const wchar_t* cls = L"Windows.Gaming.Input.Gamepad";
-			HRESULT hr = WindowsCreateStringReference(cls, static_cast<UINT32>(wcslen(cls)), &header, &name);
-			if (SUCCEEDED(hr))
-				hr = RoGetActivationFactory(name, IID_IGamepadStatics, reinterpret_cast<void**>(&statics));
-			ui_log.notice("UI: Windows.Gaming.Input gamepad statics for the pause menu: 0x%08x", static_cast<u32>(hr));
-		}
-
-		u32 raw = 0;
-		IGamepadVectorView* list = nullptr;
-		if (statics && SUCCEEDED(statics->get_Gamepads(&list)) && list)
-		{
-			UINT32 n = 0;
-			list->get_Size(&n);
-			for (UINT32 i = 0; i < n; i++)
-			{
-				IGamepad* pad = nullptr;
-				if (SUCCEEDED(list->GetAt(i, &pad)) && pad)
-				{
-					gamepad_reading r{};
-					if (SUCCEEDED(pad->GetCurrentReading(&r)))
-						raw |= r.buttons;
-					pad->Release();
-				}
-			}
-			list->Release();
-		}
-
-		if ((raw & (gp_view | gp_menu)) != (gp_view | gp_menu))
-		{
-			since = {};
-			fired = false;
-			return false;
-		}
-		const auto now = std::chrono::steady_clock::now();
-		if (since == std::chrono::steady_clock::time_point{})
-			since = now;
-		if (!fired && now - since > std::chrono::milliseconds(1000))
-		{
-			fired = true;
-			ui_log.notice("UI: View + Menu held, opening the pause menu");
-			return true;
-		}
-		return false;
+		return hold.poll(uwp_couch::read(), g_cfg.io.lock_overlay_input_to_player_one.get(), GetTickCount64());
 	}
 
 	void set_paused(bool paused)
@@ -3909,6 +4521,7 @@ namespace uwp_frontend
 	// suspend. Stop it first so no RSX work is in flight while the app is frozen.
 	void suspend_game()
 	{
+		g_stop_link = true;
 		std::shared_ptr<atomic_t<bool>> done = std::make_shared<atomic_t<bool>>(false);
 		g_host.run_on_main([done]()
 		{

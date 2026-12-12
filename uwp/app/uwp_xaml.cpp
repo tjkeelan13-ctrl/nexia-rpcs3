@@ -11,6 +11,7 @@
 
 #include "stdafx.h"
 #include "uwp_xaml.h"
+#include "uwp_frame_timing.h"
 #include "uwp_frontend.h"
 #include "uwp_update.h"
 #include "winrt_xaml_abi.h"
@@ -467,9 +468,10 @@ namespace uwp_xaml
 			com<IListViewBase> games_lv, install_lv;
 			com<IPanel> settings_panel, pause_settings_panel;
 			com<IUIElement> games_list_el, games_empty_el, details_el, install_list_el, install_empty_el, usb_hint_el, update_el, games_busy_el, install_busy_el;
-			com<ITextBlock> t_firmware, t_version, t_update, t_telemetry, t_status, t_games_empty, t_install_empty;
+			com<ITextBlock> t_firmware, t_version, t_update, t_status, t_games_empty, t_install_empty;
 			com<ITextBlock> t_detail_title, t_detail_id, t_detail_kind, t_detail_version, t_detail_source, t_detail_placeholder;
-			com<IImage> detail_icon;
+			com<IImage> detail_icon, job_code;
+			std::shared_ptr<const uwp_frontend::icon_data> shown_code;
 			com<ITextBlock> t_loading_title, t_loading_detail, t_job_title, t_job_detail, t_dialog_title, t_dialog_text, t_error;
 			com<IRangeBase> loading_bar_range, job_bar_range;
 			com<IProgressBar> loading_bar, job_bar;
@@ -485,6 +487,7 @@ namespace uwp_xaml
 			uwp_frontend::snapshot snap;
 			u64 seen_serial = 0;
 			std::string games_sig, installs_sig;
+			bool checked_initial_tab = false;
 			std::vector<com<IInspectable>> game_items, install_items_v;
 			std::unordered_map<const uwp_frontend::icon_data*, com<IImageSource>> icon_cache;
 			std::string selected_game_path;
@@ -565,7 +568,6 @@ namespace uwp_xaml
 				t_version = find_el<ITextBlock>(root, L"VersionText");
 				t_update = find_el<ITextBlock>(root, L"UpdateText");
 				update_el = find_el<IUIElement>(root, L"UpdateText");
-				t_telemetry = find_el<ITextBlock>(root, L"TelemetryIdText");
 				t_status = find_el<ITextBlock>(root, L"StatusText");
 				t_detail_title = find_el<ITextBlock>(root, L"DetailTitle");
 				t_detail_id = find_el<ITextBlock>(root, L"DetailId");
@@ -580,6 +582,7 @@ namespace uwp_xaml
 				loading_bar_range = find_el<IRangeBase>(root, L"LoadingBar");
 				loading_bar = find_el<IProgressBar>(root, L"LoadingBar");
 				t_job_title = find_el<ITextBlock>(root, L"JobTitle");
+				job_code = find_el<IImage>(root, L"JobCode");
 				t_job_detail = find_el<ITextBlock>(root, L"JobDetail");
 				job_bar_range = find_el<IRangeBase>(root, L"JobBar");
 				job_bar = find_el<IProgressBar>(root, L"JobBar");
@@ -852,7 +855,7 @@ namespace uwp_xaml
 			{
 				std::wstring markup = k_xaml_install_item;
 				replace_all(markup, L"$TITLE$", xml_text(i.title));
-				replace_all(markup, L"$SUBTITLE$", xml_text(fmt::format("%s  ·  %.1f MB  ·  %s", i.kind, i.size / 1048576.0, i.path)));
+				replace_all(markup, L"$SUBTITLE$", xml_text(i.subtitle));
 				return load_xaml(markup, "install item");
 			}
 
@@ -1018,10 +1021,11 @@ namespace uwp_xaml
 				{
 					set_text(t_games_empty,
 						"No games found.\n\n"
-						"Copy a game folder (with PS3_GAME inside, or PARAM.SFO + USRDIR) or an .iso into the app's LocalState\\games folder with the Device Portal's File explorer, "
-						"or put games in a GAMES folder on a USB drive. Press Y to look again.");
+						"Open Install to download your own ISO or PKG or browse a shared folder.\n\nOn USB, use PS3ISO for disc images or GAMES for folders. Press Y to refresh.");
 				}
 			}
+
+			std::vector<std::string> install_paths;
 
 			void sync_installs()
 			{
@@ -1029,11 +1033,18 @@ namespace uwp_xaml
 				for (const auto& i : snap.installs)
 				{
 					sig += i.path;
+					sig += '\x1f';
+					sig += i.title;
 					sig += '\x1e';
 				}
 				if (sig != installs_sig)
 				{
 					installs_sig = std::move(sig);
+					// A late USB result may insert a firmware row above the install actions.
+					int32_t selected = -1;
+					install_sel->get_SelectedIndex(&selected);
+					const auto previous = selected >= 0 && selected < static_cast<int>(install_paths.size()) ? install_paths[selected] : std::string{};
+					install_paths.clear();
 					rebuilding = true;
 					const auto items = items_of(install_items);
 					if (items)
@@ -1041,6 +1052,7 @@ namespace uwp_xaml
 					install_items_v.clear();
 					for (const auto& i : snap.installs)
 					{
+						install_paths.push_back(i.path);
 						com<IInspectable> item = make_install_item(i);
 						if (item && items)
 							items->Append(item.get());
@@ -1048,7 +1060,20 @@ namespace uwp_xaml
 					}
 					rebuilding = false;
 					if (!snap.installs.empty())
-						install_sel->put_SelectedIndex(0);
+					{
+						const auto it = std::find(install_paths.begin(), install_paths.end(), previous);
+						install_sel->put_SelectedIndex(it == install_paths.end() ? 0 : static_cast<int32_t>(it - install_paths.begin()));
+					}
+				}
+
+				// Wait for the first local scan before choosing a tab. Returning players keep their game selection.
+				if (!checked_initial_tab && !snap.installs.empty())
+				{
+					checked_initial_tab = true;
+					int32_t page = -1;
+					pivot->get_SelectedIndex(&page);
+					if (page == 0 && snap.firmware.empty() && snap.select_path.empty() && menu_visible && !modal_open() && !uwp_frontend::in_game())
+						pivot->put_SelectedIndex(1);
 				}
 
 				const bool have = !snap.installs.empty();
@@ -1061,8 +1086,7 @@ namespace uwp_xaml
 
 			void sync_header()
 			{
-				set_text(t_firmware, snap.firmware.empty() ? "Firmware: not installed (built-in libraries)" : "Firmware " + snap.firmware);
-				set_text(t_telemetry, snap.telemetry_id.empty() ? std::string() : "Anonymous ID " + snap.telemetry_id + (snap.telemetry_on ? "" : " (log sending off)"));
+				set_text(t_firmware, snap.firmware.empty() ? "Set up firmware on the Install tab" : "Firmware " + snap.firmware);
 				if (t_firmware)
 					t_firmware->put_Foreground(brush[snap.firmware.empty() ? 2 : 1].get());
 				set_text(t_version, "Version " + snap.app_version);
@@ -1235,8 +1259,6 @@ namespace uwp_xaml
 					d.on_accept();
 				else if (!accepted && d.on_cancel)
 					d.on_cancel();
-				// The first-start telemetry question changes a setting, and the Settings page was built
-				// on the first tick, before it was answered.
 				if (d.refresh_settings && settings_built)
 					build_settings(settings_panel, false, &first_setting);
 				if (!dialog_queue.empty())
@@ -1260,6 +1282,7 @@ namespace uwp_xaml
 			}
 
 			// ---- The menu logic's screen (RPCN account) ----
+			std::string last_screen_header;
 			void sync_screen()
 			{
 				std::optional<uwp_frontend::screen_view> sv = menu_visible || pause_open ? uwp_frontend::get_screen() : std::nullopt;
@@ -1271,6 +1294,7 @@ namespace uwp_xaml
 					if (!open)
 					{
 						screen_sig.clear();
+						last_screen_header.clear();
 						screen_buttons.clear();
 						if (const auto children = children_of(screen_items_panel))
 							children->Clear();
@@ -1287,7 +1311,13 @@ namespace uwp_xaml
 				if (!open)
 					return;
 
-				std::string sig = sv->title + '\x1f' + sv->header;
+				// Live trigger feedback should not recreate buttons or steal focus.
+				if (last_screen_header != sv->header)
+				{
+					last_screen_header = sv->header;
+					set_text(t_screen_header, sv->header);
+				}
+				std::string sig = sv->title + '\x1f';
 				for (const auto& item : sv->items)
 					sig += '\x1f' + item.label + '\x1e' + item.detail;
 				if (sig == screen_sig)
@@ -1295,7 +1325,6 @@ namespace uwp_xaml
 				screen_sig = std::move(sig);
 
 				set_text(t_screen_title, sv->title);
-				set_text(t_screen_header, sv->header);
 				const auto children = children_of(screen_items_panel);
 				if (!children)
 					return;
@@ -1445,7 +1474,7 @@ namespace uwp_xaml
 				if (page == pause_page::main)
 				{
 					set_text(t_pause_title, "Paused");
-					set_text(t_pause_subtitle, {});
+					set_text(t_pause_subtitle, uwp_timing::pause_summary());
 					if (const auto children = children_of(pause_settings_panel))
 						children->Clear();
 					return;
@@ -1613,7 +1642,7 @@ namespace uwp_xaml
 				if (dialog)
 					close_dialog(false);
 				else if (job_visible)
-					return;
+					uwp_frontend::cancel_download();
 				else if (text_open())
 					cancel_text();
 				else if (screen_open)
@@ -1647,15 +1676,26 @@ namespace uwp_xaml
 					if (!job.active && !dialog && !pause_open && !loading_shown && !error_shown)
 						focus_top();
 				}
+				if (job_code && shown_code != job.code)
+				{
+					shown_code = job.code;
+					const auto image = shown_code ? make_bitmap(*shown_code) : com<IImageSource>{};
+					job_code->put_Source(image.get());
+					set_visible(job_code.as<IUIElement>(), !!image);
+				}
 				if (!job.active)
 					return;
+				set_visible(job_bar.as<IUIElement>(), !job.receiving_link);
 				set_text(t_job_title, job.title);
 				if (job_bar_range && job_bar)
 				{
 					job_bar->put_IsIndeterminate(job.total == 0);
 					job_bar_range->put_Value(job.total ? 100.0 * std::min(job.done, job.total) / job.total : 0.0);
 				}
-				set_text(t_job_detail, job.server ? std::string("Waiting for the server...") : job.total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(job.done, job.total)} * 100 / job.total)) : std::string("Checking the file (this takes a moment)..."));
+				std::string detail = !job.detail.empty() ? job.detail : job.server ? "Waiting for the server..." : job.total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(job.done, job.total)} * 100 / job.total)) : "Checking the file...";
+				if (job.can_cancel)
+					detail += job.receiving_link ? "\nB  Close" : "     B  Cancel download";
+				set_text(t_job_detail, detail);
 			}
 
 			void sync_overlay()

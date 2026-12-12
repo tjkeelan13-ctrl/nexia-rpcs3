@@ -1,0 +1,252 @@
+name: Xbox beta package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [xbox/first-run-and-cache]
+    paths-ignore:
+      - 'uwp/app/test/**'
+      - '.github/workflows/firmware-source.yml'
+      - '**/*.md'
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    concurrency:
+      group: xbox-beta-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native HTTP test headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libarchive-dev zlib1g-dev libzbar-dev
+      - name: Check UWP resources, the patch parser and game transfers
+        run: |
+          python3 -c 'from pathlib import Path; from xml.etree import ElementTree as ET; [ET.parse(p) for p in Path("uwp/app/xaml").glob("*.xaml")]; ET.parse("uwp/package/AppxManifest.xml")'
+          python3 uwp/app/gen_xaml_pages.py uwp/app/xaml "$RUNNER_TEMP/uwp_xaml_pages.inc"
+          c++ -std=c++20 -Iuwp/app uwp/app/uwp_patches_json.cpp uwp/app/test/patches_json_test.cpp -o "$RUNNER_TEMP/patch-test"
+          "$RUNNER_TEMP/patch-test"
+          c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -Iuwp/app uwp/app/test/watchdog_test.cpp -o "$RUNNER_TEMP/watchdog-test"
+          "$RUNNER_TEMP/watchdog-test"
+          c++ -std=c++20 -O2 -fno-exceptions -Wall -Wextra -Werror -Iuwp/app uwp/app/test/playback_test.cpp -o "$RUNNER_TEMP/playback-test"
+          "$RUNNER_TEMP/playback-test"
+          c++ -std=c++20 -O2 -pthread -fno-exceptions -Wall -Wextra -Werror -Iuwp/app uwp/app/test/home_test.cpp -o "$RUNNER_TEMP/home-test"
+          "$RUNNER_TEMP/home-test"
+          c++ -std=c++20 -pthread -fno-exceptions -Wall -Wextra -Werror -I. uwp/app/test/rsx_event_wait_test.cpp -o "$RUNNER_TEMP/rsx-event-test"
+          timeout 15 "$RUNNER_TEMP/rsx-event-test"
+          c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_game_download.cpp uwp/app/test/game_download_test.cpp -lcurl -lz -o "$RUNNER_TEMP/transfer-test"
+          python3 uwp/app/test/game_download_test.py "$RUNNER_TEMP/transfer-test"
+      - name: Decode the TV QR and send links through a temporary loopback receiver
+        timeout-minutes: 2
+        run: |
+          cc -std=c11 -c uwp/app/third_party/qrcodegen/qrcodegen.c -o "$RUNNER_TEMP/qr.o"
+          c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_link_inbox.cpp uwp/app/uwp_game_download.cpp uwp/app/test/link_inbox_test.cpp "$RUNNER_TEMP/qr.o" -lcurl -lz -o "$RUNNER_TEMP/inbox-test"
+          timeout 45 python3 -B uwp/app/test/link_inbox_test.py "$RUNNER_TEMP/inbox-test"
+      - name: Round-trip a synthetic PS3 folder through Game Share and the native Xbox downloader
+        run: |
+          c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_game_download.cpp uwp/app/test/game_share_test.cpp -lcurl -lz -o "$RUNNER_TEMP/share-test"
+          python3 -B uwp/app/test/game_share_test.py "$RUNNER_TEMP/share-test"
+
+  phone:
+    name: Test the local phone page in Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Use loopback and synthetic links only
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev zlib1g-dev
+          python3 -m venv "$RUNNER_TEMP/phone-check"
+          source "$RUNNER_TEMP/phone-check/bin/activate"
+          python3 -m pip install -q playwright==1.56.0
+          google-chrome --version
+          cc -std=c11 -c uwp/app/third_party/qrcodegen/qrcodegen.c -o /tmp/qr.o
+          c++ -std=c++20 -fno-exceptions -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_link_inbox.cpp uwp/app/uwp_game_download.cpp uwp/app/test/link_inbox_test.cpp /tmp/qr.o -lcurl -lz -o /tmp/link-inbox
+          timeout 90 python3 -B uwp/app/test/link_inbox_browser_test.py /tmp/link-inbox "$RUNNER_TEMP/qr-bytes"
+
+  llvm:
+    # Finish the compiler once so later revisions can share its cache.
+    concurrency:
+      group: xbox-llvm-${{ github.ref }}
+      cancel-in-progress: false
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Identify compiler inputs
+        id: llvm
+        run: |
+          revision=$(git rev-parse HEAD:3rdparty/llvm/llvm)
+          echo "key=uwp-llvm-v1-$revision-zig-0.15.2-${{ hashFiles('uwp/toolchain/*') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: restore
+        with:
+          path: deps/llvm
+          key: ${{ steps.llvm.outputs.key }}
+      - name: Cross-build LLVM
+        if: steps.restore.outputs.cache-hit != 'true'
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: 3
+        run: |
+          git submodule update --init --depth 1 3rdparty/llvm/llvm
+          python3 -m venv "$RUNNER_TEMP/cross"
+          source "$RUNNER_TEMP/cross/bin/activate"
+          pip install ziglang==0.15.2
+          sudo apt-get update -qq
+          sudo apt-get install -y clang llvm-18 ninja-build
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          uwp/toolchain/build-llvm.sh "$RUNNER_TEMP/llvm-build" "$PWD/deps/llvm"
+          test -f deps/llvm/lib/cmake/llvm/LLVMConfig.cmake
+      - uses: actions/cache/save@v4
+        if: steps.restore.outputs.cache-hit != 'true'
+        with:
+          path: deps/llvm
+          key: ${{ steps.llvm.outputs.key }}
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+
+  ffmpeg:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    concurrency:
+      group: xbox-ffmpeg-${{ github.ref }}
+      cancel-in-progress: false
+    outputs:
+      key: ${{ steps.inputs.outputs.key }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Identify FFmpeg inputs
+        id: inputs
+        run: echo "key=uwp-ffmpeg-n8.1-9047fa1b-zig-0.15.2-${{ hashFiles('uwp/toolchain/*') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: restore
+        with:
+          path: deps/ffmpeg
+          key: ${{ steps.inputs.outputs.key }}
+      - name: Cross-build the pinned media libraries
+        if: steps.restore.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cross"
+          source "$RUNNER_TEMP/cross/bin/activate"
+          pip install ziglang==0.15.2
+          sudo apt-get update -qq
+          sudo apt-get install -y llvm-18 nasm
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          git clone --depth 1 --branch n8.1 https://github.com/FFmpeg/FFmpeg.git "$RUNNER_TEMP/ffmpeg"
+          test "$(git -C "$RUNNER_TEMP/ffmpeg" rev-parse HEAD)" = 9047fa1b084f76b1b4d065af2d743df1b40dfb56
+          uwp/toolchain/build-ffmpeg.sh "$RUNNER_TEMP/ffmpeg" "$RUNNER_TEMP/ffbuild" "$PWD/deps/ffmpeg"
+          test -s deps/ffmpeg/lib/libavcodec.a
+      - uses: actions/cache/save@v4
+        if: steps.restore.outputs.cache-hit != 'true'
+        with:
+          path: deps/ffmpeg
+          key: ${{ steps.inputs.outputs.key }}
+
+  emulator:
+    concurrency:
+      group: xbox-emulator-${{ github.ref }}
+      cancel-in-progress: true
+    needs: [llvm, ffmpeg]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache-uwp
+      CCACHE_COMPILERTYPE: clang
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: deps/llvm
+          key: ${{ needs.llvm.outputs.key }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: deps/ffmpeg
+          key: ${{ needs.ffmpeg.outputs.key }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        id: objects
+        with:
+          path: .ccache-uwp
+          key: xbox-objects-v1-${{ needs.llvm.outputs.key }}-${{ github.sha }}
+          restore-keys: |
+            xbox-objects-v1-${{ needs.llvm.outputs.key }}-
+      - name: Prepare and compile the Xbox executables
+        run: |
+          # LLVM is restored as a complete SDK above.
+          mapfile -t modules < <(git ls-files --stage | awk '$1 == "160000" && $4 != "3rdparty/llvm/llvm" {print $4}')
+          git submodule update --init --recursive --depth 1 -- "${modules[@]}"
+          python3 -m venv "$RUNNER_TEMP/cross"
+          source "$RUNNER_TEMP/cross/bin/activate"
+          pip install ziglang==0.15.2
+          sudo apt-get update -qq
+          sudo apt-get install -y ccache llvm-18 nasm ninja-build
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          git clone --depth 1 --branch v1.4.335 https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/vulkan"
+          test "$(git -C "$RUNNER_TEMP/vulkan" rev-parse HEAD)" = 2fa203425eb4af9dfc6b03f97ef72b0b5bcb8350
+          cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$PWD/uwp/toolchain/toolchain-uwp.cmake" \
+            -DCMAKE_BUILD_TYPE=Release -DRPCS3_UWP=ON -DRPCS3_UWP_FFMPEG_LIB_DIR="$PWD/deps/ffmpeg/lib" \
+            -DUSE_VULKAN=ON -DRPCS3_UWP_VULKAN_INCLUDE_DIR="$RUNNER_TEMP/vulkan/include" \
+            -DWITH_LLVM=ON -DBUILD_LLVM=OFF -DSTATIC_LINK_LLVM=ON -DLLVM_DIR="$PWD/deps/llvm/lib/cmake/llvm" \
+            -DUSE_NATIVE_INSTRUCTIONS=OFF -DUSE_PRECOMPILED_HEADERS=OFF -DUSE_SDL=OFF -DUSE_FAUDIO=OFF \
+            -DUSE_SYSTEM_ZLIB=OFF -DUSE_SYSTEM_CURL=OFF -DUSE_SYSTEM_SDL=OFF \
+            -DUSE_DISCORD_RPC=OFF -DUSE_GAMEMODE=OFF -DUSE_LIBEVDEV=OFF
+          cmake --build build --parallel 3 --target rpcs3_uwp rpcs3_uwp_importcheck -- -k 0
+          test -s build/bin/rpcs3_uwp.exe && test -s build/bin/rpcs3_uwp_importcheck.exe
+      - uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.objects.outcome == 'success' && steps.objects.outputs.cache-hit != 'true' }}
+        with:
+          path: .ccache-uwp
+          key: xbox-objects-v1-${{ needs.llvm.outputs.key }}-${{ github.sha }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xbox-executables
+          path: |
+            build/bin/rpcs3_uwp.exe
+            build/bin/rpcs3_uwp_importcheck.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  package:
+    concurrency:
+      group: xbox-package-${{ github.ref }}
+      cancel-in-progress: true
+    needs: [emulator, phone]
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: xbox-executables
+          path: build/bin
+      - name: Assemble and sign the test package
+        shell: pwsh
+        run: ./uwp/package/package-beta.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NexiaRPCS3-Xbox-Beta
+          path: dist/
+          if-no-files-found: error

@@ -1,0 +1,38 @@
+"""Compile the edited Xbox startup sources with the project's actual UWP flags."""
+import json
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+
+def main():
+    names = {"uwp_diagnostics.cpp", "uwp_link_inbox.cpp", "qrcodegen.c", "ISO.cpp", "uwp_game_download.cpp", "uwp_firmware.cpp", "uwp_frontend.cpp", "uwp_main.cpp", "uwp_xaml.cpp",
+             "uwp_patches.cpp", "uwp_update.cpp", "uwp_input.cpp", "system_utils.cpp", "JITLLVM.cpp", "cellDmuxPamf.cpp",
+             "cellVpost.cpp", "RSXZCULL.cpp", "VKPipelineCompiler.cpp", "PPUThread.cpp", "sys_rsx.cpp", "BufferUtils.cpp",
+             "ProgramStateCache.cpp", "SPUCommonRecompiler.cpp", "SPULLVMRecompiler.cpp", "cellAdec.cpp", "cellVdec.cpp"}
+    build = Path(sys.argv[1]).parent
+    rules = (build / "CMakeFiles" / "rules.ninja").read_text()
+    for lang in ("C", "CXX"):
+        for tool in ("AR", "RANLIB"):
+            if f"CMAKE_{lang}_COMPILER_{tool}-NOTFOUND" in rules:
+                raise SystemExit(f"Missing {lang} {tool} for release archives")
+    checked = set()
+    failed = []
+    for entry in json.loads(Path(sys.argv[1]).read_text()):
+        name = Path(entry["file"]).name
+        if name not in names or name in checked:
+            continue
+        args = entry.get("arguments") or shlex.split(entry["command"])
+        print(f"Compiling {name}", flush=True)
+        if subprocess.run(args, cwd=entry["directory"]).returncode:
+            failed.append(name)
+        checked.add(name)
+    if missing := names - checked:
+        raise SystemExit(f"Missing translation units: {sorted(missing)}")
+    if failed:
+        raise SystemExit(f"Xbox startup sources failed to compile: {', '.join(failed)}")
+
+
+if __name__ == "__main__":
+    main()

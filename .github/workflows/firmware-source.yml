@@ -1,0 +1,118 @@
+name: Xbox startup checks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [xbox/first-run-and-cache, main]
+    paths:
+      - 'CMakeLists.txt'
+      - 'uwp/package/package-beta.ps1'
+      - 'uwp/package/make_layout.py'
+      - 'uwp/package/AppxManifest.xml'
+      - 'uwp/app/uwp_frontend.*'
+      - 'uwp/app/uwp_main.cpp'
+      - 'uwp/app/uwp_xmb.h'
+      - 'uwp/app/uwp_couch.h'
+      - 'uwp/app/uwp_input.cpp'
+      - 'uwp/app/uwp_frame_timing.h'
+      - 'Utilities/JIT.h'
+      - 'Utilities/JITLLVM.cpp'
+      - 'rpcs3/Emu/system_utils.cpp'
+      - 'rpcs3/Emu/RSX/RSXZCULL.cpp'
+      - 'rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp'
+      - 'rpcs3/Emu/RSX/VK/VKTextureCache.h'
+      - 'rpcs3/Emu/Cell/Modules/cellDmuxPamf.*'
+      - 'rpcs3/Emu/Cell/Modules/cellVpost.*'
+      - 'uwp/app/uwp_diagnostics.*'
+      - 'uwp/app/uwp_watchdog.h'
+      - 'uwp/app/uwp_xaml.cpp'
+      - 'uwp/app/test/compile_startup.py'
+      - 'rpcs3/Emu/Cell/PPUThread.cpp'
+      - 'rpcs3/Emu/Cell/SPU*Recompiler.*'
+      - 'rpcs3/Emu/Cell/Modules/cellAdec.*'
+      - 'rpcs3/Emu/Cell/Modules/cellVdec.cpp'
+      - 'uwp/app/uwp_spu_cache.h'
+      - 'uwp/app/uwp_playback.h'
+      - 'uwp/app/uwp_firmware_cache.h'
+      - 'rpcs3/Emu/Cell/lv2/sys_rsx*'
+      - 'rpcs3/Emu/RSX/Common/BufferUtils.cpp'
+      - 'rpcs3/Emu/RSX/Common/BufferUtils_avx512.h'
+      - 'rpcs3/Emu/RSX/Common/AVX512Targets.h'
+      - 'rpcs3/Emu/RSX/Program/ProgramStateCache*.h'
+      - 'rpcs3/Emu/RSX/Program/ProgramStateCache.cpp'
+      - 'uwp/app/uwp_game_download.*'
+      - 'uwp/app/uwp_disc_zip.h'
+      - 'uwp/app/uwp_link_inbox.*'
+      - 'uwp/app/third_party/qrcodegen/*'
+      - 'rpcs3/Loader/ISO.*'
+      - 'uwp/app/uwp_firmware.h'
+      - 'uwp/app/uwp_storage.h'
+      - 'uwp/app/uwp_firmware.cpp'
+      - 'uwp/app/test/firmware_source_test.py'
+      - '.github/workflows/firmware-source.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stream the official PUP and verify the bytes used by the Xbox installer
+        run: python3 uwp/app/test/firmware_source_test.py
+
+  compile-startup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure the actual UWP compiler and project headers
+        run: |
+          mapfile -t modules < <(git ls-files --stage | awk '$1 == "160000" && $4 != "3rdparty/llvm/llvm" {print $4}')
+          git submodule update --init --depth 1 --recursive -- "${modules[@]}"
+          python3 -m venv "$RUNNER_TEMP/cross"
+          source "$RUNNER_TEMP/cross/bin/activate"
+          pip install ziglang==0.15.2
+          sudo apt-get update -qq
+          sudo apt-get install -y llvm-18 nasm ninja-build
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          git clone --depth 1 --branch v1.4.335 https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/vulkan"
+          test "$(git -C "$RUNNER_TEMP/vulkan" rev-parse HEAD)" = 2fa203425eb4af9dfc6b03f97ef72b0b5bcb8350
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$PWD/uwp/toolchain/toolchain-uwp.cmake" \
+            -DRPCS3_UWP=ON -DUSE_VULKAN=ON -DRPCS3_UWP_VULKAN_INCLUDE_DIR="$RUNNER_TEMP/vulkan/include" \
+            -DWITH_LLVM=OFF -DBUILD_LLVM=OFF -DUSE_NATIVE_INSTRUCTIONS=OFF -DUSE_PRECOMPILED_HEADERS=OFF \
+            -DUSE_SDL=OFF -DUSE_FAUDIO=OFF -DUSE_SYSTEM_ZLIB=OFF -DUSE_SYSTEM_CURL=OFF \
+            -DUSE_SYSTEM_SDL=OFF -DUSE_DISCORD_RPC=OFF -DUSE_GAMEMODE=OFF -DUSE_LIBEVDEV=OFF
+          mkdir -p build/uwp_localized build/uwp_xaml
+          python3 uwp/app/gen_localized.py rpcs3/rpcs3qt/localized_emu.h build/uwp_localized/uwp_localized_strings.inc
+          python3 uwp/app/gen_xaml_pages.py uwp/app/xaml build/uwp_xaml/uwp_xaml_pages.inc
+          python3 uwp/app/test/compile_startup.py build/compile_commands.json
+
+  verify-packaging:
+    name: Verify the Windows SDK packaging and signing steps
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Package disposable PE inputs and check the resulting signature
+        shell: pwsh
+        run: |
+          # The real release workflow supplies the source-built emulator. This job only tests packaging.
+          New-Item -ItemType Directory -Force build/bin | Out-Null
+          $fixture = Join-Path $env:SystemRoot 'System32/where.exe'
+          Copy-Item $fixture build/bin/rpcs3_uwp.exe
+          Copy-Item $fixture build/bin/rpcs3_uwp_importcheck.exe
+          ./uwp/package/package-beta.ps1
+          $signed = Get-AuthenticodeSignature dist/NexiaRPCS3-Xbox-Beta.appx
+          $expected = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path dist/NexiaRPCS3-Dev.cer).Path)
+          if (!$signed.SignerCertificate -or $signed.SignerCertificate.Thumbprint -ne $expected.Thumbprint) {
+              throw 'The package signer does not match the exported development certificate'
+          }

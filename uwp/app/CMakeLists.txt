@@ -9,9 +9,11 @@ add_executable(rpcs3_uwp WIN32
     uwp_xaml.cpp
     ${CMAKE_BINARY_DIR}/uwp_xaml/uwp_xaml_pages.inc
     uwp_firmware.cpp
+    uwp_game_download.cpp
+    uwp_diagnostics.cpp
+    uwp_link_inbox.cpp
+    third_party/qrcodegen/qrcodegen.c
     uwp_rpcn.cpp
-    uwp_telemetry.cpp
-    uwp_telemetry_scrub.cpp
     uwp_update.cpp
     uwp_patches.cpp
     uwp_patches_json.cpp
@@ -50,7 +52,7 @@ target_include_directories(rpcs3_uwp PRIVATE
     ${CMAKE_BINARY_DIR}/uwp_localized
     ${CMAKE_BINARY_DIR}/uwp_xaml)
 
-# The package version (uwp/package/AppxManifest.xml), sent with telemetry reports.
+# Read the package version displayed by the shell.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/uwp/package/AppxManifest.xml)
 file(READ ${CMAKE_SOURCE_DIR}/uwp/package/AppxManifest.xml UWP_MANIFEST)
 string(REGEX MATCH "<Identity [^>]*Version=\"([0-9.]+)\"" _ "${UWP_MANIFEST}")
@@ -59,7 +61,7 @@ set(UWP_APP_VERSION "${CMAKE_MATCH_1}")
 target_compile_definitions(rpcs3_uwp PRIVATE UNICODE _UNICODE RPCS3_XBOX_VERSION="${UWP_APP_VERSION}")
 target_link_libraries(rpcs3_uwp PRIVATE
     rpcs3_emu 3rdparty::wolfssl 3rdparty::libcurl 3rdparty::hidapi 3rdparty::zlib 3rdparty::libusb 3rdparty::stblib 3rdparty::fusion 3rdparty::yaml-cpp
-    d3d11 dxgi winmm bcrypt
+    d3d11 dxgi winmm bcrypt ws2_32
     # WinRT activation/strings and the UWP *FromApp APIs (import libs from mkimplibs.sh)
     winrt_activation winrt_string uwp_memory_6 uwp_memory_5 uwp_memory_3 uwp_memory_1 uwp_file_fromapp)
 # zig ignores -mwindows; UWP apps must be GUI-subsystem executables.

@@ -1,4 +1,8 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_playback.h"
+#endif
 #include "Emu/IdManager.h"
 #include "Emu/perf_meter.hpp"
 #include "Emu/Cell/PPUModule.h"
@@ -50,6 +54,10 @@ extern "C"
 std::mutex g_mutex_avcodec_open2;
 
 constexpr int averror_eof = AVERROR_EOF; // workaround for old-style-cast error
+
+#ifdef RPCS3_UWP
+constexpr int averror_invalid_data = AVERROR_INVALIDDATA;
+#endif
 
 LOG_CHANNEL(cellVdec);
 
@@ -165,7 +173,20 @@ struct vdec_cmd
 
 		// Copy the AU now: the game may refill its buffer before the decoder thread gets to this AU
 		const u8* data = vm::_ptr<const u8>(au.startAddr);
+#ifdef RPCS3_UWP
+		// Own a padded, reference-counted packet. The decoder can retain a reference
+		// instead of making another copy of every compressed access unit.
+		au_packet.reset(av_packet_alloc());
+		if (!au_packet || au.size > static_cast<u32>(INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) ||
+			av_new_packet(au_packet.get(), static_cast<int>(au.size)) < 0)
+		{
+			au_packet.reset();
+			return;
+		}
+		std::memcpy(au_packet->data, data, au.size);
+#else
 		au_data.assign(data, data + au.size);
+#endif
 	}
 
 	explicit vdec_cmd(vdec_cmd_type _type, u64 _seq_id, u64 _id, s32 _framerate)
@@ -180,7 +201,15 @@ struct vdec_cmd
 	s32 mode{};
 	s32 framerate{};
 	CellVdecAuInfo au{};
+#ifdef RPCS3_UWP
+	struct packet_dtor
+	{
+		void operator()(AVPacket* p) const { av_packet_free(&p); }
+	};
+	std::unique_ptr<AVPacket, packet_dtor> au_packet;
+#else
 	std::vector<u8> au_data;
+#endif
 };
 
 struct vdec_frame
@@ -230,6 +259,9 @@ struct vdec_context final
 	const AVCodecDescriptor* codec_desc{};
 	AVCodecContext* ctx{};
 	SwsContext* sws{};
+#ifdef RPCS3_UWP
+	std::mutex scale_mutex;
+#endif
 
 	shared_mutex mutex; // Used for 'out' queue (TODO)
 
@@ -312,6 +344,12 @@ struct vdec_context final
 
 		// Carry the AU userdata from each packet to the picture decoded from it, across the frame reordering
 		ctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+#ifdef RPCS3_UWP
+		// Bound CPU use alongside RSX/SPU compilation. Frame threading can delay
+		// the first picture beyond the guest's four outstanding access units.
+		ctx->thread_type = FF_THREAD_SLICE;
+		ctx->thread_count = (codec->capabilities & AV_CODEC_CAP_SLICE_THREADS) ? 2 : 1;
+#endif
 
 		AVDictionary* opts = nullptr;
 
@@ -439,7 +477,12 @@ struct vdec_context final
 			case vdec_cmd_type::drain:
 			case vdec_cmd_type::au_decode:
 			{
+#ifdef RPCS3_UWP
+				AVPacket empty_packet{};
+				AVPacket& packet = cmd->au_packet ? *cmd->au_packet : empty_packet;
+#else
 				AVPacket packet{};
+#endif
 				packet.pos = -1;
 
 				u64 au_usrd{};
@@ -453,7 +496,11 @@ struct vdec_context final
 				const u64 au_dts = u64{cmd->au.dts.upper} << 32 | cmd->au.dts.lower;
 				au_usrd = cmd->au.userData;
 
+#ifdef RPCS3_UWP
+				if (!drain) ++uwp_diagnostics::video_packets;
+#else
 				packet.data = cmd->au_data.data();
+#endif
 				packet.size = au_size;
 				packet.pts = au_pts != umax ? au_pts : s64{smin};
 				packet.dts = au_dts != umax ? au_dts : s64{smin};
@@ -492,6 +539,14 @@ struct vdec_context final
 					}
 					else if (int ret = avcodec_send_packet(ctx, drain ? nullptr : &packet); ret < 0)
 					{
+#ifdef RPCS3_UWP
+						++uwp_diagnostics::video_errors;
+						// A damaged AU is recoverable. Still drain available pictures and
+						// acknowledge the input below so the guest can submit the next AU.
+						if (ret == averror_invalid_data && !drain)
+							cellVdec.warning("Skipping invalid video access unit");
+						else
+#endif
 						fmt::throw_exception("AU queuing error (handle=0x%x, seq_id=%d, cmd_id=%d, error=0x%x): %s", handle, cmd->seq_id, cmd->id, ret, utils::av_error_to_string(ret));
 					}
 					else
@@ -519,6 +574,14 @@ struct vdec_context final
 								break;
 							}
 
+#ifdef RPCS3_UWP
+							++uwp_diagnostics::video_errors;
+							if (ret == averror_invalid_data)
+							{
+								cellVdec.warning("Skipping invalid video picture");
+								break;
+							}
+#endif
 							fmt::throw_exception("AU decoding error (handle=0x%x, seq_id=%d, cmd_id=%d, error=0x%x): %s", handle, cmd->seq_id, cmd->id, ret, utils::av_error_to_string(ret));
 						}
 
@@ -540,11 +603,15 @@ struct vdec_context final
 							cellVdec.todo("Interlaced frames not supported (handle=0x%x, seq_id=%d, cmd_id=%d)", handle, cmd->seq_id, cmd->id);
 						}
 
+#ifdef RPCS3_UWP
+						++uwp_diagnostics::video_decoded;
+#else
 						if (frame->repeat_pict)
 						{
 							fmt::throw_exception("Repeated frames not supported (handle=0x%x, seq_id=%d, cmd_id=%d, repear_pict=0x%x)", handle, cmd->seq_id, cmd->id, frame->repeat_pict);
 						}
 
+#endif
 						if (frame->pts != smin)
 						{
 							next_pts = frame->pts;
@@ -617,6 +684,9 @@ struct vdec_context final
 							frame.frc = CELL_VDEC_FRC_30;
 						}
 
+#ifdef RPCS3_UWP
+						amend = uwp_playback::picture_duration(amend, frame->repeat_pict);
+#endif
 						next_pts += amend;
 						next_dts += amend;
 
@@ -1752,7 +1822,16 @@ error_code cellVdecDecodeAu(ppu_thread& ppu, u32 handle, CellVdecDecodeMode mode
 	cellVdec.trace("Adding decode cmd (handle=0x%x, seq_id=%d, cmd_id=%d)", handle, seq_id, cmd_id);
 
 	// TODO: check info
-	vdec->in_cmd.push(vdec_cmd(vdec_cmd_type::au_decode, seq_id, cmd_id, mode, *auInfo));
+	vdec_cmd command(vdec_cmd_type::au_decode, seq_id, cmd_id, mode, *auInfo);
+#ifdef RPCS3_UWP
+	if (!command.au_packet)
+	{
+		ensure(vdec->au_count.try_dec(0));
+		++uwp_diagnostics::video_errors;
+		return CELL_VDEC_ERROR_FATAL;
+	}
+#endif
+	vdec->in_cmd.push(std::move(command));
 	return CELL_OK;
 }
 
@@ -1808,7 +1887,16 @@ error_code cellVdecDecodeAuEx2(ppu_thread& ppu, u32 handle, CellVdecDecodeMode m
 	cellVdec.trace("Adding decode cmd (handle=0x%x, seq_id=%d, cmd_id=%d)", handle, seq_id, cmd_id);
 
 	// TODO: check info
-	vdec->in_cmd.push(vdec_cmd(vdec_cmd_type::au_decode, seq_id, cmd_id, mode, au_info));
+	vdec_cmd command(vdec_cmd_type::au_decode, seq_id, cmd_id, mode, au_info);
+#ifdef RPCS3_UWP
+	if (!command.au_packet)
+	{
+		ensure(vdec->au_count.try_dec(0));
+		++uwp_diagnostics::video_errors;
+		return CELL_VDEC_ERROR_FATAL;
+	}
+#endif
+	vdec->in_cmd.push(std::move(command));
 	return CELL_OK;
 }
 
@@ -1928,6 +2016,16 @@ error_code cellVdecGetPictureExt(ppu_thread& ppu, u32 handle, vm::cptr<CellVdecP
 
 		cellVdec.trace("cellVdecGetPictureExt: handle=0x%x, seq_id=%d, cmd_id=%d, w=%d, h=%d, frameFormat=%d, formatType=%d, in_f=%d, out_f=%d, use_alpha=%d, alpha=%d, colorMatrixType=%d", handle, frame.seq_id, frame.cmd_id, w, h, frame->format, format->formatType, +in_f, +out_f, use_alpha, format->alpha, format->colorMatrixType);
 
+#ifdef RPCS3_UWP
+		if (in_f == AV_PIX_FMT_YUV420P && out_f == AV_PIX_FMT_YUV420P &&
+			uwp_playback::copy_yuv420(outBuff.get_ptr(), frame->data, frame->linesize, w, h))
+		{
+			++uwp_diagnostics::video_output;
+			return CELL_OK;
+		}
+		// Protect the shared conversion context without blocking the decode queue.
+		std::lock_guard scale_lock(vdec->scale_mutex);
+#endif
 		vdec->sws = sws_getCachedContext(vdec->sws, w, h, in_f, w, h, out_f, SWS_POINT, nullptr, nullptr, nullptr);
 
 		const u8* in_data[4] = { frame->data[0], frame->data[1], frame->data[2], use_alpha ? alpha_plane.data() : nullptr };
@@ -1951,7 +2049,16 @@ error_code cellVdecGetPictureExt(ppu_thread& ppu, u32 handle, vm::cptr<CellVdecP
 			}
 		}
 
+#ifdef RPCS3_UWP
+		if (!vdec->sws || sws_scale(vdec->sws, in_data, in_line, 0, h, out_data, out_line) != h)
+		{
+			++uwp_diagnostics::video_errors;
+			return CELL_VDEC_ERROR_PIC;
+		}
+		++uwp_diagnostics::video_output;
+#else
 		sws_scale(vdec->sws, in_data, in_line, 0, h, out_data, out_line);
+#endif
 	}
 
 	return CELL_OK;

@@ -423,6 +423,27 @@ iso_type_status iso_file_decryption::retrieve_key(iso_archive& archive, std::str
 	return iso_type_status::ERROR_OPENING_KEY;
 }
 
+std::string iso_file_decryption::try_key_files(iso_archive& archive, std::span<const std::string> paths)
+{
+	if (paths.empty() || get_key_status(archive) != iso_key_status::MISSING)
+		return {};
+
+	std::vector<iso_magic_block> blocks;
+	if (read_magic_blocks(archive, blocks) != iso_type_status::REDUMP_ISO || !is_any_block_encrypted(blocks))
+		return {};
+
+	for (const auto& path : paths)
+	{
+		if (get_key(path, &m_aes_dec) == iso_type_status::REDUMP_ISO && decrypts_all_blocks(m_aes_dec, blocks))
+		{
+			m_enc_type = iso_encryption_type::REDUMP;
+			m_key_status = iso_key_status::OK;
+			return path;
+		}
+	}
+	return {};
+}
+
 void iso_file_decryption::verify_key_file(iso_archive& archive)
 {
 	std::vector<iso_magic_block> blocks;

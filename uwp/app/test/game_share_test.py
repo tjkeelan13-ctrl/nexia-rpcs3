@@ -1,0 +1,123 @@
+"""Round-trip a synthetic folder through Nexia Game Share, the native client and libarchive."""
+import ctypes as ct
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+from urllib.error import HTTPError
+from urllib.request import build_opener, ProxyHandler
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "share"))
+from NexiaGameShare import Disc, File, Library, Node, EXTENT, SECTOR, records
+
+
+def read_iso(path):
+    # libarchive is independent of the writer and the emulator.
+    lib = ct.CDLL("libarchive.so.13")
+
+    def declare(name, ret, *args):
+        fn = getattr(lib, "archive_" + name)
+        fn.argtypes = args
+        fn.restype = ret
+        return fn
+
+    p = ct.c_void_p
+    reader = declare("read_new", p)()
+    files = {}
+    try:
+        assert declare("read_support_format_iso9660", ct.c_int, p)(reader) == 0
+        assert declare("read_open_filename", ct.c_int, p, ct.c_char_p, ct.c_size_t)(reader, os.fsencode(path), 65536) == 0
+        next_entry = declare("read_next_header", ct.c_int, p, ct.POINTER(p))
+        pathname = declare("entry_pathname", ct.c_char_p, p)
+        entry_type = declare("entry_filetype", ct.c_uint, p)
+        read = declare("read_data", ct.c_ssize_t, p, p, ct.c_size_t)
+        buf = ct.create_string_buffer(65536)
+        entry = p()
+        while True:
+            rc = next_entry(reader, ct.byref(entry))
+            if rc == 1:
+                return files
+            assert rc == 0
+            if entry_type(entry) != 0o100000:
+                continue
+            name = pathname(entry).decode()
+            data = bytearray()
+            while True:
+                count = read(reader, buf, len(buf))
+                assert count >= 0
+                if not count:
+                    break
+                data.extend(buf.raw[:count])
+            files[name] = bytes(data)
+    finally:
+        declare("read_free", ct.c_int, p)(reader)
+
+
+def run(client):
+    with TemporaryDirectory() as tmp:
+        game = Path(tmp) / "Demo & Friends"
+        expected = {"PS3_DISC.SFB": b".SFB" + bytes(28), "PS3_GAME/PARAM.SFO": b"synthetic",
+                    "PS3_GAME/USRDIR/EBOOT.BIN": bytes(range(256)) * 4097,
+                    "PS3_GAME/USRDIR/empty.dat": b""}
+        expected.update({f"PS3_GAME/USRDIR/a/File_{i:03d}.bin": bytes([i]) * (i + 5) for i in range(150)})
+        for name, data in expected.items():
+            file = game / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+        (game / "unselected.txt").write_bytes(b"private")
+        (game / "PS3_GAME/link").symlink_to(game / "unselected.txt")
+        try:
+            Disc(game)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Followed a symlink")
+        (game / "PS3_GAME/link").unlink()
+        test_key = game / "Demo & Friends.dkey"
+        test_key.write_bytes(b"0" * 32)
+        assert File(test_key, sidecar=True).size == 32
+        try:
+            File(test_key)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Key exposed without opt-in")
+        image = Disc(game / "PS3_GAME")
+        received = Path(tmp) / "received.iso"
+        with Library("127.0.0.1", [image]) as server:
+            Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                address = f"127.0.0.1:{server.server_port}"
+                opener = build_opener(ProxyHandler({}))
+                for path in ("/", server.prefix + "unselected.txt", server.prefix + "../unselected.txt"):
+                    try:
+                        opener.open("http://" + address + path, timeout=2)
+                    except HTTPError as e:
+                        assert e.code == 404
+                    else:
+                        raise AssertionError("Unexpected shared resource")
+                subprocess.run([client, address + server.prefix.rstrip("/"), received], check=True, timeout=20)
+            finally:
+                server.shutdown()
+
+        data = received.read_bytes()
+        assert len(data) == image.size and len(data) % SECTOR == 0
+        assert struct.unpack_from(">IIII", data) == (1, 0, 0, image.size // SECTOR - 1)
+        assert data[0x8000:0x8007] == b"\1CD001\1"
+        actual = read_iso(received)
+        assert actual.keys() == expected.keys(), actual.keys() ^ expected.keys()
+        assert actual == expected
+        # A large file uses a multi-extent record with sector-aligned continuation.
+        node = Node(Path("file.bin"), b"file.bin", 1, False, lba=1024, size=EXTENT + 9)
+        first, last = records(node, node.name)
+        assert first[25] == 128 and last[25] == 0
+        assert int.from_bytes(last[2:6], "little") == 1024 + EXTENT // SECTOR
+        assert int.from_bytes(last[10:14], "little") == 9
+        print(f"Folder transfer passed, {len(expected)} files verified byte for byte")
+
+
+if __name__ == "__main__":
+    run(sys.argv[1])

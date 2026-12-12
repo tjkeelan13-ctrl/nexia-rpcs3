@@ -69,9 +69,8 @@ namespace uwp_frontend
 	struct install_view
 	{
 		std::string title;
-		std::string kind; // "Firmware", "Package" or "License"
+		std::string subtitle;
 		std::string path;
-		u64 size = 0;
 	};
 
 	enum class status_kind : u32
@@ -93,8 +92,6 @@ namespace uwp_frontend
 		bool select_pending = false; // set until the list has been shown once; cleared by clear_select_pending()
 		bool scanning = false;
 		bool scanning_usb = false;
-		std::string telemetry_id; // the anonymous install ID (uwp_telemetry)
-		bool telemetry_on = false;
 		std::string app_version;   // this package's version
 		std::string update_latest; // the newest release on GitHub, empty: no answer (yet)
 		bool update_checked = false; // GitHub answered: current or outdated
@@ -105,7 +102,11 @@ namespace uwp_frontend
 	{
 		bool active = false;
 		std::string title;
+		std::string detail;
 		u32 done = 0, total = 0;
+		bool receiving_link = false;
+		std::shared_ptr<const icon_data> code;
+		bool can_cancel = false;
 		bool server = false; // an RPCN server call, not an install
 	};
 
@@ -140,6 +141,7 @@ namespace uwp_frontend
 	void get_snapshot(snapshot& out);
 	void clear_select_pending();
 	job_view get_job();
+	void cancel_download();
 	std::optional<dialog_view> take_pending_dialog();
 
 	void request_rescan();

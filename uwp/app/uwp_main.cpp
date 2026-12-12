@@ -13,8 +13,12 @@
 #include <winsock2.h>
 #include "winrt_min.h"
 #include "uwp_frontend.h"
+#include "uwp_firmware.h"
+#include "uwp_diagnostics.h"
+#include "uwp_xmb.h"
+#include "uwp_frame_timing.h"
 #include "uwp_localized.h"
-#include "uwp_telemetry.h"
+#include "uwp_storage.h"
 #include "uwp_xaml.h"
 
 #include "Emu/System.h"
@@ -61,11 +65,13 @@
 #include <stb_image_write.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 #include <unordered_map>
@@ -117,6 +123,8 @@ namespace
 
 	// Latest frame from the Vulkan renderer, picked up by the UI thread.
 	std::mutex g_frame_mutex;
+	uwp_timing::meter g_frame_timing; // protected by g_frame_mutex
+	std::condition_variable g_frame_ready;
 	// First fatal log line since the last boot, shown on the error screen (guarded by g_frame_mutex).
 	std::string g_fatal_text;
 	void start_background_precompile(u32 ticks);
@@ -228,61 +236,102 @@ namespace
 		rsx::overlays::queue_message(std::string("Screenshot saved to " + path));
 	}
 
-	// The app's own storage on the Xbox (LocalState, drive Q:) has only a few MB free, far too
-	// little for the PPU/SPU/shader caches (hundreds of MB for the XMB alone). Put the cache on
-	// the drive with the most free space (USB or the dev drive) when one has at least 2 GB;
-	// LocalState/storage can name a folder instead, or say "local" to keep it in LocalState.
+	// The app's LocalState is often nearly full. Reuse a writable external cache before choosing another drive.
 	std::string choose_cache_dir()
 	{
-		const std::string local_cache = g_local_dir + "rpcs3/cache/";
-		g_android_cache_dir = local_cache;
+		g_android_cache_dir = g_local_dir + "rpcs3/cache/";
 		std::string note;
 		fs::device_stat st{};
 		if (fs::statfs(g_local_dir, st))
-			note += fmt::format("LocalState %llu MB free of %llu MB", st.avail_free >> 20, st.total_size >> 20);
+			note = fmt::format("LocalState %llu MB free of %llu MB", st.avail_free >> 20, st.total_size >> 20);
 
-		std::string choice;
+		std::string override_dir;
 		if (fs::file f{g_local_dir + "storage"})
 		{
-			choice = fmt::trim(f.to_string(), " \t\r\n");
-			if (choice == "local")
+			override_dir = fmt::trim(f.to_string(), " \t\r\n");
+			if (override_dir == "local")
 				return note + "; cache in LocalState (LocalState/storage says local)";
-			if (!choice.empty() && choice.back() != '/' && choice.back() != '\\')
-				choice += '/';
+			if (!override_dir.empty() && override_dir.back() != '/' && override_dir.back() != '\\')
+				override_dir += '/';
 		}
 
-		if (choice.empty())
+		struct drive
 		{
-			u64 best = 2ull << 30;
+			std::string dir;
+			u64 free;
+			bool has_cache;
+		};
+		std::vector<drive> drives;
+		const std::string marker = g_local_dir + "cache_home";
+		std::string preferred;
+		bool saved = false;
+		if (!override_dir.empty())
+		{
+			drives.push_back({override_dir, 0, false});
+		}
+		else
+		{
+			if (fs::file f{marker})
+			{
+				preferred = f.to_string();
+				saved = !preferred.empty() && preferred.front() >= 'D' && preferred.front() <= 'Z'
+					&& std::string_view(preferred).substr(1) == ":/RPCS3/";
+			}
+			// Existing installations recorded their original cache drive in hdd_home.
+			if (!saved)
+			{
+				if (fs::file f{g_local_dir + "hdd_home"})
+				{
+					const std::string hdd = fmt::trim(f.to_string(), " \t\r\n");
+					constexpr std::string_view suffix = "dev_hdd0/";
+					if (hdd.ends_with(suffix))
+						preferred = hdd.substr(0, hdd.size() - suffix.size());
+				}
+			}
 			for (char d = 'D'; d <= 'Z'; d++)
 			{
 				const std::string root = fmt::format("%c:/", d);
-				if (root[0] == g_local_dir[0] || !fs::is_dir(root) || !fs::statfs(root, st))
+				if (root[0] == g_local_dir[0] || !fs::is_dir(root) || !fs::statfs(root, st) || st.avail_free <= (2ull << 30))
 					continue;
-				note += fmt::format("; %s %llu MB free of %llu MB", root, st.avail_free >> 20, st.total_size >> 20);
-				if (st.avail_free > best)
-				{
-					best = st.avail_free;
-					choice = root + "RPCS3/";
-				}
+				const std::string dir = root + "RPCS3/";
+				drives.push_back({dir, st.avail_free, fs::is_dir(dir + "cache/")});
 			}
+			std::stable_sort(drives.begin(), drives.end(), [&](const drive& a, const drive& b)
+			{
+				if (a.has_cache != b.has_cache)
+					return a.has_cache;
+				if ((a.dir == preferred) != (b.dir == preferred))
+					return a.dir == preferred;
+				return a.free > b.free;
+			});
 		}
 
-		if (choice.empty())
-			return note + "; no drive with 2 GB free, cache in LocalState";
-
-		const std::string dir = choice + "cache/";
-		if (!fs::create_path(dir) || !fs::write_file(dir + "write_test", fs::rewrite, std::string_view("ok")))
-			return note + fmt::format("; cannot write to %s (%s), cache in LocalState", dir, fs::g_tls_error);
-		fs::remove_file(dir + "write_test");
-		g_android_cache_dir = dir;
-		g_storage_root = choice;
-		rpcs3::utils::g_uwp_savestates_dir = choice + "savestates/";
-
-		// The old cache in LocalState only takes the space the rest of the app needs.
-		if (fs::is_dir(local_cache))
-			fs::remove_all(local_cache, true, true);
-		return note + "; cache on " + dir;
+		for (const drive& candidate : drives)
+		{
+			const std::string dir = candidate.dir + "cache/";
+			if (!fs::create_path(dir))
+				continue;
+			// A private temporary file avoids overwriting an existing file on the user's drive.
+			fs::pending_file probe(dir + "write_test");
+			if (!uwp_storage::write_all(probe.file, "ok", 2))
+			{
+				note += "; write failed on " + dir;
+				continue;
+			}
+			g_android_cache_dir = dir;
+			g_storage_root = candidate.dir;
+			rpcs3::utils::g_uwp_savestates_dir = candidate.dir + "savestates/";
+			// A temporary fallback must not displace a disconnected drive.
+			if (override_dir.empty() && !saved)
+			{
+				// An interrupted preference write is ignored and reconstructed from hdd_home on next launch.
+				const fs::file home(marker, fs::rewrite);
+				if (!uwp_storage::write_all(home, candidate.dir.data(), candidate.dir.size()))
+					note += "; could not remember cache drive";
+			}
+			return note + "; cache on " + dir;
+		}
+		return note + "; no eligible writable drive, cache in LocalState";
 	}
 
 
@@ -720,15 +769,22 @@ namespace
 			{
 				std::lock_guard lock(g_frame_mutex);
 				g_fatal_text.clear();
+				g_frame_timing = {};
 			}
 			g_state = shell_state::running;
-			uwp_telemetry::on_game_started();
+			uwp_diagnostics::running();
 			uwp_frontend::on_emulation_started();
 		};
-		g_emu_callbacks.on_pause = []() {};
-		g_emu_callbacks.on_resume = []() {};
+		g_emu_callbacks.on_pause = []() { uwp_diagnostics::paused = true; };
+		g_emu_callbacks.on_resume = []()
+		{
+			std::lock_guard lock(g_frame_mutex);
+			g_frame_timing.gap();
+			uwp_diagnostics::paused = false;
+		};
 		g_emu_callbacks.on_stop = []()
 		{
+			uwp_diagnostics::stop();
 			if (g_state != shell_state::failed)
 				g_state = shell_state::finished;
 			// The game's session so far as RPCS3.game.log (also copied at the next launch, for runs
@@ -738,7 +794,6 @@ namespace
 				logs::listener::sync_all();
 				fs::copy_file(g_android_config_dir + "RPCS3.log", g_android_config_dir + "RPCS3.game.log", true);
 			}
-			uwp_telemetry::on_game_stopped();
 			uwp_frontend::on_emulation_stopped();
 		};
 		g_emu_callbacks.on_ready = []() {};
@@ -820,10 +875,11 @@ namespace
 				if (wsa_res != 0)
 					OutputDebugStringA("UWP: WSAStartup failed\n");
 			}
+			uwp_diagnostics::rotated_logs rotated{};
 			{
 				const std::string guard_log = g_local_dir + "heap_guard.log";
 				// Kept for telemetry: the guard fails fast, so its log is the only record of such an end.
-				fs::rename(guard_log, g_local_dir + "heap_guard.prev.log", true);
+				rotated.heap = fs::rename(guard_log, g_local_dir + "heap_guard.prev.log", true);
 				std::wstring wpath(guard_log.size() + 1, L'\0');
 				wpath.resize(::MultiByteToWideChar(CP_UTF8, 0, guard_log.c_str(), -1, wpath.data(), static_cast<int>(wpath.size())));
 				uwp_heap_guard_open_log(wpath.c_str());
@@ -831,6 +887,7 @@ namespace
 			g_android_executable_dir = get_package_dir();
 			g_android_config_dir = g_local_dir + "rpcs3/";
 			const std::string storage_note = choose_cache_dir();
+			uwp_firmware::set_storage(g_local_dir, g_storage_root);
 			fs::create_path(g_android_config_dir);
 			fs::create_path(g_android_cache_dir);
 
@@ -846,8 +903,8 @@ namespace
 
 			// Keep the previous run's logs: after a crash the app is usually started again, which used
 			// to overwrite the only record of it.
-			fs::rename(g_android_config_dir + "RPCS3.log", g_android_config_dir + "RPCS3.prev.log", true);
-			fs::rename(g_local_dir + "mesa.log", g_local_dir + "mesa.prev.log", true);
+			rotated.core = fs::rename(g_android_config_dir + "RPCS3.log", g_android_config_dir + "RPCS3.prev.log", true);
+			rotated.mesa = fs::rename(g_local_dir + "mesa.log", g_local_dir + "mesa.prev.log", true);
 			fs::rename(g_local_dir + "memory.log", g_local_dir + "memory.prev.log", true);
 			// The last run that booted a game is also kept as RPCS3.game.log, so app restarts and
 			// menu-only runs after a play session don't rotate its log away.
@@ -891,18 +948,26 @@ namespace
 				{
 					if (logs::level{msg} == logs::level::fatal && !(msg->name && std::string_view{msg->name} == "PAT"))
 					{
+						uwp_diagnostics::signal_fatal(msg->name ? msg->name : "", text);
 						{
 							std::lock_guard lock(g_frame_mutex);
 							if (g_fatal_text.empty())
 								g_fatal_text = fmt::format("%s%s", prefix, text.substr(0, 600));
 						}
 						g_state = shell_state::failed;
-						uwp_telemetry::on_fatal(fmt::format("%s%s", prefix, text.substr(0, 600)));
 					}
 				}
 			};
 			static fatal_listener s_fatal_listener;
 			logs::listener::add(&s_fatal_listener);
+			uwp_diagnostics::initialize(g_local_dir, g_android_config_dir, rotated, []() -> uwp_diagnostics::progress
+			{
+				UINT64 limit = 0;
+				const UINT64 usage = get_app_memory_usage(&limit);
+				return {static_cast<u32>(g_progr_pdone), static_cast<u32>(g_progr_ptotal),
+					static_cast<u32>(g_progr_fdone), static_cast<u32>(g_progr_ftotal),
+					static_cast<u32>(usage >> 20), static_cast<u32>(limit >> 20)};
+			});
 
 			// Mesa's own messages (shader compiler, D3D12 failures) go to stderr; keep them in LocalState.
 			if (FILE* f = std::freopen((g_local_dir + "mesa.log").c_str(), "w", stderr))
@@ -1075,6 +1140,9 @@ namespace
 			// 36+ minutes on the first boot on the Xbox. Without it only the modules that load get
 			// compiled (the rest when first used). An empty LocalState/precompile file turns it on.
 			g_cfg.core.llvm_precompilation.set(fs::is_file(g_local_dir + "precompile"));
+			uwp_xmb::standard = fs::is_file(g_local_dir + "xmb_standard");
+			uwp_xmb::background = fs::is_file(g_local_dir + "background_compile");
+			uwp_xmb::disabled = fs::is_file(g_local_dir + "no_background_compile");
 			// Measured on the Xbox XMB: Mega SPU blocks are safe and marginally faster.
 			g_cfg.core.spu_block_size.set(spu_block_size_type::mega);
 			// The shader interpreter costs ~1.5 GB of the 5 GB and ~20 s of XMB load on the Xbox,
@@ -1152,9 +1220,6 @@ namespace
 
 			Emulator::SaveSettings(g_cfg.to_string(), {});
 
-			// Opt-in log uploads (asked on the first start); reports a previous run that ended during a game.
-			uwp_telemetry::init(g_local_dir);
-
 			uwp_frontend::init({g_local_dir, get_package_dir(), [](std::function<void()> func)
 			{
 				g_emu_callbacks.call_from_main_thread(std::move(func), nullptr);
@@ -1191,14 +1256,15 @@ namespace
 			bool logged_end = false;
 			for (u32 ticks = 1;; ticks++)
 			{
+				++uwp_diagnostics::main_loop;
 				run_main_thread_queue();
 				Sleep(10);
 				run_autotest();
+				start_background_precompile(ticks);
 
 				if (g_state == shell_state::booting || g_state == shell_state::running)
 				{
 					watch_app_memory(ticks);
-					start_background_precompile(ticks);
 					report_stall(ticks);
 				}
 				else if (!logged_end && Emu.IsStopped(true))
@@ -1414,28 +1480,23 @@ namespace
 		b->running = true;
 	}
 
-	// With LLVM precompilation off, XMB modules compile the first time they load: the XMB freezes for
-	// 2-12 s per plugin (telemetry, 0.1.35.0: up to 5 min of frozen XMB in a first session after an
-	// update). Once the XMB has drawn frames for 30 s, compile the rest of dev_flash in the background
-	// at low priority (cached modules are skipped), so later visits hit the cache. One worker on one
-	// JIT core. The XMB's plugins go first, then the libraries it loads. A finished run is remembered
-	// in LocalState/background_compile_done (app version, firmware, cache folder), so it runs once per
-	// update. LocalState/no_background_compile turns it off (0.1.31.4's version with every core
-	// starved the XMB; this one has been one worker since 0.1.32.1).
+	// Cold boot only needs the code Home actually loads. Users can opt in to a
+	// low-priority sweep of other plugins after Home has been running for 30 s.
 	void start_background_precompile(u32 ticks)
 	{
 		static u32 since = 0;
 		static u64 serial0 = 0;
 		static bool started = false;
 
-		if (Emu.IsStopped(true))
+		if (g_state != shell_state::running || !uwp_xmb::background.load() || Emu.IsStopped(true))
 		{
 			since = 0;
 			started = false;
 			return;
 		}
 
-		if (started || g_state != shell_state::running || !Emu.IsVsh() || g_cfg.core.ppu_decoder != ppu_decoder_type::llvm || g_cfg.core.llvm_precompilation)
+		if (started || !Emu.IsVsh() || g_cfg.core.ppu_decoder != ppu_decoder_type::llvm ||
+			!uwp_xmb::background_enabled(uwp_xmb::background.load(), uwp_xmb::disabled.load(), g_cfg.core.llvm_precompilation.get()))
 			return;
 
 		u64 serial;
@@ -1455,11 +1516,10 @@ namespace
 			return;
 
 		started = true;
-		if (fs::is_file(g_local_dir + "no_background_compile"))
-			return;
 
 		const std::string done_path = g_local_dir + "background_compile_done";
-		std::string stamp = fmt::format("%s|%s|%s", RPCS3_XBOX_VERSION, utils::get_firmware_version(), fs::get_cache_dir());
+		// Package updates alone do not change the cache format.
+		std::string stamp = fmt::format("v9|%s|%s|%s", uwp_xmb::standard.load() ? "std" : "xmb1", utils::get_firmware_version(), fs::get_cache_dir());
 		if (fs::file f{done_path}; f && f.to_string() == stamp)
 			return;
 
@@ -1535,6 +1595,7 @@ namespace
 		});
 		if (const auto render = rsx::get_current_renderer(); render && render->ctrl)
 		{
+			uwp_diagnostics::rsx_pending = +render->ctrl->get != +render->ctrl->put ? 2u : 1u;
 			fmt::append(out, "\n  RSX: get=0x%x put=0x%x last semaphore 0x%x (cmd at 0x%x)", +render->ctrl->get, +render->ctrl->put,
 				render->last_sema_addr, render->last_sema_cmd);
 		}
@@ -1548,6 +1609,7 @@ namespace
 		bool have_frame = false;
 		bool frame_live = false; // a frame counts as live until it has gone a second without changing
 		ID3D11Texture2D* texture = nullptr;
+		u64 serial = 0; // Last submitted image observed under g_frame_mutex.
 	};
 
 	game_frame update_game_frame(ID3D11Device* dev, ID3D11DeviceContext* ctx, shell_state st, bool new_game = false)
@@ -1556,6 +1618,7 @@ namespace
 		static ID3D11Texture2D* frame_tex = nullptr;
 		static std::vector<u8> shown_pixels;
 		bool have_frame = false, upload = false;
+		u64 serial = 0;
 		if (st == shell_state::running || st == shell_state::booting)
 		{
 			std::lock_guard lock(g_frame_mutex);
@@ -1565,6 +1628,7 @@ namespace
 				g_frame_serial = 0;
 				shown_serial = 0;
 			}
+			serial = g_frame_serial;
 			if (g_frame_serial && g_frame_width == c_display_width && g_frame_height == c_display_height)
 			{
 				if (!frame_tex)
@@ -1594,7 +1658,7 @@ namespace
 		static auto last_new_frame = std::chrono::steady_clock::now();
 		if (upload)
 			last_new_frame = std::chrono::steady_clock::now();
-		return {have_frame, have_frame && std::chrono::steady_clock::now() - last_new_frame < std::chrono::seconds(1), frame_tex};
+		return {have_frame, have_frame && std::chrono::steady_clock::now() - last_new_frame < std::chrono::seconds(1), frame_tex, serial};
 	}
 
 	// While a game boots without a frame (first boots compile PPU code for minutes), or while
@@ -1614,8 +1678,9 @@ namespace
 		// still hold an older message (e.g. the shader cache's "pipeline object N of N").
 		const u32 total = g_progr_ptotal, done = g_progr_pdone;
 		const u32 ftotal = g_progr_ftotal, fdone = g_progr_fdone;
-		const bool compiling = (total && done < total) || (ftotal && fdone < ftotal);
-		const std::string text = compiling ? std::string() : std::string(g_progr_text);
+		const auto home_phase = uwp_xmb::phase.load();
+		const bool compiling = home_phase != uwp_xmb::stage::idle || (total && done < total) || (ftotal && fdone < ftotal);
+		const std::string text = !compiling && !have_frame && st == shell_state::booting ? std::string(g_progr_text) : std::string{};
 
 		// Over a picture, only when a compile has run 1.5 s (short on-demand compiles don't flash it).
 		static bool was_compiling = false;
@@ -1664,17 +1729,20 @@ namespace
 			std::string title = text, detail;
 			if (compiling)
 			{
-				title = "Compiling PPU code";
+				title = uwp_xmb::title(home_phase);
 				if (ftotal)
 					fmt::append(detail, "File %u of %u", fdone, ftotal);
 				if (total)
 					fmt::append(detail, "%sModule %u of %u", ftotal ? ", " : "", done, total);
-				detail += ". ";
+				if (!detail.empty()) detail += ". ";
+				if (home_phase != uwp_xmb::stage::idle)
+					fmt::append(detail, "%u reused, %u new. ", uwp_xmb::hits.load(), uwp_xmb::misses.load());
+				if (const u32 active = uwp_diagnostics::compiling.load())
+					fmt::append(detail, "%u PPU worker%s. ", active, active == 1 ? "" : "s");
 			}
-			fmt::append(detail, "%u:%02u elapsed.\n\nThe first start of a game or the system menu compiles its code for this console. "
-				"Later starts reuse it.", secs / 60, secs % 60);
+			fmt::append(detail, "%u:%02u elapsed.\n\nCompiled code is saved for later starts. Keep the same cache drive connected.", secs / 60, secs % 60);
 			const u32* pixels = nullptr;
-			if (!uwp_frontend::loading_frame(title, detail, done, total, pixels))
+			if (!uwp_frontend::loading_frame(title, detail, total && done < total ? done : fdone, total && done < total ? total : ftotal, pixels))
 				return false;
 			ctx->UpdateSubresource(tex, 0, nullptr, pixels, uwp_frontend::canvas_width * 4, 0);
 		}
@@ -1998,6 +2066,8 @@ namespace
 		const xaml_gfx& g = g_xaml_gfx;
 		static const float dark[4] = {0.08f, 0.085f, 0.105f, 1};
 		bool was_in_game = false;
+		std::optional<u64> presented_serial;
+		std::chrono::steady_clock::time_point refresh_at{};
 		u32 frames = 0;
 		HRESULT last_hr = S_OK;
 
@@ -2015,14 +2085,27 @@ namespace
 				g_xaml_have_frame = false;
 				g_xaml_frame_live = false;
 				was_in_game = false;
+				presented_serial.reset();
 				Sleep(33);
 				continue;
 			}
 
-			const game_frame game = update_game_frame(g.dev, g.ctx, st, in_game && !was_in_game);
+			const bool new_game = in_game && !was_in_game;
+			const game_frame game = update_game_frame(g.dev, g.ctx, st, new_game);
 			was_in_game = in_game;
 			g_xaml_have_frame = game.have_frame;
 			g_xaml_frame_live = game.frame_live;
+
+			// The compositor holds the last image. Only a new frame needs a full GPU copy and flip.
+			// Poll controller and state on timeout, and present at least once a second while idle.
+			const u64 display_serial = game.have_frame ? game.serial : 0;
+			if (!new_game && (st == shell_state::running || st == shell_state::booting)
+				&& presented_serial == display_serial && std::chrono::steady_clock::now() < refresh_at)
+			{
+				std::unique_lock lock(g_frame_mutex);
+				g_frame_ready.wait_for(lock, std::chrono::milliseconds(16), [&] { return g_frame_serial != game.serial; });
+				continue;
+			}
 
 			if (game.have_frame)
 			{
@@ -2036,6 +2119,16 @@ namespace
 				g.ctx->ClearRenderTargetView(g.rtv, dark);
 			}
 			const HRESULT hr_present = g.sc->Present(1, 0);
+			if (hr_present == S_OK)
+			{
+				++uwp_diagnostics::presents;
+				presented_serial = display_serial;
+				refresh_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+			}
+			else
+			{
+				presented_serial.reset();
+			}
 			if (++frames == 1 || hr_present != last_hr)
 				sys_log.notice("UWP: XAML frame %u, state %u, Present: 0x%08x", frames, static_cast<u32>(st), static_cast<u32>(hr_present));
 			if (hr_present == DXGI_ERROR_DEVICE_REMOVED || hr_present == DXGI_ERROR_DEVICE_RESET)
@@ -2047,6 +2140,7 @@ namespace
 				if (hr_present != last_hr)
 				{
 					const HRESULT reason = g.dev->GetDeviceRemovedReason();
+					uwp_diagnostics::gpu_error = static_cast<u32>(reason);
 					sys_log.fatal("UWP: the GPU device was lost (%s, 0x%08x)",
 						reason == DXGI_ERROR_DEVICE_HUNG ? "device hung" : reason == DXGI_ERROR_DEVICE_RESET ? "device reset" :
 						reason == DXGI_ERROR_DRIVER_INTERNAL_ERROR ? "driver internal error" : reason == DXGI_ERROR_DEVICE_REMOVED ? "device removed" :
@@ -2101,8 +2195,9 @@ namespace
 		const bool have_frame = g_xaml_have_frame, frame_live = g_xaml_frame_live;
 		const u32 total = g_progr_ptotal, done = g_progr_pdone;
 		const u32 ftotal = g_progr_ftotal, fdone = g_progr_fdone;
-		const bool compiling = (total && done < total) || (ftotal && fdone < ftotal);
-		const std::string text = compiling ? std::string() : std::string(g_progr_text);
+		const auto home_phase = uwp_xmb::phase.load();
+		const bool compiling = home_phase != uwp_xmb::stage::idle || (total && done < total) || (ftotal && fdone < ftotal);
+		const std::string text = !compiling && !have_frame && st == shell_state::booting ? std::string(g_progr_text) : std::string{};
 
 		const auto now = std::chrono::steady_clock::now();
 		if (compiling && !was_compiling)
@@ -2130,22 +2225,25 @@ namespace
 		std::string title = text, detail;
 		if (compiling)
 		{
-			title = "Compiling PPU code";
+			title = uwp_xmb::title(home_phase);
 			if (ftotal)
 				fmt::append(detail, "File %u of %u", fdone, ftotal);
 			if (total)
 				fmt::append(detail, "%sModule %u of %u", ftotal ? ", " : "", done, total);
-			detail += ". ";
+			if (!detail.empty()) detail += ". ";
+			if (home_phase != uwp_xmb::stage::idle)
+				fmt::append(detail, "%u reused, %u new. ", uwp_xmb::hits.load(), uwp_xmb::misses.load());
+			if (const u32 active = uwp_diagnostics::compiling.load())
+				fmt::append(detail, "%u PPU worker%s. ", active, active == 1 ? "" : "s");
 		}
-		fmt::append(detail, "%u:%02u elapsed.\n\nThe first start of a game or the system menu compiles its code for this console. "
-			"Later starts reuse it.", secs / 60, secs % 60);
+		fmt::append(detail, "%u:%02u elapsed.\n\nCompiled code is saved for later starts. Keep the same cache drive connected.", secs / 60, secs % 60);
 
 		ov.loading = true;
 		ov.loading_over_game = have_frame;
 		ov.loading_title = std::move(title);
 		ov.loading_detail = std::move(detail);
-		ov.loading_done = done;
-		ov.loading_total = total;
+		ov.loading_done = total && done < total ? done : fdone;
+		ov.loading_total = total && done < total ? total : ftotal;
 	}
 
 	int run_xaml_app()
@@ -2160,9 +2258,15 @@ namespace
 			CloseHandle(CreateThread(nullptr, 16 * 1024 * 1024, emulator_thread, nullptr, 0, nullptr));
 			CloseHandle(CreateThread(nullptr, 1024 * 1024, xaml_render_thread, nullptr, 0, nullptr));
 		};
-		h.poll_overlay = [](uwp_xaml::overlay_state& ov) { fill_overlay_state(ov); };
-		h.suspending = []() { uwp_frontend::suspend_game(); uwp_telemetry::on_suspend(); };
-		h.resuming = []() { uwp_frontend::resume_game(); uwp_telemetry::on_resume(); };
+		h.poll_overlay = [](uwp_xaml::overlay_state& ov) { ++uwp_diagnostics::ui; fill_overlay_state(ov); };
+		h.suspending = []() { uwp_diagnostics::suspended = true; uwp_frontend::suspend_game(); };
+		h.resuming = []()
+		{
+			uwp_frontend::resume_game();
+			std::lock_guard lock(g_frame_mutex);
+			g_frame_timing.gap();
+			uwp_diagnostics::suspended = false;
+		};
 		// An empty LocalState/system_styles file keeps the standard (Windows 10) control styles.
 		h.winui_styles = !fs::is_file(get_local_state_dir() + "system_styles");
 		return uwp_xaml::run(h);
@@ -2176,20 +2280,44 @@ void uwp_get_display_size(u32& width, u32& height)
 	height = c_display_height;
 }
 
+std::string uwp_timing::pause_summary()
+{
+	uwp_timing::meter sample;
+	{
+		std::lock_guard lock(g_frame_mutex);
+		sample = g_frame_timing;
+	}
+	if (!sample.recent.count)
+		return "Measuring game frames. Play for at least five seconds.";
+	std::string out;
+	if (sample.first.time >= 30'000'000)
+		fmt::append(out, "First 30 s averaged %.1f FPS, %u gaps over 50 ms.\n", sample.first.fps(), sample.first.slow);
+	fmt::append(out, "Last %.1f s sample averaged %.1f FPS, %u gaps over 50 ms. Longest %.1f ms.",
+		sample.recent.time / 1'000'000., sample.recent.fps(), sample.recent.slow, sample.recent.longest / 1000.);
+	return out;
+}
+
 void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height)
 {
 	std::lock_guard spare_lock(g_frame_spare_mutex);
 	g_frame_spare.assign(static_cast<const u8*>(bgra_pixels), static_cast<const u8*>(bgra_pixels) + usz{width} * height * 4);
-	std::lock_guard lock(g_frame_mutex);
-	g_frame_pixels.swap(g_frame_spare);
-	g_frame_width = width;
-	g_frame_height = height;
-	g_frame_serial++;
+	{
+		std::lock_guard lock(g_frame_mutex);
+		g_frame_pixels.swap(g_frame_spare);
+		g_frame_width = width;
+		g_frame_height = height;
+		g_frame_serial++;
+		if (g_state == shell_state::running && !uwp_diagnostics::paused.load() && !uwp_diagnostics::suspended.load())
+			g_frame_timing.frame(get_system_time());
+	}
+	++uwp_diagnostics::frames;
+	g_frame_ready.notify_one();
 }
 
 // Called by the emulator for unrecoverable errors.
 [[noreturn]] void report_fatal_error(std::string_view text, bool /*is_html*/ = false, bool /*include_help_text*/ = true)
 {
+	uwp_diagnostics::signal_fatal({}, text);
 	sys_log.fatal("%s", text);
 	g_state = shell_state::failed;
 	logs::listener::sync_all();

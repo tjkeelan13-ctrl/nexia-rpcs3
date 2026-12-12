@@ -1,5 +1,9 @@
 #include "stdafx.h"
 #include "sys_rsx.h"
+#include "sys_rsx_event_wait.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_diagnostics.h"
+#endif
 
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -200,7 +204,10 @@ static void set_rsx_dmactl(rsx::thread* render, rsx::context* ctx, u64 get_put)
 	}
 }
 
-bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 data3)
+// Backport of RPCS3/RPCS3#20139 (kd-11, 7ef112187). Retain this core's existing
+// thread::send_event entry point for callers outside sys_rsx_context_attribute.
+static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1, u64 event_flags, u64 data3,
+	std::unique_lock<shared_mutex>* lock)
 {
 	if (!ctx->fw.driver_info)
 	{
@@ -230,8 +237,18 @@ bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 
 			lv2_obj::sleep(*cpu, 100);
 		}
 
-		// Wait a bit before resending event
-		thread_ctrl::wait_for(100);
+#ifdef RPCS3_UWP
+		if (lock && lock->owns_lock() && !(uwp_diagnostics::flags.fetch_or(uwp_diagnostics::rsx_queue_busy) & uwp_diagnostics::rsx_queue_busy))
+			sys_rsx.notice("UWP: released RSX context lock to let a full event queue drain");
+#endif
+		if (!sys_rsx_internal::wait_for_event_space(ctx, lock,
+			[]() { thread_ctrl::wait_for(100); },
+			[render](auto& guard) { return _sys_rsx_lock_context_calls(render, guard); },
+			[render](u32 id) { return _sys_rsx_get_lv2_context(render, id); }))
+		{
+			// Shutdown or the original context disappeared while unlocked.
+			return false;
+		}
 
 		if (cpu && cpu->get_class() == thread_class::rsx)
 			cpu->cpu_wait({});
@@ -259,6 +276,11 @@ bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 
 	}
 
 	return true;
+}
+
+bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 data3)
+{
+	return send_context_event(this, ctx, data1, event_flags, data3, nullptr);
 }
 
 // ---- Event Queue ----
@@ -896,7 +918,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		driverInfo.head[a3].flipFlags |= 0x40000000 | (1 << a4);
 
 		render->on_frame_end(ctx, static_cast<u32>(a4));
-		if (!render->send_event(ctx, 0, SYS_RSX_EVENT_QUEUE_BASE << a3, 0))
+		if (!send_context_event(render, ctx, 0, SYS_RSX_EVENT_QUEUE_BASE << a3, 0, &lock))
 		{
 			break;
 		}
@@ -1167,7 +1189,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		// NOTE: Realhw resets 16 bytes of this semaphore for some reason
 		vm::_ptr<atomic_t<u128>>(ctx->fw.label_addr + 0x10)->store(u128{});
 
-		render->send_event(ctx, 0, SYS_RSX_EVENT_FLIP_BASE << 1, 0);
+		send_context_event(render, ctx, 0, SYS_RSX_EVENT_FLIP_BASE << 1, 0, &lock);
 		break;
 	}
 	case 0xFED: // hack: vblank command
@@ -1203,7 +1225,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		if (render->enable_second_vhandler)
 			event_flags |= SYS_RSX_EVENT_SECOND_VBLANK_BASE << a3; // second vhandler
 
-		render->send_event(ctx, 0, event_flags, 0);
+		send_context_event(render, ctx, 0, event_flags, 0, &lock);
 		break;
 	}
 
@@ -1226,7 +1248,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 			driverInfo.userCmdParam = intr_cause;
 		}
 
-		render->send_event(ctx, 0, SYS_RSX_EVENT_USER_CMD, 0);
+		send_context_event(render, ctx, 0, SYS_RSX_EVENT_USER_CMD, 0, &lock);
 		break;
 	}
 

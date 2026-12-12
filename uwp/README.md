@@ -1,14 +1,12 @@
-# RPCS3 for Xbox (UWP, Dev Mode)
+# Nexia RPCS3 for Xbox Developer Mode
 
-Unofficial proof-of-concept port of the RPCS3 PlayStation 3 emulator to a UWP app for Xbox
-Series X|S in Developer Mode. Not supported by the RPCS3 team; don't ask them for help with it.
-For installing a release, see the [main README](../README.md); this page is the technical side.
+This technical guide covers the Nexia fork of the experimental RPCS3 Xbox port. The compatibility table below comes from upstream console tests.
 
-The port is one app package (`RPCS3Xbox`): a XAML controller menu (games, installs, settings) plus
+The port is one development package (`NexiaRPCS3.Dev`): a XAML controller menu (games, installs, settings) plus
 the full emulator. It is built on Linux with a zig/clang cross toolchain, needs no Qt and no Windows
 PC, and is installed through the Xbox Device Portal.
 
-## Current state (2026-10-24)
+## Upstream console results (2026-10-24)
 
 | What | Status |
 | --- | --- |
@@ -24,16 +22,14 @@ PC, and is installed through the Xbox Device Portal.
 | Plants vs. Zombies Garden Warfare (BLES02021) | Main menu at 5-7 fps with the PS3 network off (EA servers are gone). Not playable |
 | Stats overlay | Settings > Stats overlay (FPS, CPU, GPU, top right) |
 
-Cold first start of the XMB compiles its PPU code with LLVM (~8.5 min); later starts reuse the cache.
+The first XMB launch compiles required PPU code locally with LLVM. Later starts reuse the cache. See the Home cache settings below for timing and worker counts.
 
 ### Known issues
 - ~3 s and ~2.8 s pauses right after the XMB appears (guest polling, not compile time). PR #7 has
   diagnostics; deprioritised behind Watch Dogs performance.
 - Game mode gives the app 5 GB of RAM (App mode only 1 GB). Big games hit that limit; see PR #9.
 - The XMB "Corrupted Data" entry is normal (same on RPCS3 for PC).
-- The app's own storage (`LocalState`, drive Q:) has only a few MB free, so compiled code and caches
-  go to the drive with the most free space (normally a USB drive, `E:/RPCS3/cache/`). A new or wiped
-  USB drive means the caches are recompiled on the next start.
+- Keep the same writable cache drive connected for repeat launches. Automatic selection prefers an existing cache, remembers its location in `LocalState/cache_home` and tries other writable drives if needed. The `storage` override takes precedence. Switching drives preserves any previous LocalState cache.
 - If the app data is reset, re-check that the renderer is Vulkan (since b92d610 it is forced).
 - RPCN (online play) is set up from Settings > RPCN account; not yet tested on the console.
 - The Xbox GPU only exposes D3D12 feature level 11_0 / SM 6.4 to apps.
@@ -106,22 +102,20 @@ Garden Warfare crash). Release builds use LTO (`-DUSE_LTO=ON`) for the XMB's 60 
 
 ```sh
 export UWP_EXTRA_FILES=build-dzn/src/microsoft/vulkan/vulkan_dzn.dll:/path/dxil.dll:/path/dxcompiler.dll:/path/DXIL-LICENSE.txt
-MAKEMSIX=/path/to/makemsix uwp/package/package.sh build-uwp RPCS3Xbox.appx cert.pfx <password>
+MAKEMSIX=/path/to/makemsix uwp/package/package.sh build-uwp NexiaRPCS3.appx cert.pfx <password>
 ```
 
-`dxil.dll`/`dxcompiler.dll` come from the NuGet package Microsoft.Direct3D.DXC. Bump `Version=` in
-`uwp/package/AppxManifest.xml` for every build you install (builds are numbered 0.1.34.x now).
+`dxil.dll` and `dxcompiler.dll` come from the Microsoft.Direct3D.DXC NuGet package. The package version displayed by the menu comes from `uwp/package/AppxManifest.xml`. Increase it when preparing an upgrade to an installed build.
 
 ## Installing on the Xbox
 
+Download and extract the **NexiaRPCS3-Xbox-Beta** artifact from a successful [Xbox beta package build](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/workflows/xbox-beta.yml).
+
 1. Put the console in Developer Mode and open the Device Portal (`https://<xbox-ip>:11443/`).
-2. Home > Add, pick the `.appx` (first time: as a dependency also
-   `Microsoft.UI.Xaml.2.8.appx` (x64) from the Microsoft.UI.Xaml 2.8.7 NuGet package,
-   `tools/AppX/x64/Release`), install.
-3. In Dev Home, select RPCS3Xbox > View details and set **App type: Game** (5 GB RAM instead of 1 GB).
+2. In **Home > Add**, select `NexiaRPCS3-Xbox-Beta.appx`. On first install add the included `Microsoft.UI.Xaml.2.8.appx` as a dependency, then install.
+3. In Dev Home, select Nexia RPCS3 > View details and set **App type: Game** (5 GB RAM instead of 1 GB).
    A reinstall can reset this.
-4. Start the app. Install firmware from the Install tab (`PS3UPDAT.PUP` on a USB drive), then boot
-   the XMB or a game from the Games tab.
+4. On **Install**, confirm **Install PS3 firmware 4.93 from PlayStation**, or select a local `PS3UPDAT.PUP`. The download is checked against a pinned size and SHA-256, then stored in `RPCS3/firmware/Nexia/PS3UPDAT-4.93.PUP` on the selected game drive. LocalState is the fallback. When 4.93 is already installed, **Save PS3 firmware 4.93 for offline use** only saves a copy. Select **Repair** to reinstall from a verified backup. Keep the drive connected and update the app in place to preserve settings and pairing. Removing the app erases its LocalState. Boot the XMB or a game from **Games**.
 
 ## Using the menu
 
@@ -142,46 +136,15 @@ MAKEMSIX=/path/to/makemsix uwp/package/package.sh build-uwp RPCS3Xbox.appx cert.
   A successful login sets PSN to RPCN. The login is saved in `LocalState/rpcs3/rpcn.yml` (the
   same file as desktop RPCS3's, so one can be copied over), with the password stored hashed.
 
-- **Settings > Send logs to the developer** (telemetry, asked once on the first start, Yes focused):
-  see "Telemetry" below.
+### Local diagnostics
 
-### Telemetry
+The XAML game panel wakes on newly submitted PS3 frames. During a static image or loading screen it reuses the displayed picture and refreshes the surface once per second. When testing, watch the Pod and Popit for flicker and confirm that the picture resumes immediately after the Xbox pause menu closes.
 
-`uwp/app/uwp_telemetry.cpp` sends events and gzip-compressed logs to `https://rpcs3.emelinhabibovic.de`
-(API: [TELEMETRY_API.md](TELEMETRY_API.md); the server is a separate repository) on one low-priority
-thread with libcurl, only while the user's answer is Yes:
-
-| When | Event | Logs |
-| --- | --- | --- |
-| The user says Yes (first time per install) | `install`, `app_start` | RPCS3.log so far (`app_start`) |
-| Every app start | `app_start` (console model from `AnalyticsInfo.DeviceForm`, OS, firmware, build) | |
-| A game, homebrew or the XMB starts | `game_launch` (title, kind, renderer, decoders, scale, frame limit, shader mode, build) | |
-| Every 10 s while it runs (sent once a minute) | `perf` (fps, longest frame, RSX/GPU/present time, draws, new shaders, busiest PPU threads, SPU load, app memory) and up to 5 `stutter` events (frames of 100 ms or more and 2.5x the average, with the frame's own breakdown and the 1 ms RSX sampler's phases) | |
-| Every minute while it runs | | the new lines of RPCS3.log (`rpcs3_live`, `periodic`) |
-| It stops | `game_exit` (duration, avg/min fps, stutters) | the rest of RPCS3.log (`rpcs3_live`, `game_exit`); the whole RPCS3.log if the server refuses live logs |
-| A fatal error | `crash` (scrubbed message) | the rest of RPCS3.log (`rpcs3_live`, `crash`), or the whole log as above |
-| Start after a run that ended during a game | `crash` (`ended_during_game`) | RPCS3.prev.log, mesa.prev.log, memory.prev.log |
-
-LocalState files: `telemetry_id` (the anonymous UUID v4, shown above the firmware line),
-`telemetry` (`on`/`off`; missing = ask), `telemetry_installed` (the install event was sent) and
-`telemetry_session` (exists while a game runs). Every log line goes through
-`uwp_telemetry_scrub.cpp` first: the RPCN name/password hash/token from `rpcn.yml` and XMB user names
-are replaced wherever they appear, and user folders in paths, emails, IPv4/IPv6/MAC addresses,
-`password=`/`token:`-style values and other players' names in RPCN/NP lines are replaced by
-`<labels>`. Host test: `c++ -std=c++20 -I uwp/app uwp/app/uwp_telemetry_scrub.cpp uwp/app/test/telemetry_scrub_test.cpp`.
-Patch server JSON reader: `c++ -std=c++20 -I uwp/app uwp/app/uwp_patches_json.cpp uwp/app/test/patches_json_test.cpp`.
-Logs over 112 MB are sent as their first 16 and last 96 MB. Failed uploads are retried with backoff
-while the app runs (429 and 5xx; other 4xx are dropped); nothing is queued on disk. The TLS roots
-for curl are compiled in (`uwp_telemetry_roots.inc`), since the Xbox gives apps no system store.
+The Nexia app excludes the upstream log uploader from its build. The `startup PPU modules ready` line in `LocalState/rpcs3/RPCS3.log` measures startup analysis and initialization. Compare it with time to the first interactive screen on the same console and drive.
 
 ### Version and update notice
 
-The menu header shows the app's version left of the firmware line. On every app start
-`uwp/app/uwp_update.cpp` reads `https://api.github.com/repos/emelin2004/rpcs3-xbox/releases?per_page=10`
-(no login; pre-releases count, unlike `/releases/latest`) and compares the highest `vX.Y.Z.W` tag with
-the package version: green = current, orange with an "Update ... available" line = a newer release
-exists, grey = no answer (offline). It runs whether or not telemetry is on and sends nothing else.
-Publishing a GitHub release tagged `v0.1.34.xx` is all an update notice needs.
+At launch, the menu checks this fork's GitHub releases and compares `vX.Y.Z.W` tags with the package manifest. The header shows an available update or the installed version. [Release history](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/releases)
 
 ### Controls
 
@@ -205,9 +168,8 @@ Empty files in the app's `LocalState` folder (via Device Portal file explorer):
 - `system_styles`: keep the standard (Windows 10) control styles instead of WinUI 2's.
 - `legacy_ui`: use the earlier software-drawn menu instead of the XAML one (no pause menu; hold View + Menu stops the game).
 - `precompile`: turn LLVM precompilation back on.
-- `no_background_compile`: don't compile the firmware's PRX modules in the background once the XMB
-  has run for 30 s (on by default; `background_compile_done` remembers a finished run per app
-  version, firmware and cache folder; delete it to run again).
+- `background_compile` enables extra firmware preparation after the XMB has run for 30 seconds and produced frames. It defaults to off. The older `no_background_compile` override still takes priority. A completed pass is remembered for the firmware, cache location and compilation mode.
+- `xmb_standard` selects normal compilation for Home. Both options are available under **Settings > PS3 Home cache**.
 - `no_network`, `null_audio`, `null_renderer`, `heap_guard`, `ext_host_mem`: debugging switches.
 - `compile_headroom`, `compile_job_mb`: a new PPU/SPU compile job starts only while
   headroom + job_mb per running job is left of the app's memory (defaults 1280 and 128 MB).
@@ -247,7 +209,53 @@ Logs: `LocalState/rpcs3/RPCS3.log` and `LocalState/mesa.log`; the previous run's
 `RPCS3.game.log` (written when the game stops, or at the next launch). `LocalState/memory.log` (and `memory.prev.log`) keeps the
 app memory trend even when RPCS3.log has hit its size cap. A fatal error shows its log line on the red screen.
 
+## Xbox graphics event queue
+
+Beta 0.1.35.24 backports [RPCS3 #20139](https://github.com/RPCS3/rpcs3/pull/20139) to this fork's context API. A full graphics event queue used to leave the sender holding the context lock during the retry delay. The interrupt handler can now acquire it to drain the queue. Before resending, the sender reacquires the lock and checks the context ID, driver and event port. A lost or replaced context cancels the retry.
+
+Report bit 2048 indicates that a full queue triggered this path at least once during a session. A retry can be normal. The intended hardware test is to launch the same game with the same settings, keep the cache, and confirm whether loading completes. This does not change SPU settings, networking or the memory limit.
+
+## Private Xbox crash reports
+
+The beta saves diagnostic counters in LocalState/diagnostics. Uploads are off by default. The fork owner can open [Nexia Xbox Diagnostics](https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/), sign in, and generate a single-use eight-digit code. On Xbox select **Settings → Crash reports → Pair Xbox**. A test report confirms delivery. Disconnect in the same menu to stop sending. Revoke the pairing on the site to invalidate the console credential. Keep the local pairing file private.
+
+A watchdog samples independently of the game loop. It flags 90 seconds without frames and compiler progress, or a stopped compositor while game frames continue. Pause and suspension suppress stall reports. A long load can be a false positive. The watchdog records subsequent recovery and never stops a game. A checkpoint every five seconds during active play supports recovery on a later launch. An interrupted run can also mean a forced quit. The first upgrade can summarize recognized categories from the tail of an older retained game log. That summary is historical and cannot establish a crash.
+
+Pairing sends any saved reports plus future incidents to the fork owner's private inbox. There are eight offline queue slots and one last report. The client retries pending deliveries while open. The report contains a random event identifier, app version, event type, fault flags, device removal code and up to 13 rows of numeric counters. No game names, filenames, credentials, raw logs, URLs or game data are included. The web service stores at most 100 reports and supports clearing them. As with other HTTPS requests the hosting provider handles the network connection.
+
+Each row records elapsed seconds, frames, seconds since a frame / compiler change / main loop / overlay / successful Present, used and allowed MiB, completed PPU jobs, linked objects, jobs waiting for the memory gate, jobs compiling, PPU done and total, files done and total, last RSX queue observation (0 unknown, 1 empty, 2 pending), and pause state. Timers start with the watchdog's first sample. The last RSX value comes from the existing limited stall logger and can be stale. The schema and fault bits are defined in uwp_watchdog.h and uwp_diagnostics.h.
+
 ## Branches
 
-- `main`: console-tested work only. Packages are published on the Releases page.
-- `claude/*`: work in progress, reaches main through PRs.
+- `main` is the base for console-tested changes.
+- Experimental changes are reviewed and tested on a separate branch.
+
+## Xbox beta 0.1.35.25
+
+The Xbox builds SPU code locally. A cold game cache can use up to about six seconds of speculative compilation for embedded functions, plus time for in-flight work. The full firmware scan stays off. A warm start replays existing per-game records with buffered reads, retaining CRC and analyzer checks. Background workers account for private batches when distributing new blocks.
+
+This build includes the [SPU compilation race fix](https://github.com/RPCS3/rpcs3/pull/20172) and [audio queue checks](https://github.com/RPCS3/rpcs3/commit/e0ab89bfbc82391d1f95695bf25f7a2a4301f392) from upstream RPCS3. It adapts the [SPU function bounds fix](https://github.com/RPCS3/rpcs3/commit/3707d20f22124ab1b43098b1561754fb84436561) for Xbox. The Xbox video decoder uses padded packets, bounded slice threading, direct planar copies when formats match, and repeat-field timing. Its invalid-data recovery still acknowledges input to the guest.
+
+Automatic reports keep the first 19 fields and append eight numeric counters per sample. They count cached SPU functions, successful startup builds, queued and optimized runtime SPU blocks, video packets, decoded pictures, output pictures and decoder errors. These are activity counts. A title using a different decoder can show zero. Early checkpoints are saved about once a second for three minutes. Only recognized failure flags from the last run can supplement an interrupted checkpoint. No raw text leaves the console.
+
+For a hardware comparison, leave the cache intact, run the same intro twice with the stats overlay and check both runs for sustained frame rate, A/V sync and unexpected exits. On an exit, reopen once to deliver the last checkpoint. Performance and stability still need Xbox testing.
+
+## Xbox beta 0.1.35.26
+
+### PS3 Home
+
+Open **Settings > PS3 Home cache**. Quick mode uses lighter LLVM code generation for newly compiled Home code and Home plugins. It reads compatible objects from earlier versions and stores new quick objects under separate names. Games and shared system libraries keep standard optimization. Choose Standard if menu performance regresses. It may need to compile additional code.
+
+Normal startup allows up to six workers by default, subject to hardware, the LLVM thread setting, available jobs and memory. The last Home startup measurement shows PPU setup time, cache reuse and peak active workers. It excludes time spent on later plugins. A fully cached launch may use zero workers. New objects are saved on disk. When memory allows, up to 32 MiB of the new objects are passed directly to the linker during startup.
+
+Extra background preparation is optional. One file is analyzed at a time, using up to two low-priority PPU workers for separate chunks if at least three compiler slots are available. Otherwise it uses one. Leaving this off avoids a long firmware sweep. A plugin can still pause the menu on its first use.
+
+### Performance and local multiplayer
+
+In a game, open the pause menu with **View + Menu**. It shows frame arrivals at the Xbox shell over the first 30 seconds from the first frame and the latest completed window of about five seconds. Loading screens can contribute frames. Pausing and suspending break the time interval. These measurements exclude repeated UI refreshes. They stay on the console. Compare the same point in a game on consecutive runs with the same drive and settings. Check long frame gaps as well as the 30 FPS target.
+
+SPU workers now keep at most one job waiting behind the active job so the profiler can reprioritize other blocks. The video scaler reuses its alpha plane. This build brings over RPCS3 changes for [video buffer validation](https://github.com/RPCS3/rpcs3/commit/1df616a952cafdb6d89813b0deb5cec5abff0614), [PAMF thread ownership](https://github.com/RPCS3/rpcs3/commit/13f4e0d760ddef6b0a920e36fce2282e434ec3a7), [ZCULL synchronization](https://github.com/RPCS3/rpcs3/commit/4ccbf5801cad9844d460d7b5ba35dfa6abfb4ce4), [depth format selection](https://github.com/RPCS3/rpcs3/commit/26c0f450b42c28a9fe745fdfe8ff4246543a36c5) and [Vulkan compiler shutdown](https://github.com/RPCS3/rpcs3/commit/df2dd9c3de730bb9a4044873ab94e6ca0b7de196).
+
+Connect the pads, then open **Settings > Controllers**. Hold RT on each pad to identify its slot. Choose a connected pad to swap with P1 during this session. The default profile maps up to four pads. If an older profile has empty slots, use **Enable unused player slots**. The **Only P1 can open pause** switch restricts the shortcut. Use the game's local join prompt. Multiplayer support depends on the title.
+
+These are experimental Xbox changes. Verify the menu twice, intro playback and two-player controls on hardware before treating them as stable.

@@ -1,5 +1,9 @@
 #include "stdafx.h"
 #include "SPURecompiler.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_spu_cache.h"
+#include "uwp/app/uwp_diagnostics.h"
+#endif
 
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -672,7 +676,14 @@ extern void utilize_spu_data_segment(u32 vaddr, const void* ls_data_vaddr, u32 s
 	// SPU code mining is too important
 	size = std::min<u32>(SPU_LS_SIZE - vaddr, size);
 
+#ifdef RPCS3_UWP
+	// PPUModule already restricts this to embedded code in the main executable.
+	// Xbox disables the global LLVM scan to avoid compiling all of dev_flash.
+	if (!g_cfg.core.llvm_precompilation &&
+		(!g_cfg.core.spu_cache || g_cfg.core.spu_decoder != spu_decoder_type::llvm || Emu.IsVsh()))
+#else
 	if (!g_cfg.core.llvm_precompilation)
+#endif
 	{
 		return;
 	}
@@ -753,6 +764,9 @@ std::deque<spu_program> spu_cache::get()
 	}
 
 	m_file.seek(0);
+#ifdef RPCS3_UWP
+	uwp_spu::reader input([&](u8* dest, usz count) { return m_file.read(dest, count); });
+#endif
 
 	// TODO: signal truncated or otherwise broken file
 	while (true)
@@ -764,7 +778,11 @@ std::deque<spu_program> spu_cache::get()
 			be_t<u32> addr;
 		} block_info{};
 
+#ifdef RPCS3_UWP
+		if (!input.take(&block_info, sizeof(block_info)))
+#else
 		if (!m_file.read(block_info))
+#endif
 		{
 			break;
 		}
@@ -780,7 +798,12 @@ std::deque<spu_program> spu_cache::get()
 
 		std::vector<u32> func;
 
+#ifdef RPCS3_UWP
+		func.resize(size);
+		if (!input.take(func.data(), func.size() * sizeof(u32)) || addr % 4)
+#else
 		if (!m_file.read(func, size))
+#endif
 		{
 			break;
 		}
@@ -899,7 +922,21 @@ void spu_cache::initialize(bool build_existing_cache)
 		total_precompile += sec.funcs.size();
 	}
 
+#ifdef RPCS3_UWP
+	// Only an empty per-title cache may speculate. Replay all previously seen blocks.
+	const bool warm_game = build_existing_cache && func_list.empty() && total_precompile &&
+		g_cfg.core.spu_cache && g_cfg.core.spu_decoder == spu_decoder_type::llvm &&
+		!g_cfg.core.llvm_precompilation && !Emu.IsVsh();
+	const bool spu_precompilation_enabled = warm_game ||
+		(func_list.empty() && g_cfg.core.spu_cache && g_cfg.core.llvm_precompilation);
+	if (build_existing_cache)
+	{
+		uwp_diagnostics::spu_cached = ::narrow<u32>(func_list.size());
+		uwp_diagnostics::spu_built = 0;
+	}
+#else
 	const bool spu_precompilation_enabled = func_list.empty() && g_cfg.core.spu_cache && g_cfg.core.llvm_precompilation;
+#endif
 
 	if (spu_precompilation_enabled)
 	{
@@ -968,6 +1005,11 @@ void spu_cache::initialize(bool build_existing_cache)
 		progress_dialog.emplace(get_localized_string(localized_string_id::PROGRESS_DIALOG_BUILDING_SPU_CACHE));
 	}
 
+#ifdef RPCS3_UWP
+	// A soft time budget for cold starts only. Never interrupt LLVM mid-job.
+	const auto warm_until = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+	const auto warm_expired = [&]() { return warm_game && std::chrono::steady_clock::now() >= warm_until; };
+#endif
 	named_thread_group workers("SPU Worker ", worker_count, [&]() -> uint
 	{
 #ifdef __APPLE__
@@ -1020,7 +1062,13 @@ void spu_cache::initialize(bool build_existing_cache)
 #ifdef ARCH_ARM64
 			return compile_spu_llvm_with_retry(compiler, program);
 #else
+#ifdef RPCS3_UWP
+			const auto compiled_program = compiler->compile(std::move(program));
+			if (compiled_program && build_existing_cache) ++uwp_diagnostics::spu_built;
+			return compiled_program;
+#else
 			return compiler->compile(std::move(program));
+#endif
 #endif
 		};
 
@@ -1072,6 +1120,10 @@ void spu_cache::initialize(bool build_existing_cache)
 					spu_log.notice("[0x%05x] Function: %s", func.entry_point, log);
 					logged_error++;
 				}
+#ifdef RPCS3_UWP
+				std::memset(ls.data() + start / 4, 0, 4 * size0);
+				continue;
+#endif
 			}
 			else if (!compile_program(std::move(func2)))
 			{
@@ -1081,7 +1133,11 @@ void spu_cache::initialize(bool build_existing_cache)
 			}
 
 			// Clear fake LS
+#ifdef RPCS3_UWP
+			std::memset(ls.data() + start / 4, 0, 4 * size0);
+#else
 			std::memset(ls.data() + start / 4, 0, 4 * (size0 - 1));
+#endif
 
 			result++;
 
@@ -1106,6 +1162,9 @@ void spu_cache::initialize(bool build_existing_cache)
 
 		for (func_i = data_indexer++;; func_i = data_indexer++, (showing_progress ? g_progr_pdone : pending_progress) += build_existing_cache ? 1 : 0)
 		{
+#ifdef RPCS3_UWP
+			if (warm_expired() && func_i < total_precompile) continue;
+#endif
 			usz passed_count = 0;
 			u32 func_addr = 0;
 			u32 next_func = 0;
@@ -1122,7 +1181,13 @@ void spu_cache::initialize(bool build_existing_cache)
 					sec_addr = sec.vaddr;
 					func_addr = ::at32(sec.funcs, func_idx);
 					inst_data = { sec.inst_data.data(), sec.inst_data.size() };
+#ifdef RPCS3_UWP
+					// The old condition always selected the end of the section. That walked
+					// every subsequent function again for each known entry point.
+					next_func = uwp_spu::function_end(sec.funcs, func_idx, ::narrow<u32>(sec_addr + inst_data.size() * 4));
+#else
 					next_func = sec.funcs.size() >= func_idx ? ::narrow<u32>(sec_addr + inst_data.size() * 4) : sec.funcs[func_idx];
+#endif
 					break;
 				}
 
@@ -1168,6 +1233,9 @@ void spu_cache::initialize(bool build_existing_cache)
 
 			while (!func2.data.empty())
 			{
+#ifdef RPCS3_UWP
+				if (warm_expired() || Emu.IsStopped() || fail_flag) break;
+#endif
 				const u32 last_inst = std::bit_cast<be_t<u32>>(func2.data.back());
 				const u32 prog_size = ::size32(func2.data);
 
@@ -9021,6 +9089,9 @@ void spu_recompiler_base::dump(const spu_program& result, std::string& out, u32 
 
 struct spu_llvm_worker
 {
+#ifdef RPCS3_UWP
+	atomic_t<u32> outstanding{0};
+#endif
 	lf_queue<std::pair<u64, const spu_program*>> registered;
 
 	void operator()()
@@ -9136,10 +9207,20 @@ struct spu_llvm_worker
 				bytes[7] = 0x90;
 
 				atomic_storage<u64>::release(*reinterpret_cast<u64*>(prog->first), result);
+#ifdef RPCS3_UWP
+				++uwp_diagnostics::spu_optimized;
+#endif
 			}
+#ifdef RPCS3_UWP
+			--outstanding;
+#endif
 
 			// Clear fake LS
+#ifdef RPCS3_UWP
+			std::memset(ls.data() + start / 4, 0, 4 * size0);
+#else
 			std::memset(ls.data() + start / 4, 0, 4 * (size0 - 1));
+#endif
 		}
 
 		if (set_relax_flag)
@@ -9227,8 +9308,13 @@ struct spu_llvm
 					});
 				}
 
-				// Sleep for a short period if enabled
+				// Keep sampling as the queue drains, without polling the console
+				// at 50 kHz while all workers are occupied.
+#ifdef RPCS3_UWP
+				thread_ctrl::wait_for(200, false);
+#else
 				thread_ctrl::wait_for(20, false);
+#endif
 			}
 		});
 
@@ -9255,9 +9341,11 @@ struct spu_llvm
 #endif
 
 		u32 worker_index = 0;
+#ifndef RPCS3_UWP
 		u32 notify_compile_count = 0;
 		u32 compile_pending = 0;
 		std::vector<u8> notify_compile(worker_count);
+#endif
 
 		m_workers = make_single<named_thread_group<spu_llvm_worker>>("SPUW.", worker_count);
 		auto workers_ptr = m_workers.load();
@@ -9278,6 +9366,7 @@ struct spu_llvm
 
 			if (enqueued.empty())
 			{
+#ifndef RPCS3_UWP
 				// Send pending notifications
 				if (notify_compile_count)
 				{
@@ -9290,15 +9379,32 @@ struct spu_llvm
 					}
 				}
 
+#endif
 				// Interrupt profiler thread and put it to sleep
 				static_cast<void>(prof_mutex.reset());
 				thread_ctrl::wait_on(registered.get_wait_atomic(), 0);
+#ifndef RPCS3_UWP
 				std::fill(notify_compile.begin(), notify_compile.end(), 0); // Reset notification flags
 				notify_compile_count = 0;
 				compile_pending = 0;
+#endif
 				continue;
 			}
 
+#ifdef RPCS3_UWP
+			// Limit private batches. Previously a burst at first boot could strand a
+			// frequently executed block behind hundreds of unprofiled ones.
+			const u32 available = uwp_spu::next_worker(worker_index, worker_count,
+				[&](u32 index) { return (workers.begin() + index)->outstanding.load(); });
+			if (available == worker_count)
+			{
+				// UWP wakes an idle worker on dispatch, so no pending wake is
+				// needed to make progress here. Recheck incoming work and abort.
+				thread_ctrl::wait_for(500, false);
+				continue;
+			}
+			worker_index = available;
+#endif
 			// Find the most used enqueued item
 			u64 sample_max = 0;
 			auto found_it  = enqueued.begin();
@@ -9323,6 +9429,11 @@ struct spu_llvm
 			// Remove item from the queue
 			enqueued.erase(found_it);
 
+#ifdef RPCS3_UWP
+			auto& worker = *(workers.begin() + worker_index);
+			++worker.outstanding;
+			worker.registered.push(reinterpret_cast<u64>(_old), &func);
+#else
 			// Prefer using an inactive thread
 			for (usz i = 0; i < worker_count && !!(workers.begin() + (worker_index % worker_count))->registered; i++)
 			{
@@ -9358,6 +9469,7 @@ struct spu_llvm
 				compile_pending = 0;
 			}
 
+#endif
 			worker_index++;
 		}
 
@@ -9727,6 +9839,9 @@ struct spu_fast : public spu_recompiler_base
 		if (added)
 		{
 			// Send work to LLVM compiler thread
+#ifdef RPCS3_UWP
+			++uwp_diagnostics::spu_queued;
+#endif
 			g_fxo->get<spu_llvm_thread>().registered.push(m_hash_start, add_loc);
 		}
 

@@ -2,9 +2,7 @@
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       x:Name="Root" Background="#FF202020" RequestedTheme="Dark">
 
-  <!-- Windows 11 (Fluent) look: the WinUI 2 control styles come from the app resources
-       (uwp_xaml.cpp); colours here follow the Windows 11 dark palette: #202020 base with a
-       Mica-like tint, #2B2B2B cards with 8 px corners, #1C1C1C dialog footers. -->
+  <!-- UWP controls use the console's own controller focus and high-contrast resources. -->
 
   <!-- Game picture: the emulator's frames are presented into this panel's swap chain. -->
   <SwapChainPanel x:Name="GamePanel" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
@@ -13,9 +11,9 @@
   <Grid x:Name="MenuLayer">
     <Grid.Background>
       <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-        <GradientStop Color="#FF1E2229" Offset="0"/>
-        <GradientStop Color="#FF202020" Offset="0.55"/>
-        <GradientStop Color="#FF221F22" Offset="1"/>
+        <GradientStop Color="#FF122832" Offset="0"/>
+        <GradientStop Color="#FF111923" Offset="0.55"/>
+        <GradientStop Color="#FF10151D" Offset="1"/>
       </LinearGradientBrush>
     </Grid.Background>
     <Grid Margin="48,27,48,27">
@@ -27,22 +25,10 @@
 
       <Grid Grid.Row="0">
         <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom">
-          <TextBlock FontSize="28" FontWeight="SemiBold">RPCS3</TextBlock>
-          <TextBlock FontSize="15" Opacity="0.7" Margin="10,0,0,5" VerticalAlignment="Bottom">for Xbox</TextBlock>
-          <Border Background="{ThemeResource SystemControlBackgroundAccentBrush}" CornerRadius="4" Padding="7,1,7,2"
-                  Margin="10,0,0,5" VerticalAlignment="Bottom">
-            <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="White">Beta</TextBlock>
-          </Border>
+          <TextBlock FontSize="28" FontWeight="SemiBold">Nexia RPCS3</TextBlock>
+          <TextBlock FontSize="15" Opacity="0.8" Margin="12,0,0,5" VerticalAlignment="Bottom">Xbox beta</TextBlock>
         </StackPanel>
-        <!-- The port author's logo (white on transparent, uwp/package/Assets/AuthorLogo.png) and site,
-             above the firmware text. -->
         <StackPanel HorizontalAlignment="Right" VerticalAlignment="Bottom">
-          <StackPanel HorizontalAlignment="Right" Margin="0,0,0,4">
-            <Image Source="ms-appx:///Assets/AuthorLogo.png" Height="20" Width="20" Stretch="Uniform" HorizontalAlignment="Center"/>
-            <TextBlock FontSize="7" Opacity="0.55" Margin="0,1,0,0" HorizontalAlignment="Center">emelinhabibovic.de</TextBlock>
-          </StackPanel>
-          <!-- The anonymous telemetry ID (uwp_telemetry.cpp), so a user can name their reports. -->
-          <TextBlock x:Name="TelemetryIdText" FontSize="11" Opacity="0.55" HorizontalAlignment="Right" Margin="0,0,0,2"/>
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
             <StackPanel x:Name="UsbHint" Orientation="Horizontal" Margin="0,0,24,3" Visibility="Collapsed" VerticalAlignment="Top">
               <ProgressRing IsActive="True" Width="16" Height="16" Foreground="#FFE8B04D" Margin="0,0,8,0" VerticalAlignment="Center"/>
@@ -125,7 +111,9 @@
               <RowDefinition Height="Auto"/>
               <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
-            <TextBlock Margin="0,8,0,10" FontSize="14" Opacity="0.7" TextWrapping="Wrap">Firmware (PS3UPDAT.PUP), packages (.pkg) and licenses (.rap) from the app's LocalState, LocalState\firmware or LocalState\packages folder, or from a USB drive (root, PS3\UPDATE, PKG, packages or exdata folder).</TextBlock>
+            <Border Background="#FF1C303A" BorderBrush="#FF3C5964" BorderThickness="1" CornerRadius="8" Padding="16,12" Margin="0,8,0,10">
+              <TextBlock FontSize="15" TextWrapping="Wrap">Send a link from your phone, browse Nexia Game Share or select files from USB. Install firmware directly from PlayStation.</TextBlock>
+            </Border>
             <StackPanel x:Name="InstallBusy" Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Top">
               <ProgressRing IsActive="True" Width="28" Height="28" Margin="0,0,14,0" VerticalAlignment="Center"/>
               <TextBlock FontSize="15" Opacity="0.7" VerticalAlignment="Center">Looking for files...</TextBlock>
@@ -152,23 +140,27 @@
 
   <!-- Boot / compile progress, over a dark backdrop (over the game picture while it compiles). -->
   <Grid x:Name="LoadingLayer" Visibility="Collapsed">
-    <Rectangle x:Name="LoadingBackdrop" Fill="#FF202020"/>
-    <StackPanel VerticalAlignment="Center" Margin="48,0,48,0">
-      <TextBlock x:Name="LoadingTitle" FontSize="22" FontWeight="SemiBold"/>
-      <ProgressBar x:Name="LoadingBar" Maximum="100" Margin="0,18,0,18"/>
-      <TextBlock x:Name="LoadingDetail" FontSize="14" Opacity="0.7" TextWrapping="Wrap"/>
-    </StackPanel>
+    <Rectangle x:Name="LoadingBackdrop" Fill="#FF101923"/>
+    <Border HorizontalAlignment="Stretch" VerticalAlignment="Center" MaxWidth="640" Margin="48,0" Padding="26,22"
+            Background="#FF1A2834" BorderBrush="#FF395561" BorderThickness="1" CornerRadius="10">
+      <StackPanel>
+        <TextBlock x:Name="LoadingTitle" FontSize="24" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <ProgressBar x:Name="LoadingBar" Maximum="100" Foreground="#FF61DCC6" Margin="0,16,0,12"/>
+        <TextBlock x:Name="LoadingDetail" FontSize="16" Opacity="0.9" TextWrapping="Wrap"/>
+      </StackPanel>
+    </Border>
   </Grid>
 
   <!-- Firmware / package install progress. -->
   <Grid x:Name="JobLayer" Visibility="Collapsed">
     <Rectangle Fill="#99000000"/>
-    <Border Background="#FF2B2B2B" BorderBrush="#FF3A3A3A" BorderThickness="1" CornerRadius="8"
-            HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24" Width="560">
+    <Border Background="#FF1A2834" BorderBrush="#FF395561" BorderThickness="1" CornerRadius="10"
+            HorizontalAlignment="Stretch" VerticalAlignment="Center" Padding="24" MaxWidth="560" Margin="40,0">
       <StackPanel>
         <TextBlock x:Name="JobTitle" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap"/>
-        <ProgressBar x:Name="JobBar" Maximum="100" Margin="0,18,0,12"/>
-        <TextBlock x:Name="JobDetail" FontSize="14" Opacity="0.7"/>
+        <Image x:Name="JobCode" Visibility="Collapsed" Width="260" Height="260" Margin="0,14,0,14" Stretch="Uniform" HorizontalAlignment="Center"/>
+        <ProgressBar x:Name="JobBar" Maximum="100" Foreground="#FF61DCC6" Margin="0,18,0,12"/>
+        <TextBlock x:Name="JobDetail" FontSize="15" Opacity="0.9" TextWrapping="Wrap"/>
       </StackPanel>
     </Border>
   </Grid>
