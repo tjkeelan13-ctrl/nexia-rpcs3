@@ -20,11 +20,11 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
-      TAG: v0.1.35.20
-      SOURCE_SHA: 8c01655a40ff9a3ca62cd01d8f5fdb55d599a94c
-      BUILD_RUN: '48783784614'
-      ARTIFACT_ID: '16523416667'
-      ARCHIVE_SHA256: bd1ecb6912f7f678f2f39a88798046720836bc3b68129e29204f03ccb86dc715
+      TAG: v0.1.35.21
+      SOURCE_SHA: 335ce9679d3aaed9fe797ee464d2a9dd7525e3c6
+      BUILD_RUN: '48947815259'
+      ARTIFACT_ID: '16606080384'
+      ARCHIVE_SHA256: 70811f61039ceb9c4d4e75696cd9c06110e54de3898a18fb880d94ac8ed51157
     steps:
       - name: Verify the original signed package
         shell: bash
@@ -38,8 +38,13 @@ jobs:
           bundle="NexiaRPCS3-Xbox-Beta-${TAG#v}.zip"
           gh api "$api/actions/artifacts/$ARTIFACT_ID/zip" > "$bundle"
           printf '%s  %s\n' "$ARCHIVE_SHA256" "$bundle" | sha256sum -c -
-          unzip -q "$bundle" commit.txt NexiaRPCS3-Xbox-Beta.appx Microsoft.UI.Xaml.2.8.appx NexiaRPCS3-Dev.cer
+          unzip -q "$bundle" commit.txt NexiaRPCS3-Xbox-Beta.appx Microsoft.UI.Xaml.2.8.appx NexiaRPCS3-Dev.cer NexiaGameShare.py
           test "$(tr -d '\r\n' < commit.txt)" = "$SOURCE_SHA"
+
+          expected=$(gh api "$api/contents/uwp/share/NexiaGameShare.py?ref=$SOURCE_SHA" --jq .sha)
+          test "$(sed 's/\r$//' NexiaGameShare.py | git hash-object --stdin)" = "$expected"
+          gh api "$api/actions/runs/48947815282" | jq -e --arg sha "$SOURCE_SHA" '
+            .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/firmware-source.yml"' >/dev/null
 
       - name: Publish the tested bytes as a GitHub prerelease
         shell: bash
@@ -53,17 +58,29 @@ jobs:
           fi
 
           cat > notes.md <<'NOTES'
-          Experimental PS3 emulator for Xbox Series X|S Developer Mode.
+          Experimental Xbox Series X|S Developer Mode build. Use the **NexiaRPCS3-Xbox-Beta-0.1.35.21.zip** download below. It contains the signed Xbox app, WinUI dependency, development certificate, build ID and optional PC helper.
 
           ## Install on Xbox
 
-          1. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.20.zip**.
-          2. In Xbox Device Portal, add **NexiaRPCS3-Xbox-Beta.appx**. On first install add **Microsoft.UI.Xaml.2.8.appx** as a dependency.
-          3. In Dev Home, set the app type to **Game**. Open **Install** to download and verify PS3 firmware 4.93 from PlayStation, or select a firmware file from USB.
+          1. Extract the ZIP. In Xbox Device Portal, add **NexiaRPCS3-Xbox-Beta.appx**. On first install, add **Microsoft.UI.Xaml.2.8.appx** as a dependency. This beta uses the same app identity as 0.1.35.20.
+          2. Set the app type to **Game** in Dev Home. Connect your external game drive before opening the app.
+          3. For first-time setup, open **Install** and confirm the PS3 firmware download from PlayStation, or select a firmware file from USB.
 
-          This beta installs alongside the original Xbox port. Startup skips a duplicate PPU initialization and defers unused firmware libraries. The menu shows download and compilation progress, and the game display can reuse the last frame while it waits for a new one.
+          ## Add your game
 
-          The signed package and automated checks passed. Series X boot times and gameplay FPS still need hardware testing. [Changes and Xbox test plan](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/pull/1) · [Signed build](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48783784614)
+          - **Direct download on Xbox** — Choose **Install → Install a game from a link**. Use a direct HTTPS URL to a readable PS3 ISO or PKG you own. A store page, login, ZIP or split file will not work. The server must provide the file size.
+          - **Game folder on a PC** — Open **NexiaGameShare.py** on the PC with Python 3.9+ and Tkinter. Choose the game folder containing **PS3_DISC.SFB** and **PS3_GAME**, or choose individual ISO or PKG files. Confirm sharing on your trusted home network. On Xbox select **Install → Browse a shared folder**, enter the full address shown, then select the game. The helper streams a folder as an ISO without making a second copy on the PC. Close it after the transfer. Anyone on your network with the temporary address can read the selected files while it is open.
+          - **USB** — Place your disc image in **PS3ISO/** or put the entire disc folder in **GAMES/**, then press **Y** in Games. You can play directly from that drive.
+
+          ISO downloads go to **PS3ISO/** on the game drive under the title ID. Select **Play now** or launch later from **Games**. PKG files require confirmation before extraction and may need your own separate license. Transfer progress shows size and average speed. **B** cancels the download. A retry starts from the beginning.
+
+          Only use trusted copies. No games, firmware, store account access or licenses are included.
+
+          ## Verification
+
+          [Native transfer tests and signed package](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48947815259) · [Xbox source and packaging checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/48947815282) · [Setup guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/335ce9679d3aaed9fe797ee464d2a9dd7525e3c6/README.md#install-games-from-the-console)
+
+          The automated folder test checked 154 synthetic files byte for byte. Xbox gameplay, Wi-Fi throughput and cold versus warm boot times still need hardware testing.
           NOTES
 
           release=$(gh api --paginate "$api/releases?per_page=100" | jq -cs --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | first // empty')
@@ -76,7 +93,7 @@ jobs:
           test "$(gh api "$api/commits/$target" --jq .sha)" = "$SOURCE_SHA"
           jq -e '.prerelease == true' <<< "$release" >/dev/null
 
-          files=("$bundle" NexiaRPCS3-Xbox-Beta.appx Microsoft.UI.Xaml.2.8.appx NexiaRPCS3-Dev.cer)
+          files=("$bundle" NexiaRPCS3-Xbox-Beta.appx Microsoft.UI.Xaml.2.8.appx NexiaRPCS3-Dev.cer NexiaGameShare.py)
           assets=$(gh api "$api/releases/$rid/assets")
           for file in "${files[@]}"; do
             if ! jq -e --arg name "$file" 'any(.[]; .name == $name)' <<< "$assets" >/dev/null; then
