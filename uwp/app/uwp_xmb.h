@@ -58,7 +58,7 @@ namespace uwp_xmb
 		while (old < count && !peak_workers.compare_exchange_weak(old, count)) {}
 	}
 
-	// A shared, non-replenishing allowance per Home launch, including concurrent
+	// A shared, non-replenishing allowance per foreground launch, including concurrent
 	// workers. The normal disk loader takes over when memory is tight.
 	struct readback_budget
 	{
@@ -80,6 +80,10 @@ namespace uwp_xmb
 	};
 
 	inline readback_budget budget;
+
+	// Only the caller walking the game's boot module list can opt a link job in.
+	// Workers get the decision on the job, never via their own thread-local state.
+	inline thread_local bool game_startup = false;
 	enum class stage { idle, analyzing, reading, compiling, linking };
 	inline std::atomic<stage> phase{stage::idle};
 	inline std::atomic<std::uint32_t> hits{}, misses{}, seconds{};
@@ -90,19 +94,23 @@ namespace uwp_xmb
 	struct startup
 	{
 		const bool active;
-		explicit startup(bool home) : active(home)
+		const bool previous_game = game_startup;
+		explicit startup(bool home, bool game = false) : active(home)
 		{
+			game_startup = game && !home;
+			if (active || game_startup)
+				budget.used = 0;
 			if (active)
 			{
 				measured = false;
 				hits = misses = 0;
 				peak_workers = 0;
-				budget.used = 0;
 				phase = stage::analyzing;
 			}
 		}
 		~startup()
 		{
+			game_startup = previous_game;
 			if (active)
 				phase = stage::idle;
 		}

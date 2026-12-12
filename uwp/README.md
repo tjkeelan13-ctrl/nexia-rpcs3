@@ -303,3 +303,23 @@ Play through the same scene twice with the same settings and cache drive. After 
 5. Reconnect the drive before restarting Nexia. Reopen the screen to check the game version and presence of game files, the Patchwork plugin and server file. These checks cannot verify the game patch, update level or live service. Test community level browsing before multiplayer. Follow the chosen provider's instructions again after an update if necessary.
 
 The QR codes are static HTTPS addresses. They contain no account or game data. The Xbox does not install Patchwork or sign up for a community service automatically. Neither server is operated by Nexia. Reachability and matchmaking on Series X need hardware testing.
+
+## Xbox beta 0.1.35.29
+
+### Game launches and new scenery
+
+- During a normal LLVM game launch, the compiler can pass fresh PPU objects straight to the linker after saving them. This uses the same 32 MiB allowance and memory checks as Home. Full precompilation, debugging and background work keep their usual path. The game keeps its normal optimization level.
+- On repeat launches, preload workers share reads of the same vertex and fragment programs. Each entry owns its bytes. The temporary index retains up to 4 MiB of program data per stage and goes away before pipeline linking. It skips missing, short and misaligned reads. All valid pipelines still go through the regular compilation step.
+- While playing, an asynchronous graphics worker makes a finished pipeline available before saving its inputs. A small per-session index avoids repeated file checks for the same shader and size. It checks the file again after 63 hits and retries failed writes. A synchronous compilation still waits for its own cache write.
+
+### Five RPCS3 graphics backports
+
+- [Preserve non-finite fragment constants](https://github.com/RPCS3/rpcs3/commit/ea602f81f0ba5fc8f1628c50f6a5d055628abd4f)
+- [Detect 8-bit framebuffers](https://github.com/RPCS3/rpcs3/commit/94dbb7b5858a52fce4ea69c9ca7b7bb49223d157)
+- [Keep fragment output inputs through register annotation](https://github.com/RPCS3/rpcs3/commit/e4375a5f2eff045488e43c148e5e5da41c95e215)
+- [Correct source and destination register precision](https://github.com/RPCS3/rpcs3/commit/0b3bf15d6dbd7b27e0bb69893ff312d1467d67ab)
+- [Use the matching programmable blend flag](https://github.com/RPCS3/rpcs3/commit/c05ef180e787fa162ff0506231bafb5f69d53748)
+
+### Series X test
+
+Keep the same cache drive and settings. Time the game from launch to the first interactive scene twice, without clearing caches. For LittleBigPlanet, use the Pod. Enter a new area and then replay the same route. Hold **View + Menu** immediately after each pass to compare the latest five seconds of gameplay, especially gaps over 50 ms, longest gap, FPS and new pipelines. Check the intro and effects for visual changes. A faster repeat pass can also come from an already warm cache. Compare the same populated cache on both builds when measuring a version change.

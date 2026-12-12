@@ -2,12 +2,70 @@
 #include "uwp_frame_timing.h"
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
+#include "uwp_shader_cache.h"
+#include <cstring>
 #include <unordered_map>
 
 #include <cassert>
 #include <memory>
 #include <thread>
 #include <vector>
+
+static void test_shader_io()
+{
+	struct file
+	{
+		std::size_t length = 32;
+		bool short_read = false;
+		explicit operator bool() const { return length != 0; }
+		std::size_t size() const { return length; }
+		std::size_t read(void* data, std::size_t count) const
+		{
+			assert(count == length);
+			std::memset(data, 7, count);
+			return count - short_read;
+		}
+	};
+
+	uwp_shader::preload reads;
+	uwp_shader::recent_files writes;
+	std::atomic<unsigned> opened{}, checked{};
+	auto open = [&] { ++opened; return file{}; };
+	auto verify = [&] { ++checked; return true; };
+	std::vector<std::thread> workers;
+	for (unsigned t = 0; t < 8; ++t)
+	{
+		workers.emplace_back([&]
+		{
+			for (unsigned i = 0; i < 512; ++i)
+			{
+				auto vp = reads.vertex.read(i % 64, open);
+				auto fp = reads.fragment.read(i % 128, open);
+				assert(vp.size() == 8 && vp.front() == 0x07070707);
+				assert(fp.size() == 32 && fp.front() == 7);
+				fp.front() = 0; // a consumer cannot corrupt the next hit
+				assert(writes.check(i % 64, 32, verify));
+			}
+		});
+	}
+	for (auto& t : workers) t.join();
+	assert(opened == 192 && checked == 64);
+	assert(writes.check(0, 32, verify) && checked == 65); // periodic refresh
+	assert(!writes.check(0, 16, [] { return false; }));
+	assert(writes.check(0, 16, verify) && checked == 66);
+	assert(writes.check(1024, 16, verify) && checked == 67); // index collision
+	assert(writes.check(0, 16, verify) && checked == 68);
+
+	for (file bad : {file{0}, file{15}, file{32, true}, file{32u << 20}})
+		assert(reads.vertex.read(999, [bad] { return bad; }).empty());
+	assert(reads.vertex.read(999, open).size() == 8 && opened == 193);
+	auto big = [&] { ++opened; return file{uwp_shader::raw_cache<char>::bucket_bytes + 16}; };
+	for (unsigned n = 0; n < 2; ++n)
+		assert(!reads.fragment.read(999, big).empty());
+	assert(opened == 195); // valid but over the retention budget
+	uwp_shader::preload next_game;
+	assert(next_game.fragment.read(0, open).size() == 32 && opened == 196);
+}
 
 static void test_spu_startup()
 {
@@ -128,6 +186,7 @@ int main()
 	generation.frame(35'000'001, 6, 4);
 	assert(generation.recent.spu_jobs == 8 && generation.recent.pipelines == 13);
 
+	test_shader_io();
 	test_spu_startup();
 	test_sticks();
 	using namespace uwp_xmb;
@@ -180,8 +239,15 @@ int main()
 		session.finish(23);
 	}
 	assert(phase == stage::idle && measured && seconds == 23);
-	{ startup game(false); }
-	assert(measured && peak_workers == 6);
+	{ startup disabled(false); assert(!game_startup && budget.used == readback_budget::cap); }
+	{
+		startup game(false, true);
+		assert(game_startup && !budget.used && phase == stage::idle);
+		assert(budget.reserve(1024, 1, 100ull << 20, 1024));
+		std::thread background([] { assert(!game_startup); });
+		background.join();
+	}
+	assert(!game_startup && measured && seconds == 23 && peak_workers == 6);
 	{ startup aborted(true); }
 	assert(!measured && phase == stage::idle && !budget.used && !peak_workers);
 

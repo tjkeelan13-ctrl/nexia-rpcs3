@@ -379,15 +379,23 @@ public:
 				}
 
 				rsx_log.success("Program compiled successfully");
+#ifndef RPCS3_UWP
 				notify_pipeline_compiled(key.properties, vertex_shader, fragment_shader_);
-
-				std::lock_guard lock(m_pipeline_mutex);
-				auto& pipe_result = m_storage[key];
-				pipe_result = std::move(pipeline);
-#ifdef RPCS3_UWP
-				pipe_result->uwp_last_use = get_system_time();
 #endif
-				return pipe_result.get();
+				auto* ready = pipeline.get();
+				{
+					std::lock_guard lock(m_pipeline_mutex);
+#ifdef RPCS3_UWP
+					ready->uwp_last_use = get_system_time();
+#endif
+					m_storage[key] = std::move(pipeline);
+				}
+#ifdef RPCS3_UWP
+				// Let the RSX use the finished pipeline while this worker persists
+				// its own copies of the inputs. Never hold the cache lock across I/O.
+				notify_pipeline_compiled(key.properties, vertex_shader, fragment_shader_);
+#endif
+				return ready;
 			};
 		}
 		else

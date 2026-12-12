@@ -12,6 +12,10 @@
 #include "Emu/RSX/Program/RSXFragmentProgram.h"
 #include "Overlays/Shaders/shader_loading_dialog.h"
 
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_shader_cache.h"
+#endif
+
 #include <chrono>
 
 #include "util/sysinfo.hpp"
@@ -73,6 +77,9 @@ namespace rsx
 		lf_fifo<std::unique_ptr<u8[]>, 100> fragment_program_data;
 
 		backend_storage& m_storage;
+#ifdef RPCS3_UWP
+		uwp_shader::recent_files vertex_files, fragment_files;
+#endif
 
 		static std::string get_message(u32 index, u32 processed, u32 entry_count)
 		{
@@ -83,6 +90,9 @@ namespace rsx
 		    shader_loading_dialog* dlg)
 		{
 			atomic_t<u32> processed(0);
+#ifdef RPCS3_UWP
+			uwp_shader::preload reads;
+#endif
 
 			std::function<void(u32)> shader_load_worker = [&](u32 stop_at)
 			{
@@ -109,9 +119,14 @@ namespace rsx
 					}
 
 					pipeline_data pdata{};
-					f.read(&pdata, f.size());
+					if (f.read(&pdata, sizeof(pdata)) != sizeof(pdata))
+						continue;
 
+#ifdef RPCS3_UWP
+					auto entry = unpack(pdata, &reads);
+#else
 					auto entry = unpack(pdata);
+#endif
 
 					if (std::get<1>(entry).data.empty() || !std::get<2>(entry).ucode_length)
 					{
@@ -322,6 +337,24 @@ namespace rsx
 
 			pipeline_data data = pack(pipeline, vp, fp);
 
+#ifdef RPCS3_UWP
+			const auto persist = [&](uwp_shader::recent_files& files, u64 hash, const char* ext, const void* bytes, u64 size)
+			{
+				return files.check(hash, size, [&]
+				{
+					const auto path = fmt::format("%s/raw/%llX.%s", root_path, hash, ext);
+					if (fs::stat_t stat{}; fs::get_stat(path, stat) && stat.size == size)
+						return true;
+					fs::file output(path, fs::rewrite);
+					return output && output.write(bytes, size) == size;
+				});
+			};
+
+			// Don't write a new descriptor pointing at a failed raw file.
+			if (!persist(fragment_files, data.fragment_program_hash, "fp", fp.get_data(), fp.ucode_length) ||
+				!persist(vertex_files, data.vertex_program_hash, "vp", vp.data.data(), vp.data.size() * sizeof(u32)))
+				return;
+#else
 			std::string fp_name = root_path + "/raw/" + fmt::format("%llX.fp", data.fragment_program_hash);
 			std::string vp_name = root_path + "/raw/" + fmt::format("%llX.vp", data.vertex_program_hash);
 
@@ -336,6 +369,7 @@ namespace rsx
 			{
 				fs::write_file(vp_name, fs::rewrite, vp.data);
 			}
+#endif
 
 			const u32 state_params[] =
 			{
@@ -391,13 +425,39 @@ namespace rsx
 			return fp;
 		}
 
-		std::tuple<pipeline_storage_type, RSXVertexProgram, RSXFragmentProgram> unpack(pipeline_data &data)
+		std::tuple<pipeline_storage_type, RSXVertexProgram, RSXFragmentProgram> unpack(pipeline_data &data
+#ifdef RPCS3_UWP
+			, uwp_shader::preload* reads = nullptr
+#endif
+		)
 		{
 			std::tuple<pipeline_storage_type, RSXVertexProgram, RSXFragmentProgram> result;
 			auto& [pipeline, vp, fp] = result;
 
-			vp = load_vp_raw(data.vertex_program_hash);
-			fp = load_fp_raw(data.fragment_program_hash);
+#ifdef RPCS3_UWP
+			if (reads)
+			{
+				vp.data = reads->vertex.read(data.vertex_program_hash, [&]
+				{
+					return fs::file(fmt::format("%s/raw/%llX.vp", root_path, data.vertex_program_hash));
+				});
+				if (vp.data.empty())
+					return result;
+
+				// The entry owns its bytes through the link phase, after reads is gone.
+				fp.data.local_storage = reads->fragment.read(data.fragment_program_hash, [&]
+				{
+					return fs::file(fmt::format("%s/raw/%llX.fp", root_path, data.fragment_program_hash));
+				});
+				fp.data.data_ptr = fp.data.local_storage.data();
+				fp.ucode_length = ::size32(fp.data.local_storage);
+			}
+			else
+#endif
+			{
+				vp = load_vp_raw(data.vertex_program_hash);
+				fp = load_fp_raw(data.fragment_program_hash);
+			}
 			pipeline = data.pipeline_properties;
 
 			vp.ctrl = data.vp_ctrl0;

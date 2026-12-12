@@ -4984,7 +4984,9 @@ extern void ppu_initialize()
 
 #ifdef RPCS3_UWP
 	const u64 boot_start = get_system_time();
-	uwp_xmb::startup home(Emu.IsVsh() && g_cfg.core.ppu_decoder == ppu_decoder_type::llvm && !g_cfg.core.llvm_precompilation);
+	const bool foreground_llvm = g_cfg.core.ppu_decoder == ppu_decoder_type::llvm && !g_cfg.core.llvm_precompilation;
+	uwp_xmb::startup home(Emu.IsVsh() && foreground_llvm,
+		!Emu.IsVsh() && foreground_llvm && !g_cfg.core.ppu_debug && !g_ppu_compile_background);
 #endif
 	auto& _main = g_fxo->get<main_ppu_module<lv2_obj>>();
 
@@ -5277,6 +5279,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		bool drop = false;
 		std::unique_ptr<llvm::MemoryBuffer> object;
 		ppu_module<lv2_obj> part;
+#ifdef RPCS3_UWP
+		bool game_link = false;
+#endif
 	};
 	std::vector<link_entry> link_workload;
 
@@ -5934,6 +5939,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	{
 		if (entry.is_compiled)
 		{
+#ifdef RPCS3_UWP
+			entry.game_link = uwp_xmb::game_startup && !check_only && is_being_used_in_emulation && !g_ppu_compile_background;
+#endif
 			workload.push_back(&entry);
 		}
 	}
@@ -6059,7 +6067,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 						// Use another JIT instance
 						const bool home = obj_name.starts_with(uwp_xmb::prefix);
 						jit_compiler jit2({}, g_cfg.core.llvm_cpu.to_string(), 0x1u | (home ? jit_compiler::home_codegen : 0u));
-						if (home && uwp_xmb::phase.load() != uwp_xmb::stage::idle && rpcs3::utils::g_uwp_app_memory)
+						if ((entry.game_link || (home && uwp_xmb::phase.load() != uwp_xmb::stage::idle)) && rpcs3::utils::g_uwp_app_memory)
 						{
 							// LLVM owns the source buffer. Copy only after a successful disk
 							// commit, within the shared launch budget and the existing gate.
