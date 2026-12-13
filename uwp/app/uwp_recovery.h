@@ -239,7 +239,10 @@ namespace uwp_recovery
 			// stream active and enough reserve. Misses revoke that credit.
 			if (cooldown) return false;
 			const bool repeat = !all_missing && late == responsive;
-			const us extra = all_missing ? period * 3 / 4 : period / 2 + (repeat ? successes * period : 0);
+			// Two actual returns can earn the full partial-stream window.
+			// A single miss takes it back. Never extend a fully empty mix.
+			const us extra = all_missing ? period * 3 / 4 :
+				!repeat ? period / 2 : successes == 1 ? period * 5 / 2 : period * 4;
 			// Protect the device for the remaining wait, even if the user
 			// starts with a smaller buffer or the target recently fell.
 			const us remaining = period + extra - std::min(age, period + extra);
@@ -276,9 +279,9 @@ namespace uwp_recovery
 			// unrelated channel. A new port starts with one success.
 			if (r.rescued && !r.advanced && (guarded & written) == guarded)
 			{
-				successes = responsive == guarded ? std::min(successes + 1, 3u) : 1u;
+				successes = responsive == guarded ? 2u : 1u;
 				responsive = guarded;
-				lifetime = 256;
+				lifetime = 384;
 			}
 			else if (lifetime)
 			{

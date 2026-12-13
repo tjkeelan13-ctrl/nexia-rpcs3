@@ -86,7 +86,7 @@ int main()
 	speech.finish(3);
 	for (unsigned hits = 0; hits < 5; ++hits)
 	{
-		const unsigned end = 5333 + 2666 + 5333 * std::min(3u, hits);
+		const unsigned end = 5333 + (hits == 0 ? 2666 : hits == 1 ? 13'332 : 21'332);
 		assert(!speech.defer(2, 7999, 5333, 130'000, true));
 		assert(!speech.defer(1, 7999, 5333, 70'332, true));
 		assert(!speech.defer(3, 9332, 5333, 130'000, true, true));
@@ -103,7 +103,7 @@ int main()
 	assert(low.defer(1, 5333, 5333, 90'000, true));
 	assert(low.defer(1, 8333, 5333, 87'000, false));
 	assert(!low.defer(1, 9333, 5333, 86'000, true));
-	for (unsigned i = 0; i < 240; ++i) expired.finish(3);
+	for (unsigned i = 0; i < 368; ++i) expired.finish(3);
 	assert(!expired.successes && !expired.defer(1, 7999, 5333, 130'000, true));
 	assert(speech.defer(1, 12'000, 5333, 130'000, true));
 	assert(!speech.finish(2).rescued && !speech.successes && speech.cooldown);
