@@ -2376,7 +2376,17 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 {
 	const u64 start = get_system_time();
 	std::lock_guard spare_lock(g_frame_spare_mutex);
-	g_frame_spare.assign(static_cast<const u8*>(bgra_pixels), static_cast<const u8*>(bgra_pixels) + usz{width} * height * 4);
+	const usz pixels = usz{width} * height;
+	const auto* bytes = static_cast<const u8*>(bgra_pixels);
+	if (source.graphics.direct && source.graphics.rgba)
+	{
+		g_frame_spare.resize(pixels * 4);
+		uwp_graphics::copy_rgba_as_bgra(g_frame_spare.data(), bytes, pixels);
+	}
+	else
+	{
+		g_frame_spare.assign(bytes, bytes + pixels * 4);
+	}
 	{
 		std::lock_guard lock(g_frame_mutex);
 		g_frame_pixels.swap(g_frame_spare);

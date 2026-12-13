@@ -14,7 +14,7 @@ namespace uwp_gameplay
 {
 	using word = std::uint32_t;
 	using wide = std::uint64_t;
-	using row = std::array<word, 92>;
+	using row = std::array<word, 96>;
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
@@ -146,6 +146,10 @@ namespace uwp_gameplay
 			data[89] += narrow(delta(now.fades, prev.fades));
 			data[90] += narrow(delta(now.front_mix, prev.front_mix));
 			data[91] += narrow(delta(now.delayed_periods, prev.delayed_periods));
+			data[92] += gpu.queued;
+			data[93] = std::max(data[93], narrow(gpu.handoff_us));
+			data[94] = narrow(wide{data[94]} + gpu.handoff_us);
+			data[95] += gpu.rgba;
 			data[15] += narrow(delta(now.pipelines, prev.pipelines));
 			data[16] += narrow(delta(now.spu, prev.spu));
 			requested += delta(now.requested, prev.requested);

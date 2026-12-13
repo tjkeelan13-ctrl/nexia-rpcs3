@@ -2398,7 +2398,7 @@ namespace uwp_frontend
 		{
 			return {
 				{"Profiles", nullptr, {}, "Create, rename or switch local PS3 profiles and swap controllers.", [] { show_profiles(); }, [] { return std::string("Players 1 to 4"); }},
-				{"LBP frame pacing", nullptr, {}, "Low latency helps SPUs wake the renderer, runs graphics work during waits and skips redundant copies in LittleBigPlanet 1-3. Standard turns these off. Applies on launch.",
+				{"LBP frame pacing", nullptr, {}, "Low latency helps SPUs wake the renderer, runs graphics work during waits and overlaps frame copies in LittleBigPlanet 1-3. Standard turns these off. Applies on launch.",
 					[] { set_local_option(uwp_pacing::standard, "lbp_standard_pacing", !uwp_pacing::standard.load()); },
 					[] { return std::string(uwp_pacing::standard.load() ? "Standard" : "Low latency"); }},
 				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,

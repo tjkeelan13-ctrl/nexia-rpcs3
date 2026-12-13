@@ -9,6 +9,8 @@
 int main()
 {
 	using namespace std::chrono_literals;
+	const auto now = [] { return std::uint64_t{123}; };
+	const auto ignore = [](unsigned) {};
 	// The first image must arrive on its own, only after its fence. Simulate a
 	// busy GPU while the producer proceeds, then end with no subsequent frame.
 	std::promise<void> entered, signal, copied;
@@ -25,7 +27,7 @@ int main()
 				return 0;
 			}, [&] { copied.set_value(); });
 		});
-		worker.submit({2, 1920, 1080});
+		assert(!worker.submit({2, 1920, 1080}, true, ignore, now));
 		assert(entered.get_future().wait_for(2s) == std::future_status::ready);
 		assert(delivered.wait_for(0s) == std::future_status::timeout);
 		signal.set_value();
@@ -33,25 +35,88 @@ int main()
 		assert(worker.finish() == 0);
 	}
 
-	// Exercise reuse, errors and shutdown with one job in flight.
-	unsigned completed = 0, published = 0;
+	// Recording the next frame must not require the first fence to signal.
+	// The third handoff has to wait for a free slot. A single copier must
+	// preserve image order and only return fully copied images to the RSX.
+	for (const bool overlap : {false, true})
+	{
+		std::promise<void> started, release, posting;
+		auto gate = release.get_future();
+		std::atomic<unsigned> delivered_count{};
+		unsigned recycled = 0;
+		uwp_present::worker<int> worker([&](uwp_present::frame job)
+		{
+			assert(job.image == delivered_count && job.source.time == 100 + job.image);
+			if (job.image == 0)
+			{
+				assert(!job.source.graphics.queued);
+				started.set_value();
+				gate.wait();
+			}
+			if (job.image == 1) assert(job.source.graphics.queued == overlap);
+			++delivered_count;
+			return 0;
+		});
+		auto recycle = [&](unsigned i)
+		{
+			assert(i == recycled && i < delivered_count);
+			++recycled;
+		};
+		assert(!worker.submit({0, 1280, 720, {100}}, overlap, recycle, now));
+		assert(started.get_future().wait_for(2s) == std::future_status::ready);
+		if (overlap) assert(!worker.submit({1, 1280, 720, {101}}, true, recycle, now));
+		auto blocked = std::async(std::launch::async, [&]
+		{
+			posting.set_value();
+			return worker.submit({overlap ? 2u : 1u, 1280, 720, {overlap ? 102u : 101u}}, overlap, recycle, now);
+		});
+		posting.get_future().wait();
+		assert(blocked.wait_for(5ms) == std::future_status::timeout);
+		release.set_value();
+		assert(!blocked.get() && recycled >= 1);
+		assert(!worker.finish() && delivered_count == (overlap ? 3u : 2u));
+	}
+
+	// Failure in the first job must stop the second from publishing,
+	// wake blocked producers and keep both images quarantined.
+	for (int failure : {2, -4})
+	{
+		std::promise<void> release;
+		auto gate = release.get_future();
+		unsigned attempts = 0;
+		uwp_present::worker<int> worker([&](uwp_present::frame job)
+		{
+			assert(job.image == 0);
+			++attempts;
+			gate.wait();
+			return uwp_present::readback([&]{ return failure; }, []{ assert(false); });
+		});
+		auto forbidden = [](unsigned){ assert(false); };
+		assert(!worker.submit({0, 1280, 720}, true, forbidden, now));
+		assert(!worker.submit({1, 1280, 720}, true, forbidden, now));
+		release.set_value();
+		assert(worker.submit({2, 1280, 720}, true, forbidden, now) == failure);
+		assert(worker.finish() == failure && attempts == 1);
+	}
+
+	// Check wraparound, mode changes and shutdown draining both slots.
+	unsigned completed = 0;
 	for (unsigned round = 0; round < 8; ++round)
 	{
+		unsigned recycled = completed;
 		uwp_present::worker<int> worker([&](uwp_present::frame job)
 		{
 			assert(job.image == completed % 3);
-			const int status = completed % 4 == 1 ? 2 : completed % 4 == 2 ? -4 : 0;
 			++completed;
-			return uwp_present::readback([&] { return status; }, [&] { ++published; });
+			return 0;
 		});
 		for (unsigned i = 0; i < 256; ++i)
 		{
-			worker.submit({(round * 256 + i) % 3, 1280, 720});
-			if (i != 255)
-				assert(worker.finish() == (i % 4 == 1 ? 2 : i % 4 == 2 ? -4 : 0));
+			assert(!worker.submit({(round * 256 + i) % 3, 1280, 720}, i % 7 != 0,
+				[&](unsigned index) { assert(index == recycled % 3); ++recycled; }, now));
 		}
 	}
-	assert(completed == 2048 && published == 1024);
+	assert(completed == 2048);
 
 	uwp_timing::meter meter;
 	meter.frame(1);

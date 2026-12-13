@@ -1,5 +1,6 @@
 #include "uwp_graphics.h"
 #include <cassert>
+#include <vector>
 
 int main()
 {
@@ -14,6 +15,19 @@ int main()
 	static_assert(!direct_copy(true, true, false, 1280, 720, 1280, 720, 0, 0, 1280, 719));
 	static_assert(!direct_copy(true, true, false, 0, 0, 0, 0, 0, 0, 0, 0));
 
+	// Include an unaligned start, a non-vector tail and every byte value.
+	for (const unsigned count : {0u, 1u, 7u, 257u, 1280u * 720u, 1920u * 1080u})
+	{
+		std::vector<std::uint8_t> src(4 * count + 2), dst(src.size(), 0x67);
+		for (unsigned i = 0; i < 4 * count; ++i) src[i + 1] = (i * 31 + i / 4) % 256;
+		copy_rgba_as_bgra(dst.data() + 1, src.data() + 1, count);
+		assert(dst.front() == 0x67 && dst.back() == 0x67);
+		for (unsigned i = 1; i <= 4 * count; i += 4)
+		{
+			assert(dst[i] == src[i + 2] && dst[i + 1] == src[i + 1]);
+			assert(dst[i + 2] == src[i] && dst[i + 3] == src[i + 3]);
+		}
+	}
 	scheduler s;
 	unsigned reads = 0;
 	auto draw = [&](unsigned count, us then)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_gameplay.h"
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -14,20 +15,21 @@ namespace uwp_present
 		uwp_gameplay::submission source{};
 	};
 
-	// Single producer (RSX) and one outstanding readback. The producer keeps
-	// ownership of the image until finish returns. No queue of stale frames.
+	// Three swapchain images, at most two ordered readbacks. The RSX thread
+	// alone releases images. The worker can read one while another waits
+	// behind it, leaving the third available for recording immediately.
 	template <typename Result>
 	class worker
 	{
 		std::mutex mutex;
 		std::condition_variable changed;
 		std::thread copier;
-		frame pending{};
-		Result result{};
-		bool active = false, stopping = false;
+		std::array<frame, 2> jobs{};
+		unsigned head{}, count{}, complete{};
+		Result failure{};
+		bool stopping = false;
 
 	public:
-		// The callback is bound once for the lifetime of the swapchain.
 		template <typename Copy>
 		explicit worker(Copy copy)
 		{
@@ -36,14 +38,21 @@ namespace uwp_present
 				std::unique_lock lock(mutex);
 				for (;;)
 				{
-					changed.wait(lock, [&] { return active || stopping; });
-					if (!active) return;
-					const frame job = pending;
+					changed.wait(lock, [&] { return complete < count || stopping; });
+					if (complete == count) return;
+					const frame job = jobs[(head + complete) % jobs.size()];
 					lock.unlock();
 					const auto status = copy(job);
 					lock.lock();
-					result = status;
-					active = false;
+					if (status != Result{})
+					{
+						// Quarantine this image and any later job until the
+						// renderer drains and recreates the swapchain.
+						failure = status;
+						changed.notify_all();
+						return;
+					}
+					++complete;
 					changed.notify_one();
 				}
 			});
@@ -55,26 +64,39 @@ namespace uwp_present
 				std::lock_guard lock(mutex);
 				stopping = true;
 			}
-			changed.notify_one();
+			changed.notify_all();
 			copier.join();
 		}
 
-		// Call finish before posting another image or destroying its resources.
-		void submit(frame job)
+		template<typename Release, typename Clock>
+		Result submit(frame job, bool allow_overlap, Release recycle, Clock now)
 		{
+			const auto start = now();
 			std::unique_lock lock(mutex);
-			changed.wait(lock, [&] { return !active; });
-			pending = job;
-			active = true;
+			const unsigned limit = allow_overlap ? 2 : 1;
+			changed.wait(lock, [&] { return failure != Result{} || count - complete < limit; });
+			if (failure != Result{}) return failure;
+			while (complete)
+			{
+				recycle(jobs[head].image);
+				head = (head + 1) % jobs.size();
+				--complete;
+				--count;
+			}
+			job.source.graphics.queued = count != 0;
+			job.source.graphics.handoff_us = now() - start;
+			jobs[(head + count) % jobs.size()] = job;
+			++count;
 			lock.unlock();
 			changed.notify_one();
+			return {};
 		}
 
 		Result finish()
 		{
 			std::unique_lock lock(mutex);
-			changed.wait(lock, [&] { return !active; });
-			return result;
+			changed.wait(lock, [&] { return failure != Result{} || complete == count; });
+			return failure;
 		}
 	};
 

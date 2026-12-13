@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
+#include <cstddef>
 
 namespace uwp_graphics
 {
@@ -10,13 +12,27 @@ namespace uwp_graphics
 
 	// The raw copy is legal only for a pixel-for-pixel presentation. Calibration,
 	// stereo, FSR, overlays and capture all retain the complete compositor.
-	inline constexpr bool direct_copy(bool bgra, bool single_sample, bool effects,
+	inline constexpr bool direct_copy(bool compatible, bool single_sample, bool effects,
 		word width, word height, word output_width, word output_height,
 		int left, int top, int right, int bottom)
 	{
-		return bgra && single_sample && !effects && width && height &&
+		return compatible && single_sample && !effects && width && height &&
 			width == output_width && height == output_height && !left && !top &&
 			right == static_cast<int>(width) && bottom == static_cast<int>(height);
+	}
+
+	// RGBA8 UNORM differs from the shell's BGRA8 only in channel order.
+	// Fuse the permutation into the existing host copy. Unaligned access
+	// is legal, both arrays are disjoint and alpha is preserved.
+	inline void copy_rgba_as_bgra(std::uint8_t* out, const std::uint8_t* in, std::size_t pixels)
+	{
+		for (std::size_t i = 0; i < pixels; ++i)
+		{
+			word x;
+			std::memcpy(&x, in + i * 4, sizeof(x));
+			const word y = (x & 0xff00ff00u) | ((x & 0xffu) << 16) | ((x >> 16) & 0xffu);
+			std::memcpy(out + i * 4, &y, sizeof(y));
+		}
 	}
 
 	// The copy worker publishes one hint. A slow frame opens a short window
@@ -30,6 +46,8 @@ namespace uwp_graphics
 		bool direct{}, trimmed{};
 		bool overlapped{}, padded{};
 		word fallback{};
+		bool queued{}, rgba{};
+		us handoff_us{};
 	};
 
 	struct scheduler

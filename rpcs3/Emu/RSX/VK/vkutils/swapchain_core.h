@@ -154,7 +154,8 @@ namespace vk
 			// VKPresent has verified a 1:1 visible rectangle at the origin.
 			// Padding outside that rectangle is never copied.
 			if (source.width() < m_width || source.height() < m_height ||
-				source.format() != VK_FORMAT_B8G8R8A8_UNORM || source.samples() != 1) return false;
+				(source.format() != VK_FORMAT_B8G8R8A8_UNORM && source.format() != VK_FORMAT_R8G8B8A8_UNORM) ||
+				source.samples() != 1) return false;
 			swapchain_images[index].second->read_surface(cmd, source);
 			return true;
 		}

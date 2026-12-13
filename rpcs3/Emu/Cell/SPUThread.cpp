@@ -4571,7 +4571,23 @@ bool spu_thread::process_mfc_cmd()
 						if (auto [wait_var, flag_val] = vm::reservation_notifier_begin_wait(addr, rtime); wait_var)
 						{
 							cache_line_waiter_index = register_cache_line_waiter(addr);
-							utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{100'000});
+							auto& signal = *utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag);
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+							// Repeated GETLLAR loops use the same per-writer budget as
+							// RdEventStat. Keep notification registration and both data
+							// checks below, including when the monitor times out.
+							if (uwp_pacing::producer.credit && uwp_pacing::watched_label.load(std::memory_order_relaxed) &&
+								utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
+							{
+								utils::spin_on_cacheline_once(signal, static_cast<u32>(flag_val), 30);
+								++uwp_pacing::probes;
+								if (signal.load() != flag_val) ++uwp_pacing::probe_hits;
+							}
+							else
+#endif
+							{
+								signal.wait(flag_val, atomic_wait_timeout{100'000});
+							}
 							vm::reservation_notifier_end_wait(*wait_var);
 						}
 

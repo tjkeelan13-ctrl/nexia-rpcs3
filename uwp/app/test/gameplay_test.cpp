@@ -50,6 +50,8 @@ int main()
 	waits.attempted = 3;
 	waits.changed = 2;
 	extra.rsx.graphics.overlapped = extra.rsx.graphics.padded = true;
+	extra.rsx.graphics.queued = extra.rsx.graphics.rgba = true;
+	extra.rsx.graphics.handoff_us = 400;
 	extra.bridged = 2;
 	extra.fades = 3;
 	extra.front_mix = 4;
@@ -60,6 +62,7 @@ int main()
 	assert(t[78] == 2 && t[79] == 31000 && t[80] == 2000 && t[81] == 1 && t[82] == 1);
 	assert(t[83] == 3 && t[84] == 2 && t[85] == 1 && t[86] == 1 && !t[87]);
 	assert(t[88] == 2 && t[89] == 3 && t[90] == 4 && t[91] == 5);
+	assert(t[92] == 1 && t[93] == 400 && t[94] == 400 && t[95] == 1);
 	window stalls;
 	uwp_timing::window screen;
 	for (const auto& [gap, fence] : {std::pair{266'675, 266'168}, {50'000, 50'000},
@@ -181,6 +184,8 @@ int main()
 	const auto body = encode_row(*data);
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
+	for (unsigned i = 0; i < 4; ++i) legacy.resize(legacy.rfind(','));
+	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	for (unsigned i = 0; i < 14; ++i) legacy.resize(legacy.rfind(','));
 	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	for (unsigned i = 0; i < 18; ++i) legacy.resize(legacy.rfind(','));
@@ -199,7 +204,7 @@ int main()
 		{30, 2}, {35, 1}, {36, 10}, {37, 2}, {38, 2}, {39, 2}, {40, 2}, {41, 1}, {48, 41},
 		{49, 2}, {50, 2}, {51, 2}, {52, 2}, {55, 2}, {56, 89}, {57, 69}, {58, 1},
 		{60, 24}, {60, 801}, {61, 2}, {62, 1}, {63, 3199}, {64, 1000}, {67, 0},
-		{69, 0}, {70, 0}, {71, 899}, {72, 3}, {77, 0}, {81, 1}, {82, 1}, {85, 2}, {86, 2}, {87, 64}})
+		{69, 0}, {70, 0}, {71, 899}, {72, 3}, {77, 0}, {81, 1}, {82, 1}, {85, 2}, {86, 2}, {87, 64}, {92, 899}, {93, 1}, {95, 2}})
 	{
 		auto bad = *data;
 		bad[index] = n;

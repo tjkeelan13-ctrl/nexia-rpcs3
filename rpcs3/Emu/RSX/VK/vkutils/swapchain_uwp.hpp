@@ -36,7 +36,7 @@ namespace vk
 		// Frame pacing stats, logged every c_stats_frames presents.
 		static constexpr u32 c_stats_frames = 300;
 		u64 m_last_present_us = 0;
-		u64 m_interval_sum_us = 0, m_interval_max_us = 0, m_wait_sum_us = 0, m_copy_sum_us = 0, m_copier_sum_us = 0;
+		u64 m_interval_sum_us = 0, m_interval_max_us = 0, m_wait_sum_us = 0, m_copier_sum_us = 0;
 		u32 m_stats_count = 0;
 
 		VkResult copy_frame(uwp_present::frame job)
@@ -66,31 +66,30 @@ namespace vk
 		VkResult hand_over(u32 image)
 		{
 			const u64 start = get_system_time();
-			if (m_pending >= 0)
-			{
-				// Keep the legacy one-frame delay for the sync_present_copy fallback.
-				const auto previous = static_cast<u32>(m_pending);
-				const auto result = m_copier ? m_copier->finish() : copy_frame({previous, m_width, m_height, m_pending_source});
-				if (result != VK_SUCCESS)
-				{
-					// Do not recycle either image. The renderer drains the device
-					// before rebuilding an unavailable swapchain.
-					return result == VK_TIMEOUT ? VK_ERROR_OUT_OF_DATE_KHR : result;
-				}
-				swapchain_images[previous].first = false;
-			}
-
-			const u64 available = get_system_time();
-			m_pending = static_cast<s32>(image);
-			m_pending_source = uwp_gameplay::current_submit;
 			if (m_copier)
 			{
-				// Wait and copy this frame immediately, even if the game does
-				// not submit another one. The RSX can work on its next frame.
-				m_copier->submit({image, m_width, m_height, m_pending_source});
+				const auto result = m_copier->submit({image, m_width, m_height, uwp_gameplay::current_submit},
+					uwp_pacing::active.load(std::memory_order_relaxed),
+					[this](u32 finished) { swapchain_images[finished].first = false; },
+					[] { return get_system_time(); });
+				if (result != VK_SUCCESS)
+					return result == VK_TIMEOUT ? VK_ERROR_OUT_OF_DATE_KHR : result;
 			}
-			m_wait_sum_us += available - start;
-			m_copy_sum_us += get_system_time() - available;
+			else
+			{
+				// Keep the legacy one-frame delay for sync_present_copy.
+				if (m_pending >= 0)
+				{
+					const auto previous = static_cast<u32>(m_pending);
+					const auto result = copy_frame({previous, m_width, m_height, m_pending_source});
+					if (result != VK_SUCCESS)
+						return result == VK_TIMEOUT ? VK_ERROR_OUT_OF_DATE_KHR : result;
+					swapchain_images[previous].first = false;
+				}
+				m_pending = static_cast<s32>(image);
+				m_pending_source = uwp_gameplay::current_submit;
+			}
+			m_wait_sum_us += get_system_time() - start;
 			return VK_SUCCESS;
 		}
 
@@ -179,11 +178,11 @@ namespace vk
 				if (++m_stats_count == c_stats_frames)
 				{
 					const u64 copier_us = m_copier_us.load();
-					uwp_present_log.notice(" %.1f fps avg, frame interval avg %.1f ms max %.1f ms, RSX readback wait %.2f ms, dispatch %.2f ms, pixel copy %.2f ms",
+					uwp_present_log.notice(" %.1f fps avg, frame interval avg %.1f ms max %.1f ms, RSX readback handoff %.2f ms, pixel copy %.2f ms",
 						1e6 * m_stats_count / m_interval_sum_us, m_interval_sum_us / 1000.0 / m_stats_count, m_interval_max_us / 1000.0,
-						m_wait_sum_us / 1000.0 / m_stats_count, m_copy_sum_us / 1000.0 / m_stats_count, (copier_us - m_copier_sum_us) / 1000.0 / m_stats_count);
+						m_wait_sum_us / 1000.0 / m_stats_count, (copier_us - m_copier_sum_us) / 1000.0 / m_stats_count);
 					m_stats_count = 0;
-					m_interval_sum_us = m_interval_max_us = m_wait_sum_us = m_copy_sum_us = 0;
+					m_interval_sum_us = m_interval_max_us = m_wait_sum_us = 0;
 					m_copier_sum_us = copier_us;
 				}
 			}
