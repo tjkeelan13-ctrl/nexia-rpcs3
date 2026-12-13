@@ -15,6 +15,14 @@ int main()
 	after.rsx.detail = {51'000, 12'000, 90, 20'000, true, {2, 70, 20, 5, 40, 2, 30, 1, 1, true}};
 	auto steady = after;
 	steady.rsx.detail.waits = {};
+	after.rsx.graphics = {100, 1100, 1536, 516, 2, 810, true, true};
+	after.recovered = 2;
+	after.grace = 3;
+	after.quiet = 4;
+	steady.rsx.graphics = {100, 980, 1536, 40};
+	steady.recovered = 2;
+	steady.grace = 3;
+	steady.quiet = 4;
 	window w;
 	w.add(121'200, 3200, 1100, before, after);
 	for (unsigned i = 0; i < 98; ++i) w.add(33'333, 0, 0, steady, steady);
@@ -29,6 +37,20 @@ int main()
 	assert(s[42] == 2 && s[43] == 70 && s[44] == 20 && s[45] == 5 && s[46] == 40 && s[47] == 2 && s[48] == 30);
 	assert(s[53] == 1 && s[54] == 1 && s[55] == 1);
 	assert(s[56] == 90 && s[57] == 70 && !s[58] && !s[59]);
+	assert(s[60] == 100 && !s[61] && !s[62] && s[63] == 3200 && s[64] == 3200);
+	assert(s[65] == 1100 && s[66] == 1536 && s[67] == 1 && s[68] == 810);
+	assert(s[71] == 1 && s[72] == 2 && s[73] == 516 + 99*40 && s[77] == 1);
+	assert(s[74] == 2 && s[75] == 3 && s[76] == 4);
+	window stalls;
+	uwp_timing::window screen;
+	for (const auto& [gap, fence] : {std::pair{266'675, 266'168}, {50'000, 50'000},
+		{50'001, 25'000}, {50'001, 25'001}, {300'000, 100}})
+	{
+		stalls.add(gap, fence, 0, steady, steady);
+		screen.add(gap, fence);
+	}
+	assert(stalls.data[61] == 2 && stalls.data[62] == 1 && stalls.data[63] == 266'168);
+	assert(screen.max_fence == stalls.data[63] && screen.fence_late == stalls.data[61] && screen.fence_us == 100);
 	window boundary;
 	uwp_timing::window display;
 	auto next = after;
@@ -52,12 +74,16 @@ int main()
 
 	collector c;
 	c.begin();
+	c.sample_memory(4096);
 	c.frame(0, 0, 0, before, 720);
+	c.sample_memory(2620);
+	c.sample_memory(2608);
 	c.frame(121'200, 3200, 1100, after, 720);
 	for (unsigned i = 0; i < 896; ++i) c.frame(33'333, 0, 0, steady, 720);
 	assert(!c.take());
 	c.frame(33'333, 0, 0, steady, 720);
 	auto data = c.take();
+	assert(data && (*data)[69] == 2620 && (*data)[70] == 2);
 	assert(data && (*data)[29] == 1 && (*data)[1] == 898 && (*data)[18] == 26'000 && !c.take());
 	// Pauses exclude both wall time and any callbacks during the pause.
 	c.boundary(false);
@@ -132,10 +158,12 @@ int main()
 	assert(sync[56] == meter.trial.sync_max && sync[57] == meter.trial.single_max && sync[58] == meter.trial.sync_misses);
 	using namespace uwp_diagnostics;
 	const std::string id(32, 'a');
-	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.36", values); };
+	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.37", values); };
 	const auto body = encode_row(*data);
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
+	for (unsigned i = 0; i < 18; ++i) legacy.resize(legacy.rfind(','));
+	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	for (unsigned i = 0; i < 18; ++i) legacy.resize(legacy.rfind(','));
 	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	for (unsigned i = 0; i < 12; ++i) legacy.resize(legacy.rfind(','));
@@ -148,7 +176,9 @@ int main()
 	assert(!valid(body.substr(0, body.size() - 1)) && !valid(encode_gameplay(id, "0.1.35.31/name", *data)));
 	for (const auto& [index, n] : {std::pair{25, 2}, {26, 480}, {4, 1001}, {27, 5}, {3, 50}, {29, 0}, {29, 6},
 		{30, 2}, {35, 1}, {36, 10}, {37, 2}, {38, 2}, {39, 2}, {40, 2}, {41, 1}, {48, 41},
-		{49, 2}, {50, 2}, {51, 2}, {52, 2}, {55, 2}, {56, 89}, {57, 69}, {58, 1}})
+		{49, 2}, {50, 2}, {51, 2}, {52, 2}, {55, 2}, {56, 89}, {57, 69}, {58, 1},
+		{60, 24}, {60, 801}, {61, 2}, {62, 1}, {63, 3199}, {64, 1000}, {67, 0},
+		{69, 0}, {70, 0}, {71, 899}, {72, 3}, {77, 0}})
 	{
 		auto bad = *data;
 		bad[index] = n;

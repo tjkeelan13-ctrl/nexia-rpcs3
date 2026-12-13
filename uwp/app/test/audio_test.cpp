@@ -58,6 +58,14 @@ namespace
 
 int main()
 {
+	float samples[512]{};
+	assert(uwp_audio::quiet_mix(samples, 512));
+	samples[511] = -0.25f;
+	assert(!uwp_audio::quiet_mix(samples, 512));
+	samples[511] = 0.00001f;
+	assert(uwp_audio::quiet_mix(samples, 512));
+	samples[0] = 0.001f;
+	assert(!uwp_audio::quiet_mix(samples, 512));
 	using namespace uwp_audio;
 	constexpr unsigned block = 5333;
 	static_assert(partial_deadline(block, 50'000) == 7999);

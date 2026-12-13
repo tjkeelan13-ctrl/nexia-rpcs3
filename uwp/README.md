@@ -481,3 +481,21 @@ The Xbox still sends only numbers and the existing report identifiers. The two r
 - Maximum total semaphore time per frame, maximum individual segment, number of frames with over 30 ms of synchronization, and completed SPU writes that overlapped the watched label.
 
 Durations are in microseconds. A renderer callback can itself submit an image. In that case the wait is split at submission so time already measured does not carry over to the following frame. No semaphore addresses, values, game data or filenames are sent. Older queued reports remain supported.
+
+## Xbox beta 0.1.35.37
+
+### LittleBigPlanet graphics and audio
+
+**Settings → LBP frame pacing → Low latency** keeps the resolution, filtering, effects and game frame rate settings you selected. This mode is on by default in the three PS3 platformers. **Standard** switches off these graphics changes and the targeted wake-ups from .36. Stop and relaunch the game after switching.
+
+- When the game already supplies a full-screen, single-sample BGRA image matching the output, the Xbox renderer can read it directly into the existing frame buffer. This removes an intermediate full-screen blit. Scaling, color correction, stereo, overlays, FSR and captures keep the original path. Both paths wait for the graphics fence before showing the frame.
+- A readback wait above 30 ms lets the renderer send finished work to the GPU at a render target change while it prepares the next part of the frame. This lasts up to eight frames after a slow readback. Each early submission requires at least 96 draws and 4 ms of recording since the first draw in the pending batch. There are at most two per frame. Active queries keep their usual ordering.
+- With **Audio recovery**, the mixer tracks which audio ports the game filled last period. When one goes missing and at least 50 ms of sound is queued, the mixer can check again until 2.5 periods have elapsed since the previous block (about 13.3 ms total at 48 kHz). A port that stays quiet loses that extra allowance. Audio callbacks never wait for the game.
+
+### Test the same part of the level
+
+After caching, hold **View + Menu** and choose **30-second test** just before the customization narration. Play through the same lines with the same number of players. Pause again to read the result. **Max** measures the worst gap between delivered game frames. The targets remain 50 ms or less per frame and 30 ms or less for **Sync max**. **Fence** is the longest readback wait in the test. **Late** counts gaps over 50 ms where that wait covered at least half the interval. **Direct** counts avoided blits and **Early** counts early submissions. Zero means that path did not trigger. Listen for missing words and music as well. A full Xbox audio queue can contain silence.
+
+### Paired diagnostics
+
+The existing opt-in gameplay report appends 18 numbers to the .36 layout. In order these measure internal scale percent, fence-heavy late frames, waits over 50 ms, maximum and total fence time in microseconds, peak sampled Vulkan allocation and budget in MiB, proactive texture cache trims and their total time in microseconds, peak sampled app usage in MiB and its sample count, direct transfers, early submissions, completed draw groups, blocks where a late port returned, blocks given extra time, very quiet mixed blocks and frames with early submissions. Peak samples can miss short spikes. The GPU allocation uses part of the app budget. Timing categories can overlap. The report includes no audio, images, profile names or game files.

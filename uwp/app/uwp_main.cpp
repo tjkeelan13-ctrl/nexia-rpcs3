@@ -2341,9 +2341,11 @@ std::string uwp_timing::test_summary()
 	if (w.time < 30'000'000)
 		return fmt::format("%.1f / 30 s    Resume to continue. Select to start over.", w.time / 1'000'000.);
 	return fmt::format("%.1f FPS    Max %.3f ms    %s\n%u gaps >50 ms    %u >100 ms    Audio short %.1f ms\n"
-		"Sync max %.3f ms    %u >30 ms    Single %.3f ms",
+		"Sync max %.3f ms    %u >30 ms    Single %.3f ms\n"
+		"Fence %.1f ms    %u late    Direct %u    Early %u",
 		w.fps(), w.longest / 1000., w.slow ? "Over target" : "50 ms target met",
-		w.slow, w.severe, w.missing_us / 1000., w.sync_max / 1000., w.sync_misses, w.single_max / 1000.);
+		w.slow, w.severe, w.missing_us / 1000., w.sync_max / 1000., w.sync_misses, w.single_max / 1000.,
+		w.max_fence / 1000., w.fence_late, w.direct, w.batches);
 }
 
 std::string uwp_timing::pause_summary()

@@ -14,6 +14,23 @@ int main()
 	assert(enabled(mode::all, "BCUS98148", "Other", true, false, 75'000));
 	assert(!enabled(mode::all, "", "XMB", true, false, 100'000));
 	static_assert(after_mix(1, 2) == 1 && after_mix(2, 2) == 1 && after_mix(1, 1) == 0 && after_mix(0, 0) == 0);
+	stream_grace grace;
+	assert(!grace.defer(2, 6'000, 5'333, 100'000));
+	grace.finish(3);
+	// A speech channel can be late even with the same number of quiet
+	// ports as before. Never wait for the third, consistently unused port.
+	assert(!grace.defer(4, 6'000, 5'333, 100'000));
+	assert(!grace.defer(2, 8'001, 5'333, 49'999));
+	assert(grace.defer(6, 8'001, 5'333, 50'000));
+	assert(grace.defer(6, 9'000, 5'333, 80'000));
+	auto arrived = grace.finish(3);
+	assert(arrived.attempted && arrived.recovered);
+	assert(grace.defer(3, 13'331, 5'333, 80'000));
+	assert(!grace.defer(3, 13'332, 5'333, 80'000));
+	auto missed = grace.finish(0);
+	assert(missed.attempted && !missed.recovered);
+	assert(!grace.defer(3, 6'000, 5'333, 80'000));
+	assert(!grace.finish(3).attempted);
 	reserve r;
 	r.restart(100'000, 91'000, true);
 	assert(r.update(1, 90'000, 98'999, 1.f) == 1.f && r.target == 100'000);

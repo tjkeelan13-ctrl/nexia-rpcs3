@@ -165,8 +165,10 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 	{
 #ifdef RPCS3_UWP
 		const auto submit_time = get_system_time();
+		m_uwp_graphics.current.scale = RSX(m_ctx)->resolution_scaling_config.scale_percent;
 		uwp_gameplay::current_submit = {submit_time, RSX(m_ctx)->performance_counters.idle_time.load(),
-			vk::g_uwp_fence_wait_us.load(), vk::g_uwp_submit_us.load(), uwp_pacing::snapshot(submit_time)};
+			vk::g_uwp_fence_wait_us.load(), vk::g_uwp_submit_us.load(), uwp_pacing::snapshot(submit_time),
+			m_uwp_graphics.current};
 #endif
 		switch (VkResult error = m_swapchain->present(ctx->present_wait_semaphore, ctx->present_image))
 		{
@@ -237,7 +239,12 @@ void VKGSRender::queue_swap_request()
 
 	if (m_swapchain->is_headless())
 	{
-		m_swapchain->end_frame(*m_current_command_buffer, m_current_frame->present_image);
+#ifdef RPCS3_UWP
+		if (!m_uwp_graphics.current.direct)
+#endif
+		{
+			m_swapchain->end_frame(*m_current_command_buffer, m_current_frame->present_image);
+		}
 		close_and_submit_command_buffer();
 	}
 	else
@@ -250,6 +257,10 @@ void VKGSRender::queue_swap_request()
 
 	// Set up a present request for this frame as well
 	present(m_current_frame);
+#ifdef RPCS3_UWP
+	m_uwp_graphics.next_frame(uwp_pacing::active.load(std::memory_order_relaxed),
+		uwp_graphics::slow_readback.exchange(false, std::memory_order_relaxed));
+#endif
 
 	// Grab next cb in line and make it usable
 #ifdef RPCS3_UWP
@@ -928,6 +939,19 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 
 			direct_fbo->release();
 		}
+#ifdef RPCS3_UWP
+		else if (uwp_pacing::active.load(std::memory_order_relaxed) && m_swapchain->is_headless() &&
+			uwp_graphics::direct_copy(image_to_flip->format() == VK_FORMAT_B8G8R8A8_UNORM,
+				image_to_flip->samples() == 1, has_overlay || g_cfg.video.debug_overlay || need_media_capture ||
+				m_output_scaling == output_scaling_mode::fsr, buffer_width, buffer_height,
+				m_swapchain_dims.width, m_swapchain_dims.height, aspect_ratio.x1, aspect_ratio.y1, aspect_ratio.x2, aspect_ratio.y2) &&
+			m_swapchain->read_surface(*m_current_command_buffer, m_current_frame->present_image, *image_to_flip))
+		{
+			// Read directly into this image's host buffer instead of blitting to
+			// an intermediate image and then transferring the same pixels again.
+			m_uwp_graphics.current.direct = true;
+		}
+#endif
 		else
 		{
 			// Do raw transfer here as there is no image object associated with textures owned by the driver (TODO)

@@ -455,6 +455,10 @@ public:
 	// port. Deliberately not serialized: a savestate that reloads into the same condition may report it
 	// again, which is harmless and arguably useful.
 	std::array<bool, AUDIO_PORT_COUNT> m_front_only_reported{};
+#ifdef RPCS3_UWP
+	// Written and read exclusively by the mixer during the same tag check.
+	u32 m_uwp_started_mask{}, m_uwp_missing_mask{};
+#endif
 
 	// Periods since each port last moved one of its buffer tags, saturating. Tells a port that fills only
 	// its front channels apart from one that is merely between two passes of a channel by channel write,

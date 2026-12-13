@@ -48,6 +48,8 @@ namespace vk
 			}, [&]
 			{
 				const u64 ready = get_system_time();
+				if (ready - start > 30'000)
+					uwp_graphics::slow_readback.store(true, std::memory_order_relaxed);
 				auto& buffer = swapchain_images[job.image].second;
 				uwp_present_frame(buffer->get_pixels(), job.width, job.height, ready - start, job.source);
 				buffer->free_pixels();
@@ -117,6 +119,7 @@ namespace vk
 				destroy(false);
 
 			uwp_get_display_size(m_width, m_height);
+			uwp_graphics::slow_readback = false;
 			init_swapchain_images(dev, 3);
 
 			m_fences.resize(swapchain_images.size());

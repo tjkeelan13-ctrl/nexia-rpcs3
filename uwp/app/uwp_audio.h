@@ -19,6 +19,15 @@ namespace uwp_audio
 		return queued_us <= 10'000 ? period : period + period / 2;
 	}
 
+	// Observe only the count of very quiet PS3 mixes. A full host queue
+	// can still contain silence. No samples are stored or sent.
+	inline bool quiet_mix(const float* samples, u32_t count)
+	{
+		for (u32_t i = 0; i < count; ++i)
+			if (samples[i] > 0.0001f || samples[i] < -0.0001f) return false;
+		return true;
+	}
+
 	// XAudio owns submitted storage until OnBufferEnd, even across callbacks.
 	// No allocation, waiting, logging or I/O on the audio thread.
 	struct slot_pool
@@ -56,6 +65,7 @@ namespace uwp_audio
 	{
 		std::atomic<u64_t> requested_us{}, missing_us{};
 		std::atomic<u32_t> short_callbacks{}, empty_blocks{}, partial_blocks{}, mixed_blocks{}, rejected{};
+		std::atomic<u32_t> grace_blocks{}, recovered_blocks{}, quiet_blocks{};
 		std::atomic<u32_t> target_ms{};
 		std::atomic<bool> stretching{}, recovery{};
 		void output(u32_t requested, u32_t supplied, u32_t rate)

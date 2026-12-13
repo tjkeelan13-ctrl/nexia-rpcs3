@@ -14,7 +14,7 @@ def main():
              "RSXThread.cpp", "RSXDisplayEngine.cpp", "cellAudio.cpp", "XAudio2Backend.cpp", "lv2.cpp", "sys_fs.cpp", "nv406e.cpp",
              "overlay_user_list_dialog.cpp", "cellSysutil.cpp", "cellSsl.cpp", "np_handler.cpp", "sceNp.cpp", "audio_resampler.cpp",
              "VKGSRender.cpp", "VKFragmentProgram.cpp", "GLSLCommon.cpp", "RegisterDependencyPass.cpp", "FragmentProgramDecompiler.cpp",
-             "VKPresent.cpp", "VKTextureCache.cpp", "VKShaderInterpreter.cpp", "instance.cpp", "swapchain.cpp",
+             "VKPresent.cpp", "VKDraw.cpp", "VKTextureCache.cpp", "VKShaderInterpreter.cpp", "instance.cpp", "swapchain.cpp",
              "bin_patch.cpp", "SPUThread.cpp", "cellCamera.cpp", "cellFont.cpp", "cellGame.cpp", "cellGifDec.cpp",
              "cellRec.cpp", "cellSail.cpp", "sys_ppu_thread_.cpp", "serialization_ext.cpp",
              "ProgramStateCache.cpp", "SPUCommonRecompiler.cpp", "SPULLVMRecompiler.cpp", "cellAdec.cpp", "cellVdec.cpp"}

@@ -1305,6 +1305,8 @@ void VKGSRender::uwp_trim_texture_cache()
 
 	const auto mem_info = m_device->get_memory_mapping();
 	const u64 used = vk::vmm_get_application_memory_usage(mem_info.device_local);
+	m_uwp_graphics.current.used_mib = static_cast<u32>(used >> 20);
+	m_uwp_graphics.current.budget_mib = static_cast<u32>(mem_info.device_local_total_bytes >> 20);
 	if (!mem_info.device_local_total_bytes || used < (mem_info.device_local_total_bytes / 100) * 85)
 	{
 		return;
@@ -1317,6 +1319,7 @@ void VKGSRender::uwp_trim_texture_cache()
 		return;
 	}
 
+	const u64 trim_start = get_system_time();
 	// Hard sync first, as on_vram_exhausted does, so nothing in flight still uses the textures
 	flush_command_queue(true, true);
 	g_fxo->get<vk::driver_manager_thread>().drain();
@@ -1350,6 +1353,8 @@ void VKGSRender::uwp_trim_texture_cache()
 		m_samplers_dirty.store(true);
 	}
 
+	m_uwp_graphics.current.trimmed = true;
+	m_uwp_graphics.current.trim_us = get_system_time() - trim_start;
 	rsx_log.warning("UWP: video memory at %lluM of %lluM, trimmed the texture cache on the frame boundary (%s)",
 		used >> 20, mem_info.device_local_total_bytes >> 20, relieved ? "textures evicted" : "nothing to evict");
 
@@ -2714,6 +2719,9 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore 
 	}
 
 	m_current_command_buffer->submit(primary_submit_info, force_flush);
+#ifdef RPCS3_UWP
+	m_uwp_graphics.submitted();
+#endif
 
 	m_queue_status.clear(flush_queue_state::flushing);
 }
@@ -2731,6 +2739,18 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 		return true;
 	}
 
+#ifdef RPCS3_UWP
+	// Only split completed draws at a pass boundary. Keep the normal
+	// submission path, including DMA ordering, label releases and fences.
+	if (m_draw_fbo && !layout.ignore_change && m_uwp_graphics.active() &&
+		!m_occlusion_query_active && !vk::is_uninterruptible() &&
+		!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
+			vk::command_buffer::cb_has_conditional_render)) &&
+		m_uwp_graphics.at_target_change(get_system_time()))
+	{
+		flush_command_queue();
+	}
+#endif
 	res()->surface_cache.prepare_render_target(*m_current_command_buffer,
 		m_ctx->fb.layout.color_format, m_ctx->fb.layout.depth_format,
 		m_ctx->fb.layout.width, m_ctx->fb.layout.height,

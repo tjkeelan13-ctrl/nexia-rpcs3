@@ -1,0 +1,74 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+
+namespace uwp_graphics
+{
+	using word = std::uint32_t;
+	using us = std::uint64_t;
+
+	// The raw copy is legal only for a pixel-for-pixel presentation. Calibration,
+	// stereo, FSR, overlays and capture all retain the complete compositor.
+	inline constexpr bool direct_copy(bool bgra, bool single_sample, bool effects,
+		word width, word height, word output_width, word output_height,
+		int left, int top, int right, int bottom)
+	{
+		return bgra && single_sample && !effects && width && height &&
+			width == output_width && height == output_height && !left && !top &&
+			right == static_cast<int>(width) && bottom == static_cast<int>(height);
+	}
+
+	// The copy worker publishes one hint. A slow frame opens a short window
+	// for overlapping command recording with execution. Never wait on this hint.
+	inline std::atomic<bool> slow_readback{};
+
+	struct frame
+	{
+		word scale = 100, used_mib{}, budget_mib{}, draws{}, batches{};
+		us trim_us{};
+		bool direct{}, trimmed{};
+	};
+
+	struct scheduler
+	{
+		frame current{};
+		word remaining{}, pending{};
+		us first_draw{};
+
+		void submitted()
+		{
+			pending = 0;
+			first_draw = 0;
+		}
+
+		void next_frame(bool enabled, bool late)
+		{
+			current = {};
+			submitted();
+			if (!enabled) remaining = 0;
+			else if (late) remaining = 8;
+			else if (remaining) --remaining;
+		}
+
+		bool active() const { return remaining && current.batches < 2; }
+
+		template<typename Clock>
+		void drew(Clock clock)
+		{
+			++current.draws;
+			if (active() && !pending++) first_draw = clock();
+		}
+
+		// Only submit at an existing target change. The next draw will be
+		// opening a new render pass anyway. A normal submit resets the budget
+		// of pending draws, so already finely split command lists stay intact.
+		bool at_target_change(us now)
+		{
+			if (!active() || pending < 96 || now < first_draw || now - first_draw < 4'000) return false;
+			++current.batches;
+			submitted();
+			return true;
+		}
+	};
+}

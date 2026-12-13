@@ -578,6 +578,10 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 	u32 in_progress = 0;
 	u32 untouched = 0;
 	u32 incomplete = 0;
+#ifdef RPCS3_UWP
+	static_assert(AUDIO_PORT_COUNT <= 32);
+	m_uwp_started_mask = m_uwp_missing_mask = 0;
+#endif
 
 	for (u32 port_index = 0; port_index < ports.size(); port_index++)
 	{
@@ -587,6 +591,9 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 		active++;
 
 		if (!port.num_channels) continue;
+#ifdef RPCS3_UWP
+		m_uwp_started_mask |= 1u << port_index;
+#endif
 
 		auto port_buf = get_buffer(port);
 
@@ -654,6 +661,9 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 			{
 				// nothing has been written at all, or this port has not settled yet
 				untouched++;
+#ifdef RPCS3_UWP
+				m_uwp_missing_mask |= 1u << port_index;
+#endif
 			}
 			else
 			{
@@ -917,6 +927,13 @@ void cell_audio_thread::operator()()
 
 #ifdef RPCS3_UWP
 	uwp_recovery::reserve recovery;
+	uwp_recovery::stream_grace grace;
+	const auto finish_grace = [&](u32 written)
+	{
+		const auto result = grace.finish(written);
+		if (result.attempted) ++uwp_audio::totals.grace_blocks;
+		if (result.recovered) ++uwp_audio::totals.recovered_blocks;
+	};
 #endif
 	u32 untouched_expected = 0;
 
@@ -1005,6 +1022,7 @@ void cell_audio_thread::operator()()
 				if (cfg.uwp_recovery_enabled)
 				{
 					ringbuffer->process_resampled_data();
+					grace = {};
 					recovery.restart(cfg.desired_buffer_duration, uwp_audio::totals.missing_us.load(), !m_counter);
 					uwp_audio::totals.target_ms = static_cast<u32>(recovery.target / 1000);
 				}
@@ -1158,6 +1176,9 @@ void cell_audio_thread::operator()()
 			{
 				// no need to mix, just enqueue silence and advance time
 				cellAudio.trace("enqueuing silence: no active ports, enqueued_buffers=%llu", enqueued_buffers);
+#ifdef RPCS3_UWP
+				grace = {};
+#endif
 				ringbuffer->enqueue_silence();
 				untouched_expected = 0;
 				advance(timestamp);
@@ -1168,6 +1189,18 @@ void cell_audio_thread::operator()()
 			//cellAudio.error("active=%u, in_progress=%u, untouched=%u, incomplete=%u", active_ports, in_progress, untouched, incomplete);
 			bool waited_long_enough = false;
 
+#ifdef RPCS3_UWP
+			const auto deadline = untouched == active_ports ? cfg.fully_untouched_timeout : partial_timeout;
+			if (cfg.uwp_recovery_enabled && untouched && !g_cfg.audio.disable_sampling_skip &&
+				(untouched <= untouched_expected || time_since_last_period > deadline) &&
+				grace.defer(m_uwp_missing_mask, time_since_last_period, cfg.audio_block_period, enqueued_playtime))
+			{
+				// Re-check the guest data and queue reserve on each poll. Keep
+				// this entirely on the mixer thread, away from XAudio callbacks.
+				thread_ctrl::wait_for(500);
+				continue;
+			}
+#endif
 			if (untouched > untouched_expected)
 			{
 				// Games may sometimes "skip" audio periods entirely if they're falling behind (a sort of "frameskip" for audio)
@@ -1183,6 +1216,7 @@ void cell_audio_thread::operator()()
 					{
 						// There's no audio in any buffer, simply advance time and hope the game recovers
 #ifdef RPCS3_UWP
+						finish_grace(0);
 						++uwp_audio::totals.empty_blocks;
 #endif
 						cellAudio.trace("advancing time: untouched=%u/%u (expected=%u), enqueued_buffers=%llu", untouched, active_ports, untouched_expected, enqueued_buffers);
@@ -1211,6 +1245,7 @@ void cell_audio_thread::operator()()
 			{
 				// There's no audio in the buffers, simply advance time
 #ifdef RPCS3_UWP
+				finish_grace(0);
 				++uwp_audio::totals.empty_blocks;
 #endif
 				cellAudio.trace("enqueuing silence: untouched=%u/%u (expected=%u), enqueued_buffers=%llu", untouched, active_ports, untouched_expected, enqueued_buffers);
@@ -1240,7 +1275,10 @@ void cell_audio_thread::operator()()
 
 #ifdef RPCS3_UWP
 			if (cfg.uwp_recovery_enabled)
+			{
+				finish_grace(m_uwp_started_mask & ~m_uwp_missing_mask);
 				untouched_expected = uwp_recovery::after_mix(untouched_expected, active_ports);
+			}
 			if (untouched) ++uwp_audio::totals.partial_blocks;
 			++uwp_audio::totals.mixed_blocks;
 #endif
@@ -1305,6 +1343,10 @@ void cell_audio_thread::operator()()
 			fmt::throw_exception("Unsupported channel count in cell_audio_config: %d", cfg.audio_channels);
 		}
 
+#ifdef RPCS3_UWP
+		if (cfg.buffering_enabled && uwp_audio::quiet_mix(buf, cfg.audio_buffer_length))
+			++uwp_audio::totals.quiet_blocks;
+#endif
 		// Enqueue
 		ringbuffer->enqueue();
 

@@ -62,4 +62,29 @@ namespace uwp_recovery
 	{
 		return active ? std::min(expected, active - 1) : 0;
 	}
+
+	// A count of silent ports cannot distinguish a quiet effects channel
+	// from a newly late voice channel. Only protect ports written in the
+	// preceding period, and only when the usual policy would give up.
+	struct stream_grace
+	{
+		unsigned last_written{}, waiting{};
+
+		bool defer(unsigned missing, us age, us period, us queued)
+		{
+			const unsigned late = missing & last_written;
+			if (!late || queued < 50'000 || age >= 2 * period + period / 2) return false;
+			waiting |= late;
+			return true;
+		}
+
+		struct result { bool attempted, recovered; };
+		result finish(unsigned written)
+		{
+			const result r{waiting != 0, (waiting & written) != 0};
+			last_written = written;
+			waiting = 0;
+			return r;
+		}
+	};
 }

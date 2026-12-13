@@ -2,6 +2,7 @@
 
 #include "uwp_audio.h"
 #include "uwp_diagnostics.h"
+#include "uwp_graphics.h"
 #include "uwp_pacing.h"
 #include <array>
 #include <algorithm>
@@ -13,7 +14,7 @@ namespace uwp_gameplay
 {
 	using word = std::uint32_t;
 	using wide = std::uint64_t;
-	using row = std::array<word, 60>;
+	using row = std::array<word, 78>;
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
@@ -21,6 +22,7 @@ namespace uwp_gameplay
 	{
 		wide time{}, idle{}, wait{}, submit{};
 		uwp_pacing::timings detail{};
+		uwp_graphics::frame graphics{};
 	};
 	inline thread_local submission current_submit;
 
@@ -29,13 +31,15 @@ namespace uwp_gameplay
 		submission rsx{};
 		wide requested{}, missing{};
 		word short_calls{}, rejected{}, mixed{}, empty{}, partial{}, pipelines{}, spu{};
+		word recovered{}, grace{}, quiet{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
 	{
 		const auto& a = uwp_audio::totals;
 		return {rsx, a.requested_us.load(), a.missing_us.load(), a.short_callbacks.load(),
-			a.rejected.load(), a.mixed_blocks.load(), a.empty_blocks.load(), a.partial_blocks.load(), pipelines, spu};
+			a.rejected.load(), a.mixed_blocks.load(), a.empty_blocks.load(), a.partial_blocks.load(), pipelines, spu,
+			a.recovered_blocks.load(), a.grace_blocks.load(), a.quiet_blocks.load()};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -73,6 +77,7 @@ namespace uwp_gameplay
 				data[50] += waits.flip >= (us + 1) / 2;
 				data[51] += waits.service >= (us + 1) / 2;
 				data[52] += waits.slept >= (us + 1) / 2;
+				data[61] += fence >= (us + 1) / 2;
 			}
 			if (us > data[6])
 			{
@@ -108,6 +113,23 @@ namespace uwp_gameplay
 			data[57] = std::max(data[57], narrow(waits.longest));
 			data[58] += semaphore > uwp_pacing::sync_target;
 			data[59] = narrow(wide{data[59]} + waits.dma);
+			const auto& gpu = now.rsx.graphics;
+			data[60] = gpu.scale;
+			data[62] += fence > 50'000;
+			data[63] = std::max(data[63], narrow(fence));
+			data[64] = narrow(wide{data[64]} + fence);
+			data[65] = std::max(data[65], gpu.used_mib);
+			data[66] = std::max(data[66], gpu.budget_mib);
+			data[67] += gpu.trimmed;
+			data[68] = narrow(wide{data[68]} + gpu.trim_us);
+			// 69 and 70 are sampled by the existing app memory monitor.
+			data[71] += gpu.direct;
+			data[72] += gpu.batches;
+			data[73] = narrow(wide{data[73]} + gpu.draws);
+			data[74] += narrow(delta(now.recovered, prev.recovered));
+			data[75] += narrow(delta(now.grace, prev.grace));
+			data[76] += narrow(delta(now.quiet, prev.quiet));
+			data[77] += gpu.batches != 0;
 			data[15] += narrow(delta(now.pipelines, prev.pipelines));
 			data[16] += narrow(delta(now.spu, prev.spu));
 			requested += delta(now.requested, prev.requested);
@@ -200,6 +222,14 @@ namespace uwp_gameplay
 			}
 			previous = values;
 			started = true;
+		}
+
+		void sample_memory(word used_mib)
+		{
+			std::lock_guard guard(lock);
+			if (!started || !used_mib) return;
+			current.data[69] = std::max(current.data[69], used_mib);
+			++current.data[70];
 		}
 
 		void boundary(bool end)

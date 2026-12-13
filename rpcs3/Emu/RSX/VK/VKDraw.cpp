@@ -5,6 +5,9 @@
 
 #include "VKAsyncScheduler.h"
 #include "VKGSRender.h"
+#ifdef RPCS3_UWP
+#include "Emu/Cell/timers.hpp"
+#endif
 #include "vkutils/buffer_object.h"
 #include "vkutils/chip_class.h"
 #include <vulkan/vulkan_core.h>
@@ -1424,6 +1427,9 @@ bool VKGSRender::end_draw()
 	}
 
 	res()->surface_cache.on_write(m_ctx->fb.layout.color_write_enabled, m_ctx->fb.layout.zeta_write_enabled);
+#ifdef RPCS3_UWP
+	m_uwp_graphics.drew([] { return get_system_time(); });
+#endif
 
 	return true;
 }

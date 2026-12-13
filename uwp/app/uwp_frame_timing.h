@@ -16,10 +16,14 @@ namespace uwp_timing
 		std::uint64_t missing_us{}, source_us{}, idle_us{}, wait_us{};
 		std::uint64_t sync_max{}, single_max{};
 		std::uint32_t sync_misses{};
+		std::uint64_t max_fence{};
+		std::uint32_t fence_late{}, direct{}, batches{};
 
 		void add(std::uint64_t us, std::uint64_t fence = 0, std::uint64_t copy = 0)
 		{
 			time += us;
+			max_fence = std::max(max_fence, fence);
+			fence_late += us > 50'000 && fence >= (us + 1) / 2;
 			// Keep the fence and copy measurements from the same frame.
 			if (us > longest)
 			{
@@ -70,6 +74,8 @@ namespace uwp_timing
 			if (testing && trial.time < 30'000'000)
 			{
 				trial.add(now - last, fence, copy);
+				trial.direct += source.graphics.direct;
+				trial.batches += source.graphics.batches;
 				trial.missing_us += missed;
 				const auto sync = uwp_gameplay::delta(source.detail.semaphore, old.detail.semaphore);
 				trial.sync_max = std::max(trial.sync_max, sync);

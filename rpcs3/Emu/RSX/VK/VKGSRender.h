@@ -16,6 +16,9 @@
 #include "VKOverlays.h"
 #include "VKProgramBuffer.h"
 #include "VKFramebuffer.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_graphics.h"
+#endif
 #include "VKShaderInterpreter.h"
 #include "VKQueryPool.h"
 
@@ -103,6 +106,9 @@ private:
 	std::unique_ptr<vk::program_cache> m_prog_buffer;
 
 	std::unique_ptr<vk::swapchain_base> m_swapchain;
+#ifdef RPCS3_UWP
+	uwp_graphics::scheduler m_uwp_graphics;
+#endif
 	vk::instance m_instance;
 	vk::render_device *m_device;
 

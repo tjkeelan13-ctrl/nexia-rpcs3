@@ -280,6 +280,7 @@ namespace uwp_diagnostics
 				const bool hold = paused || suspended;
 				const auto elapsed = static_cast<number>(std::chrono::duration_cast<std::chrono::seconds>(clock_type::now() - start).count());
 				const auto current = observe(base, built, loaded);
+				if (!hold && enabled) uwp_gameplay::reports.sample_memory(current.work.used_mib);
 				const bool video_started = !d.last.packets && current.packets;
 				const bool error_seen = d.last.errors != current.errors;
 				const auto kind = d.tick(elapsed, current, hold || held, crash);
