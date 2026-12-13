@@ -19,8 +19,18 @@ namespace uwp_diagnostics
 	{
 		fatal = 1, device_lost = 2, memory_error = 4, ppu = 8, graphics = 16,
 		stop_timeout = 32, frame_gap = 64, resumed = 128, heap_error = 256, spu = 512, link_error = 1024,
-		rsx_queue_busy = 2048
+		rsx_queue_busy = 2048, certificate_abort = 4096, guest_access = 8192
 	};
+
+	// Non-fatal context, accumulated for the current boot. No certificate
+	// names, contents, addresses, error strings or game IDs are recorded.
+	enum certificate_context : std::uint32_t
+	{
+		cert_sized = 1u << 14, cert_copied = 1u << 15, cert_empty = 1u << 16, cert_missing = 1u << 17,
+		cert_io = 1u << 18, cert_no_buffer = 1u << 19, cert_short = 1u << 20, cert_address = 1u << 21
+	};
+	constexpr std::uint32_t certificate_mask = 0xffu << 14;
+	constexpr std::uint32_t report_mask = certificate_mask | ((1u << 14) - 1);
 
 	struct progress
 	{

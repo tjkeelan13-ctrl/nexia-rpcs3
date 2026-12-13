@@ -83,11 +83,12 @@ namespace uwp_diagnostics
 		{
 			std::lock_guard guard(queue_mutex);
 			if (!enabled) return;
-			auto pending = uwp_gameplay::reports.take();
+			number context = 0;
+			auto pending = uwp_gameplay::reports.take(&context);
 			if (!pending) return;
 			(*pending)[7] = memory.used_mib;
 			(*pending)[8] = memory.limit_mib;
-			const auto body = encode_gameplay(random_id(), RPCS3_XBOX_VERSION, *pending);
+			const auto body = encode_gameplay(random_id(), RPCS3_XBOX_VERSION, *pending, context);
 			if (!valid(body)) return;
 			for (number i = 0; i < performance_slots; ++i)
 			{

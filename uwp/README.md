@@ -394,3 +394,26 @@ The selected username supplies PS3 user lookups, the local nickname and the simu
 **Settings > Audio recovery** defaults to the LittleBigPlanet platform trilogy. Choose All games to try other titles, or Off to compare the standard mixer. Recovery requires buffering of at least 75 ms and yields to manual time stretching. It gives a late block another chance after a quiet stream resumes. SoundTouch temporarily lowers tempo by up to 12% while preserving pitch when the queue runs low. After 8 ms of cumulative unfilled output, a shorter target rises to 150 ms for the session. Longer settings stay unchanged. This may add audible delay or tempo changes and cannot restore missing source audio. The pause menu shows the current target as Adaptive when active.
 
 Detailed graphics thread sampling is opt-in with a LocalState/rsx_trace file. Normal pause counters and optional paired summaries remain available. For a repeatable comparison, press **View + Menu > 30-second test** at the same point in a level. Play for 30 active seconds and pause again to see the result. Do two warm runs with the same players and settings. Compare gaps over 50 ms and audio shortage alongside FPS. The same menu works during PS3 system menu testing. A paired console sends the completed test as format 7 with field 29 set to 5. Paused time is excluded. An incomplete run can still end as an ordinary stop report. No game title is transmitted. Compare runs of the same scene separately from startup and system menus.
+
+## Xbox beta 0.1.35.33
+
+### PS3 certificate loading
+
+This hotfix addresses a loading crash reported as `Function aborted: cellSslCertificateLoader`. Update in place with the same drive. Keep the firmware, profiles and compiled caches. Launch the same game with the same settings. Check whether it reaches the title screen and the first interactive section. Only then use **View + Menu → 30-second test** to compare audio and frame pacing.
+
+The PS3 certificate loader now counts requested firmware files without reading their contents during size queries. It preserves the normal certificate order, reads binary data into a bounded temporary bundle, checks the supplied capacity and uses the emulator's checked memory writes. A zero or short destination cannot trigger a large clear or partial copy. Empty selections need no copy. An unavailable set, incomplete read or unwritable destination returns a PS3 error. No replacement trust roots are supplied. Network certificate checks and the Xbox connection to the diagnostics service are unchanged.
+
+Paired reports can now identify a certificate loader abort (4096) or a guest access violation (8192). The additional flags below are cumulative outcomes since boot. They can appear in ordinary gameplay reports as well as incidents. A title can make several calls. A rejected request can be followed by a successful copy. These flags do not include certificate bytes, addresses, paths or user information.
+
+| Flag | Outcome |
+| ---: | --- |
+| 16384 | Size returned |
+| 32768 | Bundle copied |
+| 65536 | Empty selection |
+| 131072 | None of the requested certificates were available |
+| 262144 | Read failed or bundle exceeded the size limit |
+| 524288 | Missing or zero-length output |
+| 1048576 | Buffer too short |
+| 2097152 | Guest destination unavailable |
+
+The host tests cover size queries, certificate ordering, exact fits, missing files, empty requests, a file growing after the size query, short reads, invalid destinations and guard bytes around the output. They cannot determine which arguments a particular game passed on a console. Existing audio recovery and profile behavior are unchanged.

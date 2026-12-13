@@ -12,7 +12,7 @@ def main():
              "cellVpost.cpp", "RSXZCULL.cpp", "VKPipelineCompiler.cpp", "VKProgramPipeline.cpp", "PPUThread.cpp", "sys_rsx.cpp", "BufferUtils.cpp",
              "PadHandler.cpp", "pad_types.cpp", "cellPad.cpp", "RSXFIFO.cpp", "cellJpgDec.cpp", "cellSaveData.cpp",
              "RSXThread.cpp", "cellAudio.cpp", "XAudio2Backend.cpp",
-             "overlay_user_list_dialog.cpp", "cellSysutil.cpp", "np_handler.cpp", "audio_resampler.cpp",
+             "overlay_user_list_dialog.cpp", "cellSysutil.cpp", "cellSsl.cpp", "np_handler.cpp", "audio_resampler.cpp",
              "VKGSRender.cpp", "VKFragmentProgram.cpp", "GLSLCommon.cpp", "RegisterDependencyPass.cpp", "FragmentProgramDecompiler.cpp",
              "VKPresent.cpp", "VKTextureCache.cpp", "VKShaderInterpreter.cpp", "instance.cpp", "swapchain.cpp",
              "bin_patch.cpp", "SPUThread.cpp", "cellCamera.cpp", "cellFont.cpp", "cellGame.cpp", "cellGifDec.cpp",

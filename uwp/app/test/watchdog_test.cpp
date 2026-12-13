@@ -36,7 +36,8 @@ int main()
 	assert(!valid(body.substr(0, 18)));
 	assert(!valid(encode(event::test, id, "0.1.35.23|user", 0, 0, d)));
 	assert(!valid(encode(event::stall, "https://example.com/path?secret=1", "0.1.35.23", 0, 0, d)));
-	assert(!valid(encode(event::stall, id, "0.1.35.24", 4096, 0, d)));
+	assert(!valid(encode(event::stall, id, "0.1.35.33", report_mask + 1, 0, d)));
+	assert(valid(encode(event::failure, id, "0.1.35.33", report_mask, 0, d)));
 	assert(valid(encode(event::interrupted, id, "0.1.35.24", 4095, UINT32_MAX, d)));
 	assert(valid(encode(event::previous, id, "0.0.0.0", 64, 0, detector{})));
 	std::cout << body << '\n';
@@ -58,6 +59,11 @@ int main()
 	assert((classify("LLVM: Failed to load module E:/private") & link_error) != 0);
 	assert((classify("UWP stall: no new frame") & frame_gap) != 0);
 	assert(classify("unrelated game message https://private") == 0);
+	assert(classify("Function aborted: cellSslCertificateLoader") == certificate_abort);
+	assert(!classify("cellSslCertificateLoader(flag=0)"));
+	assert(classify("Access violation writing location 0x00 (unmapped memory)") == guest_access);
+	assert(recovered_faults("·F PPU: Function aborted: cellSslCertificateLoader\n·F VM: Access violation reading location 0x00\n", "", "") ==
+		(fatal | ppu | guest_access | certificate_abort));
 	// Newly supported startup counters are appended after the original pause flag.
 	detector startup;
 	observation playing{};

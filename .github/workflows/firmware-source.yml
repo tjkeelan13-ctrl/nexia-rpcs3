@@ -23,6 +23,8 @@ on:
       - 'uwp/app/uwp_profile_store.h'
       - 'rpcs3/Emu/Cell/Modules/cellAudio.h'
       - 'rpcs3/Emu/Cell/Modules/cellSysutil.cpp'
+      - 'rpcs3/Emu/Cell/Modules/cellSsl*'
+      - 'uwp/app/uwp_certificate.h'
       - 'rpcs3/Emu/Cell/Modules/cellSaveData.cpp'
       - 'rpcs3/Emu/NP/np_handler.cpp'
       - 'rpcs3/Emu/RSX/Overlays/overlay_user_list_dialog.cpp'

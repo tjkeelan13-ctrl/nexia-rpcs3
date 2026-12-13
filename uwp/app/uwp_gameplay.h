@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_audio.h"
+#include "uwp_diagnostics.h"
 #include <array>
 #include <algorithm>
 #include <cstdint>
@@ -115,12 +116,15 @@ namespace uwp_gameplay
 		window current{};
 		counters previous{};
 		std::optional<row> ready;
+		word ready_context{};
 		bool first = true, started = false, testing = false;
 
 		void finish(word reason)
 		{
 			if (current.time < 5'000'000 || current.data[1] < 2) return;
 			ready = current.summarize(reason);
+			// A new boot can clear the flags before the uploader takes this window.
+			ready_context = uwp_diagnostics::flags.load() & uwp_diagnostics::certificate_mask;
 			current = {};
 			first = false;
 			testing = false;
@@ -168,10 +172,11 @@ namespace uwp_gameplay
 			started = false;
 		}
 
-		std::optional<row> take()
+		std::optional<row> take(word* context = nullptr)
 		{
 			std::lock_guard guard(lock);
 			auto out = ready;
+			if (context) *context = out ? ready_context : 0;
 			ready.reset();
 			return out;
 		}

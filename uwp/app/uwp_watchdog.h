@@ -86,6 +86,9 @@ namespace uwp_diagnostics
 		if (has("OUT_OF_") || has("out of memory") || has("Out of memory") || has("out of video") ||
 			has("bad_alloc") || has("allocation failed")) bits |= memory_error;
 		if (has("PPU") || has("LLVM") || has("ppu_initialize")) bits |= ppu;
+		if (has("Function aborted: cellSslCertificateLoader")) bits |= certificate_abort;
+		if (has("Access violation reading location") || has("Access violation writing location") ||
+			has("Access violation executing location")) bits |= guest_access;
 		if (has("RSX") || has("Vulkan") || has("VK_")) bits |= graphics;
 		if (has("SPU")) bits |= spu;
 		if (has("Stopping emulator took too long")) bits |= stop_timeout;
@@ -147,9 +150,9 @@ namespace uwp_diagnostics
 
 	// Gameplay summaries have one fixed 30-counter row. Keep the original
 	// incident format and its 19/27-counter checkpoints fully compatible.
-	inline std::string encode_gameplay(std::string_view id, std::string_view version, const uwp_gameplay::row& values)
+	inline std::string encode_gameplay(std::string_view id, std::string_view version, const uwp_gameplay::row& values, number context = 0)
 	{
-		std::string result = "7|" + std::string(id) + "|" + std::string(version) + "|0|0|";
+		std::string result = "7|" + std::string(id) + "|" + std::string(version) + "|" + std::to_string(context) + "|0|";
 		for (number value : values)
 		{
 			result += std::to_string(value);
@@ -180,7 +183,9 @@ namespace uwp_diagnostics
 			return true;
 		};
 		for (int i = 0; i < 4; ++i) if (!take(i == 3 ? '|' : '.', 65535)) return false;
-		if (!take('|', gameplay ? 0 : 4095) || !take('|', gameplay ? 0 : UINT32_MAX)) return false;
+		number bits = 0;
+		if (!take('|', report_mask, &bits) || (gameplay && (bits & ~certificate_mask)) ||
+			!take('|', gameplay ? 0 : UINT32_MAX)) return false;
 		if (gameplay)
 		{
 			uwp_gameplay::row counts{};
@@ -219,7 +224,7 @@ namespace uwp_diagnostics
 		const auto to = checkpoint.find('|', from);
 		number bits{};
 		std::from_chars(checkpoint.data() + from, checkpoint.data() + to, bits);
-		checkpoint.replace(from, to - from, std::to_string(bits | (extra & 4095u)));
+		checkpoint.replace(from, to - from, std::to_string(bits | (extra & report_mask)));
 		return checkpoint;
 	}
 }
