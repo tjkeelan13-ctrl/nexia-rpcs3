@@ -20,11 +20,11 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
-      TAG: v0.1.35.33
-      SOURCE_SHA: 240b9818176ab6ea0d68c48f2f5b8b2c7fe67fb1
-      BUILD_RUN: '49046140116'
-      ARTIFACT_ID: '16647048463'
-      ARCHIVE_SHA256: fac31afcd06182230bdc84dc90c74b25a0931aad1ea0db01d807d86af71137ed
+      TAG: v0.1.35.34
+      SOURCE_SHA: 54d923a3cc9a5e1d8f3448221c883fe455078d49
+      BUILD_RUN: '49049532549'
+      ARTIFACT_ID: '16648869019'
+      ARCHIVE_SHA256: 3a208d4486b89eb52b56df14a165e0074bdb91623db9c04f5677711e7c9c3307
     steps:
       - name: Verify the original signed package
         shell: bash
@@ -43,7 +43,7 @@ jobs:
 
           expected=$(gh api "$api/contents/uwp/share/NexiaGameShare.py?ref=$SOURCE_SHA" --jq .sha)
           test "$(sed 's/\r$//' NexiaGameShare.py | git hash-object --stdin)" = "$expected"
-          gh api "$api/actions/runs/49046140142" | jq -e --arg sha "$SOURCE_SHA" '
+          gh api "$api/actions/runs/49049532559" | jq -e --arg sha "$SOURCE_SHA" '
             .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/firmware-source.yml"' >/dev/null
 
       - name: Verify the app and its packaged dependencies for a fresh Xbox
@@ -102,26 +102,23 @@ jobs:
           fi
 
           cat > notes.md <<'NOTES'
-          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.33.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
+          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.34.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
 
-          ## Loading hotfix
+          ## Profile names and player switching
 
-          **Update in place with the same game drive.** Keep the installed firmware, profiles and compiled caches. If a game stopped at **Function aborted: cellSslCertificateLoader**, launch it again with the same settings and check whether it reaches the title screen.
+          **Update in place with the same game drive.** Open **Settings → Profiles** or hold **View + Menu** during a game and choose **Profiles**. Hold **RT** to identify a controller.
 
-          The PS3 certificate loader now checks the output buffer and handles empty requests, missing files and incomplete reads. It copies only complete certificate data, without clearing the rest of the requested buffer. This change leaves network certificate verification intact.
+          - **Rename profile** lets you name any local user, even one without a controller. New names use 3–16 letters, digits, hyphens or underscores. Choose a player and **Create profile** to give a friend their own user.
+          - **Swap profiles with** exchanges two assignments and remembers them on the drive. Choose **Use** to assign an available profile or **Guest** to clear a secondary slot.
+          - **Swap controllers** exchanges two pads immediately for this session. Use it when you are controlling each other's characters. Profiles and saves stay in place.
+          - **Player 1** keeps the current game's saves. Quit to Games and launch again for a different save owner. Restart keeps the current owner. Players 2–4 can press Start to suggest their profile in supported PS3 user pickers. Each game decides whether additional players can save.
+          - New local name and simulated display-name requests reflect renames. Some games cache names until rejoin or relaunch. RPCN identities stay unchanged.
 
-          Paired diagnostic reports now distinguish a certificate loader abort from a general PPU error. They include numeric results for size queries, completed copies and rejected requests. Certificate contents, memory addresses, profiles and raw logs stay on Xbox.
+          ## Returning to Games after caching
 
-          Host tests cover the faulty buffer cases, guard bytes and changed files. Xbox gameplay still needs a console check. [Details and test steps](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/240b9818176ab6ea0d68c48f2f5b8b2c7fe67fb1/uwp/README.md#xbox-beta-013533)
+          If no PS3 certificates are readable, LittleBigPlanet now offers **Repair and play** before caching. Confirm to install PS3 firmware 4.93 from a verified saved copy or an official PlayStation download (about 197 MiB). This replaces the installed firmware and keeps profiles, game saves and compiled caches. The app checks for readable certificates again before launching. You can also install your own PS3UPDAT.PUP from **Install**.
 
-          ## Profiles and game saves
-
-          To keep your progress and change the name shown in games, choose **Settings → Profiles → Rename Player 1**. The original user keeps the same PS3 ID, saves, trophies and save states. New profiles start empty.
-
-          - Open **View + Menu → Profiles** in the Xbox pause menu in any game. Hold RT to identify a pad. The menu shows the active player and counts completed PS3 save requests.
-          - Choose a slot to create or assign a user. Quit to Games and relaunch to change Player 1. Restart keeps the current save owner.
-          - Players 2–4 can press Start to suggest their assigned name when a game opens the PS3 user picker. Confirm in the game. Each title decides when to save and whether additional players can keep separate progress.
-          - Local user names, the PS3 nickname and the simulated display name follow your profiles. Games may show a cached name or an online ID. Your RPCN identity stays unchanged.
+          Games that close with a missing certificate request and no successful query or copy can offer **Repair firmware**. The app rechecks the requested selection locally. The cellSslCertificateLoader buffer safeguards and certificate verification stay enabled. [Guide and Xbox test steps](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/54d923a3cc9a5e1d8f3448221c883fe455078d49/uwp/README.md#xbox-beta-013534)
 
           ## Audio and frame timing
 
@@ -129,7 +126,7 @@ jobs:
 
           **View + Menu → 30-second test** resumes play and measures one scene. Pause again for FPS, gaps over 50 ms, the longest gap and missing audio. Paired consoles send a labeled result to the diagnostics inbox. Repeat with the same players, settings and section of a level. A silent source can still register zero missing output.
 
-          Tests cover local user and save separation, the recovery controller and pause timing. Actual FPS, tutorial audio and multiplayer still need Xbox testing. [Profile and audio guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/240b9818176ab6ea0d68c48f2f5b8b2c7fe67fb1/uwp/README.md#xbox-beta-013532)
+          Tests cover local user and save separation, the recovery controller and pause timing. Actual FPS, tutorial audio and multiplayer still need Xbox testing. [Profile and audio guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/54d923a3cc9a5e1d8f3448221c883fe455078d49/uwp/README.md#xbox-beta-013532)
 
           ## LittleBigPlanet Online
 
@@ -137,7 +134,7 @@ jobs:
 
           Install the matching game updates and back up the drive first. Follow the community server guide for registration and Patchwork. Quit Nexia before moving the drive to a computer. Choose the drive's **dev_hdd0** in [Refresher](https://github.com/LittleBigRefresh/Refresher/releases) using its LBP1/2/3 RPCS3 mode. Reconnect the drive before launching Nexia. Keep the community server URL separate from your RPCN host. Never enter a Sony password.
 
-          The Xbox checks file presence and RPCN login separately. It cannot verify the game patch or guarantee matchmaking. [Setup and test details](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/240b9818176ab6ea0d68c48f2f5b8b2c7fe67fb1/uwp/README.md#xbox-beta-013528)
+          The Xbox checks file presence and RPCN login separately. It cannot verify the game patch or guarantee matchmaking. [Setup and test details](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/54d923a3cc9a5e1d8f3448221c883fe455078d49/uwp/README.md#xbox-beta-013528)
 
           ## Optional diagnostics
 
@@ -165,11 +162,11 @@ jobs:
 
           No games, firmware, licenses, disc keys or public key service are included. Use only trusted sources.
 
-          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/240b9818176ab6ea0d68c48f2f5b8b2c7fe67fb1/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49046140116) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49046140142)
+          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/54d923a3cc9a5e1d8f3448221c883fe455078d49/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49049532549) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49049532559)
 
-          Automated checks cover PS3 certificate loading, the audio reserve, buffer reuse, paired reports, command buffer cleanup, frame delivery, failed GPU waits, pipeline eviction, worker limits, parallel cache budgeting, concurrent shader reads, failed cache writes, controller swaps, pause shortcuts, frame timing, padded YUV frame copies, SPU buffering and work distribution, firmware backup reads, old and new checkpoint formats, the QR flow, ZIP handling and synthetic downloads. Hardware testing is still required.
+          Automated checks cover profile renaming, controller swaps, PS3 certificate loading, the audio reserve, buffer reuse, paired reports, command buffer cleanup, frame delivery, failed GPU waits, pipeline eviction, worker limits, parallel cache budgeting, concurrent shader reads, failed cache writes, controller swaps, pause shortcuts, frame timing, padded YUV frame copies, SPU buffering and work distribution, firmware backup reads, old and new checkpoint formats, the QR flow, ZIP handling and synthetic downloads. Hardware testing is still required.
 
-          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/240b9818176ab6ea0d68c48f2f5b8b2c7fe67fb1/uwp/app/third_party/qrcodegen/qrcodegen.c).
+          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/54d923a3cc9a5e1d8f3448221c883fe455078d49/uwp/app/third_party/qrcodegen/qrcodegen.c).
           NOTES
 
           # The complete ZIP is the primary download for updates and new consoles alike.
