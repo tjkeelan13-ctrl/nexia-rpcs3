@@ -26,18 +26,11 @@ int main()
 		assert(clock.period(last + 500'000, 256, 48000, 10'000, 180'000, true, true) == 5333);
 		assert(!clock.select(last + 500'000, 1, 1, 1));
 		assert(!clock.due && !clock.fraction);
-		assert(!clock.wait_for_writer(0, 100'000, false, false));
-		assert(!clock.wait_for_writer(0, 100'000, true, true));
-		assert(!clock.wait_for_writer(0, 60'000, true, false));
-		assert(clock.wait_for_writer(10, 100'000, true, false));
-		assert(!clock.wait_for_writer(60'010, 180'000, true, false));
-		clock.finish(60'010, 3, false);
-		assert(!clock.wait_for_writer(1'800'010, 180'000, true, false));
-		assert(clock.wait_for_writer(2'060'010, 180'000, true, false));
-		clock.finish(2'065'010, 0, true);
-		for (unsigned i = 0; i < 9; ++i) clock.finish(2'070'010 + i * 5333, 2, true);
+		for (unsigned i = 0; i < 9; ++i) clock.finish(2, true);
 		assert(clock.dormant(2, 1, 1) && !clock.dormant(2, 1, 2) && !clock.dormant(1, 2, 2));
-		clock.finish(2'120'000, 0, true);
+		for (unsigned i = 0; i < 8; ++i) clock.finish(2, true);
+		assert(clock.dormant(2, 1, 0) && !clock.dormant(2, 0, 0) && !clock.dormant(1, 2, 0));
+		clock.finish(0, true);
 		assert(!clock.dormant(2, 1, 1));
 	}
 	using namespace uwp_recovery;

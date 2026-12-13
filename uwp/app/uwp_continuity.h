@@ -1,0 +1,232 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+
+namespace uwp_continuity
+{
+	using us = std::uint64_t;
+	using word = std::uint32_t;
+	inline constexpr unsigned port_count = 8;
+
+	// The audio thread is the only writer of the port data. The callback
+	// publishes counts in separate fields. No samples or guest addresses
+	// are retained. The render thread reads lifetime counter differences.
+	enum field : unsigned
+	{
+		due_empty, due_partial, filled_empty, filled_partial, returned_sound, waited,
+		backoff, pressure, low, spent_us, peak_us, device_quiet_us, device_peak_us,
+		device_gaps, lost_over_music, empty_with_signal, ports
+	};
+	enum lane : unsigned { running, missing, audible, recovered, interrupted, longest, stride };
+	inline constexpr unsigned size = ports + port_count * stride;
+	using readings = std::array<word, size>;
+	inline constexpr bool is_peak(unsigned i)
+	{
+		return i == peak_us || i == device_peak_us || (i >= ports && (i - ports) % stride == longest);
+	}
+	struct counters
+	{
+		std::array<std::atomic<word>, size> n{};
+		void add(unsigned index, word amount = 1)
+		{
+			n[index].fetch_add(amount, std::memory_order_relaxed);
+		}
+		void peak(unsigned index, word amount)
+		{
+			auto old = n[index].load(std::memory_order_relaxed);
+			while (amount > old && !n[index].compare_exchange_weak(old, amount, std::memory_order_relaxed)) {}
+		}
+		readings read()
+		{
+			readings out{};
+			for (unsigned i = 0; i < size; ++i)
+			{
+				out[i] = is_peak(i) ? n[i].exchange(0, std::memory_order_relaxed) : n[i].load(std::memory_order_relaxed);
+			}
+			return out;
+		}
+	};
+	inline counters totals;
+
+	// Process only the bytes actually accepted by the device. Quiet is
+	// measured in approximately 1 ms slices, independent of buffer size.
+	// A silent slice may be intentional. This is not a speech detector.
+	struct output_meter
+	{
+		word run{}, fraction{};
+		struct result
+		{
+			word quiet{}, peak{}, gaps{};
+			void publish(counters& stats) const
+			{
+				if (quiet) stats.add(device_quiet_us, quiet);
+				if (peak) stats.peak(device_peak_us, peak);
+				if (gaps) stats.add(device_gaps, gaps);
+			}
+		};
+		template<class Sample>
+		result submitted(const std::uint8_t* buf, unsigned frames, unsigned channels, unsigned rate)
+		{
+			if (!channels || !rate) return {};
+			const unsigned slice = std::max(1u, rate / 1000);
+			unsigned quiet = 0, peak = 0, gaps = 0;
+			while (frames)
+			{
+				const unsigned count = std::min(slice, frames);
+				bool silent = true;
+				constexpr float threshold = sizeof(Sample) == 2 ? 3.f : 0.0001f;
+				for (unsigned i = 0; i < count * channels; ++i)
+				{
+					Sample value;
+					std::memcpy(&value, buf + i * sizeof(Sample), sizeof(Sample));
+					if (value > threshold || value < -threshold) { silent = false; break; }
+				}
+				if (silent)
+				{
+					const us scaled = us{count} * 1'000'000 + fraction;
+					const auto duration = static_cast<word>(scaled / rate);
+					fraction = static_cast<word>(scaled % rate);
+					quiet += duration;
+					const word before = run;
+					run = std::min(run, 60'000'000u) + duration;
+					peak = std::max(peak, run);
+					gaps += before < 20'000 && run >= 20'000;
+				}
+				else run = 0;
+				buf += count * channels * sizeof(Sample);
+				frames -= count;
+			}
+			return {quiet, peak, gaps};
+		}
+	};
+
+	// A single decision for each guest block, rechecked without holding the
+	// port mutex. The original due-time verdict is kept for comparison
+	// with the result at MIX. Never wait on an intentionally written zero.
+	struct writer_guard
+	{
+		struct history
+		{
+			word recent{}, complete{}, absent{}, misses{};
+			bool was_audible{};
+			us retry{};
+		};
+		std::array<history, port_count> lanes{};
+		word first_active{}, first_missing{}, protect{};
+		us opened{}, until{};
+		bool probed{}, held{};
+
+		bool check(us now, us queued, word active, word holes, word ahead, bool pressure_now,
+			bool pending, counters& stats)
+		{
+			// Keep two complete 10 ms device callbacks and a guest block.
+			// Recheck actual consumption instead of assuming the next
+			// callback runs exactly 10 ms after this first observation.
+			constexpr us floor = 26'000;
+			if (!probed)
+			{
+				probed = true;
+				first_active = active;
+				first_missing = holes & active;
+				if (!first_missing) return false;
+				const bool whole = first_missing == active;
+				stats.add(whole ? due_empty : due_partial);
+				if (pending) stats.add(empty_with_signal);
+				if (queued <= floor + 2'000) { stats.add(low); return false; }
+				if (pressure_now) { stats.add(pressure); return false; }
+				bool recent_sound = false, established = false;
+				for (unsigned i = 0; i < port_count; ++i)
+				{
+					const word bit = 1u << i;
+					const auto& h = lanes[i];
+					if (!(first_missing & bit) || (ahead & bit) || h.absent || now < h.retry) continue;
+					if (!h.recent && (!whole || h.complete < 2)) continue;
+					recent_sound |= h.recent != 0;
+					established |= h.was_audible && h.complete >= 8;
+					protect |= bit;
+				}
+				if (!protect) { stats.add(backoff); return false; }
+				// Spend only existing output. A returning writer can arrive
+				// after the graphics signal clears. Its original deadline
+				// survives that transition and can never extend on a poll.
+				const us limit = !recent_sound ? 6'000 : (pending || whole || established) ? 120'000 : 32'000;
+				opened = now;
+				until = now + std::min(limit, queued - 20'000);
+			}
+			if (active != first_active || pressure_now || queued <= floor || now >= until)
+			{
+				protect = 0;
+				return false;
+			}
+			protect &= holes & ~ahead;
+			if (!protect) return false;
+			held = true;
+			return true;
+		}
+
+		void finish(us now, word active, word holes, word sound, counters& stats)
+		{
+			const bool same = probed && active == first_active;
+			const word returned = same && held ? first_missing & ~holes & sound : 0;
+			if (held)
+			{
+				const auto elapsed = static_cast<word>(std::min<us>(now >= opened ? now - opened : 0, 1'000'000));
+				stats.add(waited);
+				stats.add(spent_us, elapsed);
+				stats.peak(peak_us, elapsed);
+				if (returned) stats.add(returned_sound);
+				if (same && !holes) stats.add(first_missing == active ? filled_empty : filled_partial);
+			}
+			bool masked = false;
+			for (unsigned i = 0; i < port_count; ++i)
+			{
+				const word bit = 1u << i;
+				auto& h = lanes[i];
+				if (!(active & bit)) { h = {}; continue; }
+				const unsigned base = ports + i * stride;
+				stats.add(base + running);
+				if (holes & bit)
+				{
+					stats.add(base + missing);
+					masked |= h.was_audible && sound != 0;
+					h.complete = 0;
+					if (h.absent != UINT32_MAX) ++h.absent;
+					if (same && held && (first_missing & bit))
+					{
+						// An event-driven producer may require the next MIX.
+						// One missed probe backs off that port alone.
+						h.retry = now + (250'000ull << h.misses);
+						h.misses = std::min(h.misses + 1, 3u);
+					}
+				}
+				else
+				{
+					if (sound & bit)
+					{
+						stats.add(base + audible);
+						if (returned & bit) stats.add(base + recovered);
+						if (h.was_audible && h.absent)
+						{
+							stats.add(base + interrupted);
+							stats.peak(base + longest, h.absent);
+						}
+					}
+					h.was_audible = (sound & bit) != 0;
+					h.absent = 0;
+					h.complete = std::min(h.complete + 1, 1024u);
+					if ((returned & bit) || h.complete >= 188) h.misses = 0;
+				}
+				if (sound & bit) h.recent = 12;
+				else if (h.recent) --h.recent;
+			}
+			if (masked) stats.add(lost_over_music);
+			first_active = first_missing = protect = 0;
+			opened = until = 0;
+			probed = held = false;
+		}
+	};
+}

@@ -59,6 +59,68 @@ namespace
 int main()
 {
 	{
+		using namespace uwp_continuity;
+		counters stats;
+		writer_guard guard;
+		auto warm = [&](us t)
+		{
+			assert(!guard.check(t, 175'000, 7, 0, 0, false, false, stats));
+			guard.finish(t, 7, 0, 3, stats);
+		};
+		warm(10);
+		warm(5343);
+		// Only a later port is missing. Keep music and a written quiet
+		// port intact while watching that writer, even after signal release.
+		assert(guard.check(11'000, 174'000, 7, 2, 1, false, true, stats));
+		assert(guard.check(100'000, 84'000, 7, 2, 1, false, false, stats));
+		assert(!guard.check(112'000, 73'000, 7, 0, 1, false, false, stats));
+		guard.finish(112'000, 7, 0, 3, stats);
+		assert(guard.check(118'000, 78'000, 7, 7, 0, false, true, stats));
+		assert(!guard.check(150'000, 26'000, 7, 7, 0, false, true, stats));
+		guard.finish(150'000, 7, 7, 0, stats);
+		warm(155'333);
+		assert(!guard.check(161'000, 170'000, 7, 2, 0, false, true, stats));
+		guard.finish(161'000, 7, 2, 1, stats);
+		warm(166'333);
+		const auto r = stats.read();
+		assert(r[due_partial] == 2 && r[due_empty] == 1 && r[waited] == 2 && r[filled_partial] == 1);
+		assert(r[returned_sound] == 1 && r[peak_us] == 101'000 && r[unsigned(ports) + stride + recovered] == 1);
+		assert(r[unsigned(ports) + stride + interrupted] == 2 && r[lost_over_music] == 1);
+		assert(stats.read()[peak_us] == 0 && stats.read()[waited] == 2);
+		guard = {}; warm(200'000);
+		assert(!guard.check(205'333, 180'000, 7, 2, 2, false, true, stats));
+		guard.finish(205'333, 7, 2, 1, stats);
+		assert(!guard.check(210'666, 180'000, 7, 1, 0, true, true, stats));
+		guard.finish(210'666, 7, 1, 2, stats);
+		assert(!guard.check(216'000, 26'000, 7, 2, 0, false, true, stats));
+		guard.finish(216'000, 7, 2, 1, stats);
+		warm(222'000);
+		assert(!guard.check(227'333, 180'000, 7, 4, 0, false, false, stats));
+		guard.finish(227'333, 7, 4, 3, stats);
+		assert(guard.check(240'000, 180'000, 7, 2, 0, false, false, stats));
+		assert(!guard.check(272'000, 180'000, 7, 2, 0, false, true, stats));
+		guard.finish(272'000, 7, 0, 1, stats);
+		assert(stats.read()[returned_sound] == 1); // A silent late write is not a sound rescue.
+		guard = {};
+		for (unsigned i = 0; i < 9; ++i) warm(300'000 + 5333 * i);
+		assert(guard.check(350'000, 173'000, 7, 2, 0, false, false, stats));
+		assert(guard.check(469'999, 53'000, 7, 2, 0, false, true, stats));
+		assert(!guard.check(470'000, 53'000, 7, 2, 0, false, true, stats));
+		guard.finish(470'000, 7, 2, 1, stats);
+		assert(stats.read()[peak_us] == 120'000);
+		output_meter meter;
+		float pcm[480 * 8]{};
+		const auto* data = reinterpret_cast<const std::uint8_t*>(pcm);
+		for (unsigned i = 0; i < 3; ++i) meter.submitted<float>(data, 480, 8, 48000).publish(stats);
+		pcm[7] = 0.5f;
+		meter.submitted<float>(data, 480, 8, 48000).publish(stats);
+		const auto out = stats.read();
+		assert(out[device_quiet_us] == 39'000 && out[device_peak_us] == 30'000 && out[device_gaps] == 1);
+		std::int16_t mono[48]{};
+		mono[47] = 4;
+		assert(meter.submitted<std::int16_t>(reinterpret_cast<const std::uint8_t*>(mono), 48, 1, 48000).quiet == 0);
+	}
+	{
 		using namespace uwp_audio;
 		assert(finite_sample(NAN) == 0.f && finite_sample(INFINITY) == 0.f && finite_sample(-0.25f) == -0.25f);
 		assert(stereo_fold(0.7f, 0, 0, 0) == 0.7f);

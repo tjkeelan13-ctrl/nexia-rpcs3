@@ -458,6 +458,7 @@ public:
 	std::array<bool, AUDIO_PORT_COUNT> m_front_only_reported{};
 #ifdef RPCS3_UWP
 	// Written and read exclusively by the mixer during the same tag check.
+	u32 m_uwp_open_mask{}, m_uwp_sound_mask{};
 	u32 m_uwp_started_mask{}, m_uwp_missing_mask{}, m_uwp_front_mask{};
 	u32 m_uwp_queue_pressure{};
 	u32 m_uwp_ahead{};

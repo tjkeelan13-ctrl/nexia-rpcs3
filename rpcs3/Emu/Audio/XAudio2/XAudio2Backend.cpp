@@ -403,6 +403,13 @@ void XAudio2Backend::OnVoiceProcessingPassStart(UINT32 BytesRequired) noexcept
 		else
 			m_edges.finish<f32>(data, m_last_sample.data(), get_channels(), get_sampling_rate(), requested, supplied);
 
+		// The voice owns the data after SubmitSourceBuffer. Compute the
+		// level now, then publish the counts only for accepted data.
+		auto measure = m_edges.meter;
+		const auto level = get_convert_to_s16() ?
+			measure.submitted<s16>(data, requested, get_channels(), get_sampling_rate()) :
+			measure.submitted<f32>(data, requested, get_channels(), get_sampling_rate());
+
 		XAUDIO2_BUFFER buffer{};
 		buffer.AudioBytes = BytesRequired;
 		buffer.pAudioData = data;
@@ -414,6 +421,8 @@ void XAudio2Backend::OnVoiceProcessingPassStart(UINT32 BytesRequired) noexcept
 		}
 		else
 		{
+			m_edges.meter = measure;
+			level.publish(uwp_continuity::totals);
 			uwp_audio::totals.output(requested, supplied, get_sampling_rate());
 		}
 #else

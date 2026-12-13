@@ -673,3 +673,26 @@ If every port stops supplying audio while a frame is waiting for a signal, the m
 Start **View + Menu → 30-second test** just before the customization TV starts talking. Listen to the complete first sentence, the music underneath, and the next line. Check whether sound follows the picture. Compare the same scene with the same player count and warm caches. Check maximum frame time, gaps over 50 ms, and waits over 30 ms. A zero output shortage only means the device received enough samples. Those samples can include silence.
 
 With reports enabled, fields 140–155 count media periods, multi-port periods, limited refills, center fallback blocks, signal on the first and other ports, later port writes and mutes, decoded audio available and read, errors and empty reads, video pictures decoded and output, and extra worker probes and hits. Active port order can change. A game can decode privately and bypass the decoder counters. The report contains no audio samples, recordings or speaker identities.
+
+## Xbox beta 0.1.35.47
+
+This audio test build keeps the .46 rendering settings and **100% tempo**. Install the update in place with the same storage connected and **App type → Game**. Keep **Audio recovery → LittleBigPlanet**, buffering on with the **100 ms** base, and **LBP frame pacing → Low latency**. Relaunch the game after changing settings. Automatic buffering can still reach 180 ms.
+
+### Keeping late audio in the mix
+
+The media mixer checks each active PS3 port independently. A recently audible writer can be late while the music continues. If enough audio is already queued, the mixer can keep the current guest slot open for the late write. It checks again every half millisecond without holding the port lock. The Xbox playback callback continues consuming the queue. An eligible writer can return even after a graphics wait ends. The maximum wait is 120 ms for an established writer or a stall, 32 ms for a less established writer and 6 ms for a qualifying whole-block gap with no recent sound. The actual limit depends on the remaining queue.
+
+A low queue, a pending ring wrap, event pressure or a change in active ports ends the hold. A ready successor rules out waiting for its writer. Unsuccessful probes back off independently. A continuously absent port eventually lets other ports recover lost time. Written silence is respected. No samples are repeated to replace missing dialogue. A writer that never supplies a block can still leave a gap.
+
+### Checking the customization TV
+
+Start **View + Menu → 30-second test** just before the TV starts talking. Use the same number of players and warm cache. Listen for the end of the first sentence and the transition into the next line. Check whether the music or picture also breaks up.
+
+During media playback the last test line shows the following readings.
+
+- **Empty** counts guest periods when every active port was unwritten at mix time.
+- **Partial** counts mixed blocks with at least one unwritten port. An unused port can raise this count even when dialogue is intact.
+- **Recovered** counts blocks where at least one initially missing writer supplied signal during a hold. Multiple returning writers can share a block. Written zeros alone do not count.
+- **Quiet** measures near-silence across every channel in accepted XAudio2 buffers, in roughly 1 ms slices. Music can mask missing speech. Intentional pauses can register as quiet. **Audio short** still measures how much output was unavailable.
+
+For paired reports, fields 156–171 include the initial empty and partial counts, completed holds, returning sound, wait costs, reasons for skipping a hold, quiet output, and gaps under other sound. Fields 172–219 separate the eight physical port numbers into active, missing, audible, recovered, interrupted and longest interrupted run. A port can change roles. Fields 220–243 group empty, partial, recovered and quiet readings into six intervals by the start time of the display frame. The report contains counters only. Zero gaps cannot establish whether a particular line was present in the audio the game supplied.

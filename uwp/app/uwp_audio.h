@@ -1,4 +1,5 @@
 #pragma once
+#include "uwp_continuity.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -221,6 +222,7 @@ namespace uwp_audio
 	struct edges
 	{
 		bool resume = false;
+		uwp_continuity::output_meter meter;
 		template<class Sample>
 		void finish(std::uint8_t* data, std::uint8_t* last, unsigned channels, unsigned rate,
 			unsigned frames, unsigned filled)

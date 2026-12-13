@@ -14,7 +14,9 @@ namespace uwp_gameplay
 {
 	using word = std::uint32_t;
 	using wide = std::uint64_t;
-	using row = std::array<word, 156>;
+	inline constexpr unsigned series = 156 + uwp_continuity::size;
+	using row = std::array<word, series + 6 * 4>;
+	static_assert(row{}.size() == 244);
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
@@ -46,6 +48,7 @@ namespace uwp_gameplay
 		word primary_sound{}, other_sound{}, other_written{}, other_muted{};
 		word pcm_ready{}, pcm_taken{}, pcm_errors{}, pcm_empty{};
 		word video_decoded{}, video_output{}, extra_checks{}, extra_hits{};
+		uwp_continuity::readings sound{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -70,7 +73,7 @@ namespace uwp_gameplay
 			a.primary_sound.load(), a.other_sound.load(), a.other_written.load(), a.other_muted.load(),
 			a.pcm_ready.load(), a.pcm_taken.load(), a.pcm_errors.load(), a.pcm_empty.load(),
 			uwp_diagnostics::video_decoded.load(), uwp_diagnostics::video_output.load(),
-			uwp_pacing::extra_checks.load(), uwp_pacing::extra_hits.load()};
+			uwp_pacing::extra_checks.load(), uwp_pacing::extra_hits.load(), uwp_continuity::totals.read()};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -250,6 +253,22 @@ namespace uwp_gameplay
 			data[21] += narrow(delta(now.mixed, prev.mixed));
 			data[22] += narrow(delta(now.empty, prev.empty));
 			data[23] += narrow(delta(now.partial, prev.partial));
+			for (unsigned i = 0; i < now.sound.size(); ++i)
+			{
+				auto& value = data[156 + i];
+				value = uwp_continuity::is_peak(i) ? std::max(value, now.sound[i]) :
+					narrow(value + delta(now.sound[i], prev.sound[i]));
+			}
+			// Six ordered slices in the manual test. A frame straddling
+			// a boundary belongs to the slice where it started.
+			if (time - us < 30'000'000)
+			{
+				const auto base = series + (time - us) / 5'000'000 * 4;
+				data[base] += narrow(delta(now.empty, prev.empty));
+				data[base + 1] += narrow(delta(now.partial, prev.partial));
+				for (unsigned i : {uwp_continuity::returned_sound, uwp_continuity::device_quiet_us})
+					data[base + (i == uwp_continuity::returned_sound ? 2 : 3)] += narrow(delta(now.sound[i], prev.sound[i]));
+			}
 		}
 
 		word percentile(word percent) const

@@ -157,7 +157,6 @@ namespace uwp_recovery
 	struct media_clock
 	{
 		us previous{}, due{}, fraction{}, through{};
-		us wait_until{}, retry_at{};
 		unsigned pictures{}, audio{}, missing{}, repeats{};
 		bool active{};
 
@@ -170,44 +169,25 @@ namespace uwp_recovery
 			const bool use = ports > 1 || (ports && now < through);
 			if (!use && active)
 			{
-				previous = due = fraction = wait_until = retry_at = 0;
+				previous = due = fraction = 0;
 				missing = repeats = 0;
 			}
 			active = use;
 			return use;
 		}
 
-		// Only a stalled *whole* mix can borrow time. Do not hold up
-		// a ready channel, a queued successor or a guest awaiting MIX.
-		// Poll the tags and the frame dependency again each half ms.
-		bool wait_for_writer(us now, us queued, bool pending, bool pressure)
+		void finish(unsigned absent, bool written)
 		{
-			constexpr us floor = 30'000; // Keep at least three device callbacks.
-			if (pressure || !pending || queued <= floor || now < retry_at) return false;
-			if (!wait_until)
-			{
-				if (queued <= 60'000) return false;
-				wait_until = now + std::min<us>(60'000, queued - floor);
-			}
-			return now < wait_until;
-		}
-
-		void finish(us now, unsigned absent, bool written)
-		{
-			// A producer that needs the next event cannot be helped by
-			// waiting again on every slot. Back off after a failed probe.
-			if (wait_until && !written) retry_at = now + 2'000'000;
-			wait_until = 0;
-			repeats = written && absent && absent == missing ? std::min(repeats + 1, 8u) : 0;
+			repeats = written && absent && absent == missing ? std::min(repeats + 1, 16u) : 0;
 			missing = absent;
 		}
 
 		// A continuously dormant port must not leave the active port
-		// behind forever after a scheduling interruption. Require a
-		// ready successor on every supplying port before catching up.
+		// behind forever after a scheduling interruption. Use the slow
+		// catch-up rate for event-driven writers without a successor.
 		bool dormant(unsigned absent, unsigned supplied, unsigned ahead) const
 		{
-			return repeats >= 8 && missing == absent && supplied && (ahead & supplied) == supplied;
+			return missing == absent && supplied && repeats >= ((ahead & supplied) == supplied ? 8u : 16u);
 		}
 
 		us period(us last, us samples, us rate, us queued, us ceiling, bool complete, bool ahead)

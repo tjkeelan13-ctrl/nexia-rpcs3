@@ -16,6 +16,7 @@ namespace uwp_timing
 		std::uint64_t missing_us{}, source_us{}, idle_us{}, wait_us{};
 		std::uint64_t sync_max{}, single_max{};
 		std::uint32_t sync_misses{};
+		std::uint64_t empty{}, partial{}, rescued_sound{}, quiet_us{}, media{};
 		std::uint64_t max_fence{};
 		std::uint32_t fence_late{}, direct{}, batches{};
 
@@ -42,6 +43,7 @@ namespace uwp_timing
 	struct meter
 	{
 		std::uint64_t previous{}, last_missing{};
+		std::uint32_t last_empty{}, last_partial{}, last_rescued{}, last_quiet{}, last_media{};
 		uwp_gameplay::submission prior{};
 		window first, current, recent, trial;
 		bool testing{};
@@ -58,7 +60,8 @@ namespace uwp_timing
 
 		void frame(std::uint64_t now, std::uint32_t queued = 0, std::uint32_t made = 0,
 			std::uint64_t fence = 0, std::uint64_t copy = 0,
-			uwp_gameplay::submission source = {}, std::uint64_t missing = 0)
+			uwp_gameplay::submission source = {}, std::uint64_t missing = 0,
+			const uwp_gameplay::counters* audio = nullptr)
 		{
 			const auto old = prior;
 			prior = source;
@@ -70,6 +73,24 @@ namespace uwp_timing
 			last_spu = queued;
 			last_pipelines = made;
 			previous = now;
+			if (audio)
+			{
+				const auto returned = audio->sound[uwp_continuity::returned_sound];
+				const auto quiet = audio->sound[uwp_continuity::device_quiet_us];
+				if (testing && last && now > last && trial.time < 30'000'000)
+				{
+					trial.empty += uwp_gameplay::delta(audio->empty, last_empty);
+					trial.partial += uwp_gameplay::delta(audio->partial, last_partial);
+					trial.rescued_sound += uwp_gameplay::delta(returned, last_rescued);
+					trial.quiet_us += uwp_gameplay::delta(quiet, last_quiet);
+					trial.media += uwp_gameplay::delta(audio->media_ticks, last_media);
+				}
+				last_empty = audio->empty;
+				last_partial = audio->partial;
+				last_rescued = returned;
+				last_quiet = quiet;
+				last_media = audio->media_ticks;
+			}
 			if (!last || now <= last) return;
 			if (testing && trial.time < 30'000'000)
 			{
