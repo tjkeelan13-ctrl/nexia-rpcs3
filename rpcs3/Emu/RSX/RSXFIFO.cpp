@@ -818,39 +818,13 @@ namespace rsx
 	// LocalState/fifo_no_retry_cap turns it off.
 	bool g_uwp_fifo_retry_cap = true;
 
-	static bool uwp_idle_backoff(u64 idle_since, RsxDmaControl* dma, u32 get, bool pending)
+	static void uwp_idle_backoff(u64 idle_since)
 	{
 		uwp_rsx_scope uwp_scope(uwp_phase_fifo_idle);
-		const u64 now = get_system_time();
-		const u64 idle = now - idle_since;
-		const bool paced = uwp_pacing::active.load(std::memory_order_relaxed);
-		const bool sleep = g_uwp_rsx_idle_sleep_us && idle >= 1000;
-		if (sleep)
-		{
+		if (g_uwp_rsx_idle_sleep_us && get_system_time() - idle_since >= 1000)
 			thread_ctrl::wait_for(g_uwp_rsx_idle_sleep_us, false);
-		}
-		else if (paced && dma && g_uwp_rsx_idle_sleep_us && utils::has_um_wait())
-		{
-			// Recheck PUT after arming the monitor. A jump-to-self can be
-			// released by editing the command itself, so never monitor PUT there.
-			const auto put = dma->put.load();
-			if (const auto budget = uwp_pacing::monitor_us(idle, true, (put & ~3u) == get))
-				utils::spin_on_cacheline_once(dma->put, put, budget);
-			else
-				std::this_thread::yield();
-		}
 		else
-		{
 			std::this_thread::yield();
-		}
-
-		if (paced && uwp_pacing::policy.refresh(now, sleep, pending))
-		{
-			++uwp_pacing::work.checks;
-			uwp_pacing::work.pending += pending;
-			return true;
-		}
-		return false;
 	}
 #else
 	static void uwp_idle_backoff(u64)
@@ -892,14 +866,7 @@ namespace rsx
 				}
 				else
 				{
-#ifdef RPCS3_UWP
-					const bool spinning = performance_counters.state == FIFO::state::spinning;
-					if (uwp_idle_backoff(performance_counters.FIFO_idle_timestamp, spinning ? nullptr : ctrl,
-						fifo_ctrl->get_pos(), async_tasks_pending.load() > 0))
-						m_cycles_counter = 0;
-#else
 					uwp_idle_backoff(performance_counters.FIFO_idle_timestamp);
-#endif
 				}
 
 				return;
@@ -935,9 +902,7 @@ namespace rsx
 #ifdef RPCS3_UWP
 					else if (performance_counters.state == FIFO::state::spinning)
 					{
-						if (uwp_idle_backoff(performance_counters.FIFO_idle_timestamp, nullptr,
-							offs, async_tasks_pending.load() > 0))
-							m_cycles_counter = 0;
+						uwp_idle_backoff(performance_counters.FIFO_idle_timestamp);
 					}
 #endif
 

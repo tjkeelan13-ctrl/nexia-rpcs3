@@ -13,7 +13,7 @@ namespace uwp_gameplay
 {
 	using word = std::uint32_t;
 	using wide = std::uint64_t;
-	using row = std::array<word, 42>;
+	using row = std::array<word, 56>;
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
@@ -57,6 +57,7 @@ namespace uwp_gameplay
 			const auto fifo = delta(detail.fifo, old.fifo);
 			const auto jump = delta(detail.jump, old.jump);
 			const auto semaphore = delta(detail.semaphore, old.semaphore);
+			const auto& waits = detail.waits;
 			if (us > 50'000)
 			{
 				++data[2];
@@ -68,6 +69,10 @@ namespace uwp_gameplay
 				data[39] += detail.longest_read >= 20'000;
 				data[40] += now.empty > prev.empty;
 				data[41] = narrow(data[41] + us - 50'000);
+				data[49] += waits.longest >= (us + 1) / 2;
+				data[50] += waits.flip >= (us + 1) / 2;
+				data[51] += waits.service >= (us + 1) / 2;
+				data[52] += waits.slept >= (us + 1) / 2;
 			}
 			if (us > data[6])
 			{
@@ -87,9 +92,18 @@ namespace uwp_gameplay
 				data[32] = narrow(jump);
 				data[33] = narrow(semaphore);
 				data[34] = detail.longest_read;
-				data[35] = narrow(delta(detail.checks, old.checks));
-				data[36] = narrow(delta(detail.pending, old.pending));
+				// The .35 FIFO experiment is off. Keep its two fields reserved.
+				data[42] = narrow(waits.count);
+				data[43] = narrow(waits.longest);
+				data[44] = narrow(waits.flip);
+				data[45] = narrow(waits.service);
+				data[46] = narrow(waits.slept);
+				data[47] = narrow(waits.sleeps);
+				data[48] = narrow(waits.longest_sleep);
 			}
+			data[53] = narrow(data[53] + waits.signals);
+			data[54] = narrow(data[54] + waits.released);
+			data[55] |= waits.hardware;
 			data[15] += narrow(delta(now.pipelines, prev.pipelines));
 			data[16] += narrow(delta(now.spu, prev.spu));
 			requested += delta(now.requested, prev.requested);

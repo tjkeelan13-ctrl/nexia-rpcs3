@@ -12,22 +12,27 @@ int main()
 	uwp_audio::totals.target_ms = 100;
 	counters before{{1'000, 100, 200, 300}};
 	counters after{{121'100, 30, 3'300, 1'500}, 120'000, 26'000, 3, 0, 18, 3, 1, 2, 0};
-	after.rsx.detail = {51'000, 12'000, 90, 9, 2, 20'000, true};
+	after.rsx.detail = {51'000, 12'000, 90, 20'000, true, {2, 70, 20, 5, 40, 2, 30, 1, 1, true}};
+	auto steady = after;
+	steady.rsx.detail.waits = {};
 	window w;
 	w.add(121'200, 3200, 1100, before, after);
-	for (unsigned i = 0; i < 98; ++i) w.add(33'333, 0, 0, after, after);
-	w.add(50'000, 0, 0, after, after);
+	for (unsigned i = 0; i < 98; ++i) w.add(33'333, 0, 0, steady, steady);
+	w.add(50'000, 0, 0, steady, steady);
 	auto s = w.summarize(1);
 	assert(s[1] == 100 && s[2] == 1 && s[3] == 1 && s[4] == 34 && s[5] == 50 && s[6] == 121'200);
 	assert(s[9] == 120'100 && s[10] == 30 && s[11] == 3100 && s[12] == 1200 && s[13] == 3200 && s[14] == 1100);
 	assert(s[15] == 2 && !s[16] && s[17] == 120 && s[18] == 26000 && s[19] == 3 && !s[20]);
 	assert(s[21] == 18 && s[22] == 3 && s[23] == 1 && s[24] == 100 && s[27] == 1 && s[28] == 1);
 	assert(s[30] && s[31] == 51'000 && s[32] == 12'000 && s[33] == 90 && s[34] == 20'000);
-	assert(s[35] == 9 && s[36] == 2 && s[37] == 1 && !s[38] && s[39] == 1 && s[40] == 1 && s[41] == 71'200);
+	assert(!s[35] && !s[36] && s[37] == 1 && !s[38] && s[39] == 1 && s[40] == 1 && s[41] == 71'200);
+	assert(s[42] == 2 && s[43] == 70 && s[44] == 20 && s[45] == 5 && s[46] == 40 && s[47] == 2 && s[48] == 30);
+	assert(s[53] == 1 && s[54] == 1 && s[55] == 1);
 	window boundary;
 	uwp_timing::window display;
 	auto next = after;
 	next.rsx.detail.semaphore += 25'001;
+	next.rsx.detail.waits = {1, 25'001, 25'001, 0, 25'001, 1, 25'001};
 	next.rsx.detail.longest_read = 19'999;
 	for (unsigned us : {49'999, 50'000, 50'001, 100'000, 100'001})
 	{
@@ -39,6 +44,7 @@ int main()
 	}
 	assert(display.slow == 3 && display.severe == 1 && boundary.data[38] == 1);
 	assert(!boundary.data[37] && !boundary.data[39] && !boundary.data[40] && boundary.data[41] == 100'002);
+	assert(boundary.data[49] == 1 && boundary.data[50] == 1 && !boundary.data[51] && boundary.data[52] == 1);
 	window overflow;
 	overflow.add(2'001'234, 0, 0, after, before);
 	assert(overflow.percentile(99) == 1000 && !overflow.data[19] && !overflow.data[9]);
@@ -47,9 +53,9 @@ int main()
 	c.begin();
 	c.frame(0, 0, 0, before, 720);
 	c.frame(121'200, 3200, 1100, after, 720);
-	for (unsigned i = 0; i < 896; ++i) c.frame(33'333, 0, 0, after, 720);
+	for (unsigned i = 0; i < 896; ++i) c.frame(33'333, 0, 0, steady, 720);
 	assert(!c.take());
-	c.frame(33'333, 0, 0, after, 720);
+	c.frame(33'333, 0, 0, steady, 720);
 	auto data = c.take();
 	assert(data && (*data)[29] == 1 && (*data)[1] == 898 && (*data)[18] == 26'000 && !c.take());
 	// Pauses exclude both wall time and any callbacks during the pause.
@@ -97,9 +103,11 @@ int main()
 	assert(meter.trial.time == 30'000'000);
 	using namespace uwp_diagnostics;
 	const std::string id(32, 'a');
-	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.35", values); };
+	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.36", values); };
 	const auto body = encode_row(*data);
 	auto legacy = body;
+	for (unsigned i = 0; i < 14; ++i) legacy.resize(legacy.rfind(','));
+	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	for (unsigned i = 0; i < 12; ++i) legacy.resize(legacy.rfind(','));
 	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	assert(valid(encode_gameplay(id, "0.1.35.32", *trial)));
@@ -109,7 +117,8 @@ int main()
 	assert(!valid("1" + body.substr(1)) && !valid(body + ",1") && !valid(body + ";1") && !valid(body + "/private"));
 	assert(!valid(body.substr(0, body.size() - 1)) && !valid(encode_gameplay(id, "0.1.35.31/name", *data)));
 	for (const auto& [index, n] : {std::pair{25, 2}, {26, 480}, {4, 1001}, {27, 5}, {3, 50}, {29, 0}, {29, 6},
-		{30, 2}, {36, 10}, {37, 2}, {38, 2}, {39, 2}, {40, 2}})
+		{30, 2}, {35, 1}, {36, 10}, {37, 2}, {38, 2}, {39, 2}, {40, 2}, {41, 1}, {48, 41},
+		{49, 2}, {50, 2}, {51, 2}, {52, 2}, {55, 2}})
 	{
 		auto bad = *data;
 		bad[index] = n;

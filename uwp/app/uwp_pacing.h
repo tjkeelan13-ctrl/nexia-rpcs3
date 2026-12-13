@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_lbp_online.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 
@@ -17,64 +18,121 @@ namespace uwp_pacing
 		active = !standard.load() && uwp_lbp::supported(id, title);
 	}
 
-	// A timed OS wait on the Xbox can last one or more scheduler ticks.
-	// Keep the normal 64-command cadence while busy. After sleeping, revisit
-	// pending flips, ZCULL reports and DMA before waiting for another command.
-	// Always run that work in the outer RSX loop, never inside a method.
-	struct idle_policy
+	// The renderer can complete the flip (and clear the label) synchronously.
+	// A new interrupt only asks for another loop iteration. Only the actual
+	// guest value satisfies the semaphore.
+	enum class step { complete, retry, monitor, sleep };
+	struct wait_policy
 	{
-		us next_check{};
+		us refill_at{}, credit{};
 
-		bool refresh(us now, bool slept, bool pending)
+		step next(us now, us age, word sleep_us, bool hardware, bool flip,
+			bool ready, bool interrupted)
 		{
-			if (!slept && (!pending || now < next_check)) return false;
-			next_check = now + 100; // minimum ZCULL tick, in microseconds
-			return true;
+			if (ready) return step::complete;
+			if (interrupted) return step::retry;
+			if (!sleep_us || age < 1000) return step::monitor;
+
+			// Extend the upstream cache-line wait on short, guest-written
+			// labels only. Limit extra CPU residency to 4 ms per 33 ms.
+			// Flips can use the event directly. Honor custom sleep intervals.
+			if (!hardware || flip || sleep_us != 200 || age >= 4000) return step::sleep;
+			if (now >= refill_at)
+			{
+				refill_at = now + 33'333;
+				credit = 4000;
+			}
+			if (!credit) return step::sleep;
+			credit -= 100;
+			return step::monitor;
 		}
 	};
 
-	// The polling period is bounded both by an incoming PUT and by a
-	// short timeout. After 1 ms the normal OS backoff frees the CPU.
-	inline constexpr unsigned monitor_us(us idle, bool hardware, bool waiting_for_put)
+	// Measurements belong to the interval ending at the next submission.
+	// An async flip may submit an image inside on_semaphore_acquire_wait.
+	// Split the in-progress wait there instead of charging it to the next frame.
+	struct wait_stats
 	{
-		return hardware && waiting_for_put && idle < 1000 ? 40 : 0;
-	}
-
-	// Reserve the extra sub-millisecond timer precision for short guest
-	// usleeps. Keep thread-control waits and explicit timer tuning unchanged.
-	inline std::atomic<word> precise_users{};
-	struct timer_slot
-	{
-		bool acquired = false;
-		timer_slot(bool enabled, us duration, us margin)
-		{
-			if (!enabled || duration <= margin || duration > 1100 || margin != 500) return;
-			word count = precise_users.load(std::memory_order_relaxed);
-			if (count < 2)
-				acquired = precise_users.compare_exchange_strong(count, count + 1, std::memory_order_relaxed);
-		}
-		~timer_slot()
-		{
-			if (acquired) precise_users.fetch_sub(1, std::memory_order_relaxed);
-		}
-		timer_slot(const timer_slot&) = delete;
-		timer_slot& operator=(const timer_slot&) = delete;
+		us count{}, longest{}, flip{}, service{}, slept{}, sleeps{}, longest_sleep{};
+		us signals{}, released{};
+		bool hardware{};
 	};
-
-	// One RSX writer. A copy travels with the submitted image. None of the
-	// observations retain filenames, guest addresses, or command contents.
 	struct timings
 	{
-		us fifo{}, jump{}, semaphore{}, checks{}, pending{};
+		us fifo{}, jump{}, semaphore{};
 		word longest_read{};
 		bool enabled{};
+		wait_stats waits{};
+	};
+
+	struct wait_clock
+	{
+		us start{}, service_start{};
+		bool waiting{}, flip{}, servicing{}, hardware{};
+
+		void enter(us now, bool display, bool hw)
+		{
+			start = now;
+			waiting = true;
+			flip = display;
+			hardware = hw;
+			servicing = false;
+		}
+
+		void service(us now)
+		{
+			servicing = true;
+			service_start = now;
+		}
+
+		void resumed(timings& result, us now)
+		{
+			if (servicing && now > service_start) result.waits.service += now - service_start;
+			servicing = false;
+		}
+
+		void split(timings& result, us now)
+		{
+			if (!waiting || now <= start) return;
+			if (servicing)
+			{
+				resumed(result, now);
+				service(now);
+			}
+			auto& w = result.waits;
+			const us elapsed = now - start;
+			result.semaphore += elapsed;
+			++w.count;
+			w.longest = std::max(w.longest, elapsed);
+			if (flip) w.flip += elapsed;
+			w.hardware |= hardware;
+			start = now;
+		}
+
+		void leave(timings& result, us now)
+		{
+			split(result, now);
+			waiting = servicing = false;
+		}
+
+		void woke(timings& result, us duration, bool signaled)
+		{
+			auto& w = result.waits;
+			w.slept += duration;
+			++w.sleeps;
+			w.longest_sleep = std::max(w.longest_sleep, duration);
+			w.signals += signaled;
+		}
 	};
 	inline thread_local timings work{};
-	inline thread_local idle_policy policy{};
+	inline thread_local wait_clock clock{};
+	inline thread_local wait_policy policy{};
 
-	inline timings snapshot()
+	inline timings snapshot(us now)
 	{
+		clock.split(work, now);
 		auto report = work;
+		work.waits = {};
 		report.longest_read = read_peak.exchange(0, std::memory_order_relaxed);
 		report.enabled = active.load(std::memory_order_relaxed);
 		return report;

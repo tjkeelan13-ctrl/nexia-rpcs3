@@ -2,21 +2,6 @@
 #include <cassert>
 #include <thread>
 
-// Model an idle FIFO with a report due just after a service pass. Only
-// simulate polling opportunities, never present these as Xbox frame times.
-static unsigned service_delay(unsigned sleep_us, unsigned ready_us, bool responsive)
-{
-	uwp_pacing::idle_policy policy;
-	unsigned cycles = 0;
-	for (unsigned now = 0; now <= 128 * sleep_us; now += sleep_us)
-	{
-		if ((cycles++ & 63) == 0 && now >= ready_us) return now - ready_us;
-		if (responsive && policy.refresh(now, true, true)) cycles = 0;
-	}
-	assert(false);
-	return 0;
-}
-
 int main()
 {
 	using namespace uwp_pacing;
@@ -35,46 +20,70 @@ int main()
 	begin("", "LittleBigPlanet");
 	assert(!active);
 
-	for (unsigned tick : {200u, 500u, 1000u, 1600u, 2000u})
+	// A pending interrupt only asks the renderer to check again. It cannot
+	// release an unsatisfied semaphore, even after a long wait.
+	wait_policy p;
+	for (const bool hw : {false, true})
+	for (const bool flip : {false, true})
+	for (const bool interrupted : {false, true})
+	for (const unsigned age : {0u, 999u, 1000u, 3999u, 4000u, 200'000u})
 	{
-		assert(service_delay(tick, 1, false) == 64 * tick - 1);
-		for (unsigned ready = 1; ready <= 64 * tick; ready += 13)
-			assert(service_delay(tick, ready, true) < tick);
+		assert(p.next(age, age, 200, hw, flip, true, interrupted) == step::complete);
+		const auto result = p.next(age, age, 200, hw, flip, false, interrupted);
+		assert(result != step::complete);
+		if (interrupted) assert(result == step::retry);
+		else if (age < 1000) assert(result == step::monitor);
+		else if (hw && !flip && age < 4000) assert(result == step::monitor);
+		else assert(result == step::sleep);
 	}
-	idle_policy check;
-	assert(!check.refresh(1, false, false));
-	assert(check.refresh(1, false, true));
-	assert(!check.refresh(100, false, true));
-	assert(check.refresh(101, false, true));
-	assert(check.refresh(102, true, false));
-	assert(!check.refresh(300, false, false));
-	static_assert(monitor_us(999, true, true) == 40 && monitor_us(1000, true, true) == 0);
-	static_assert(!monitor_us(500, false, true) && !monitor_us(500, true, false));
+	assert(p.next(5000, 5000, 0, false, false, false, false) == step::monitor);
+	assert(p.next(5000, 1500, 100, true, false, false, false) == step::sleep);
 
-	assert(!timer_slot(false, 700, 500).acquired);
-	assert(!timer_slot(true, 500, 500).acquired);
-	assert(!timer_slot(true, 1101, 500).acquired);
-	assert(!timer_slot(true, 700, 300).acquired);
-	{
-		timer_slot first(true, 501, 500), second(true, 1100, 500);
-		assert(first.acquired && second.acquired);
-		std::thread extra([] { assert(!timer_slot(true, 800, 500).acquired); });
-		extra.join();
-		assert(precise_users == 2);
-	}
-	assert(!precise_users);
+	// Adjacent waits share a budget. An early wake still spends the slot.
+	p = {};
+	for (unsigned i = 0; i < 40; ++i)
+		assert(p.next(1000 + i, 1000, 200, true, false, false, false) == step::monitor);
+	assert(p.next(34'332, 1100, 200, true, false, false, false) == step::sleep);
+	assert(p.next(34'333, 1100, 200, true, false, false, false) == step::monitor);
+
+	// A submit inside the renderer callback divides one ongoing wait into
+	// two segments. The previous segment must not inflate the next frame.
+	auto& timer = uwp_pacing::clock;
+	timer.enter(100, true, true);
+	timer.service(130);
+	auto a = snapshot(200);
+	assert(a.semaphore == 100 && a.waits.count == 1 && a.waits.longest == 100);
+	assert(a.waits.service == 70 && a.waits.flip == 100 && a.waits.hardware);
+	timer.resumed(work, 220);
+	timer.woke(work, 1500, true);
+	timer.leave(work, 1740);
+	timer.enter(1800, false, true);
+	timer.service(1805);
+	timer.resumed(work, 1810);
+	timer.woke(work, 300, false);
+	timer.leave(work, 2110);
+	auto b = snapshot(3000);
+	assert(b.semaphore == 1950 && b.waits.count == 2 && b.waits.longest == 1540);
+	assert(b.waits.service == 25 && b.waits.flip == 1540 && b.waits.longest_sleep == 1500);
+	assert(b.waits.sleeps == 2 && b.waits.slept == 1800 && b.waits.signals == 1);
+	auto c = snapshot(4000);
+	assert(c.semaphore == b.semaphore && !c.waits.count && !c.waits.slept && !c.waits.service);
+	timer.enter(5000, false, false);
+	timer.leave(work, 5000);
+	assert(!snapshot(5000).waits.count);
+
 	record_read(1999);
-	assert(!snapshot().longest_read);
+	assert(!snapshot(6000).longest_read);
 	std::thread reader([] { record_read(21'000); });
 	record_read(2'000);
 	reader.join();
 	work.fifo = 1234;
-	const auto measured = snapshot();
+	const auto measured = snapshot(7000);
 	assert(measured.longest_read == 21'000 && measured.fifo == 1234);
-	assert(!snapshot().longest_read && snapshot().fifo == 1234);
+	assert(!snapshot(8000).longest_read && snapshot(9000).fifo == 1234);
 	record_read(UINT64_MAX);
-	assert(snapshot().longest_read == UINT32_MAX);
+	assert(snapshot(10'000).longest_read == UINT32_MAX);
 	record_read(3000);
 	begin("BCUS98148", "LittleBigPlanet");
-	assert(snapshot().enabled && !snapshot().longest_read);
+	assert(snapshot(11'000).enabled && !snapshot(12'000).longest_read);
 }

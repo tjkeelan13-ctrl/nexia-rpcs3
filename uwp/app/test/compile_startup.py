@@ -11,7 +11,7 @@ def main():
              "uwp_patches.cpp", "uwp_update.cpp", "uwp_input.cpp", "system_utils.cpp", "JITLLVM.cpp", "cellDmuxPamf.cpp",
              "cellVpost.cpp", "RSXZCULL.cpp", "VKPipelineCompiler.cpp", "VKProgramPipeline.cpp", "PPUThread.cpp", "sys_rsx.cpp", "BufferUtils.cpp",
              "PadHandler.cpp", "pad_types.cpp", "cellPad.cpp", "RSXFIFO.cpp", "cellJpgDec.cpp", "cellSaveData.cpp",
-             "RSXThread.cpp", "cellAudio.cpp", "XAudio2Backend.cpp", "lv2.cpp", "sys_fs.cpp", "nv406e.cpp",
+             "RSXThread.cpp", "RSXDisplayEngine.cpp", "cellAudio.cpp", "XAudio2Backend.cpp", "lv2.cpp", "sys_fs.cpp", "nv406e.cpp",
              "overlay_user_list_dialog.cpp", "cellSysutil.cpp", "cellSsl.cpp", "np_handler.cpp", "sceNp.cpp", "audio_resampler.cpp",
              "VKGSRender.cpp", "VKFragmentProgram.cpp", "GLSLCommon.cpp", "RegisterDependencyPass.cpp", "FragmentProgramDecompiler.cpp",
              "VKPresent.cpp", "VKTextureCache.cpp", "VKShaderInterpreter.cpp", "instance.cpp", "swapchain.cpp",

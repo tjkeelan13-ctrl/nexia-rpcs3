@@ -16,6 +16,9 @@
 #include "vkutils/scratch.h"
 
 #include "Emu/RSX/rsx_methods.h"
+#ifdef RPCS3_UWP
+#include "Emu/RSX/uwp_rsx_wake.h"
+#endif
 #include "Emu/RSX/Core/RSXRendererFactory.h"
 #include "Emu/RSX/Host/MM.h"
 #include "Emu/RSX/Host/RSXDMAWriter.h"
@@ -1060,6 +1063,9 @@ bool VKGSRender::on_access_violation(rsx::context* ctx, u32 address, bool is_wri
 			g_fxo->get<rsx::dma_manager>().set_mem_fault_flag();
 			m_queue_status |= flush_queue_state::deadlock;
 			RSX(m_ctx)->raise_backend_interrupt();
+#ifdef RPCS3_UWP
+			uwp_pacing::notify_renderer_work();
+#endif
 
 			// Wait for deadlock to clear
 			while (m_queue_status & flush_queue_state::deadlock)
@@ -1098,6 +1104,11 @@ bool VKGSRender::on_access_violation(rsx::context* ctx, u32 address, bool is_wri
 
 		if (has_queue_ref)
 		{
+#ifdef RPCS3_UWP
+			// Publish only after releasing m_flush_queue_mutex. The RSX
+			// consumer needs to be able to take it on the first wake.
+			uwp_pacing::notify_renderer_work();
+#endif
 			// Wait for the RSX thread to process request if it hasn't already
 			m_flush_requests.producer_wait();
 

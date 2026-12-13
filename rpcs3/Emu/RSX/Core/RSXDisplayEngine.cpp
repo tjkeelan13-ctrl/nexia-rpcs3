@@ -6,6 +6,7 @@
 #include "Emu/RSX/RSXThread.h"
 #ifdef RPCS3_UWP
 #include "Emu/RSX/uwp_rsx_sampler.h"
+#include "Emu/RSX/uwp_rsx_wake.h"
 #endif
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/lv2/sys_rsx.h"
@@ -85,6 +86,9 @@ namespace rsx
 			m_async_flip_request.requested |= flip_request::emu_requested;
 
 			m_pump->eng_interrupt_mask |= rsx::display_interrupt;
+#ifdef RPCS3_UWP
+			uwp_pacing::notify_renderer_work();
+#endif
 
 			if (m_pump->state & cpu_flag::exit)
 			{
