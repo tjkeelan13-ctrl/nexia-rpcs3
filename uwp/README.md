@@ -720,3 +720,11 @@ Paired gameplay reports append the following totals. No audio samples, dialogue,
 | 244–247 | Periods without MIX listeners, calls for early producer help, short holds, read index notifications |
 | 248–251 | Extra worker checks, changes found after a check, changes already present at registration, audio-only PPU prompts |
 | 252–255 | Missing input with no audible port, those periods during a graphics wait, complete writes with no signal, periods with sound on a port missing in the preceding period |
+
+## Xbox test package 0.1.35.49
+
+This package targets missing speech at the beginning and end of clips on the LittleBigPlanet customization TV. With LittleBigPlanet audio recovery enabled, starting a port preserves samples the game queued in advance. The mixer publishes the new read position when it consumes the old block and checks for a late write before committing silence. Pausing retains queued audio. The game can still cancel a clip by stopping its port.
+
+The host regression check uses synthetic samples and a simulated audio device. Run `bash uwp/app/test/audio_ports/run.sh` to check the working tree. Use `--baseline` with .48 in the local Git history to reproduce the original losses. These checks cannot establish which words the game supplies on a Series X.
+
+Update .48 in place and keep the same settings and cache. Start **View + Menu → 30-second test** just before the customization TV speaks. Listen for the first and last words of each line, especially as the picture changes. The report contains counts only. Output remains at 100% tempo.
