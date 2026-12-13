@@ -12,6 +12,7 @@ int main()
 	uwp_audio::totals.target_ms = 100;
 	counters before{{1'000, 100, 200, 300}};
 	counters after{{121'100, 30, 3'300, 1'500}, 120'000, 26'000, 3, 0, 18, 3, 1, 2, 0};
+	after.rsx.detail = {51'000, 12'000, 90, 9, 2, 20'000, true};
 	window w;
 	w.add(121'200, 3200, 1100, before, after);
 	for (unsigned i = 0; i < 98; ++i) w.add(33'333, 0, 0, after, after);
@@ -21,6 +22,23 @@ int main()
 	assert(s[9] == 120'100 && s[10] == 30 && s[11] == 3100 && s[12] == 1200 && s[13] == 3200 && s[14] == 1100);
 	assert(s[15] == 2 && !s[16] && s[17] == 120 && s[18] == 26000 && s[19] == 3 && !s[20]);
 	assert(s[21] == 18 && s[22] == 3 && s[23] == 1 && s[24] == 100 && s[27] == 1 && s[28] == 1);
+	assert(s[30] && s[31] == 51'000 && s[32] == 12'000 && s[33] == 90 && s[34] == 20'000);
+	assert(s[35] == 9 && s[36] == 2 && s[37] == 1 && !s[38] && s[39] == 1 && s[40] == 1 && s[41] == 71'200);
+	window boundary;
+	uwp_timing::window display;
+	auto next = after;
+	next.rsx.detail.semaphore += 25'001;
+	next.rsx.detail.longest_read = 19'999;
+	for (unsigned us : {49'999, 50'000, 50'001, 100'000, 100'001})
+	{
+		boundary.add(us, 0, 0, after, next);
+		display.add(us);
+		assert(display.longest == boundary.data[6] && display.slow == boundary.data[2] && display.severe == boundary.data[3]);
+		if (us <= 50'000) assert(!display.slow);
+		if (us == 50'001) assert(display.slow == 1 && boundary.data[41] == 1);
+	}
+	assert(display.slow == 3 && display.severe == 1 && boundary.data[38] == 1);
+	assert(!boundary.data[37] && !boundary.data[39] && !boundary.data[40] && boundary.data[41] == 100'002);
 	window overflow;
 	overflow.add(2'001'234, 0, 0, after, before);
 	assert(overflow.percentile(99) == 1000 && !overflow.data[19] && !overflow.data[9]);
@@ -79,15 +97,19 @@ int main()
 	assert(meter.trial.time == 30'000'000);
 	using namespace uwp_diagnostics;
 	const std::string id(32, 'a');
-	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.31", values); };
+	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.35", values); };
 	const auto body = encode_row(*data);
+	auto legacy = body;
+	for (unsigned i = 0; i < 12; ++i) legacy.resize(legacy.rfind(','));
+	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	assert(valid(encode_gameplay(id, "0.1.35.32", *trial)));
 	(*trial)[0] = 29'999;
 	assert(!valid(encode_row(*trial)));
 	assert(valid(body) && valid(encode_row(*paused)) && valid(encode_row(*periodic)));
 	assert(!valid("1" + body.substr(1)) && !valid(body + ",1") && !valid(body + ";1") && !valid(body + "/private"));
 	assert(!valid(body.substr(0, body.size() - 1)) && !valid(encode_gameplay(id, "0.1.35.31/name", *data)));
-	for (const auto& [index, n] : {std::pair{25, 2}, {26, 480}, {4, 1001}, {27, 5}, {3, 50}, {29, 0}, {29, 6}})
+	for (const auto& [index, n] : {std::pair{25, 2}, {26, 480}, {4, 1001}, {27, 5}, {3, 50}, {29, 0}, {29, 6},
+		{30, 2}, {36, 10}, {37, 2}, {38, 2}, {39, 2}, {40, 2}})
 	{
 		auto bad = *data;
 		bad[index] = n;

@@ -1,4 +1,7 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_pacing.h"
+#endif
 #include "sys_sync.h"
 #include "sys_fs.h"
 #include "sys_memory.h"
@@ -1542,6 +1545,9 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 		return CELL_OK;
 	}
 
+#ifdef RPCS3_UWP
+	const u64 io_start = get_system_time();
+#endif
 	if (nbytes >= 0x100000 && file->type != lv2_file_type::regular)
 	{
 		lv2_obj::sleep(ppu);
@@ -1564,6 +1570,9 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 		? get_guest_system_time() : umax;
 	const u64 read_offset = read_start != umax ? file->file.pos() : 0;
 	const u64 read_bytes = file->op_read(buf, nbytes);
+#ifdef RPCS3_UWP
+	uwp_pacing::record_read(get_system_time() - io_start);
+#endif
 	const bool failure = !read_bytes && file->file.pos() < file->file.size();
 
 	file->reads_total += read_bytes;
@@ -2528,6 +2537,9 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 			sys_fs.error("%s type: Writing %u bytes to FD=%d (path=%s)", file->type, arg->size, fd, file->name.data());
 		}
 
+#ifdef RPCS3_UWP
+		const u64 io_start = op == 0x8000000a ? get_system_time() : 0;
+#endif
 		if (op == 0x8000000a && file->type != lv2_file_type::regular && arg->size >= 0x100000)
 		{
 			lv2_obj::sleep(ppu);
@@ -2576,6 +2588,9 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 		const u64 done_size = op == 0x8000000a
 			? file->op_read(arg->buf, arg->size, op_pos)
 			: file->op_write(arg->buf, arg->size);
+#ifdef RPCS3_UWP
+		if (io_start) uwp_pacing::record_read(get_system_time() - io_start);
+#endif
 
 		arg->out_size = done_size;
 

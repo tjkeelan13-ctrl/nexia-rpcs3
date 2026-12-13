@@ -442,3 +442,19 @@ Update in place with the same game drive. Launch LittleBigPlanet normally. If th
 If a game closes after requesting missing certificates without a successful size query or copy, **Repair firmware** checks the requested selection after installation. Relaunch from Games. Certificate selection stays in memory on the Xbox. The installer leaves saved games, local profiles and compiled caches in place.
 
 To check on console, reach the first playable scene, hold RT on two controllers, swap them and verify that the characters respond to the intended pads. Rename a secondary profile and rejoin. Let the game save, quit to Games, relaunch and verify the same Player 1 progress. Host tests cover the profile files, controller slots and certificate selections. Actual game and multiplayer behavior still need Xbox testing.
+
+## Xbox beta 0.1.35.35
+
+### Measuring the 50 ms goal
+
+In LittleBigPlanet 1–3, **Settings → LBP frame pacing** defaults to **Responsive**. The RSX thread checks for deferred work after an idle sleep. Pending reports can also request another check every 100 µs while the FIFO is idle. On supported CPUs the short wait for new commands can end when the producer updates PUT. The normal OS backoff resumes after 1 ms. Up to two short PPU sleeps can use hardware timing for deadlines from 501 through 1100 µs at the default margin. Explicit sleep tuning and guest deadlines remain in effect.
+
+Use **Standard** to compare against the previous timing behavior. Stop the game and launch it again after changing the setting. Other games retain the previous timing behavior. Existing profiles, saves, audio options, and paired reporting settings carry forward.
+
+1. Load a level and let the startup work finish. Pick the same scene, route and player count for both passes.
+2. Pause, select **30-second test**, play for 30 seconds, then pause to read the result. This is a separate measurement from **First 30 s**.
+3. Compare **Max**, gaps over 50 ms, gaps over 100 ms, FPS and missing audio. Repeat each mode to check for occasional spikes. A pass requires every measured game frame interval to be at most 50.000 ms. Repeated displays of the same image do not count as new game frames. The target is a test criterion. Hardware results will vary.
+
+### Paired performance reports
+
+Gameplay rows keep the existing 30 counters and append 12 numbers. The first seven record the pacing mode (1 for Responsive), FIFO idle, jump-to-self wait, semaphore wait, longest file read of 2 ms or more completed during the worst interval, extra RSX checks and how many had pending reports. The next four count over-50 ms intervals with at least half their time in FIFO or jump waits, at least half in semaphore waits, a completed read of 20 ms or more, or an untouched audio block. The last value sums the time beyond 50 ms across all late intervals. Durations here are in microseconds. These timings can overlap, and a concurrent read or quiet audio block does not establish a cause. No filenames, profile names, game titles, audio or save contents are added. Older queued reports are accepted.

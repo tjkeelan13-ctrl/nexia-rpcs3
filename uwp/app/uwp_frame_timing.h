@@ -12,7 +12,7 @@ namespace uwp_timing
 	struct window
 	{
 		std::uint64_t time{}, longest{}, fence_us{}, copy_us{};
-		std::uint32_t count{}, slow{}, spu_jobs{}, pipelines{};
+		std::uint32_t count{}, slow{}, severe{}, spu_jobs{}, pipelines{};
 		std::uint64_t missing_us{}, source_us{}, idle_us{}, wait_us{};
 
 		void add(std::uint64_t us, std::uint64_t fence = 0, std::uint64_t copy = 0)
@@ -27,6 +27,7 @@ namespace uwp_timing
 			}
 			++count;
 			if (us > 50'000) ++slow;
+			if (us > 100'000) ++severe;
 		}
 
 		double fps() const { return time ? count * 1'000'000.0 / time : 0.0; }

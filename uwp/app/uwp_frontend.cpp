@@ -17,6 +17,7 @@
 #include "uwp_couch.h"
 #include "uwp_profile_store.h"
 #include "uwp_recovery.h"
+#include "uwp_pacing.h"
 #include "uwp_output.h"
 #include "uwp_firmware.h"
 #include "uwp_game_download.h"
@@ -2397,6 +2398,9 @@ namespace uwp_frontend
 		{
 			return {
 				{"Profiles", nullptr, {}, "Create, rename or switch local PS3 profiles and swap controllers.", [] { show_profiles(); }, [] { return std::string("Players 1 to 4"); }},
+				{"LBP frame pacing", nullptr, {}, "Faster graphics checks and short PS3 timers in LittleBigPlanet 1-3. Choose Standard for the previous timing. Applies on launch.",
+					[] { set_local_option(uwp_pacing::standard, "lbp_standard_pacing", !uwp_pacing::standard.load()); },
+					[] { return std::string(uwp_pacing::standard.load() ? "Standard" : "Responsive"); }},
 				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,
 					[] { return std::string(uwp_recovery::label(uwp_recovery::selected.load())); }},
 				{"Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "100 ms absorbs short delays in speech and music. Try 150 ms for persistent cuts or 34 ms for lower latency."},

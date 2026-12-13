@@ -8,6 +8,7 @@
 #include "context_accessors.define.h"
 
 #ifdef RPCS3_UWP
+#include "uwp/app/uwp_pacing.h"
 namespace rsx
 {
 	extern u32 g_uwp_rsx_idle_sleep_us; // RSXFIFO.cpp
@@ -135,7 +136,11 @@ namespace rsx
 			}
 
 			RSX(ctx)->fifo_wake_delay();
-			RSX(ctx)->performance_counters.idle_time += (get_system_time() - start);
+			const auto elapsed = get_system_time() - start;
+			RSX(ctx)->performance_counters.idle_time += elapsed;
+#ifdef RPCS3_UWP
+			uwp_pacing::work.semaphore += elapsed;
+#endif
 		}
 
 		void semaphore_release(context* ctx, u32 reg, u32 arg)

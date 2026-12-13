@@ -1,4 +1,7 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_pacing.h"
+#endif
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/Memory/vm_ptr.h"
@@ -2193,6 +2196,14 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 	// Clamp
 	usec = std::min<u64>(usec, max_timeout);
 
+#ifdef RPCS3_UWP
+	// Short PPU sleeps often poll a worker. On an Xbox the OS can round
+	// a fraction of a millisecond up by a whole scheduler tick.
+	const bool precise = is_usleep && cpu && uwp_pacing::active.load(std::memory_order_relaxed) &&
+		g_cfg.core.sleep_timers_accuracy >= sleep_timers_accuracy_level::_usleep && utils::has_um_wait();
+	const uwp_pacing::timer_slot timer(precise, usec, g_uwp_usleep_spin_us);
+#endif
+
 	u64 passed = 0;
 
 	atomic_bs_t<cpu_flag> dummy{};
@@ -2232,7 +2243,7 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 		// NOTE: Assumption that timer initialization has succeeded
 		constexpr u64 host_min_quantum = 10;
 #elif defined(RPCS3_UWP)
-		const u64 host_min_quantum = g_uwp_usleep_spin_us;
+		const u64 host_min_quantum = timer.acquired ? usec : g_uwp_usleep_spin_us;
 #else
 		// Host scheduler quantum for windows (worst case)
 		// NOTE: On ps3 this function has very high accuracy
@@ -2262,11 +2273,15 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 			// TODO: Determine best value for yield delay
 #if defined(ARCH_X64)
 #ifdef RPCS3_UWP
-			else if (utils::has_appropriate_um_wait() || (g_uwp_um_wait && utils::has_um_wait()))
+			else if (timer.acquired || utils::has_appropriate_um_wait() || (g_uwp_um_wait && utils::has_um_wait()))
 #else
 			else if (utils::has_appropriate_um_wait())
 #endif
 			{
+#ifdef RPCS3_UWP
+				// Recheck signal, stop and timeout flags during longer precision waits.
+				if (timer.acquired) remaining = std::min<u64>(remaining, 100);
+#endif
 				const u32 us_in_tsc_clocks = ::narrow<u32>(remaining * (utils::get_tsc_freq() / 1000000ULL));
 
 				if (utils::has_waitpkg())

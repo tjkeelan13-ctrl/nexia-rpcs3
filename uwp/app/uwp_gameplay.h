@@ -2,6 +2,7 @@
 
 #include "uwp_audio.h"
 #include "uwp_diagnostics.h"
+#include "uwp_pacing.h"
 #include <array>
 #include <algorithm>
 #include <cstdint>
@@ -12,13 +13,14 @@ namespace uwp_gameplay
 {
 	using word = std::uint32_t;
 	using wide = std::uint64_t;
-	using row = std::array<word, 30>;
+	using row = std::array<word, 42>;
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
 	struct submission
 	{
 		wide time{}, idle{}, wait{}, submit{};
+		uwp_pacing::timings detail{};
 	};
 	inline thread_local submission current_submit;
 
@@ -50,12 +52,22 @@ namespace uwp_gameplay
 			time += us;
 			++data[1];
 			++bins[std::min<wide>((us + 999) / 1000, 1000)];
+			const auto& old = prev.rsx.detail;
+			const auto& detail = now.rsx.detail;
+			const auto fifo = delta(detail.fifo, old.fifo);
+			const auto jump = delta(detail.jump, old.jump);
+			const auto semaphore = delta(detail.semaphore, old.semaphore);
 			if (us > 50'000)
 			{
 				++data[2];
 				data[3] += us > 100'000;
 				data[27] += now.short_calls > prev.short_calls;
 				data[28] += now.pipelines > prev.pipelines;
+				data[37] += fifo + jump >= (us + 1) / 2;
+				data[38] += semaphore >= (us + 1) / 2;
+				data[39] += detail.longest_read >= 20'000;
+				data[40] += now.empty > prev.empty;
+				data[41] = narrow(data[41] + us - 50'000);
 			}
 			if (us > data[6])
 			{
@@ -70,6 +82,13 @@ namespace uwp_gameplay
 				data[12] = narrow(delta(b.submit, a.submit));
 				data[13] = narrow(fence);
 				data[14] = narrow(copy);
+				data[30] = detail.enabled;
+				data[31] = narrow(fifo);
+				data[32] = narrow(jump);
+				data[33] = narrow(semaphore);
+				data[34] = detail.longest_read;
+				data[35] = narrow(delta(detail.checks, old.checks));
+				data[36] = narrow(delta(detail.pending, old.pending));
 			}
 			data[15] += narrow(delta(now.pipelines, prev.pipelines));
 			data[16] += narrow(delta(now.spu, prev.spu));

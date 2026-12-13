@@ -10,6 +10,9 @@
 #include "NV47/HW/context.h"
 
 #include "util/asm.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_pacing.h"
+#endif
 
 #include <thread>
 
@@ -815,13 +818,39 @@ namespace rsx
 	// LocalState/fifo_no_retry_cap turns it off.
 	bool g_uwp_fifo_retry_cap = true;
 
-	static void uwp_idle_backoff(u64 idle_since)
+	static bool uwp_idle_backoff(u64 idle_since, RsxDmaControl* dma, u32 get, bool pending)
 	{
 		uwp_rsx_scope uwp_scope(uwp_phase_fifo_idle);
-		if (g_uwp_rsx_idle_sleep_us && get_system_time() - idle_since >= 1000)
+		const u64 now = get_system_time();
+		const u64 idle = now - idle_since;
+		const bool paced = uwp_pacing::active.load(std::memory_order_relaxed);
+		const bool sleep = g_uwp_rsx_idle_sleep_us && idle >= 1000;
+		if (sleep)
+		{
 			thread_ctrl::wait_for(g_uwp_rsx_idle_sleep_us, false);
+		}
+		else if (paced && dma && g_uwp_rsx_idle_sleep_us && utils::has_um_wait())
+		{
+			// Recheck PUT after arming the monitor. A jump-to-self can be
+			// released by editing the command itself, so never monitor PUT there.
+			const auto put = dma->put.load();
+			if (const auto budget = uwp_pacing::monitor_us(idle, true, (put & ~3u) == get))
+				utils::spin_on_cacheline_once(dma->put, put, budget);
+			else
+				std::this_thread::yield();
+		}
 		else
+		{
 			std::this_thread::yield();
+		}
+
+		if (paced && uwp_pacing::policy.refresh(now, sleep, pending))
+		{
+			++uwp_pacing::work.checks;
+			uwp_pacing::work.pending += pending;
+			return true;
+		}
+		return false;
 	}
 #else
 	static void uwp_idle_backoff(u64)
@@ -863,7 +892,14 @@ namespace rsx
 				}
 				else
 				{
+#ifdef RPCS3_UWP
+					const bool spinning = performance_counters.state == FIFO::state::spinning;
+					if (uwp_idle_backoff(performance_counters.FIFO_idle_timestamp, spinning ? nullptr : ctrl,
+						fifo_ctrl->get_pos(), async_tasks_pending.load() > 0))
+						m_cycles_counter = 0;
+#else
 					uwp_idle_backoff(performance_counters.FIFO_idle_timestamp);
+#endif
 				}
 
 				return;
@@ -899,7 +935,9 @@ namespace rsx
 #ifdef RPCS3_UWP
 					else if (performance_counters.state == FIFO::state::spinning)
 					{
-						uwp_idle_backoff(performance_counters.FIFO_idle_timestamp);
+						if (uwp_idle_backoff(performance_counters.FIFO_idle_timestamp, nullptr,
+							offs, async_tasks_pending.load() > 0))
+							m_cycles_counter = 0;
 					}
 #endif
 
@@ -986,7 +1024,12 @@ namespace rsx
 			}
 
 			// Update performance counters with time spent in idle mode
-			performance_counters.idle_time += (get_system_time() - performance_counters.FIFO_idle_timestamp);
+			const auto elapsed = get_system_time() - performance_counters.FIFO_idle_timestamp;
+			performance_counters.idle_time += elapsed;
+#ifdef RPCS3_UWP
+			if (state == FIFO::state::spinning) uwp_pacing::work.jump += elapsed;
+			else uwp_pacing::work.fifo += elapsed;
+#endif
 		}
 
 #ifdef RPCS3_UWP

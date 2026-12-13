@@ -148,7 +148,7 @@ namespace uwp_diagnostics
 		return result;
 	}
 
-	// Gameplay summaries have one fixed 30-counter row. Keep the original
+	// Gameplay summaries retain the first 30 counters. Keep the original
 	// incident format and its 19/27-counter checkpoints fully compatible.
 	inline std::string encode_gameplay(std::string_view id, std::string_view version, const uwp_gameplay::row& values, number context = 0)
 	{
@@ -189,12 +189,19 @@ namespace uwp_diagnostics
 		if (gameplay)
 		{
 			uwp_gameplay::row counts{};
-			for (number j = 0; j < counts.size(); ++j)
+			const auto width = std::count(s.begin(), s.end(), ',') + 1;
+			if (width != 30 && width != static_cast<int>(counts.size())) return false;
+			for (number j = 0; j < static_cast<number>(width); ++j)
 			{
-				const number max = j == 4 || j == 5 ? 1000 : j == 24 ? 250 : j == 25 ? 1 :
+				const number max = j == 4 || j == 5 ? 1000 : j == 24 ? 250 : j == 25 || j == 30 ? 1 :
 					j == 26 ? 1080 : j == 29 ? 5 : UINT32_MAX;
-				if (!take(j == 29 ? '\0' : ',', max, &counts[j])) return false;
+				if (!take(j + 1 == width ? '\0' : ',', max, &counts[j])) return false;
 			}
+			if (counts[36] > counts[35]) return false;
+			for (number j = 37; j <= 40; ++j) if (counts[j] > counts[2]) return false;
+			// Total excess must cover at least the single worst interval.
+			if (width == 42 && ((counts[6] > 50'000) != (counts[2] > 0) ||
+				(counts[2] ? counts[41] < counts[6] - 50'000 : counts[41] != 0))) return false;
 			return counts[0] >= 5000 && counts[1] >= 2 && counts[3] <= counts[2] && counts[2] <= counts[1] &&
 				counts[4] <= counts[5] && (counts[26] == 720 || counts[26] == 1080) &&
 				counts[27] <= counts[2] && counts[28] <= counts[2] && counts[29] != 0 &&

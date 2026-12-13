@@ -24,6 +24,7 @@
 #include "uwp_output.h"
 #include "uwp_audio.h"
 #include "uwp_recovery.h"
+#include "uwp_pacing.h"
 #include "uwp_localized.h"
 #include "uwp_storage.h"
 #include "uwp_xaml.h"
@@ -769,6 +770,7 @@ namespace
 
 		g_emu_callbacks.on_run = [](bool)
 		{
+			uwp_pacing::begin(Emu.GetTitleID(), Emu.GetTitle());
 			{
 				std::lock_guard lock(g_frame_mutex);
 				g_fatal_text.clear();
@@ -792,6 +794,7 @@ namespace
 		};
 		g_emu_callbacks.on_stop = []()
 		{
+			uwp_pacing::active = false;
 			uwp_diagnostics::stop();
 			if (g_state != shell_state::failed)
 				g_state = shell_state::finished;
@@ -1150,6 +1153,7 @@ namespace
 			// compiled (the rest when first used). An empty LocalState/precompile file turns it on.
 			g_cfg.core.llvm_precompilation.set(fs::is_file(g_local_dir + "precompile"));
 			uwp_couch::classic_sticks = fs::is_file(g_local_dir + "classic_sticks");
+			uwp_pacing::standard = fs::is_file(g_local_dir + "lbp_standard_pacing");
 			{
 				fs::file setting{g_local_dir + "audio_recovery"};
 				uwp_recovery::selected = uwp_recovery::parse(setting && setting.size() <= 16 ? setting.to_string() : "");
@@ -2336,8 +2340,9 @@ std::string uwp_timing::test_summary()
 	}
 	if (w.time < 30'000'000)
 		return fmt::format("%.1f / 30 s    Resume to continue. Select to start over.", w.time / 1'000'000.);
-	return fmt::format("%.1f FPS    %u gaps >50 ms    Longest %.1f ms    Audio short %.1f ms",
-		w.fps(), w.slow, w.longest / 1000., w.missing_us / 1000.);
+	return fmt::format("%.1f FPS    Max %.3f ms    %s\n%u gaps >50 ms    %u >100 ms    Audio short %.1f ms",
+		w.fps(), w.longest / 1000., w.slow ? "Over target" : "50 ms target met",
+		w.slow, w.severe, w.missing_us / 1000.);
 }
 
 std::string uwp_timing::pause_summary()
