@@ -5930,6 +5930,21 @@ s64 spu_thread::get_ch_value(u32 ch)
 					continue;
 				}
 
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+				// A short hardware monitor can avoid parking a recently active
+				// producer. Re-enter the full validation above in either case.
+				if (is_first && mask1 == SPU_EVENT_LR && eventstat_busy_waiting_switch != 1 &&
+					uwp_pacing::producer.credit && uwp_pacing::watched_label.load(std::memory_order_relaxed) &&
+					utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
+				{
+					auto& reservation = vm::reservation_acquire(raddr);
+					const u64 observed = rtime;
+					utils::spin_on_cacheline_once(reservation, observed, 30);
+					++uwp_pacing::probes;
+					if (reservation.load() != observed) ++uwp_pacing::probe_hits;
+					continue;
+				}
+#endif
 				if (!is_first && eventstat_busy_waiting_switch != 1)
 				{
 					u8& val = history.front();

@@ -1168,6 +1168,20 @@ void VKGSRender::on_semaphore_acquire_wait()
 	{
 		RSX(m_ctx)->do_local_task(rsx::FIFO::state::lock_wait);
 	}
+#ifdef RPCS3_UWP
+	else if (uwp_pacing::active.load(std::memory_order_relaxed) &&
+		uwp_pacing::clock.waiting && uwp_pacing::clock.servicing && !uwp_pacing::clock.flip &&
+		m_uwp_graphics.pending >= 32 && !m_ctx->in_begin_end && !m_occlusion_query_active &&
+		!vk::is_uninterruptible() && !(m_queue_status & flush_queue_state::flushing) &&
+		!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
+			vk::command_buffer::cb_has_conditional_render)) &&
+		m_uwp_graphics.at_label_wait(get_system_time() - uwp_pacing::clock.start))
+	{
+		// Submit only previously recorded commands. The normal command
+		// queue preserves DMA order and the guest label is still required.
+		flush_command_queue();
+	}
+#endif
 }
 
 bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)

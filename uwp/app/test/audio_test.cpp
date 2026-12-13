@@ -67,6 +67,23 @@ int main()
 	samples[0] = 0.001f;
 	assert(!uwp_audio::quiet_mix(samples, 512));
 	using namespace uwp_audio;
+	for (const float start : {0.f, 1.f})
+	{
+		float gain = start;
+		const float target = 1.f - start;
+		const float step = gain_step(gain, target);
+		for (unsigned i = 0; i < 625; ++i)
+		{
+			const float next = next_gain(gain, target, step);
+			assert(next >= 0.f && next <= 1.f && std::abs(next - gain) <= .00161f);
+			if (i == 311) assert(std::abs(next - .5f) < .0001f);
+			gain = next;
+		}
+		assert(gain == target);
+	}
+	assert(!front_written(6, false, [](unsigned) { return true; }));
+	assert(front_written(6, true, [](unsigned i) { return i == 5; }));
+	assert(!front_written(6, true, [](unsigned) { return false; }));
 	constexpr unsigned block = 5333;
 	static_assert(partial_deadline(block, 50'000) == 7999);
 	static_assert(partial_deadline(block, 9000) == block);

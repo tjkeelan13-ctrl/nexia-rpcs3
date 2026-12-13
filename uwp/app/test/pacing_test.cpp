@@ -34,14 +34,44 @@ int main()
 		label_watch watch;
 		assert(!watched_label && watch.arm(0x2000));
 		assert(!watch.arm(0x2000));
-		std::thread writer([]() { assert(overlaps_label(watched_label.load(), 0x2000, 16)); });
+		std::thread writer([]() { assert(overlaps_label(static_cast<word>(watched_label.load()), 0x2000, 16)); });
 		writer.join();
 	}
 	assert(!watched_label);
+	producer_budget producer_test;
+	assert(!producer_test.take(1));
+	for (unsigned i = 0; i < 4; ++i)
+	{
+		producer_test.signaled(10);
+		for (unsigned j = 0; j < 4; ++j) assert(producer_test.take(10));
+		assert(!producer_test.take(10));
+	}
+	producer_test.signaled(20);
+	assert(!producer_test.take(33'342) && producer_test.take(33'343) && !producer_test.take(50'020));
+	{
+		label_watch watch;
+		wait_clock signals;
+		timings results;
+		const us crossing = us{UINT32_MAX} - 30'000;
+		signals.enter(crossing, false, true);
+		watch.arm(0x2000);
+		note_write(0x2004, crossing + 2); // stale writer
+		note_write(0x2000, crossing + 31'000);
+		note_write(0x2000, crossing + 32'000);
+		signals.leave(results, crossing + 32'100);
+		assert(prior_signaler == 0x2000 && results.waits.observed == 1);
+		assert(results.waits.before_max == 31'000 && results.waits.after_max == 1100);
+		assert(results.waits.before_late == 1 && results.waits.after_late == 1);
+	}
 
 	// A pending interrupt only asks the renderer to check again. It cannot
 	// release an unsatisfied semaphore, even after a long wait.
 	wait_policy p;
+	assert(p.next(100, 99, 200, true, false, false, false, true) == step::monitor);
+	assert(p.next(100, 100, 200, true, false, false, false, true) == step::sleep);
+	assert(p.next(100, 100, 200, true, true, false, false, true) == step::monitor);
+	assert(p.next(100, 100, 200, true, false, true, false, true) == step::complete);
+	assert(p.next(100, 100, 200, true, false, false, true, true) == step::retry);
 	for (const bool hw : {false, true})
 	for (const bool flip : {false, true})
 	for (const bool interrupted : {false, true})

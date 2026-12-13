@@ -32,12 +32,16 @@ namespace uwp_recovery
 	struct reserve
 	{
 		us target = 0, baseline = 0, last_change = 0;
+		float smoothed = 1.f;
+		bool cold = true, recovering = false;
 
 		void restart(us base, us missing, bool fresh)
 		{
 			if (fresh || !target) target = base;
 			baseline = missing;
 			last_change = 0;
+			cold = true;
+			recovering = false;
 		}
 
 		float update(us timestamp, us queued, us missing, float current)
@@ -47,12 +51,41 @@ namespace uwp_recovery
 
 			// SoundTouch emits batches. Stay at native speed in the normal
 			// operating band and gradually adjust by at most 1% per block.
+			last_change = timestamp;
 			const float fill = static_cast<float>(queued) / static_cast<float>(target);
-			const float goal = std::clamp(1.f + (fill - 0.78f) * 0.25f, 0.88f, 1.f);
+			// Filter normal SoundTouch batch boundaries. React immediately to
+			// a drained queue, and use separate entry and exit thresholds.
+			smoothed = cold || fill < 0.35f ? fill : smoothed + (fill - smoothed) * 0.20f;
+			cold = false;
+			if (smoothed < 0.64f) recovering = true;
+			if (smoothed >= 0.80f) recovering = false;
+			const float goal = recovering ? std::clamp(1.f + (smoothed - 0.80f) * 0.20f, 0.88f, 1.f) : 1.f;
 			if (goal != 1.f && std::abs(goal - current) < 0.009f) return current;
 			if (current == goal) return current;
-			last_change = timestamp;
 			return std::clamp(goal, current - 0.01f, current + 0.01f);
+		}
+	};
+
+	// A low output queue must not make the PS3 mixer ask producers for
+	// blocks at twice the normal rate. Carry minor host wake-up error into
+	// the next deadline, never a whole stall. Freeze it while polling tags.
+	struct block_clock
+	{
+		us due{}, previous{}, interval{};
+
+		us period(us last, us nominal, us queued, us target)
+		{
+			if (interval && last == previous) return interval;
+			const us shortfall = queued < target ? target - queued : 0;
+			const us excess = queued > target ? queued - target : 0;
+			const us adjusted = nominal - std::min(nominal / 20, shortfall / 100)
+				+ std::min(nominal / 5, excess / 25);
+			const us late = due && last > due ? std::min(last - due, nominal / 12) : 0;
+			const us early = due > last ? std::min(due - last, nominal / 12) : 0;
+			interval = adjusted + early - late;
+			previous = last;
+			due = last + interval;
+			return interval;
 		}
 	};
 
@@ -69,11 +102,12 @@ namespace uwp_recovery
 	struct stream_grace
 	{
 		unsigned last_written{}, waiting{};
+		unsigned empty_run{}, cooldown{};
 
 		bool defer(unsigned missing, us age, us period, us queued)
 		{
 			const unsigned late = missing & last_written;
-			if (!late || queued < 50'000 || age >= 2 * period + period / 2) return false;
+			if (!late || cooldown || queued < 50'000 || age >= period + 1'000) return false;
 			waiting |= late;
 			return true;
 		}
@@ -82,9 +116,22 @@ namespace uwp_recovery
 		result finish(unsigned written)
 		{
 			const result r{waiting != 0, (waiting & written) != 0};
+			if (cooldown) --cooldown;
+			if (r.attempted && !r.recovered) cooldown = 32;
+			if (written) empty_run = 0;
 			last_written = written;
 			waiting = 0;
 			return r;
+		}
+
+		// Advance the game and notify its producers even when a block is
+		// missing. Draw on the existing reserve for at most three periods.
+		// Explicitly written silence always goes through the normal mix.
+		bool bridge(us queued, us period)
+		{
+			if (empty_run >= 3) return false;
+			++empty_run;
+			return queued >= 50'000 + period;
 		}
 	};
 }

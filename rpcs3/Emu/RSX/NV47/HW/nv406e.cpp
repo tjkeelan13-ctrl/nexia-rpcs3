@@ -81,6 +81,7 @@ namespace rsx
 			auto& timer = uwp_pacing::clock;
 			auto& stats = uwp_pacing::work;
 			timer.enter(start, flip, hardware);
+			if (paced && !flip) watch.arm(addr);
 #endif
 
 			while (sema != arg)
@@ -145,7 +146,7 @@ namespace rsx
 					const auto observed = atomic_sema.load();
 					const auto action = uwp_pacing::policy.next(now, now - start,
 						g_uwp_rsx_idle_sleep_us, hardware, flip, observed == arg,
-						ticket != uwp_pacing::generation.load());
+						ticket != uwp_pacing::generation.load(), addr == uwp_pacing::prior_signaler);
 					if (action == uwp_pacing::step::complete)
 					{
 						++stats.waits.released;
@@ -158,10 +159,8 @@ namespace rsx
 						continue;
 					}
 
-					// Catch a guest write that happened before we published the
-					// watched address. Subsequent SPU transfers overlapping this
-					// label can wake the timed wait just like a flip or flush.
-					if (watch.arm(addr) && atomic_sema.load() == arg)
+					// Recheck after publishing the label and before parking.
+					if (atomic_sema.load() == arg)
 					{
 						++stats.waits.released;
 						break;

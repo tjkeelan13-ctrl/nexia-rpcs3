@@ -2,6 +2,7 @@
 
 #include "uwp/app/uwp_pacing.h"
 #include "util/atomic.hpp"
+#include "Emu/Cell/timers.hpp"
 
 namespace uwp_pacing
 {
@@ -24,8 +25,10 @@ namespace uwp_pacing
 		// Only the dynamically mapped PS3 context region can contain GCM
 		// labels. No shared atomic access for main RAM or video memory.
 		if (address < 0x1000'0000 || address >= 0xc000'0000) return;
-		if (overlaps_label(watched_label.load(std::memory_order_relaxed), address, size)) [[unlikely]]
+		const auto label = static_cast<word>(watched_label.load(std::memory_order_relaxed));
+		if (overlaps_label(label, address, size)) [[unlikely]]
 		{
+			note_write(label, get_system_time());
 			label_signals.fetch_add(1, std::memory_order_relaxed);
 			notify_renderer_work();
 		}

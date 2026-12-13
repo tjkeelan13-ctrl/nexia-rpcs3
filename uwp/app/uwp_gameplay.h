@@ -14,7 +14,7 @@ namespace uwp_gameplay
 {
 	using word = std::uint32_t;
 	using wide = std::uint64_t;
-	using row = std::array<word, 78>;
+	using row = std::array<word, 92>;
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
@@ -32,6 +32,7 @@ namespace uwp_gameplay
 		wide requested{}, missing{};
 		word short_calls{}, rejected{}, mixed{}, empty{}, partial{}, pipelines{}, spu{};
 		word recovered{}, grace{}, quiet{};
+		word bridged{}, fades{}, front_mix{}, delayed_periods{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -39,7 +40,8 @@ namespace uwp_gameplay
 		const auto& a = uwp_audio::totals;
 		return {rsx, a.requested_us.load(), a.missing_us.load(), a.short_callbacks.load(),
 			a.rejected.load(), a.mixed_blocks.load(), a.empty_blocks.load(), a.partial_blocks.load(), pipelines, spu,
-			a.recovered_blocks.load(), a.grace_blocks.load(), a.quiet_blocks.load()};
+			a.recovered_blocks.load(), a.grace_blocks.load(), a.quiet_blocks.load(),
+			a.bridged.load(), a.fades.load(), a.front_mix.load(), a.delayed_periods.load()};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -130,6 +132,20 @@ namespace uwp_gameplay
 			data[75] += narrow(delta(now.grace, prev.grace));
 			data[76] += narrow(delta(now.quiet, prev.quiet));
 			data[77] += gpu.batches != 0;
+			data[78] += narrow(waits.observed);
+			data[79] = std::max(data[79], narrow(waits.before_max));
+			data[80] = std::max(data[80], narrow(waits.after_max));
+			data[81] += narrow(waits.before_late);
+			data[82] += narrow(waits.after_late);
+			data[83] += waits.attempted;
+			data[84] += waits.changed;
+			data[85] += gpu.overlapped;
+			data[86] += gpu.padded;
+			data[87] |= gpu.fallback;
+			data[88] += narrow(delta(now.bridged, prev.bridged));
+			data[89] += narrow(delta(now.fades, prev.fades));
+			data[90] += narrow(delta(now.front_mix, prev.front_mix));
+			data[91] += narrow(delta(now.delayed_periods, prev.delayed_periods));
 			data[15] += narrow(delta(now.pipelines, prev.pipelines));
 			data[16] += narrow(delta(now.spu, prev.spu));
 			requested += delta(now.requested, prev.requested);

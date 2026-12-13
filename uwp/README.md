@@ -499,3 +499,26 @@ After caching, hold **View + Menu** and choose **30-second test** just before th
 ### Paired diagnostics
 
 The existing opt-in gameplay report appends 18 numbers to the .36 layout. In order these measure internal scale percent, fence-heavy late frames, waits over 50 ms, maximum and total fence time in microseconds, peak sampled Vulkan allocation and budget in MiB, proactive texture cache trims and their total time in microseconds, peak sampled app usage in MiB and its sample count, direct transfers, early submissions, completed draw groups, blocks where a late port returned, blocks given extra time, very quiet mixed blocks and frames with early submissions. Peak samples can miss short spikes. The GPU allocation uses part of the app budget. Timing categories can overlap. The report includes no audio, images, profile names or game files.
+
+## Xbox beta 0.1.35.38
+
+### LittleBigPlanet tutorial timing
+
+Update in place to keep your profiles, game data and report pairing. Keep **LBP frame pacing → Low latency** and **Audio recovery → LittleBigPlanet** selected. Leave manual time stretching off for adaptive recovery. Stop the game and relaunch after changing these settings.
+
+- LittleBigPlanet 1–3 can now send completed graphics work to the GPU during a game synchronization wait. This requires 32 pending draws and 1 ms of waiting. It can happen once per frame and shares the existing limit of two early submissions. Active queries, conditional draws, flip waits and unfinished draws are excluded.
+- The renderer watches for SPU writes from the beginning of the wait. It yields sooner on a repeated SPU label with the default sleep setting. A recent writer can briefly monitor a reservation before sleeping, up to 16 checks of 30 microseconds per 33 ms per worker. Required game values and graphics fences are still checked. **Standard** turns these changes off.
+- A larger source image with padding can use the direct path when its visible rectangle matches the full output pixel for pixel. Calibration, overlays, stereo, scaling and capture still use the compositor. Resolution and effects settings stay unchanged.
+- Xbox port volume now ramps in the requested direction. Adaptive audio checks fresh front-channel data, smooths tempo changes and keeps the mix close to its normal 256-sample period. A missing stream gets up to 1 ms past its normal deadline with 50 ms in reserve. A miss suspends these extra waits for 32 blocks. When all streams are untouched, up to three blocks may draw on buffered sound while keeping at least 50 ms queued. Explicit silence still mixes normally. The mixer cannot reconstruct speech the game never supplied.
+
+After caching, start **View + Menu → 30-second test** just before the narrator explains customization. Repeat the same route with the same players for a comparison. Check FPS, gaps over 50 ms, Max, Sync max and how the speech and music sound. A zero audio shortfall means the Xbox output received samples. Those samples may still contain silence. The 50 ms frame and 30 ms synchronization goals are measured without clipping long waits.
+
+### Optional performance reports
+
+With reporting enabled, gameplay summaries append 14 numbers to the 78 fields from .37. Older queued reports are accepted.
+
+- Waits with an observed SPU write, maximum time before and after the first overlapping write in microseconds, counts above 30 ms before and 1 ms after, reservation checks and changes seen. A write may overlap the label without satisfying it. Time after a write includes any further game work.
+- Frames with a graphics submission during a wait, direct reads from padded sources and combined fallback flags (1 calibration or stereo, 2 format, 4 effects or capture, 8 rectangle, 16 multisampling, 32 no source).
+- Empty periods covered by the reserve, volume fade requests, mixed periods with fresh front-only data and mixer intervals of at least 10 ms.
+
+Reports contain counts and timings. No label addresses, profile names, voice recordings or game content are included.

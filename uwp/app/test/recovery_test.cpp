@@ -20,25 +20,46 @@ int main()
 	// A speech channel can be late even with the same number of quiet
 	// ports as before. Never wait for the third, consistently unused port.
 	assert(!grace.defer(4, 6'000, 5'333, 100'000));
-	assert(!grace.defer(2, 8'001, 5'333, 49'999));
-	assert(grace.defer(6, 8'001, 5'333, 50'000));
-	assert(grace.defer(6, 9'000, 5'333, 80'000));
+	assert(!grace.defer(2, 5'333, 5'333, 49'999));
+	assert(grace.defer(6, 5'333, 5'333, 50'000));
+	assert(grace.defer(6, 6'000, 5'333, 80'000));
 	auto arrived = grace.finish(3);
 	assert(arrived.attempted && arrived.recovered);
-	assert(grace.defer(3, 13'331, 5'333, 80'000));
-	assert(!grace.defer(3, 13'332, 5'333, 80'000));
+	assert(grace.defer(3, 6'332, 5'333, 80'000));
+	assert(!grace.defer(3, 6'333, 5'333, 80'000));
 	auto missed = grace.finish(0);
 	assert(missed.attempted && !missed.recovered);
 	assert(!grace.defer(3, 6'000, 5'333, 80'000));
 	assert(!grace.finish(3).attempted);
+	for (unsigned i = 1; i < 32; ++i)
+	{
+		assert(!grace.defer(3, 5'333, 5'333, 80'000));
+		grace.finish(3);
+	}
+	assert(grace.defer(3, 5'333, 5'333, 80'000));
+	for (unsigned i = 0; i < 8; ++i)
+	{
+		grace.finish(0);
+		assert(grace.bridge(80'000, 5'333) == (i < 3));
+	}
+	grace.finish(1);
+	assert(!grace.bridge(55'332, 5'333));
+	assert(grace.bridge(55'333, 5'333));
+
+	block_clock mixer;
+	assert(mixer.period(1, 5333, 100'000, 100'000) == 5333);
+	assert(mixer.period(1, 5333, 0, 100'000) == 5333); // polling tags
+	assert(mixer.period(5434, 5333, 100'000, 100'000) == 5233);
+	assert(mixer.period(300'000, 5333, 0, 100'000) == 4623); // cap catch-up
+	assert(mixer.period(304'623, 5333, 200'000, 100'000) == 6399);
 	reserve r;
 	r.restart(100'000, 91'000, true);
 	assert(r.update(1, 90'000, 98'999, 1.f) == 1.f && r.target == 100'000);
-	float rate = r.update(2, 0, 99'000, 1.f);
-	assert(r.target == 150'000 && rate == 0.99f && r.update(50, 0, 99'000, rate) == rate);
+	float rate = r.update(5001, 0, 99'000, 1.f);
+	assert(r.target == 150'000 && rate == 0.99f && r.update(5050, 0, 99'000, rate) == rate);
 	for (unsigned i = 1; i < 80; ++i)
 	{
-		const float next = r.update(2 + 5333 * i, i < 30 ? 0 : 150'000, 99'000, rate);
+		const float next = r.update(5001 + 5333 * i, i < 30 ? 0 : 150'000, 99'000, rate);
 		assert(next >= .88f && next <= 1.f && std::abs(next - rate) <= .01001f);
 		rate = next;
 	}
@@ -47,6 +68,8 @@ int main()
 	assert(r.target == 150'000);
 	r.restart(100'000, 110'000, true);
 	assert(r.target == 100'000);
+	for (unsigned i = 0; i < 80; ++i)
+		assert(r.update(1 + 5333 * i, i % 2 ? 61'000 : 84'000, 110'000, 1.f) == 1.f);
 	r.restart(200'000, 0, true);
 	r.update(1, 0, 20'000, 1.f);
 	assert(r.target == 200'000);

@@ -11,11 +11,47 @@ namespace uwp_pacing
 	using word = std::uint32_t;
 	inline std::atomic<bool> standard{}, active{};
 	inline std::atomic<word> read_peak{};
-	// One RSX consumer. Only an outstanding timed sleep publishes a
-	// semaphore address. It is local and is never part of a snapshot.
-	alignas(64) inline std::atomic<word> watched_label{};
-	inline std::atomic<word> label_signals{};
+	// Single RSX consumer. Low 32 bits hold the local label, high 32 the
+	// first overlapping SPU write's timestamp. Never export the address.
+	alignas(64) inline std::atomic<us> watched_label{};
+	inline std::atomic<word> label_signals{}, probes{}, probe_hits{};
+	inline thread_local word prior_signaler{};
 	inline constexpr us sync_target = 30'000;
+
+	// Only a recent writer may briefly monitor its next reservation. Cap
+	// the total additional monitor time on each producer to 480 us / 33 ms.
+	struct producer_budget
+	{
+		us expires{}, refill_at{};
+		unsigned credit{}, remaining{};
+		void signaled(us now)
+		{
+			expires = now + 50'000;
+			credit = 4;
+		}
+		bool take(us now)
+		{
+			if (now >= expires) credit = 0;
+			if (!credit) return false;
+			if (now >= refill_at)
+			{
+				refill_at = now + 33'333;
+				remaining = 16;
+			}
+			if (!remaining) return false;
+			--credit;
+			--remaining;
+			return true;
+		}
+	};
+	inline thread_local producer_budget producer{};
+
+	inline void note_write(word address, us now)
+	{
+		us expected = address;
+		watched_label.compare_exchange_strong(expected, (now << 32) | address, std::memory_order_relaxed);
+		producer.signaled(now);
+	}
 
 	inline constexpr bool overlaps_label(word label, word address, word size)
 	{
@@ -45,6 +81,7 @@ namespace uwp_pacing
 	{
 		read_peak = 0;
 		label_signals = 0;
+		probes = probe_hits = 0;
 		active = !standard.load() && uwp_lbp::supported(id, title);
 	}
 
@@ -57,10 +94,13 @@ namespace uwp_pacing
 		us refill_at{}, credit{};
 
 		step next(us now, us age, word sleep_us, bool hardware, bool flip,
-			bool ready, bool interrupted)
+			bool ready, bool interrupted, bool known_writer = false)
 		{
 			if (ready) return step::complete;
 			if (interrupted) return step::retry;
+			// A repeated SPU label has a direct wake path. Relinquish the
+			// RSX time slice early, preserving custom sleeps and flip waits.
+			if (known_writer && !flip && sleep_us == 200 && age >= 100) return step::sleep;
 			if (!sleep_us || age < 1000) return step::monitor;
 
 			// Extend the upstream cache-line wait on short, guest-written
@@ -87,6 +127,8 @@ namespace uwp_pacing
 		us signals{}, released{};
 		bool hardware{};
 		word dma{};
+		us observed{}, before_max{}, after_max{}, before_late{}, after_late{};
+		word attempted{}, changed{};
 	};
 	struct timings
 	{
@@ -142,6 +184,22 @@ namespace uwp_pacing
 
 		void leave(timings& result, us now)
 		{
+			const us record = watched_label.load(std::memory_order_relaxed);
+			const word stamp = static_cast<word>(record >> 32);
+			// Subtraction modulo 2^32 also covers a wait across a wrap.
+			const word after = static_cast<word>(now) - stamp;
+			if (!flip && waiting && stamp && now >= start && after <= now - start)
+			{
+				const us before = now - start - after;
+				auto& w = result.waits;
+				++w.observed;
+				w.before_max = std::max(w.before_max, before);
+				w.after_max = std::max<us>(w.after_max, after);
+				w.before_late += before > sync_target;
+				w.after_late += after > 1'000;
+				prior_signaler = static_cast<word>(record);
+			}
+			else if (!flip) prior_signaler = 0;
 			split(result, now);
 			waiting = servicing = false;
 		}
@@ -165,6 +223,8 @@ namespace uwp_pacing
 		auto report = work;
 		work.waits = {};
 		report.waits.dma = label_signals.exchange(0, std::memory_order_relaxed);
+		report.waits.attempted = probes.exchange(0, std::memory_order_relaxed);
+		report.waits.changed = probe_hits.exchange(0, std::memory_order_relaxed);
 		report.longest_read = read_peak.exchange(0, std::memory_order_relaxed);
 		report.enabled = active.load(std::memory_order_relaxed);
 		return report;

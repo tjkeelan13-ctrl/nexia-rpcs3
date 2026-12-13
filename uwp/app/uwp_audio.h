@@ -11,6 +11,33 @@ namespace uwp_audio
 	using u64_t = std::uint64_t;
 	inline constexpr u32_t default_ms = 100;
 
+	// The mixer lock protects the target for the entire block. Keep sample
+	// steps monotonic on fades in either direction, including a reversal.
+	inline constexpr float gain_step(float current, float target)
+	{
+		return (target - current) / 624.0f;
+	}
+
+	inline constexpr float next_gain(float current, float target, float step)
+	{
+		const float next = current + step;
+		if (next == current) return target;
+		return step > 0.f ? std::min(target, next) : std::max(target, next);
+	}
+
+	template<typename Touched>
+	inline bool front_written(unsigned count, bool settled, Touched touched)
+	{
+		// The initial settle period still protects channel-at-a-time writers.
+		// Once settled, require a fresh marker in this period.
+		if (!settled) return false;
+		for (unsigned i = 0; i < count; ++i)
+		{
+			if (touched(i)) return true;
+		}
+		return false;
+	}
+
 	// With two ports a newly silent stream must not stall music on the
 	// other port for four blocks. Give it half a block past the normal
 	// deadline, or mix now if the next output callback is already at risk.
@@ -66,6 +93,7 @@ namespace uwp_audio
 		std::atomic<u64_t> requested_us{}, missing_us{};
 		std::atomic<u32_t> short_callbacks{}, empty_blocks{}, partial_blocks{}, mixed_blocks{}, rejected{};
 		std::atomic<u32_t> grace_blocks{}, recovered_blocks{}, quiet_blocks{};
+		std::atomic<u32_t> bridged{}, fades{}, front_mix{}, delayed_periods{};
 		std::atomic<u32_t> target_ms{};
 		std::atomic<bool> stretching{}, recovery{};
 		void output(u32_t requested, u32_t supplied, u32_t rate)

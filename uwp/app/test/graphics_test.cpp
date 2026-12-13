@@ -35,10 +35,23 @@ int main()
 	assert(s.at_target_change(31'000));
 	draw(200, 32'000);
 	assert(!s.at_target_change(42'000) && reads == 3 && s.current.batches == 2);
+	assert(!s.at_label_wait(10'000));
 	s.current.direct = true;
 	for (unsigned i = 1; i <= 8; ++i)
 	{
 		s.next_frame(true, false);
 		assert(s.active() == (i < 8) && !s.current.batches && !s.current.direct && !s.pending);
 	}
+	draw(31, 0);
+	assert(!s.at_label_wait(1000));
+	draw(1, 0);
+	assert(!s.at_label_wait(999) && s.at_label_wait(1000));
+	assert(s.current.overlapped && s.current.batches == 1 && !s.pending && reads == 3);
+	draw(500, 0);
+	assert(!s.at_label_wait(90'000));
+	s.next_frame(true, true);
+	draw(99, 1);
+	assert(s.at_label_wait(1500));
+	draw(96, 2);
+	assert(s.at_target_change(4002) && s.current.batches == 2);
 }

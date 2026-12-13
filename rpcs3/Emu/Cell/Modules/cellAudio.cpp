@@ -580,7 +580,7 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 	u32 incomplete = 0;
 #ifdef RPCS3_UWP
 	static_assert(AUDIO_PORT_COUNT <= 32);
-	m_uwp_started_mask = m_uwp_missing_mask = 0;
+	m_uwp_started_mask = m_uwp_missing_mask = m_uwp_front_mask = 0;
 #endif
 
 	for (u32 port_index = 0; port_index < ports.size(); port_index++)
@@ -657,7 +657,19 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 				}
 			}
 
-			if (!front_only)
+			bool supplied = front_only;
+#ifdef RPCS3_UWP
+			if (cfg.uwp_recovery_enabled && port.num_channels == 8)
+			{
+				supplied = uwp_audio::front_written(PORT_BUFFER_TAG_COUNT, front_only, [&](u32 i)
+				{
+					const f32 value = port_buf[port.mark_position(i)];
+					return value != 0.f || !std::signbit(value);
+				});
+				if (supplied) m_uwp_front_mask |= 1u << port_index;
+			}
+#endif
+			if (!supplied)
 			{
 				// nothing has been written at all, or this port has not settled yet
 				untouched++;
@@ -768,6 +780,10 @@ void cell_audio_thread::advance(u64 timestamp)
 		m_average_playtime = cfg.period_average_alpha * ringbuffer->get_enqueued_playtime() + (1.0f - cfg.period_average_alpha) * m_average_playtime;
 	}
 
+#ifdef RPCS3_UWP
+	if (cfg.uwp_recovery_enabled && m_counter && timestamp >= m_last_period_end + 10'000)
+		++uwp_audio::totals.delayed_periods;
+#endif
 	m_counter++;
 	m_last_period_end = timestamp;
 	m_dynamic_period = 0;
@@ -928,6 +944,7 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 	uwp_recovery::reserve recovery;
 	uwp_recovery::stream_grace grace;
+	uwp_recovery::block_clock mixer_clock;
 	const auto finish_grace = [&](u32 written)
 	{
 		const auto result = grace.finish(written);
@@ -1023,6 +1040,7 @@ void cell_audio_thread::operator()()
 				{
 					ringbuffer->process_resampled_data();
 					grace = {};
+					mixer_clock = {};
 					recovery.restart(cfg.desired_buffer_duration, uwp_audio::totals.missing_us.load(), !m_counter);
 					uwp_audio::totals.target_ms = static_cast<u32>(recovery.target / 1000);
 				}
@@ -1117,51 +1135,53 @@ void cell_audio_thread::operator()()
 				if (before != recovery.target)
 					uwp_audio::totals.target_ms = static_cast<u32>(recovery.target / 1000);
 				if (tempo != frequency_ratio) ringbuffer->set_frequency_ratio(tempo);
-				desired_duration_adjusted = recovery.target + cfg.audio_block_period / 2.0f;
+				m_dynamic_period = mixer_clock.period(m_last_period_end, cfg.audio_block_period, enqueued_playtime, recovery.target);
 			}
 			else
 #endif
-			if (cfg.time_stretching_enabled)
 			{
+				if (cfg.time_stretching_enabled)
+				{
+					//  1.0 means exactly as desired
+					// <1.0 means not as full as desired
+					// >1.0 means more full than desired
+					const f32 desired_duration_rate = enqueued_playtime / desired_duration_adjusted;
+
+					// update frequency ratio if necessary
+					if (desired_duration_rate < cfg.time_stretching_threshold)
+					{
+						const f32 normalized_desired_duration_rate = desired_duration_rate / cfg.time_stretching_threshold;
+
+						// change frequency ratio in steps
+						const f32 req_time_stretching_step = (normalized_desired_duration_rate + frequency_ratio) / 2.0f;
+						if (std::abs(req_time_stretching_step - frequency_ratio) > cfg.time_stretching_step)
+						{
+							ringbuffer->set_frequency_ratio(req_time_stretching_step);
+						}
+					}
+					else if (frequency_ratio != RESAMPLER_MAX_FREQ_VAL)
+					{
+						ringbuffer->set_frequency_ratio(RESAMPLER_MAX_FREQ_VAL);
+					}
+				}
+
 				//  1.0 means exactly as desired
 				// <1.0 means not as full as desired
 				// >1.0 means more full than desired
 				const f32 desired_duration_rate = enqueued_playtime / desired_duration_adjusted;
 
-				// update frequency ratio if necessary
-				if (desired_duration_rate < cfg.time_stretching_threshold)
+				if (desired_duration_rate >= 1.0f)
 				{
-					const f32 normalized_desired_duration_rate = desired_duration_rate / cfg.time_stretching_threshold;
-
-					// change frequency ratio in steps
-					const f32 req_time_stretching_step = (normalized_desired_duration_rate + frequency_ratio) / 2.0f;
-					if (std::abs(req_time_stretching_step - frequency_ratio) > cfg.time_stretching_step)
-					{
-						ringbuffer->set_frequency_ratio(req_time_stretching_step);
-					}
+					// more full than desired
+					const f32 multiplier = 1.0f / desired_duration_rate;
+					m_dynamic_period = cfg.maximum_block_period - static_cast<u64>((cfg.maximum_block_period - cfg.audio_block_period) * multiplier);
 				}
-				else if (frequency_ratio != RESAMPLER_MAX_FREQ_VAL)
+				else
 				{
-					ringbuffer->set_frequency_ratio(RESAMPLER_MAX_FREQ_VAL);
+					// not as full as desired
+					const f32 multiplier = desired_duration_rate * desired_duration_rate; // quite aggressive, but helps more times than it hurts
+					m_dynamic_period = cfg.minimum_block_period + static_cast<u64>((cfg.audio_block_period - cfg.minimum_block_period) * multiplier);
 				}
-			}
-
-			//  1.0 means exactly as desired
-			// <1.0 means not as full as desired
-			// >1.0 means more full than desired
-			const f32 desired_duration_rate = enqueued_playtime / desired_duration_adjusted;
-
-			if (desired_duration_rate >= 1.0f)
-			{
-				// more full than desired
-				const f32 multiplier = 1.0f / desired_duration_rate;
-				m_dynamic_period = cfg.maximum_block_period - static_cast<u64>((cfg.maximum_block_period - cfg.audio_block_period) * multiplier);
-			}
-			else
-			{
-				// not as full as desired
-				const f32 multiplier = desired_duration_rate * desired_duration_rate; // quite aggressive, but helps more times than it hurts
-				m_dynamic_period = cfg.minimum_block_period + static_cast<u64>((cfg.audio_block_period - cfg.minimum_block_period) * multiplier);
 			}
 
 			const s64 time_left = m_dynamic_period - time_since_last_period;
@@ -1178,6 +1198,7 @@ void cell_audio_thread::operator()()
 				cellAudio.trace("enqueuing silence: no active ports, enqueued_buffers=%llu", enqueued_buffers);
 #ifdef RPCS3_UWP
 				grace = {};
+				mixer_clock = {};
 #endif
 				ringbuffer->enqueue_silence();
 				untouched_expected = 0;
@@ -1190,14 +1211,24 @@ void cell_audio_thread::operator()()
 			bool waited_long_enough = false;
 
 #ifdef RPCS3_UWP
-			const auto deadline = untouched == active_ports ? cfg.fully_untouched_timeout : partial_timeout;
 			if (cfg.uwp_recovery_enabled && untouched && !g_cfg.audio.disable_sampling_skip &&
-				(untouched <= untouched_expected || time_since_last_period > deadline) &&
 				grace.defer(m_uwp_missing_mask, time_since_last_period, cfg.audio_block_period, enqueued_playtime))
 			{
 				// Re-check the guest data and queue reserve on each poll. Keep
 				// this entirely on the mixer thread, away from XAudio callbacks.
 				thread_ctrl::wait_for(500);
+				continue;
+			}
+			if (cfg.uwp_recovery_enabled && untouched == active_ports && !g_cfg.audio.disable_sampling_skip)
+			{
+				finish_grace(0);
+				++uwp_audio::totals.empty_blocks;
+				if (grace.bridge(enqueued_playtime, cfg.audio_block_period))
+					++uwp_audio::totals.bridged;
+				else
+					ringbuffer->enqueue_silence();
+				expect_untouched(untouched);
+				advance(timestamp);
 				continue;
 			}
 #endif
@@ -1206,6 +1237,9 @@ void cell_audio_thread::operator()()
 				// Games may sometimes "skip" audio periods entirely if they're falling behind (a sort of "frameskip" for audio)
 				// As such, if the game doesn't touch buffers for too long we stop waiting for them
 				if (
+#ifdef RPCS3_UWP
+					cfg.uwp_recovery_enabled ||
+#endif
 					(untouched == active_ports && time_since_last_period > cfg.fully_untouched_timeout) ||
 					(time_since_last_period > partial_timeout) || g_cfg.audio.disable_sampling_skip
 				   )
@@ -1277,6 +1311,7 @@ void cell_audio_thread::operator()()
 			if (cfg.uwp_recovery_enabled)
 			{
 				finish_grace(m_uwp_started_mask & ~m_uwp_missing_mask);
+				if (m_uwp_front_mask) ++uwp_audio::totals.front_mix;
 				untouched_expected = uwp_recovery::after_mix(untouched_expected, active_ports);
 			}
 			if (untouched) ++uwp_audio::totals.partial_blocks;
@@ -1493,6 +1528,23 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 
 		// part of cellAudioSetPortLevel functionality
 		// spread port volume changes over 13ms
+#ifdef RPCS3_UWP
+		// cellAudioSetPortLevel holds the same mutex. A block needs only one load.
+		const auto param = port.level_set.load();
+		auto step_volume = [master_volume, &m, param, increment = param.inc](audio_port& channel) mutable
+		{
+			if (increment != 0.f)
+			{
+				channel.level = uwp_audio::next_gain(channel.level, param.value, increment);
+				if (channel.level == param.value)
+				{
+					channel.level_set.compare_and_swap(param, {param.value, 0.f});
+					increment = 0.f;
+				}
+			}
+			m = channel.level * master_volume;
+		};
+#else
 		auto step_volume = [master_volume, &m](audio_port& port)
 		{
 			const audio_port::level_set_t param = port.level_set.load();
@@ -1511,6 +1563,7 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 
 			m = port.level * master_volume;
 		};
+#endif
 
 		if (port.num_channels == 2)
 		{
@@ -2141,7 +2194,12 @@ error_code cellAudioSetPortLevel(ppu_thread& ppu, u32 portNum, float level)
 
 	if (level >= 0.0f)
 	{
+#ifdef RPCS3_UWP
+		port.level_set.exchange({ level, uwp_audio::gain_step(port.level, level) });
+		if (port.level != level) ++uwp_audio::totals.fades;
+#else
 		port.level_set.exchange({ level, (port.level - level) / 624.0f });
+#endif
 	}
 	else
 	{

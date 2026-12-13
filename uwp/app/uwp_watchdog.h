@@ -190,7 +190,7 @@ namespace uwp_diagnostics
 		{
 			uwp_gameplay::row counts{};
 			const auto width = std::count(s.begin(), s.end(), ',') + 1;
-			if (width != 30 && width != 42 && width != 60 && width != static_cast<int>(counts.size())) return false;
+			if (width != 30 && width != 42 && width != 60 && width != 78 && width != static_cast<int>(counts.size())) return false;
 			for (number j = 0; j < static_cast<number>(width); ++j)
 			{
 				const number max = j == 4 || j == 5 ? 1000 : j == 24 ? 250 : j == 25 || j == 30 || j == 55 ? 1 :
@@ -209,7 +209,7 @@ namespace uwp_diagnostics
 				if (counts[58] > counts[1] || counts[56] < counts[33] || counts[57] < counts[43] ||
 					(counts[56] > uwp_pacing::sync_target) != (counts[58] != 0)) return false;
 			}
-			if (width == 78)
+			if (width >= 78)
 			{
 				if (counts[60] < 25 || counts[60] > 800 || counts[61] > counts[2] || counts[62] > counts[1] ||
 					counts[63] < counts[13] || counts[64] < counts[63] || (counts[63] > 50'000) != (counts[62] > 0) ||
@@ -217,6 +217,8 @@ namespace uwp_diagnostics
 					counts[71] > counts[1] || counts[77] > counts[1] || counts[72] < counts[77] ||
 					counts[72] > 2ull * counts[77]) return false;
 			}
+			if (width >= 92 && (counts[81] > counts[78] || counts[82] > counts[78] ||
+				counts[85] > counts[77] || counts[86] > counts[71] || counts[87] > 63)) return false;
 			return counts[0] >= 5000 && counts[1] >= 2 && counts[3] <= counts[2] && counts[2] <= counts[1] &&
 				counts[4] <= counts[5] && (counts[26] == 720 || counts[26] == 1080) &&
 				counts[27] <= counts[2] && counts[28] <= counts[2] && counts[29] != 0 &&

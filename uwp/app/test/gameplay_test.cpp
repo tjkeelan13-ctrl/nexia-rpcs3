@@ -41,6 +41,25 @@ int main()
 	assert(s[65] == 1100 && s[66] == 1536 && s[67] == 1 && s[68] == 810);
 	assert(s[71] == 1 && s[72] == 2 && s[73] == 516 + 99*40 && s[77] == 1);
 	assert(s[74] == 2 && s[75] == 3 && s[76] == 4);
+	auto extra = after;
+	auto& waits = extra.rsx.detail.waits;
+	waits.observed = 2;
+	waits.before_max = 31000;
+	waits.after_max = 2000;
+	waits.before_late = waits.after_late = 1;
+	waits.attempted = 3;
+	waits.changed = 2;
+	extra.rsx.graphics.overlapped = extra.rsx.graphics.padded = true;
+	extra.bridged = 2;
+	extra.fades = 3;
+	extra.front_mix = 4;
+	extra.delayed_periods = 5;
+	window more;
+	more.add(40'000, 500, 400, before, extra);
+	const auto t = more.summarize(1);
+	assert(t[78] == 2 && t[79] == 31000 && t[80] == 2000 && t[81] == 1 && t[82] == 1);
+	assert(t[83] == 3 && t[84] == 2 && t[85] == 1 && t[86] == 1 && !t[87]);
+	assert(t[88] == 2 && t[89] == 3 && t[90] == 4 && t[91] == 5);
 	window stalls;
 	uwp_timing::window screen;
 	for (const auto& [gap, fence] : {std::pair{266'675, 266'168}, {50'000, 50'000},
@@ -158,10 +177,12 @@ int main()
 	assert(sync[56] == meter.trial.sync_max && sync[57] == meter.trial.single_max && sync[58] == meter.trial.sync_misses);
 	using namespace uwp_diagnostics;
 	const std::string id(32, 'a');
-	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.37", values); };
+	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.38", values); };
 	const auto body = encode_row(*data);
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
+	for (unsigned i = 0; i < 14; ++i) legacy.resize(legacy.rfind(','));
+	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	for (unsigned i = 0; i < 18; ++i) legacy.resize(legacy.rfind(','));
 	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	for (unsigned i = 0; i < 18; ++i) legacy.resize(legacy.rfind(','));
@@ -178,7 +199,7 @@ int main()
 		{30, 2}, {35, 1}, {36, 10}, {37, 2}, {38, 2}, {39, 2}, {40, 2}, {41, 1}, {48, 41},
 		{49, 2}, {50, 2}, {51, 2}, {52, 2}, {55, 2}, {56, 89}, {57, 69}, {58, 1},
 		{60, 24}, {60, 801}, {61, 2}, {62, 1}, {63, 3199}, {64, 1000}, {67, 0},
-		{69, 0}, {70, 0}, {71, 899}, {72, 3}, {77, 0}})
+		{69, 0}, {70, 0}, {71, 899}, {72, 3}, {77, 0}, {81, 1}, {82, 1}, {85, 2}, {86, 2}, {87, 64}})
 	{
 		auto bad = *data;
 		bad[index] = n;

@@ -28,6 +28,8 @@ namespace uwp_graphics
 		word scale = 100, used_mib{}, budget_mib{}, draws{}, batches{};
 		us trim_us{};
 		bool direct{}, trimmed{};
+		bool overlapped{}, padded{};
+		word fallback{};
 	};
 
 	struct scheduler
@@ -57,7 +59,18 @@ namespace uwp_graphics
 		void drew(Clock clock)
 		{
 			++current.draws;
-			if (active() && !pending++) first_draw = clock();
+			if (!pending++ && active()) first_draw = clock();
+		}
+
+		// One opportunity per frame to run a useful batch while the game
+		// is waiting for a producer. Share the target-change submit budget.
+		bool at_label_wait(us age)
+		{
+			if (current.overlapped || current.batches >= 2 || pending < 32 || age < 1'000) return false;
+			current.overlapped = true;
+			++current.batches;
+			submitted();
+			return true;
 		}
 
 		// Only submit at an existing target change. The next draw will be

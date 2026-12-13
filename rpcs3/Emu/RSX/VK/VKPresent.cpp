@@ -895,11 +895,24 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 	}
 
+#ifdef RPCS3_UWP
+	m_uwp_graphics.current.fallback = 32;
+#endif
 	if (image_to_flip)
 	{
 		const bool use_full_rgb_range_output = g_cfg.video.full_rgb_range_output.get();
+		const bool calibrate = !use_full_rgb_range_output || !rsx::fcmp(avconfig.gamma, 1.f) || avconfig.stereo_enabled;
+#ifdef RPCS3_UWP
+		const bool effects = has_overlay || g_cfg.video.debug_overlay || need_media_capture ||
+			m_output_scaling == output_scaling_mode::fsr;
+		const bool exact = uwp_graphics::direct_copy(true, true, false, buffer_width, buffer_height,
+			m_swapchain_dims.width, m_swapchain_dims.height, aspect_ratio.x1, aspect_ratio.y1, aspect_ratio.x2, aspect_ratio.y2);
+		m_uwp_graphics.current.fallback = (calibrate ? 1u : 0u) |
+			(image_to_flip->format() != VK_FORMAT_B8G8R8A8_UNORM ? 2u : 0u) | (effects ? 4u : 0u) |
+			(!exact ? 8u : 0u) | (image_to_flip->samples() != 1 ? 16u : 0u);
+#endif
 
-		if (!use_full_rgb_range_output || !rsx::fcmp(avconfig.gamma, 1.f) || avconfig.stereo_enabled) [[unlikely]]
+		if (calibrate) [[unlikely]]
 		{
 			if (image_to_flip) calibration_src.push_back(image_to_flip);
 			if (image_to_flip2) calibration_src.push_back(image_to_flip2);
@@ -941,15 +954,13 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 #ifdef RPCS3_UWP
 		else if (uwp_pacing::active.load(std::memory_order_relaxed) && m_swapchain->is_headless() &&
-			uwp_graphics::direct_copy(image_to_flip->format() == VK_FORMAT_B8G8R8A8_UNORM,
-				image_to_flip->samples() == 1, has_overlay || g_cfg.video.debug_overlay || need_media_capture ||
-				m_output_scaling == output_scaling_mode::fsr, buffer_width, buffer_height,
-				m_swapchain_dims.width, m_swapchain_dims.height, aspect_ratio.x1, aspect_ratio.y1, aspect_ratio.x2, aspect_ratio.y2) &&
+			!m_uwp_graphics.current.fallback &&
 			m_swapchain->read_surface(*m_current_command_buffer, m_current_frame->present_image, *image_to_flip))
 		{
 			// Read directly into this image's host buffer instead of blitting to
 			// an intermediate image and then transferring the same pixels again.
 			m_uwp_graphics.current.direct = true;
+			m_uwp_graphics.current.padded = image_to_flip->width() != buffer_width || image_to_flip->height() != buffer_height;
 		}
 #endif
 		else
