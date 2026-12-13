@@ -25,9 +25,8 @@ namespace uwp_recovery
 	}
 
 	using us = std::uint64_t;
-	constexpr us capacity(us base) { return std::max<us>(base, 150'000); }
-	// Only use the extra 30 ms after a real device shortage at the
-	// ordinary high target. Reserve the space before opening the stream.
+	// Allocate once. Adjust the *playable* target without resizing a
+	// live device buffer or discarding samples when latency comes down.
 	constexpr us emergency_capacity(us base) { return std::max<us>(base, 180'000); }
 
 	// The Windows scheduler rounds a short sleep up to a tick. Leave
@@ -68,35 +67,62 @@ namespace uwp_recovery
 		return current > deadline ? current - deadline : 0;
 	}
 
-	// Per mixer, with no additional work on XAudio callbacks. The reserve
-	// grows after an underrun or a long interruption. Restore the base on boot.
+	// Measure the actual drained queue, including successive stalls that
+	// arrive before it refills. Timely audio on a quiet port still counts.
 	struct reserve
 	{
 		us target = 0, baseline = 0, last_change = 0;
+		us floor{}, crest{}, shortfall{}, relax_at{};
 		float smoothed = 1.f;
 		bool cold = true, recovering = false;
 
 		void restart(us base, us missing, bool fresh)
 		{
-			if (fresh || !target) target = base;
+			if (fresh || !target || floor != base) target = base;
+			floor = base;
+			crest = target; // Primed on start and resume.
+			shortfall = relax_at = 0;
 			baseline = missing;
 			last_change = 0;
 			cold = true;
 			recovering = false;
 		}
 
+		void observe(us timestamp, us queued, us missing, us elapsed)
+		{
+			const us loss = missing >= baseline ? missing - baseline : 0;
+			baseline = missing;
+			const us ceiling = emergency_capacity(floor);
+			// One outage may span several device callbacks and tag polls.
+			// Charge each missed sample only once. Discard the old deficit
+			// as soon as the device has a usable reserve again.
+			if (loss) shortfall = std::min(ceiling, shortfall + std::min(ceiling, loss));
+			else if (queued >= 50'000) shortfall = 0;
+			crest = std::min(target, std::max(crest, queued));
+			const us drained = crest - std::min(queued, crest) + shortfall;
+			const us interruption = std::max({drained, std::min(ceiling, elapsed), loss ? floor + shortfall : us{}});
+			// Keep the same 50 ms device and SoundTouch margin used when
+			// borrowing from the queue. Round the target up to whole ms.
+			const us need = std::min(ceiling, (interruption + 50'999) / 1000 * 1000);
+			// Don't shed reserve while repeated dips are still using the
+			// faster refill path. The next one may overlap a second stall.
+			if (!relax_at || need + 5'000 >= target || queued < target * 3 / 4 || elapsed >= 10'000)
+				relax_at = timestamp + 5'000'000;
+			if (need > target)
+			{
+				target = need;
+			}
+			else if (target > floor && timestamp >= relax_at)
+			{
+				// Ease back toward the user's setting by 4 ms per second.
+				target = std::max(floor, target - 1000);
+				relax_at = timestamp + 250'000;
+			}
+		}
+
 		float update(us timestamp, us queued, us missing, float current, us elapsed = 0)
 		{
-			if (missing >= baseline && missing - baseline >= 8'000)
-			{
-				target = target >= 150'000 ? emergency_capacity(target) : capacity(target);
-				baseline = missing;
-			}
-			else if (elapsed >= 30'000 && target < capacity(target))
-			{
-				target = capacity(target);
-				baseline = missing;
-			}
+			if (floor) observe(timestamp, queued, missing, elapsed);
 			if (!target || (last_change && timestamp - last_change < 5'000)) return current;
 
 			// Respond before the next long frame can drain the reserve.
@@ -192,7 +218,7 @@ namespace uwp_recovery
 		unsigned guarded{}, guard_cooldown{};
 		unsigned responsive{}, successes{}, lifetime{};
 		bool exhausted{}, advanced{};
-		us extension{};
+		us extension{}, release_end{};
 		unsigned extended{};
 
 		bool defer(unsigned missing, us age, us period, us queued, bool signal_pending = false,
@@ -212,9 +238,17 @@ namespace uwp_recovery
 			// more time only for the same returning stream, with another
 			// stream active and enough reserve. Misses revoke that credit.
 			if (cooldown) return false;
-			const bool repeat = !all_missing && late == responsive && queued >= 100'000;
+			const bool repeat = !all_missing && late == responsive;
 			const us extra = all_missing ? period * 3 / 4 : period / 2 + (repeat ? successes * period : 0);
-			if (signal_pending && !guard_cooldown && queued >= 65'000 + period && age < period + extra)
+			// Protect the device for the remaining wait, even if the user
+			// starts with a smaller buffer or the target recently fell.
+			const us remaining = period + extra - std::min(age, period + extra);
+			// An SPU can publish the graphics signal just before it writes
+			// the audio. Keep at most one more millisecond of the original
+			// window. A new signal cannot restart this deadline.
+			if (guarded && !signal_pending && !release_end) release_end = age + 1000;
+			if ((release_end ? age < release_end : signal_pending) && !guard_cooldown &&
+				queued >= 65'000 + std::max(period, remaining) && remaining)
 			{
 				guarded |= late;
 				if (age > period) extension = age - period;
@@ -236,7 +270,7 @@ namespace uwp_recovery
 			const result r{waiting != 0, (waiting & written) != 0, guarded != 0, (guarded & written) != 0,
 				extended != 0, (extended & written) != 0, advanced, extension};
 			advanced = false;
-			extension = 0;
+			extension = release_end = 0;
 			extended = 0;
 			// Require an observed late return, not a timely slot or an
 			// unrelated channel. A new port starts with one success.
@@ -278,10 +312,11 @@ namespace uwp_recovery
 		// Explicitly written silence always goes through the normal mix.
 		bool bridge(us queued, us period)
 		{
-			// At 48 kHz, 18 blocks cover 96 ms. Preserve 50 ms for the
-			// device and SoundTouch. Once exhausted, keep real-time output
-			// until data returns, even if the queue happens to rise again.
-			if (empty_run < 18) ++empty_run;
+			// Follow the live reserve, retaining 50 ms for the device and
+			// SoundTouch. Bound a stalled output callback as well. Even a
+			// larger manual setting cannot spend more than the automatic
+			// ceiling less that margin. Only a real write re-arms coverage.
+			if (period && empty_run < (emergency_capacity(0) - 50'000) / period) ++empty_run;
 			else exhausted = true;
 			if (queued < 50'000 + period) exhausted = true;
 			return !exhausted;

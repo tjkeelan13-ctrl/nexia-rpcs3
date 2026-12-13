@@ -54,6 +54,16 @@ int main()
 		assert(grace.bridge(150'000 - 5333 * i, 5333) == (i < 18));
 	}
 	assert(grace.cooldown > 32);
+	for (us held : {75'000, 100'000, 150'000, 180'000, 250'000})
+	{
+		stream_grace silence;
+		const us blocks = (std::min<us>(held, 180'000) - 50'000) / 5333;
+		for (unsigned i = 0; i <= blocks; ++i)
+			assert(silence.bridge(held - 5333 * i, 5333) == (i < blocks));
+		assert(!silence.bridge(250'000, 5333));
+		silence.finish(1);
+		assert(silence.bridge(held, 5333));
+	}
 	grace.finish(3);
 	assert(!grace.defer(4, 5333, 5333, 120'000, true));
 	assert(!grace.defer(1, 5333, 5333, 70'332, true));
@@ -78,7 +88,7 @@ int main()
 	{
 		const unsigned end = 5333 + 2666 + 5333 * std::min(3u, hits);
 		assert(!speech.defer(2, 7999, 5333, 130'000, true));
-		assert(!speech.defer(1, 7999, 5333, 99'999, true));
+		assert(!speech.defer(1, 7999, 5333, 70'332, true));
 		assert(!speech.defer(3, 9332, 5333, 130'000, true, true));
 		assert(speech.defer(1, end - 1, 5333, 130'000, true));
 		assert(!speech.defer(1, end, 5333, 130'000, true));
@@ -86,6 +96,13 @@ int main()
 		for (unsigned i = 0; i < 16; ++i) speech.finish(3);
 	}
 	auto expired = speech;
+	auto low = speech;
+	assert(low.defer(1, 5333, 5333, 80'000, true) && !low.guarded);
+	assert(!low.defer(1, 6333, 5333, 79'000, true));
+	low = speech;
+	assert(low.defer(1, 5333, 5333, 90'000, true));
+	assert(low.defer(1, 8333, 5333, 87'000, false));
+	assert(!low.defer(1, 9333, 5333, 86'000, true));
 	for (unsigned i = 0; i < 240; ++i) expired.finish(3);
 	assert(!expired.successes && !expired.defer(1, 7999, 5333, 130'000, true));
 	assert(speech.defer(1, 12'000, 5333, 130'000, true));
@@ -156,34 +173,49 @@ int main()
 	assert(mixer.period(314'223, 5333, 200'000, 100'000) == 6399);
 	reserve r;
 	r.restart(100'000, 91'000, true);
-	assert(r.update(1, 90'000, 98'999, 1.f) == 1.f && r.target == 100'000);
+	assert(r.update(1, 90'000, 91'000, 1.f) == 1.f && r.target == 100'000);
 	float rate = r.update(5001, 0, 99'000, 1.f);
-	assert(r.target == 150'000 && rate == 0.98f && r.update(5050, 0, 99'000, rate) == rate);
+	assert(r.target == 158'000 && rate == 0.98f && r.update(5050, 0, 99'000, rate) == rate);
+	assert(r.target == 158'000); // Re-reading a callback counter cannot double-charge it.
 	for (unsigned i = 1; i < 80; ++i)
 	{
-		const float next = r.update(5001 + 5333 * i, i < 30 ? 0 : 150'000, 99'000, rate);
+		const float next = r.update(5001 + 5333 * i, i < 30 ? 0 : 158'000, 99'000, rate);
 		assert(next >= .88f && next <= 1.f && next - rate <= .01001f && rate - next <= .02001f);
 		rate = next;
 	}
 	assert(rate == 1.f);
 	r.restart(100'000, 110'000, false);
-	assert(r.target == 150'000);
+	assert(r.target == 158'000);
 	r.restart(100'000, 110'000, true);
 	assert(r.target == 100'000);
 	for (unsigned i = 0; i < 80; ++i)
 		assert(r.update(1 + 5333 * i, i % 2 ? 77'000 : 100'000, 110'000, 1.f) == 1.f);
-	r.update(500'000, 90'000, 110'000, 1.f, 29'999);
 	assert(r.target == 100'000);
-	r.update(530'000, 60'000, 116'000, 1.f, 30'000);
-	assert(r.target == 150'000);
-	r.update(535'000, 80'000, 118'000, 1.f, 30'000);
-	assert(r.target == 150'000);
-	r.update(540'000, 100'000, 124'000, 1.f);
-	assert(r.target == 180'000);
-	r.restart(100'000, 118'000, false);
-	assert(r.target == 180'000);
-	r.restart(100'000, 118'000, true);
+	// A 65 ms draw and a second 20 ms drain before refilling.
+	r.update(500'000, 35'000, 110'000, 1.f, 65'000);
+	assert(r.target == 115'000);
+	r.update(520'000, 15'000, 110'000, 1.f, 20'000);
+	assert(r.target == 135'000);
+	r.update(525'000, 15'000, 110'000, 1.f, 25'000);
+	assert(r.target == 135'000);
+	r.update(700'000, 135'000, 110'000, 1.f, 5'333);
+	r.update(5'524'999, 130'000, 110'000, 1.f, 5'333);
+	assert(r.target == 135'000);
+	r.update(5'525'000, 130'000, 110'000, 1.f, 5'333);
+	assert(r.target == 134'000);
+	r.update(5'530'000, 130'000, 110'000, 1.f, 5'333);
+	assert(r.target == 134'000);
+	for (unsigned i = 1; i <= 60; ++i)
+		r.update(5'525'000 + 250'000 * i, r.target, 110'000, 1.f, 5'333);
 	assert(r.target == 100'000);
+	r.update(21'000'000, 70'000, 110'000, 1.f, 108'300);
+	assert(r.target == 159'000);
+	r.update(21'500'000, 0, 180'000, 1.f, 450'000);
+	assert(r.target == 180'000);
+	r.restart(100'000, 180'000, false);
+	assert(r.target == 180'000);
+	r.restart(75'000, 180'000, false);
+	assert(r.target == 75'000);
 	r.restart(200'000, 0, true);
 	r.update(1, 0, 20'000, 1.f);
 	assert(r.target == 200'000);

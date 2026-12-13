@@ -1349,12 +1349,8 @@ void cell_audio_thread::operator()()
 				mixer_clock.borrowed(cfg.audio_block_period, covered && grace.empty_run > 6);
 				if (covered)
 				{
-					// Repeated gaps merit the same reserve as a mixer stall.
-					if (grace.empty_run == 4)
-					{
-						recovery.target = uwp_recovery::capacity(recovery.target);
-						uwp_audio::totals.target_ms = static_cast<u32>(recovery.target / 1000);
-					}
+					// The next queue observation accounts for the borrowed
+					// time, including gaps spread across several periods.
 					++uwp_audio::totals.bridged;
 				}
 				else
