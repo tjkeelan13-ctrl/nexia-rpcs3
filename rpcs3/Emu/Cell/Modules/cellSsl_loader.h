@@ -35,6 +35,12 @@ namespace cell_ssl
 		return id - 1;
 	}
 
+	// The firmware installer can check the same filenames before dev_flash is mounted.
+	inline std::string relative_path(unsigned id)
+	{
+		return std::string("data/cert/CA") + (id < 10 ? "0" : "") + std::to_string(id) + ".cer";
+	}
+
 	// A non-null required pointer selects a size query. As on older builds,
 	// unavailable individual roots are skipped. Publish a complete binary
 	// bundle once, even if the firmware changed since the size query.

@@ -21,7 +21,7 @@ namespace
 		u64 size() const { return override_size ? override_size : data.size(); }
 		u64 read(char* dest, u64 n) const
 		{
-			assert(n == data.size());
+			assert(n <= data.size());
 			if (truncated) --n;
 			std::memcpy(dest, data.data(), n);
 			return n;
@@ -71,6 +71,31 @@ int main()
 	static_assert(cell_ssl::file_id(18, true) == 15 && cell_ssl::file_id(23, true) == 22);
 	static_assert(cell_ssl::file_id(12, true) == 11 && cell_ssl::file_id(12, false) == 12);
 	static_assert(cell_ssl::file_id(24, true) == 24);
+	assert(cell_ssl::relative_path(1) == "data/cert/CA01.cer");
+	assert(cell_ssl::relative_path(58) == "data/cert/CA58.cer");
+
+	fixture flash;
+	const auto open = [&](unsigned id) { return flash.files.at(id); };
+	assert(!uwp_firmware::has_certificate(0, open));
+	flash.files[1].data = "";
+	flash.files[2].data = "x";
+	flash.files[2].truncated = true;
+	assert(!uwp_firmware::has_certificate(0, open));
+	flash.files[6].data = "other";
+	assert(uwp_firmware::has_certificate(0, open));
+	constexpr u64 baltimore = 1u << 5;
+	assert(!uwp_firmware::has_certificate(baltimore, open));
+	record_certificate(result::unavailable, baltimore | (u64{1} << 62));
+	assert(missing_roots == baltimore && needs_certificate_repair(flags.load()));
+	assert(!needs_certificate_repair(cert_missing | cert_sized));
+	assert(!needs_certificate_repair(cert_missing | cert_copied));
+	assert(!needs_certificate_repair(cert_missing | static_cast<u32>(fatal)));
+	assert(!needs_certificate_repair(0));
+	flash.files[23].data = "restored";
+	assert(uwp_firmware::has_certificate(missing_roots.load(), open));
+	assert(flash.call(baltimore, true, 0) == result::sized && flash.required == 8);
+	assert(flash.call(baltimore, false, flash.required) == result::copied);
+	assert(std::string_view(flash.memory.data() + 1, 8) == "restored");
 
 	fixture f;
 	f.memory.fill('!');
@@ -130,9 +155,9 @@ int main()
 	const auto window = c.take(&context);
 	assert(window && context == (cert_sized | cert_short | cert_copied));
 	const auto id = std::string(32, 'f');
-	const auto wire = encode_gameplay(id, "0.1.35.33", *window, context);
+	const auto wire = encode_gameplay(id, "0.1.35.34", *window, context);
 	assert(valid(wire) && wire.find("first") == wire.npos);
-	assert(!valid(encode_gameplay(id, "0.1.35.33", *window, context | guest_access)));
-	assert(!valid(encode_gameplay(id, "0.1.35.33", *window, report_mask + 1)));
+	assert(!valid(encode_gameplay(id, "0.1.35.34", *window, context | guest_access)));
+	assert(!valid(encode_gameplay(id, "0.1.35.34", *window, report_mask + 1)));
 	std::puts(wire.c_str());
 }

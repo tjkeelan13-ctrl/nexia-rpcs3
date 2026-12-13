@@ -11,6 +11,8 @@ namespace uwp_diagnostics
 	using counter = std::atomic<std::uint32_t>;
 	inline counter frames{}, main_loop{}, ui{}, presents{}, linked{}, compiled{}, waiting{}, compiling{}, rsx_pending{};
 	inline counter flags{}, gpu_error{};
+	// For a local repair check only. Never included in a diagnostic report.
+	inline std::atomic<std::uint64_t> missing_roots{};
 	inline counter spu_cached{}, spu_built{}, spu_queued{}, spu_optimized{};
 	inline counter video_packets{}, video_decoded{}, video_output{}, video_errors{};
 	inline std::atomic<bool> paused{}, suspended{};

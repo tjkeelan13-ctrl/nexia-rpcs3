@@ -64,17 +64,17 @@ namespace uwp_couch
 	};
 
 	template <class Slots, class Packets, class Times>
-	bool make_first(Slots& slots, Packets& packet, Times& timestamp, unsigned index)
+	bool swap_slots(Slots& slots, Packets& packet, Times& timestamp, unsigned a, unsigned b)
 	{
-		if (!index || index >= ports || !slots[index]) return false;
-		std::swap(slots[0], slots[index]);
-		timestamp[0] = timestamp[index] = 0;
-		++packet[0];
-		++packet[index];
+		if (a >= ports || b >= ports || a == b || !slots[b] || (a && !slots[a])) return false;
+		std::swap(slots[a], slots[b]);
+		timestamp[a] = timestamp[b] = 0;
+		++packet[a];
+		++packet[b];
 		return true;
 	}
 
 	pads read();
-	bool promote(unsigned index);
+	bool swap_controllers(unsigned a, unsigned b);
 	unsigned enable_missing();
 }

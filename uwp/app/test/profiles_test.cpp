@@ -75,18 +75,36 @@ int main()
 	start_pressed(1, 100);
 	assert(preferred(UINT32_MAX, allowed, 110) == 3);
 	record_save(1);
-	assert(assign(slots, 0, 3) && !slots[1] && users.save(slots));
+	assert(assign(slots, 0, 3) && slots[1] == 1 && users.save(slots));
 	refresh_guests(slots);
 	assert(active == 1 && writes == 1 && last_write == 1);
+	start_pressed(1, 100);
+	assert(preferred(0, allowed, 110) == 0); // the current owner cannot join a second time
 	uwp_profiles::begin(*users.load());
 	assert(active == 3 && !writes && !last_write);
 	assert(state_root("states/", 1) == "states/" && state_root("states/", 3) == "states/profiles/00000003/");
 	fs::create_directories(users.path(3) + "savedata/GAME");
 	std::ofstream(users.path(3) + "savedata/GAME/PARAM.SFO") << "other";
-	assert(users.disk.write(users.path(1) + "localusername", "PlayerOne", true));
+	assert(users.rename(users.scan(), 1, "PlayerOne"));
 	assert(users.scan().name(1) == "PlayerOne" && users.disk.read(game + "PARAM.SFO", 16) == "original");
 	assert(!users.save({1,3,3,0}) && !users.save({1,4,0,0}) && users.load() == slots);
+	assert(!users.create(users.scan(), "MAYA"));
+	assert(users.create(users.scan(), "Friend") == 4);
+	assert(users.rename(users.scan(), 4, "Sam")); // not assigned
+	assert(users.rename(users.scan(), 3, "MAYA")); // active player's casing
+	assert(!users.rename(users.scan(), 4, "maya") && !users.rename(users.scan(), 0, "Bad"));
+	assert(!users.rename(users.scan(), 4, "../bad") && !users.rename(users.scan(), 2, "Orphan"));
+	assert(users.load() == slots && users.scan().name(4) == "Sam" && users.scan().name(3) == "MAYA");
+	assert(assign(slots, 3, 4) && assign(slots, 1, 4) && users.save(slots));
+	assert((users.load() == bindings{3,4,0,1}));
+	assert(assign(slots, 1, 3) && users.save(slots) && (users.load() == bindings{4,3,0,1}));
+	assert(!assign(slots, 2, 4) && assign(slots, 2, 1) && slots[3] == 0);
+	assert(assign(slots, 2, 0) && !slots[2] && assign(slots, 0, 3) && users.save(slots));
+	assert(users.disk.read(users.path(3) + "savedata/GAME/PARAM.SFO", 16) == "other");
+	assert(users.disk.read(game + "PARAM.SFO", 16) == "original");
+	const auto before_removal = users.scan();
 	fs::remove(users.path(3) + "localusername");
+	assert(!users.rename(before_removal, 3, "Gone"));
 	assert(!users.load());
 	assert(users.disk.write(users.config, encode({1,3,0,0}), true) && users.load() == original);
 	assert(users.disk.write(users.config, "broken", true) && !users.load());

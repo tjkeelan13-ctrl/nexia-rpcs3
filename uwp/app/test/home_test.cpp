@@ -322,11 +322,19 @@ int main()
 	assert(!hold.poll(pads, true, 3000));
 	assert(!hold.poll(pads, true, 4500));
 	std::array<unsigned, 4> slots{10, 20, 0, 40}, packets{1,2,3,4}, times{5,6,7,8};
-	assert(!uwp_couch::make_first(slots, packets, times, 2));
-	assert(!uwp_couch::make_first(slots, packets, times, 4));
-	assert(uwp_couch::make_first(slots, packets, times, 1));
+	assert(!uwp_couch::swap_slots(slots, packets, times, 0, 2));
+	assert(!uwp_couch::swap_slots(slots, packets, times, 0, 4));
+	assert(uwp_couch::swap_slots(slots, packets, times, 0, 1));
 	assert(slots[0] == 20 && slots[1] == 10 && slots[3] == 40);
 	assert(times[0] == 0 && times[1] == 0 && packets[0] == 2 && packets[1] == 3);
+	assert(!uwp_couch::swap_slots(slots, packets, times, 2, 3));
+	assert(!uwp_couch::swap_slots(slots, packets, times, 3, 3));
+	assert(!uwp_couch::swap_slots(slots, packets, times, 4, 0));
+	assert(uwp_couch::swap_slots(slots, packets, times, 1, 3));
+	assert(slots[0] == 20 && slots[1] == 40 && slots[3] == 10);
+	assert(times[3] == 0 && times[2] == 7 && packets[0] == 2 && packets[1] == 4 && packets[3] == 5);
+	slots[0] = 0;
+	assert(uwp_couch::swap_slots(slots, packets, times, 0, 3) && slots[0] == 10 && !slots[3]);
 
 	uwp_timing::meter timing;
 	for (unsigned i = 0; i <= 900; ++i)

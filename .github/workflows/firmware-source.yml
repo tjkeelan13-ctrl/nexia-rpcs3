@@ -27,6 +27,8 @@ on:
       - 'uwp/app/uwp_certificate.h'
       - 'rpcs3/Emu/Cell/Modules/cellSaveData.cpp'
       - 'rpcs3/Emu/NP/np_handler.cpp'
+      - 'rpcs3/Emu/NP/np_handler.h'
+      - 'rpcs3/Emu/Cell/Modules/sceNp.cpp'
       - 'rpcs3/Emu/RSX/Overlays/overlay_user_list_dialog.cpp'
       - 'rpcs3/Emu/Audio/audio_resampler.*'
       - 'uwp/app/uwp_retirement.h'

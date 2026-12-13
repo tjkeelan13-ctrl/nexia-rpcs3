@@ -82,18 +82,17 @@ error_code cellSslCertificateLoader(u64 flag, vm::ptr<char> buffer, u32 size, vm
 {
 	cellSsl.trace("cellSslCertificateLoader(flag=%llu, buffer=*0x%x, size=%u, required=*0x%x)", flag, buffer, size, required);
 
-	const std::string cert_path = vfs::get("/dev_flash/data/cert/");
 	const auto status = cell_ssl::load(flag, !!required, !!buffer, size,
-		[&](unsigned id)
+		[](unsigned id)
 		{
-			if (cert_path.empty()) return fs::file{};
-			return fs::file{fmt::format("%sCA%02u.cer", cert_path, id)};
+			const auto path = vfs::get("/dev_flash/" + cell_ssl::relative_path(id));
+			return path.empty() ? fs::file{} : fs::file{path};
 		},
 		[&](u32 bytes) { return required.try_write(bytes); },
 		[&](char* data, u32 bytes) { return vm::try_access(buffer.addr(), data, bytes, true); });
 
 #ifdef RPCS3_UWP
-	uwp_diagnostics::record_certificate(status);
+	uwp_diagnostics::record_certificate(status, flag);
 #endif
 
 	using cell_ssl::result;

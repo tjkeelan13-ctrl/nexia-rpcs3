@@ -56,12 +56,21 @@ namespace uwp_profiles
 		return 0;
 	}
 
+	inline unsigned assigned_to(const bindings& slots, id user)
+	{
+		for (unsigned i = 0; user && i < slots.size(); ++i)
+			if (slots[i] == user) return i;
+		return slots.size();
+	}
+
 	inline bool assign(bindings& slots, unsigned index, id user)
 	{
 		if (index >= slots.size() || user > max_id || (!index && !user)) return false;
-		if (user && index && user == slots[0]) return false;
-		// Never transfer someone else's saves to the displaced player's pad.
-		if (user) for (auto& slot : slots) if (slot == user) slot = 0;
+		// Taking an occupied slot is an explicit exchange. Never leave P1
+		// empty, even when initiating a swap from an unassigned controller.
+		const unsigned from = assigned_to(slots, user);
+		if (!from && !slots[index]) return false;
+		if (from < slots.size()) slots[from] = slots[index];
 		slots[index] = user;
 		return true;
 	}

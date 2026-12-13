@@ -895,8 +895,21 @@ namespace np
 		return npid.handle;
 	}
 
-	const SceNpOnlineName& np_handler::get_online_name() const
+	SceNpOnlineName np_handler::get_online_name() const
 	{
+#ifdef RPCS3_UWP
+		// Local names can change while paused. Return a per-call snapshot
+		// without mutating shared NP state or a real RPCN display name.
+		if (g_cfg.net.psn_status == np_psn_status::psn_fake)
+		{
+			if (const auto name = uwp_profiles::display_name(); !name.empty())
+			{
+				SceNpOnlineName value{};
+				string_to_online_name(name, value);
+				return value;
+			}
+		}
+#endif
 		return online_name;
 	}
 
@@ -934,14 +947,7 @@ namespace np
 			break;
 		case np_psn_status::psn_fake:
 		{
-#ifdef RPCS3_UWP
-			// Simulated display name only. Keep existing account IDs stable for
-			// save ownership and never substitute for a signed-in RPCN identity.
-			const auto name = uwp_profiles::display_name();
-			string_to_online_name(name.empty() ? "RPCS3's user" : name, online_name);
-#else
 			string_to_online_name("RPCS3's user", online_name);
-#endif
 			string_to_avatar_url("https://rpcs3.net/cdn/netplay/DefaultAvatar.png", avatar_url);
 			break;
 		}

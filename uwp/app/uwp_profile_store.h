@@ -25,6 +25,15 @@ namespace uwp_profiles
 			const auto it = users.find(user);
 			return it == users.end() ? "Unavailable" : it->second.name;
 		}
+
+		bool name_taken(const std::string& proposed, id except = 0) const
+		{
+			const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : int(c); };
+			for (const auto& [user, info] : users)
+				if (user != except && std::equal(info.name.begin(), info.name.end(), proposed.begin(), proposed.end(),
+					[&](char a, char b) { return lower(a) == lower(b); })) return true;
+			return false;
+		}
 	};
 
 	template <class Disk>
@@ -83,9 +92,18 @@ namespace uwp_profiles
 			return result;
 		}
 
+		bool rename(const catalog& known, id user, const std::string& name) const
+		{
+			if (!user || user > max_id || !known.users.contains(user) || !valid_name(name) || known.name_taken(name, user))
+				return false;
+			const auto file = path(user) + "localusername";
+			if (!disk.read(file, 64)) return false;
+			return disk.write(file, name, true);
+		}
+
 		std::optional<id> create(const catalog& known, const std::string& name) const
 		{
-			if (!valid_name(name) || known.users.size() >= limit) return {};
+			if (!valid_name(name) || known.name_taken(name) || known.users.size() >= limit) return {};
 			const auto user = free_id([&](id n) { return !disk.absent(home + folder(n)); });
 			if (!user) return {};
 			const auto dir = path(user);

@@ -381,7 +381,7 @@ The first window ends after 30 seconds of game frames. Additional windows end af
 
 ### Local PS3 profiles
 
-Update in place and keep the same storage drive. Open **Settings > Profiles > Rename Player 1** to give the original user (00000001) a name without moving any data. New names use 3–16 letters A–Z or a–z, digits, hyphens or underscores. To start with separate saves, pick **Player 1 > Create profile**. Each player has a real local PS3 user folder under `dev_hdd0/home`, including their savedata, trophies and licenses. Installing a license uses the selected Player 1. New accounts start empty. Assignments are stored beside dev_hdd0 in `nexia-players-v1`. If the selected owner becomes unavailable, check the drive and select the correct Player 1 before launching.
+Update in place and keep the same storage drive. In 0.1.35.34 and later, open **Settings > Profiles > Rename profile** and choose the original user (00000001) to change its name without moving any data. New names use 3–16 letters A–Z or a–z, digits, hyphens or underscores. To start with separate saves, pick **Player 1 > Create profile**. Each player has a real local PS3 user folder under `dev_hdd0/home`, including their savedata, trophies and licenses. Installing a license uses the selected Player 1. New accounts start empty. Assignments are stored beside dev_hdd0 in `nexia-players-v1`. If the selected owner becomes unavailable, check the drive and select the correct Player 1 before launching.
 
 In any game in the Xbox XAML shell, press **View + Menu > Profiles**. Hold RT to identify each controller. Assign Players 2–4, or choose Guest to remove a binding. Assignments follow the controller slots across launches. A second player pressing Start can highlight their user for the next eight seconds if a game opens the native PS3 user list, offers that user and leaves focus unspecified. Confirm the choice in the game. A slot alone cannot make a game save for a second user.
 
@@ -417,3 +417,28 @@ Paired reports can now identify a certificate loader abort (4096) or a guest acc
 | 2097152 | Guest destination unavailable |
 
 The host tests cover size queries, certificate ordering, exact fits, missing files, empty requests, a file growing after the size query, short reads, invalid destinations and guard bytes around the output. They cannot determine which arguments a particular game passed on a console. Existing audio recovery and profile behavior are unchanged.
+
+## Xbox beta 0.1.35.34
+
+### Choose names and correct player mix-ups
+
+Open **Settings > Profiles**, or hold **View + Menu** for a second during a game and select **Profiles**. Hold **RT** on a controller to see its player number.
+
+| What you want to do | How it works |
+| --- | --- |
+| Give a friend their own profile | Choose their player number, then **Create profile**. Use 3–16 letters, digits, underscores or hyphens. |
+| Change any name | Select **Rename profile** and pick the user, even if they have no controller assigned. You can also select an assigned player and choose **Rename**. |
+| Remember who belongs in each slot | Choose a player and select **Use** for an available profile or **Swap profiles with** for another assigned player. The game drive remembers the assignments. **Guest** clears a secondary slot. |
+| Fix who controls each character right now | Choose a player, **Swap controllers**, then the other controller. This exchanges the two connected pads for this session. Names, save folders and assignments stay in place. |
+
+Renaming only updates the local username. New nickname and simulated display-name lookups see the change. Games that cache a name may need a rejoin or relaunch. RPCN identity and game-specific character names stay unchanged.
+
+**Player 1 owns the current session's saves.** Changes to Player 1 take effect after quitting to Games and launching again. Restart keeps the current owner. In games that offer the PS3 user picker, press Start on a secondary pad and confirm the highlighted account. Each game decides whether additional players can save separately.
+
+### If the game returns to Games after caching
+
+Update in place with the same game drive. Launch LittleBigPlanet normally. If the app cannot read any PS3 certificate files, choose **Repair and play**. It checks a saved PS3 firmware 4.93 copy first when available. Otherwise it offers the official PlayStation download (about 197 MiB). Confirming replaces the installed firmware. Both paths verify the full package against the pinned SHA-256. The app checks for firmware and readable certificate files again before starting the game. To use your own PS3UPDAT.PUP, cancel and use **Install**.
+
+If a game closes after requesting missing certificates without a successful size query or copy, **Repair firmware** checks the requested selection after installation. Relaunch from Games. Certificate selection stays in memory on the Xbox. The installer leaves saved games, local profiles and compiled caches in place.
+
+To check on console, reach the first playable scene, hold RT on two controllers, swap them and verify that the characters respond to the intended pads. Rename a secondary profile and rejoin. Let the game save, quit to Games, relaunch and verify the same Player 1 progress. Host tests cover the profile files, controller slots and certificate selections. Actual game and multiplayer behavior still need Xbox testing.

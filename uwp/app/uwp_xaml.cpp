@@ -1308,6 +1308,8 @@ namespace uwp_xaml
 						// The screen changes what its settings row shows (the account name).
 						if (settings_built)
 							build_settings(settings_panel, false, &first_setting);
+						if (pause_open && pause_at == pause_page::main)
+							sync_profile_detail();
 						update_gating();
 						if (!dialog && !job_visible && !text_open())
 							focus_top();
@@ -1467,6 +1469,12 @@ namespace uwp_xaml
 			pause_page pause_at = pause_page::main;
 			std::string pause_group;
 
+			void sync_profile_detail()
+			{
+				set_text(find_el<ITextBlock>(root, L"PauseProfilesDetail"), "Player 1    " + uwp_profiles::display_name() +
+					"    /    Game saves this run    " + std::to_string(uwp_profiles::writes.load()));
+			}
+
 			void show_pause_page(pause_page page, std::string group = {})
 			{
 				const std::string from = pause_group;
@@ -1482,8 +1490,7 @@ namespace uwp_xaml
 				{
 					set_text(t_pause_title, "Paused");
 					set_text(t_pause_subtitle, uwp_timing::pause_summary());
-					set_text(find_el<ITextBlock>(root, L"PauseProfilesDetail"), "Player 1    " + uwp_profiles::display_name() +
-						"    /    Game saves this run    " + std::to_string(uwp_profiles::writes.load()));
+					sync_profile_detail();
 					set_text(find_el<ITextBlock>(root, L"PauseTestDetail"), uwp_timing::test_summary());
 					if (const auto children = children_of(pause_settings_panel))
 						children->Clear();

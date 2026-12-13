@@ -11,6 +11,7 @@
 #include "stdafx.h"
 #include "uwp_frontend.h"
 #include "uwp_diagnostics.h"
+#include "uwp_certificate.h"
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
 #include "uwp_couch.h"
@@ -970,6 +971,16 @@ namespace uwp_frontend
 			return fs::is_file(g_cfg_vfs.get_dev_flash() + "sys/external/liblv2.sprx");
 		}
 
+		bool firmware_has_roots(u64 requested)
+		{
+			const auto flash = g_cfg_vfs.get_dev_flash();
+			if (flash.empty() || !fs::is_dir(flash + "data/cert")) return false;
+			return uwp_firmware::has_certificate(requested, [&](unsigned id)
+			{
+				return fs::file{flash + cell_ssl::relative_path(id)};
+			});
+		}
+
 		void save_settings()
 		{
 			g_host.run_on_main([]()
@@ -1148,7 +1159,8 @@ namespace uwp_frontend
 		}
 
 		// ---- Firmware install ----
-		void start_firmware_install(const std::string& path, bool saved, bool save_only)
+		void start_firmware_install(const std::string& path, bool saved, bool save_only,
+			std::function<void()> on_installed = {})
 		{
 			if (g_in_game || g_installing.exchange(true))
 				return;
@@ -1160,14 +1172,14 @@ namespace uwp_frontend
 			g_job_title = save_only ? "Saving offline firmware" : "Installing PS3 firmware";
 			set_status(online ? "Downloading firmware from PlayStation" : saved ? "Checking saved firmware" : g_job_title, col_warn);
 
-			std::thread([path, online, saved, save_only, prog = g_job.get()]()
+			std::thread([path, online, saved, save_only, on_installed, prog = g_job.get()]()
 			{
 				const std::string error = online ? uwp_firmware::download_and_install(*prog, save_only) :
 					saved ? uwp_firmware::restore(path, *prog) : uwp_firmware::install(path, *prog);
 				const std::string version = prog->version;
 
 				// Unmount and pick the firmware up for the next boot, on the main thread.
-				g_host.run_on_main([error, version, save_only, online]()
+				g_host.run_on_main([error, version, save_only, online, on_installed]()
 				{
 					if (!version.empty())
 						Emu.Init();
@@ -1181,9 +1193,12 @@ namespace uwp_frontend
 					else if (error.empty())
 					{
 						set_status(fmt::format("Firmware %s installed", version), col_ok);
-						post_modal("Firmware installed", fmt::format("PS3 firmware %s is installed.%s", version,
-							online ? " A copy is saved for offline repair." : ""));
 						post_ui([]() { g_ui->fonts_need_reload = true; });
+						if (on_installed)
+							post_ui(on_installed);
+						else
+							post_modal("Firmware installed", fmt::format("PS3 firmware %s is installed.%s", version,
+								online ? " A copy is saved for offline repair." : ""));
 					}
 					else if (error == "Download cancelled.")
 					{
@@ -2055,7 +2070,7 @@ namespace uwp_frontend
 						pads[i].connected ? "Swap with P1 for this session. Other controllers keep their slots." : "Connect this controller to swap.",
 						[i]()
 						{
-							if (!uwp_couch::promote(i))
+							if (!uwp_couch::swap_controllers(0, i))
 								show_modal("Controllers", "That controller is disconnected.");
 							g_ui->dirty = true;
 						}});
@@ -2072,7 +2087,45 @@ namespace uwp_frontend
 			g_ui->dirty = true;
 		}
 
-		void show_profiles(unsigned edit = uwp_couch::ports);
+		void show_profiles(unsigned edit = uwp_couch::ports, bool renaming = false);
+
+		std::string pad_status()
+		{
+			const auto pads = uwp_couch::read();
+			std::string line = "Hold RT to identify a pad.   ";
+			for (unsigned i = 0; i < pads.size(); ++i)
+				fmt::append(line, "P%u %s    ", i + 1, !pads[i].connected ? "Off" : pads[i].identify ? "RT" : "Ready");
+			return line;
+		}
+
+		void switch_pads(unsigned from)
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = fmt::format("Swap P%u controller", from + 1);
+			menu->header = [] { return "Only the controllers move. Profiles and saves stay in place.\n" + pad_status(); };
+			menu->back = [from] { show_profiles(from); };
+			menu->build = [from]
+			{
+				std::vector<menu_item> items;
+				for (unsigned to = 0; to < uwp_couch::ports; ++to)
+				{
+					if (from == to) continue;
+					items.push_back({fmt::format("Swap P%u and P%u controllers", from + 1, to + 1),
+						"Applies immediately for this session.", [from, to]
+						{
+							if (!uwp_couch::swap_controllers(from, to))
+							{
+								show_modal("Controllers", "Connect both controllers and try again.");
+								return;
+							}
+							show_profiles();
+						}});
+				}
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
 
 		void choose_user(unsigned port, u32 user)
 		{
@@ -2101,22 +2154,19 @@ namespace uwp_frontend
 					}
 					auto disk = profiles();
 					const auto current = disk.scan();
-					for (const auto& [id, info] : current.users)
+					if (current.name_taken(name, rename_id))
 					{
-						if (id != rename_id && fmt::to_lower(info.name) == fmt::to_lower(name))
-						{
-							show_modal("Profiles", "That name is already in use.");
-							return;
-						}
+						show_modal("Profiles", "That name is already in use.");
+						return;
 					}
 					if (rename_id)
 					{
-						if (g_in_game || !current.users.contains(rename_id) ||
-							!disk.disk.write(disk.path(rename_id) + "localusername", name, true))
+						if (!disk.rename(current, rename_id, name))
 						{
-							show_modal("Profiles", "Couldn't rename this profile. Quit the game and check your drive.");
+							show_modal("Profiles", "Couldn't rename this profile. Check the game drive and try again.");
 							return;
 						}
+						if (rename_id == uwp_profiles::active) uwp_profiles::set_name(name);
 						show_profiles();
 						return;
 					}
@@ -2129,7 +2179,7 @@ namespace uwp_frontend
 				});
 		}
 
-		void show_profiles(unsigned edit)
+		void show_profiles(unsigned edit, bool renaming)
 		{
 			if (!g_host.no_storage.empty() || g_installing || !fs::is_dir(profiles().home))
 			{
@@ -2142,12 +2192,13 @@ namespace uwp_frontend
 			const auto data = std::make_shared<uwp_profiles::catalog>(profiles().scan());
 			auto menu = std::make_unique<list_menu>();
 			const bool choosing = edit < uwp_couch::ports;
-			menu->title = choosing ? fmt::format("Player %u profile", edit + 1) : "Profiles";
-			if (choosing) menu->back = [] { show_profiles(); };
-			menu->header = [data, choosing, edit]()
+			menu->title = renaming ? "Rename profile" : choosing ? fmt::format("Player %u    Switch profile", edit + 1) : "Profiles";
+			if (choosing || renaming) menu->back = [] { show_profiles(); };
+			menu->header = [data, choosing, edit, renaming]()
 			{
+				if (renaming) return std::string("Pick any local profile, including unassigned users. Its saves, trophies and player slot stay the same.");
 				if (choosing) return std::string(edit ?
-					"Press Start to join. Games with a PS3 user picker can highlight your profile. Other games save for Player 1." :
+					"Press Start to join after switching. Only games with a PS3 user picker can load another player's saves." :
 					"Player 1 owns normal game saves and trophies. Changes apply the next time you launch from Games.");
 				if (!data->valid) return std::string("Saved assignments unavailable. Choose a valid Player 1 to continue.");
 				std::string line;
@@ -2164,15 +2215,23 @@ namespace uwp_frontend
 				}
 				else
 					line = "PS3 saves and trophies follow Player 1. Each game controls when it saves.";
-				const auto pads = uwp_couch::read();
-				line += "\nHold RT to identify a pad.   ";
-				for (unsigned i = 0; i < pads.size(); ++i)
-					fmt::append(line, "P%u %s    ", i + 1, !pads[i].connected ? "Off" : pads[i].identify ? "RT" : "Ready");
-				return line;
+				return line + "\n" + pad_status();
 			};
-			menu->build = [data, edit, choosing]()
+			menu->build = [data, edit, choosing, renaming]()
 			{
 				std::vector<menu_item> items;
+				if (renaming)
+				{
+					for (const auto& [user, info] : data->users)
+					{
+						const unsigned slot = data->valid ? uwp_profiles::assigned_to(data->slots, user) : uwp_couch::ports;
+						const auto owner = slot < uwp_couch::ports ? fmt::format("P%u", slot + 1) : std::string("Unassigned");
+						items.push_back({info.name, fmt::format("%s    User %s    %u save folders", owner, uwp_profiles::folder(user), info.saves),
+							[data, user] { name_user(0, user, data->name(user)); }});
+					}
+					items.push_back({"Back to profiles", "Keep current names.", [] { show_profiles(); }});
+					return items;
+				}
 				if (!choosing)
 				{
 					for (unsigned i = 0; i < data->slots.size(); ++i)
@@ -2180,34 +2239,44 @@ namespace uwp_frontend
 						const auto user = data->slots[i];
 						const auto it = data->users.find(user);
 						const auto detail = it == data->users.end() ? std::string("Choose or create a profile") :
-							fmt::format("%s    %u save folders    A to change", uwp_profiles::folder(user), it->second.saves);
-						const bool pending = !i && g_in_game && user != uwp_profiles::active;
+							fmt::format("%s    %u save folders    A to switch or rename", uwp_profiles::folder(user), it->second.saves);
+						const bool pending = data->valid && g_in_game && (i ? user == uwp_profiles::active : user != uwp_profiles::active);
 						items.push_back({fmt::format("Player %u%s    %s", i + 1, pending ? " next launch" : "",
 							data->valid ? data->name(user) : "Choose profile"), detail, [i] { show_profiles(i); }});
 					}
-					if (!g_in_game && data->valid)
-					{
-						const auto owner = data->slots[0];
-						items.push_back({"Rename Player 1", "Change the local name while keeping the same PS3 user number and saves.",
-							[data, owner] { name_user(0, owner, data->name(owner)); }});
-					}
-					items.push_back({"Controllers", "Identify pads, swap the first pad or enable unused slots.", open_controllers});
+					if (!data->users.empty())
+						items.push_back({"Rename profile", "Choose any local PS3 user, including one without a controller.",
+							[] { show_profiles(uwp_couch::ports, true); }});
+					items.push_back({"Controllers", "Identify pads, choose the first pad or enable unused slots.", open_controllers});
 					return items;
 				}
+				const auto current = data->valid ? data->slots[edit] : 0;
+				if (current)
+					items.push_back({"Rename " + data->name(current), "Keep the same PS3 user number, saves and trophies.",
+						[data, current, edit] { name_user(edit, current, data->name(current)); }});
+				items.push_back({"Swap controllers", "Wrong characters? Exchange two controllers now. Keep all profiles in place.",
+					[edit] { switch_pads(edit); }});
 				if (!edit || data->valid)
 				{
-					items.push_back({"Create profile", "Create a new PS3 user and assign it to this slot.", [edit] { name_user(edit); }});
-					if (edit)
+					items.push_back({"Create profile", "Name a new PS3 user and assign it to this slot.", [edit] { name_user(edit); }});
+					if (edit && current)
 						items.push_back({"Guest", "Remove this assignment. Saved progress stays on the drive.", [edit] { choose_user(edit, 0); }});
 				}
 				for (const auto& [user, info] : data->users)
 				{
-					if (edit && (!data->valid || user == data->slots[0] || (g_in_game && user == uwp_profiles::active))) continue;
-					std::string label = info.name;
-					for (unsigned i = 0; data->valid && i < data->slots.size(); ++i)
-						if (user == data->slots[i]) fmt::append(label, "    P%u", i + 1);
-					items.push_back({std::move(label), fmt::format("User %s    %u save folders", uwp_profiles::folder(user), info.saves),
-						[edit, user] { choose_user(edit, user); }});
+					if (current == user || (edit && !data->valid)) continue;
+					const unsigned from = data->valid ? uwp_profiles::assigned_to(data->slots, user) : uwp_couch::ports;
+					if (!from && !current) continue;
+					std::string label = "Use " + info.name;
+					std::string detail = fmt::format("User %s    %u save folders", uwp_profiles::folder(user), info.saves);
+					if (from < uwp_couch::ports)
+					{
+						label = fmt::format("%s P%u    %s", current ? "Swap profiles with" : "Move from", from + 1, info.name);
+						detail = fmt::format("P%u gets %s. P%u gets %s.", edit + 1, info.name, from + 1, data->name(current));
+					}
+					if (g_in_game && (!edit || !from || user == uwp_profiles::active))
+						detail += " Applies next launch.";
+					items.push_back({std::move(label), std::move(detail), [edit, user] { choose_user(edit, user); }});
 				}
 				items.push_back({"Back to profiles", "Keep the current assignments.", [] { show_profiles(); }});
 				return items;
@@ -2327,7 +2396,7 @@ namespace uwp_frontend
 		std::vector<setting_item> make_settings()
 		{
 			return {
-				{"Profiles", nullptr, {}, "Create local PS3 users, choose the save owner and assign controllers.", [] { show_profiles(); }, [] { return std::string("Players 1 to 4"); }},
+				{"Profiles", nullptr, {}, "Create, rename or switch local PS3 profiles and swap controllers.", [] { show_profiles(); }, [] { return std::string("Players 1 to 4"); }},
 				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,
 					[] { return std::string(uwp_recovery::label(uwp_recovery::selected.load())); }},
 				{"Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "100 ms absorbs short delays in speech and music. Try 150 ms for persistent cuts or 34 ms for lower latency."},
@@ -2398,11 +2467,54 @@ namespace uwp_frontend
 			}
 		}
 
+		void start_game_entry(const game_entry& game);
+
+		// Offer the same verified firmware sources as Install. A new deployment
+		// can lose LocalState/dev_flash while the game and its caches survive on USB.
+		void offer_firmware_repair(u64 requested, std::optional<game_entry> retry = {})
+		{
+			if (g_in_game || g_installing) return;
+			const auto backup = uwp_firmware::saved_copy();
+			const bool saved = !backup.empty();
+			const auto installed = firmware_installed() ? utils::get_firmware_version() : std::string{};
+			std::string message = retry ? "LittleBigPlanet needs PS3 certificates. None could be read." :
+				"The game closed after it couldn't load the requested PS3 certificates.";
+			message += saved ? "\n\nVerify your saved firmware and install PS3 " :
+				"\n\nDownload 197 MB from PlayStation, verify and install PS3 ";
+			message += uwp_firmware::official_version;
+			message += retry ? ", then start the game?" : "?";
+			if (!installed.empty()) message += "\nThis replaces firmware " + installed + ".";
+			message += "\nProfiles, saves and compiled caches stay in place.";
+			show_modal("PS3 certificates unavailable", message, retry ? "Repair and play" : "Repair firmware",
+				[backup, saved, requested, retry]
+				{
+					start_firmware_install(saved ? backup : uwp_firmware::official_url, saved, false, [requested, retry]
+					{
+						if (!firmware_installed() || !firmware_has_roots(requested))
+						{
+							set_status("PS3 firmware needs attention", col_err);
+							show_modal("Check PS3 firmware", "The required files are still unavailable. Check the drive and free space. You can also install PS3UPDAT.PUP from USB in Install.");
+							return;
+						}
+						if (retry)
+							start_game_entry(*retry);
+						else
+							show_modal("Firmware repaired", "PS3 certificates are available. Launch the game again from Games.");
+					});
+				});
+		}
+
 		// Boots a Games-tab entry the way the menu does and remembers it as the last played game.
 		void start_game_entry(const game_entry& game)
 		{
 			if (g_installing)
 				return;
+			if (!g_in_game && g_host.no_storage.empty() && uwp_lbp::supported(game.title_id, game.title) &&
+				!firmware_has_roots(0))
+			{
+				offer_firmware_repair(0, game);
+				return;
+			}
 			// A second press while the first boot is still queued would boot again over the running game.
 			if (g_in_game.exchange(true))
 			{
@@ -3797,17 +3909,22 @@ namespace uwp_frontend
 	{
 		g_paused_by_menu = false;
 		g_paused_by_suspend = false;
-		if (g_in_game.exchange(false))
+		const bool was_playing = g_in_game.exchange(false);
+		if (was_playing)
 		{
 			ui_log.notice("UI: emulation stopped, back to the menu");
 			set_status("Returned from the game", col_dim);
 		}
 		// g_cfg still holds the game's own settings (custom or built-in config) on top of config.yml. The menu and the
 		// next boot save all of g_cfg to config.yml, so they would become every game's settings: read the file again.
-		g_host.run_on_main([]()
+		const auto requested = was_playing && uwp_diagnostics::needs_certificate_repair(uwp_diagnostics::flags.load())
+			? uwp_diagnostics::missing_roots.load() : 0;
+		g_host.run_on_main([requested]()
 		{
 			if (!Emu.IsStopped(true))
 				return; // a restart booted the game again
+			if (requested)
+				post_ui([requested] { offer_firmware_repair(requested); });
 			if (fs::file f{global_config_path()})
 			{
 				if (g_cfg.from_string(f.to_string()))

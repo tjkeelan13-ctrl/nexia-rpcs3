@@ -329,6 +329,7 @@ namespace uwp_diagnostics
 		uwp_gameplay::reports.begin();
 		paused = false;
 		flags = 0;
+		missing_roots = 0;
 		gpu_error = 0;
 		rsx_pending = 0;
 		spu_cached = 0;

@@ -604,12 +604,16 @@ uwp_couch::pads uwp_couch::read()
 	return result;
 }
 
-bool uwp_couch::promote(unsigned index)
+bool uwp_couch::swap_controllers(unsigned a, unsigned b)
 {
 	auto& state = get_gamepads();
 	std::lock_guard lock(state.mutex);
 	state.refresh();
-	return make_first(state.slots, state.packet, state.last_timestamp, index);
+	if (!swap_slots(state.slots, state.packet, state.last_timestamp, a, b)) return false;
+	// Held Start must follow the physical pad without generating a new join.
+	std::swap(state.join_down[a], state.join_down[b]);
+	uwp_profiles::last_join = 0;
+	return true;
 }
 
 // Explicit repair for older single-pad profiles. Preserve existing assignments
