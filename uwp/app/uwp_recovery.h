@@ -20,8 +20,16 @@ namespace uwp_recovery
 	inline bool enabled(mode value, std::string_view id, std::string_view title,
 		bool buffered, bool manual_stretch, std::uint64_t base_us)
 	{
-		if (!buffered || manual_stretch || base_us < 75'000 || id.empty()) return false;
-		return value == mode::all || (value == mode::lbp && uwp_lbp::supported(id, title));
+		if (!buffered || base_us < 75'000 || id.empty()) return false;
+		if (uwp_lbp::supported(id, title)) return value != mode::off;
+		return value == mode::all && !manual_stretch;
+	}
+
+	// A saved per-game stretch setting must not defeat a fixed-rate launch.
+	// Other titles keep their manual settings outside the recovery path.
+	inline bool fixed_rate(bool recovery, std::string_view id, std::string_view title)
+	{
+		return recovery || uwp_lbp::supported(id, title);
 	}
 
 	using us = std::uint64_t;
@@ -71,21 +79,31 @@ namespace uwp_recovery
 	// arrive before it refills. Timely audio on a quiet port still counts.
 	struct reserve
 	{
-		us target = 0, baseline = 0, last_change = 0;
+		us target = 0, baseline = 0;
 		us floor{}, crest{}, shortfall{}, relax_at{};
-		float smoothed = 1.f;
-		bool cold = true, recovering = false;
+		us gap{}, gap_until{}, wake{}, wake_until{}, run{};
+
+		// Device scheduling and a stopped guest writer are independent.
+		// Remember both peaks for five seconds so that a mixer interruption
+		// immediately followed by empty slots has room for both. Only charge
+		// once per advance, even when the mixer polls the same slot.
+		void track(us now, us block, bool empty)
+		{
+			if (!empty) { run = 0; return; }
+			run = std::min(emergency_capacity(floor), run + block);
+			if (run < 2 * block) return;
+			gap = now < gap_until ? std::max(gap, run) : run;
+			gap_until = relax_at = now + 5'000'000;
+		}
 
 		void restart(us base, us missing, bool fresh)
 		{
 			if (fresh || !target || floor != base) target = base;
 			floor = base;
 			crest = target; // Primed on start and resume.
-			shortfall = relax_at = 0;
+			shortfall = relax_at = run = 0;
+			gap = gap_until = wake = wake_until = 0;
 			baseline = missing;
-			last_change = 0;
-			cold = true;
-			recovering = false;
 		}
 
 		void observe(us timestamp, us queued, us missing, us elapsed)
@@ -100,10 +118,19 @@ namespace uwp_recovery
 			else if (queued >= 50'000) shortfall = 0;
 			crest = std::min(target, std::max(crest, queued));
 			const us drained = crest - std::min(queued, crest) + shortfall;
-			const us interruption = std::max({drained, std::min(ceiling, elapsed), loss ? floor + shortfall : us{}});
-			// Keep the same 50 ms device and SoundTouch margin used when
-			// borrowing from the queue. Round the target up to whole ms.
-			const us need = std::min(ceiling, (interruption + 50'999) / 1000 * 1000);
+			if (elapsed >= 30'000)
+			{
+				wake = std::min(ceiling, timestamp < wake_until ? std::max(wake, elapsed) : elapsed);
+				wake_until = timestamp + 5'000'000;
+			}
+			const us combined = timestamp < wake_until && timestamp < gap_until ? wake + gap : 0;
+			// A run longer than four blocks eats into the user's normal
+			// reserve. Recover that depth plus the measured run and half
+			// a run for an overlapping interruption (bounded below).
+			const us buffer = timestamp < gap_until && gap >= 20'000 ? floor + gap + gap / 2 : 0;
+			const us interruption = std::max({combined, drained, std::min(ceiling, elapsed), loss ? floor + shortfall : us{}});
+			// Keep 50 ms scheduling margin. Round the target to whole ms.
+			const us need = std::min(ceiling, (std::max(buffer, interruption + 50'000) + 999) / 1000 * 1000);
 			// Don't shed reserve while repeated dips are still using the
 			// faster refill path. The next one may overlap a second stall.
 			if (!relax_at || need + 5'000 >= target || queued < target * 3 / 4 || elapsed >= 10'000)
@@ -120,27 +147,7 @@ namespace uwp_recovery
 			}
 		}
 
-		float update(us timestamp, us queued, us missing, float current, us elapsed = 0)
-		{
-			if (floor) observe(timestamp, queued, missing, elapsed);
-			if (!target || (last_change && timestamp - last_change < 5'000)) return current;
 
-			// Respond before the next long frame can drain the reserve.
-			// Ignore the normal 18 ms SoundTouch batch ripple. Restore
-			// tempo more gently than we slow down after a stall.
-			last_change = timestamp;
-			const float fill = static_cast<float>(queued) / static_cast<float>(target);
-			// Filter normal SoundTouch batch boundaries. React immediately to
-			// a drained queue, and use separate entry and exit thresholds.
-			smoothed = cold || fill < 0.50f ? fill : smoothed + (fill - smoothed) * 0.25f;
-			cold = false;
-			if (smoothed < 0.80f) recovering = true;
-			if (smoothed >= 0.94f) recovering = false;
-			const float goal = recovering ? std::clamp(1.f + (smoothed - 0.94f) * 0.28f, 0.88f, 1.f) : 1.f;
-			if (goal != 1.f && std::abs(goal - current) < 0.009f) return current;
-			if (current == goal) return current;
-			return std::clamp(goal, current - 0.02f, current + 0.01f);
-		}
 	};
 
 	// Recover missed mixer time gradually, only as long as real blocks
@@ -148,14 +155,7 @@ namespace uwp_recovery
 	// to one guest period. Repeated tag polls must not change the deadline.
 	struct block_clock
 	{
-		us due{}, previous{}, interval{}, debt{}, recovery_step{}, skipped{};
-
-		// Repay only time actually borrowed from the output queue. Never
-		// build up a backlog through a sustained gap that fed silence.
-		void borrowed(us nominal, bool covered)
-		{
-			skipped = covered ? std::min(skipped + nominal, 18 * nominal) : 0;
-		}
+		us due{}, previous{}, interval{}, debt{}, recovery_step{};
 
 		us period(us last, us nominal, us queued, us target, bool supplied = true)
 		{
@@ -164,7 +164,6 @@ namespace uwp_recovery
 			const us excess = queued > target ? queued - target : 0;
 			const us late = due && last > due ? last - due : 0;
 			const us early = due > last ? std::min(due - last, nominal / 12) : 0;
-			if (shortfall <= nominal * 2) skipped = 0;
 			// Do not accumulate time from an empty stream or a full queue.
 			const bool refill = supplied && shortfall > nominal * 2;
 			debt = refill ? std::min(nominal * 18, debt + std::min(late, nominal * 18)) : 0;
@@ -179,25 +178,66 @@ namespace uwp_recovery
 			return interval;
 		}
 
-		// A second stall can drain the reserve while repaying the first one.
-		// Only shorten fully written blocks, at most one extra sixth of a
-		// period, and stop well before reaching the target. Polls are pure.
-		us ready_period(us nominal, us queued, us target) const
+		// At unity tempo there is no stretch to pay back an empty slot.
+		// Refill only from complete blocks. Bound the rate and back
+		// off as the real queue approaches its target.
+		us ready_period(us nominal, us queued, us target, bool ahead = true) const
 		{
-			if (queued >= target * 3 / 4) return interval;
-			return interval - std::min(debt + skipped, nominal / 6);
+			// A producer which writes one slot per notification may never
+			// have the next slot ready. Use up to a sixth of a period for
+			// that case. Never make an early empty/partial slot eligible.
+			const us minimum = ahead ? nominal / 2 : nominal - nominal / 6;
+			if (queued + nominal >= target || interval <= minimum) return interval;
+			const us refill = (target - queued - nominal) / 15;
+			return interval - std::min(interval - minimum, refill);
 		}
 
 		void accept(us scheduled)
 		{
 			if (scheduled >= interval) return;
-			const us extra = std::min(debt + skipped, interval - scheduled);
-			const us from_late = std::min(debt, extra);
-			debt -= from_late;
-			skipped -= extra - from_late;
-			due -= extra;
-			recovery_step += extra;
-			interval -= extra;
+			debt -= std::min(debt, interval - scheduled);
+			due -= interval - scheduled;
+			recovery_step += interval - scheduled;
+			interval = scheduled;
+		}
+	};
+
+	// Some games keep a silent port open while an established audible
+	// stream stops writing. An output queue full of these blank partial
+	// mixes still sounds like a dropout. Bridge only a short, confirmed
+	// outage without touching complete mixes or a single nonzero sample.
+	struct partial_gap
+	{
+		unsigned previous{}, established{}, absent{}, span{}, partials{};
+
+		void advance(unsigned started, unsigned missing)
+		{
+			const unsigned supplied = started & ~missing;
+			if (!missing)
+			{
+				established = previous & supplied;
+				absent = span = partials = 0;
+			}
+			else
+			{
+				absent = (span ? absent : established) & missing;
+				// A run can begin with a completely empty mix. Those
+				// slots count against the whole outage, not the much
+				// smaller allowance for a partly supplied mix.
+				span = std::min(span + 1, 28u);
+				if (supplied) partials = std::min(partials + 1, 10u);
+			}
+			previous = supplied;
+		}
+
+		bool bridge(bool starved, bool pending, bool pressure, unsigned ahead, us queued,
+			const float* samples, unsigned count) const
+		{
+			if (!absent || !previous || span > 27 || partials > 9 || !starved || !pending || pressure ||
+				(absent & ahead) || queued < 65'000 || !count) return false;
+			for (unsigned i = 0; i < count; ++i)
+				if (samples[i] != 0.f) return false;
+			return true;
 		}
 	};
 
@@ -303,6 +343,12 @@ namespace uwp_recovery
 		unsigned last_written{}, waiting{};
 		unsigned empty_run{}, cooldown{}, consecutive_misses{};
 		unsigned guarded{}, guard_cooldown{};
+		// A missing whole mix means the producer itself fell behind.
+		// Do not withhold the next event it needs to resume. Lift this
+		// restriction after about a second of regular advances, or
+		// two after a longer or recurring stall. Count guest slots
+		// so a paused device cannot expire the guard.
+		unsigned starved{};
 		unsigned responsive{}, successes{}, lifetime{};
 		bool exhausted{}, advanced{};
 		us extension{}, release_end{};
@@ -314,6 +360,11 @@ namespace uwp_recovery
 			const unsigned late = missing & last_written;
 			const unsigned affected = late | (missing & partial.follow);
 			if (!affected || queued < 50'000) return false;
+			if (starved)
+			{
+				advanced = true;
+				return false;
+			}
 			// If the writer is already ahead of the reader, the current
 			// hole may be intentional. Never delay a nearly full ring.
 			if (pressure || (affected & ahead))
@@ -367,6 +418,8 @@ namespace uwp_recovery
 		{
 			const result r{waiting != 0, (waiting & written) != 0, guarded != 0, (guarded & written) != 0,
 				extended != 0, (extended & written) != 0, advanced, extension};
+			if (!written && empty_run) starved = (starved || empty_run > 1) ? 376 : 188;
+			else if (starved) --starved;
 			partial.finish(last_written, written, advanced, extension >= 5'000);
 			advanced = false;
 			extension = release_end = 0;
@@ -411,13 +464,14 @@ namespace uwp_recovery
 		// Explicitly written silence always goes through the normal mix.
 		bool bridge(us queued, us period)
 		{
-			// Follow the live reserve, retaining 50 ms for the device and
-			// SoundTouch. Bound a stalled output callback as well. Even a
-			// larger manual setting cannot spend more than the automatic
-			// ceiling less that margin. Only a real write re-arms coverage.
-			if (period && empty_run < (emergency_capacity(0) - 50'000) / period) ++empty_run;
+			// Direct PCM has no SoundTouch batching delay. Leave six
+			// blocks (about 32 ms at 48 kHz) or three device callbacks,
+			// whichever is larger. Keep a finite cap if output stops.
+			const us margin = std::max<us>(30'000, 6 * period);
+			if (period && margin < emergency_capacity(0) &&
+				empty_run < (emergency_capacity(0) - margin) / period) ++empty_run;
 			else exhausted = true;
-			if (queued < 50'000 + period) exhausted = true;
+			if (queued < margin + period) exhausted = true;
 			return !exhausted;
 		}
 	};

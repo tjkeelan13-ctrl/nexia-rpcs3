@@ -124,7 +124,10 @@ void cell_audio_config::reset(bool backend_changed)
 #ifdef RPCS3_UWP
 	uwp_recovery_enabled = uwp_recovery::enabled(uwp_recovery::selected.load(), Emu.GetTitleID(), Emu.GetTitle(),
 		buffering_enabled, raw.enable_time_stretching, desired_buffer_duration);
-	time_stretching_enabled |= uwp_recovery_enabled;
+	// Send PCM straight to the device ring. Even SoundTouch at 1.0
+	// batches samples and withholds the tail until a future input block.
+	if (uwp_recovery::fixed_rate(uwp_recovery_enabled, Emu.GetTitleID(), Emu.GetTitle()))
+		time_stretching_enabled = false;
 	uwp_audio::totals.recovery = uwp_recovery_enabled;
 	uwp_audio::totals.target_ms = buffering_enabled ? static_cast<u32>(desired_buffer_duration / 1000) : 0;
 	uwp_audio::totals.stretching = time_stretching_enabled;
@@ -274,7 +277,11 @@ void audio_ringbuffer::enqueue(bool enqueue_silence, bool force)
 		cur_pos = (cur_pos + 1) % cfg.num_allocated_buffers;
 	}
 
-	if (!backend_active.observe() && !force)
+	if (!backend_active.observe() && !force
+#ifdef RPCS3_UWP
+		&& !cfg.uwp_recovery_enabled
+#endif
+	)
 	{
 		// backend is not ready yet
 		return;
@@ -331,6 +338,17 @@ void audio_ringbuffer::commit_data(f32* buf, u32 sample_cnt)
 		AudioBackend::convert_to_s16(sample_cnt_out, buf, buf);
 	}
 
+#ifdef RPCS3_UWP
+	if (cfg.uwp_recovery_enabled)
+	{
+		// The 20 ms headroom normally keeps the producer away from a
+		// full ring. Count real commits only, never priming silence.
+		const auto bytes = sample_cnt_out * cfg.audio_sample_size;
+		if (cb_ringbuf.push(buf, bytes) == bytes && playing)
+			uwp_audio::totals.direct_blocks.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+#endif
 	cb_ringbuf.push(buf, sample_cnt_out * cfg.audio_sample_size);
 }
 
@@ -985,15 +1003,26 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 	uwp_recovery::reserve recovery;
 	uwp_recovery::stream_grace grace;
+	uwp_recovery::partial_gap blanks;
 	uwp_recovery::block_clock mixer_clock;
 	atomic_t<u32, 128> idle_line{0};
 	const bool timed_idle = utils::has_um_wait();
 	uwp_audio::run_length empty_run, quiet_run, partial_run;
-	const auto finish_grace = [&](u32 written)
+	const auto finish_grace = [&](u32 written, u64 now)
 	{
-		if (ringbuffer->get_enqueued_playtime() < 30'000) ++uwp_audio::totals.shallow;
+		const u64 depth = ringbuffer->get_enqueued_playtime();
+		if (depth < 30'000) ++uwp_audio::totals.shallow;
+		if (cfg.uwp_recovery_enabled)
+		{
+			uwp_audio::totals.queue_us.fetch_add(depth, std::memory_order_relaxed);
+			uwp_audio::totals.queue_samples.fetch_add(1, std::memory_order_relaxed);
+			if (grace.starved && (m_uwp_missing_mask & grace.last_written))
+				++uwp_audio::totals.starvation_skips;
+		}
 		if (written && mixer_clock.recovery_step && m_dynamic_period < cfg.audio_block_period)
 			++uwp_audio::totals.catchup;
+		blanks.advance(m_uwp_started_mask, m_uwp_missing_mask);
+		recovery.track(now, cfg.audio_block_period, !written);
 		const auto result = grace.finish(written);
 		if (result.extended) ++uwp_audio::totals.extended;
 		if (result.returned) ++uwp_audio::totals.returned;
@@ -1054,7 +1083,13 @@ void cell_audio_thread::operator()()
 		}
 
 		const bool emu_paused = Emu.IsPaused();
-		const u64 timestamp = ringbuffer->update(emu_paused || m_backend_failed);
+		// Keep the callback stopped until the restart branch below has
+		// primed the device ring. The first callback may run inside Play.
+		const u64 timestamp = ringbuffer->update(emu_paused || m_backend_failed
+#ifdef RPCS3_UWP
+			|| (m_audio_should_restart && cfg.uwp_recovery_enabled)
+#endif
+		);
 
 		if (emu_paused)
 		{
@@ -1094,18 +1129,17 @@ void cell_audio_thread::operator()()
 				if (cfg.uwp_recovery_enabled)
 				{
 					grace = {};
+					blanks = {};
 					mixer_clock = {};
 					empty_run = quiet_run = partial_run = {};
 					m_uwp_queue_pressure = 0;
 					recovery.restart(cfg.desired_buffer_duration, uwp_audio::totals.missing_us.load(), !m_counter);
 					uwp_audio::totals.target_ms = static_cast<u32>(recovery.target / 1000);
-					// A pause flushes SoundTouch as well as the output ring.
-					// Prime to the learned playable depth, accounting for its
-					// startup latency. Bound the loop even if no samples emerge.
-					const u64 limit = recovery.target / cfg.audio_block_period + 10;
+					// Prime the PCM ring to the learned depth. Leave the
+					// extra ring space available for an early callback.
+					const u64 limit = recovery.target / cfg.audio_block_period + 1;
 					for (u64 i = 0; i < limit && ringbuffer->get_enqueued_playtime() < recovery.target; ++i)
 						ringbuffer->enqueue_silence(1, true);
-					ringbuffer->process_resampled_data();
 					std::lock_guard lock(mutex);
 					m_last_period_end = ringbuffer->get_timestamp();
 				}
@@ -1206,24 +1240,22 @@ void cell_audio_thread::operator()()
 			{
 				const auto before = recovery.target;
 				grace.partial.observe(timestamp, time_since_last_period, before);
-				const f32 tempo = recovery.update(timestamp, enqueued_playtime,
-					uwp_audio::totals.missing_us.load(std::memory_order_relaxed), frequency_ratio, time_since_last_period);
+				recovery.observe(timestamp, enqueued_playtime,
+					uwp_audio::totals.missing_us.load(std::memory_order_relaxed), time_since_last_period);
 				if (before != recovery.target)
 					uwp_audio::totals.target_ms = static_cast<u32>(recovery.target / 1000);
-				if (tempo != frequency_ratio) ringbuffer->set_frequency_ratio(tempo);
 				m_dynamic_period = mixer_clock.period(m_last_period_end, cfg.audio_block_period, enqueued_playtime,
 					recovery.target, !grace.empty_run && !m_uwp_queue_pressure);
-				// Use the extra refill step only with another slot ready on
-				// every stream, or to protect a nearly empty output queue.
-				// A slot that needed a recheck has already used its period.
-				if (!m_uwp_queue_pressure && !grace.waiting && active_ports && !untouched && !in_progress && !incomplete &&
-					(enqueued_playtime < 50'000 || (m_uwp_ahead & m_uwp_started_mask) == m_uwp_started_mask))
-					m_dynamic_period = mixer_clock.ready_period(cfg.audio_block_period, enqueued_playtime, recovery.target);
-				// Never clear a late stream just because catch-up advanced
-				// its deadline. Keep polling until the ordinary mix time.
-				if (m_dynamic_period < cfg.audio_block_period && (m_uwp_queue_pressure ||
-					(untouched && (untouched == active_ports ||
-						(m_uwp_missing_mask & (grace.last_written | grace.partial.follow))))))
+				// Catch up only from complete slots. Require a complete
+				// successor on every port for the fastest refill.
+				if (!m_uwp_queue_pressure && !grace.waiting && m_uwp_started_mask && !untouched && !in_progress && !incomplete)
+				{
+					const bool ahead = (m_uwp_ahead & m_uwp_started_mask) == m_uwp_started_mask;
+					m_dynamic_period = mixer_clock.ready_period(cfg.audio_block_period, enqueued_playtime, recovery.target, ahead);
+				}
+				// Never consume a missing, partial or in-progress block early.
+				if (m_dynamic_period < cfg.audio_block_period &&
+					(m_uwp_queue_pressure || untouched || in_progress || incomplete))
 					m_dynamic_period = cfg.audio_block_period;
 			}
 			else
@@ -1298,6 +1330,7 @@ void cell_audio_thread::operator()()
 				cellAudio.trace("enqueuing silence: no active ports, enqueued_buffers=%llu", enqueued_buffers);
 #ifdef RPCS3_UWP
 				grace = {};
+				blanks = {};
 				mixer_clock = {};
 				empty_run = quiet_run = partial_run = {};
 #endif
@@ -1346,12 +1379,9 @@ void cell_audio_thread::operator()()
 			}
 			if (cfg.uwp_recovery_enabled && untouched == active_ports && !g_cfg.audio.disable_sampling_skip)
 			{
-				finish_grace(0);
+				finish_grace(0, timestamp);
 				++uwp_audio::totals.empty_blocks;
 				const bool covered = grace.bridge(enqueued_playtime, cfg.audio_block_period);
-				// Leave short gaps to the ordinary tempo controller. Stacking
-				// both corrections immediately can outrun the game on return.
-				mixer_clock.borrowed(cfg.audio_block_period, covered && grace.empty_run > 6);
 				if (covered)
 				{
 					// The next queue observation accounts for the borrowed
@@ -1386,7 +1416,7 @@ void cell_audio_thread::operator()()
 					{
 						// There's no audio in any buffer, simply advance time and hope the game recovers
 #ifdef RPCS3_UWP
-						finish_grace(0);
+						finish_grace(0, timestamp);
 						++uwp_audio::totals.empty_blocks;
 #endif
 						cellAudio.trace("advancing time: untouched=%u/%u (expected=%u), enqueued_buffers=%llu", untouched, active_ports, untouched_expected, enqueued_buffers);
@@ -1415,7 +1445,7 @@ void cell_audio_thread::operator()()
 			{
 				// There's no audio in the buffers, simply advance time
 #ifdef RPCS3_UWP
-				finish_grace(0);
+				finish_grace(0, timestamp);
 				++uwp_audio::totals.empty_blocks;
 #endif
 				cellAudio.trace("enqueuing silence: untouched=%u/%u (expected=%u), enqueued_buffers=%llu", untouched, active_ports, untouched_expected, enqueued_buffers);
@@ -1451,7 +1481,7 @@ void cell_audio_thread::operator()()
 					mixer_clock.accept(m_dynamic_period);
 					++uwp_audio::totals.accelerated;
 				}
-				finish_grace(m_uwp_started_mask & ~m_uwp_missing_mask);
+				finish_grace(m_uwp_started_mask & ~m_uwp_missing_mask, timestamp);
 				if (m_uwp_front_mask) ++uwp_audio::totals.front_mix;
 				untouched_expected = uwp_recovery::after_mix(untouched_expected, active_ports);
 			}
@@ -1526,6 +1556,17 @@ void cell_audio_thread::operator()()
 			if (quiet && m_uwp_missing_mask) ++uwp_audio::totals.partial_quiet;
 			quiet_run.record(quiet, uwp_audio::totals.quiet_peak);
 			if (quiet) ++uwp_audio::totals.quiet_blocks;
+			if (quiet && m_uwp_missing_mask && cfg.uwp_recovery_enabled &&
+				blanks.bridge(grace.starved != 0, uwp_pacing::signal_pending(),
+					m_uwp_queue_pressure || m_uwp_near_wrap, m_uwp_ahead,
+					ringbuffer->get_enqueued_playtime(), buf, cfg.audio_buffer_length))
+			{
+				// Continue guest time and MIX events. Use only audio already
+				// queued instead of adding another completely blank interval.
+				++uwp_audio::totals.partial_covered;
+				advance(timestamp);
+				continue;
+			}
 		}
 #endif
 		// Enqueue

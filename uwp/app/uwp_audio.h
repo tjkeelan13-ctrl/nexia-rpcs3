@@ -131,7 +131,8 @@ namespace uwp_audio
 		std::atomic<u32_t> period_peak{}, oversleep_peak{}, advance_peak{}, send_peak{}, tag_peak{};
 		std::atomic<u32_t> long_sleeps{}, long_sends{};
 		std::atomic<u64_t> delay_us{};
-		std::atomic<u32_t> target_ms{};
+		std::atomic<u32_t> target_ms{}, partial_covered{}, starvation_skips{}, direct_blocks{}, queue_samples{};
+		std::atomic<u64_t> queue_us{};
 		std::atomic<bool> stretching{}, recovery{};
 		void output(u32_t requested, u32_t supplied, u32_t rate)
 		{

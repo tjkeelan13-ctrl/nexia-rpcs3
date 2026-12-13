@@ -86,6 +86,14 @@ int main()
 	extra.long_sleeps = 4;
 	extra.long_sends = 3;
 	waits.early = 11;
+	extra.partial_covered = 3;
+	extra.starvation_skips = 17;
+	extra.direct_blocks = 22;
+	extra.queue_samples = 28;
+	extra.queue_us = 28 * 94'213;
+	extra.stamp_exits = 12;
+	extra.short_monitors = 113;
+	extra.late_timers = 9;
 	extra.rsx.graphics.idle_overlay = extra.rsx.graphics.direct = true;
 	waits.ppu = 4;
 	waits.wakes = 7;
@@ -107,6 +115,8 @@ int main()
 	assert(t[120] == 12 && t[121] == 6 && t[122] == 7 && t[123] == 5);
 	assert(t[124] == 40001 && t[125] == 35780 && t[126] == 873 && t[127] == 612);
 	assert(t[128] == 47 && t[129] == 4 && t[130] == 3 && t[131] == 11);
+	assert(t[132] == 3 && t[133] == 17 && t[134] == 22 && t[135] == 94'213);
+	assert(t[136] == 28 && t[137] == 12 && t[138] == 113 && t[139] == 9);
 	more.add(50'001, 0, 0, before, extra);
 	more.add(60'000, 0, 0, extra, extra);
 	assert(more.data[103] == 1);
@@ -228,30 +238,15 @@ int main()
 	assert(sync[56] == meter.trial.sync_max && sync[57] == meter.trial.single_max && sync[58] == meter.trial.sync_misses);
 	using namespace uwp_diagnostics;
 	const std::string id(32, 'a');
-	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.43", values); };
+	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.45", values); };
 	const auto body = encode_row(*data);
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
-	for (unsigned i = 0; i < 8; ++i) legacy.resize(legacy.rfind(','));
-	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
-	for (unsigned i = 0; i < 8; ++i) legacy.resize(legacy.rfind(','));
-	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
-	for (unsigned i = 0; i < 8; ++i) legacy.resize(legacy.rfind(','));
-	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
-	for (unsigned i = 0; i < 4; ++i) legacy.resize(legacy.rfind(','));
-	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
-	for (unsigned i = 0; i < 8; ++i) legacy.resize(legacy.rfind(','));
-	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
-	for (unsigned i = 0; i < 4; ++i) legacy.resize(legacy.rfind(','));
-	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
-	for (unsigned i = 0; i < 14; ++i) legacy.resize(legacy.rfind(','));
-	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
-	for (unsigned i = 0; i < 18; ++i) legacy.resize(legacy.rfind(','));
-	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
-	for (unsigned i = 0; i < 18; ++i) legacy.resize(legacy.rfind(','));
-	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
-	for (unsigned i = 0; i < 12; ++i) legacy.resize(legacy.rfind(','));
-	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
+	for (unsigned trailing : {8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	{
+		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
+		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
+	}
 	assert(valid(encode_gameplay(id, "0.1.35.32", *trial)));
 	(*trial)[0] = 29'999;
 	assert(!valid(encode_row(*trial)));

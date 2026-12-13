@@ -20,32 +20,45 @@ int main()
 	begin("", "LittleBigPlanet");
 	assert(!active);
 
-	// A registered worker can earn early wakes on the same reservation
-	// for at most 75 ms. A collision cannot earn or consume the budget.
+	// PPU stores only expedite a registered worker before a watched write.
 	std::atomic<us> workers[6]{};
 	workers[5] = (us{0xabcd} << 32) | 0x120081;
-	worker_lines learned;
-	us now = 100;
-	auto prompt = [&](word address, bool changed = true)
-	{
-		return learned.prompt(address, changed, workers, [&] { return now; });
-	};
+	assert(!prompt_spu(0x120080, true, workers));
 	watched_label = 0x60200010;
-	assert(!prompt(0x120080)); // inactive
-	begin("BCUS98148", "LittleBigPlanet");
-	assert(prompt(0x1200fc) && !prompt(0x1200fc, false));
-	assert(!prompt(0x120100) && !prompt(0x210080) && !prompt(0));
+	assert(prompt_spu(0x1200fc, true, workers));
+	assert(!prompt_spu(0x1200fc, false, workers));
+	assert(!prompt_spu(0x120100, true, workers));
+	assert(!prompt_spu(0x210080, true, workers)); // same VM bucket
+	assert(!prompt_spu(0, true, workers));
+	watched_label = (us{72} << 32) | 0x60200010;
+	assert(!prompt_spu(0x120080, true, workers));
 	watched_label = 0;
-	workers[5] = 0;
-	assert(!prompt(0x120080));
-	workers[5] = 0x120081;
-	for (unsigned i = 0; i < 8; ++i) assert(prompt(0x120080));
-	assert(!prompt(0x120080));
-	now += 33'333;
-	assert(prompt(0x120080));
-	now = 75'100;
-	assert(!prompt(0x120080) && early_prompts == 9);
-	active = false;
+
+	static_assert(!stamp_changed(0x80, 0xff));
+	static_assert(stamp_changed(0x80, 0x100));
+	static_assert(stamp_changed(~us{127}, 0));
+	scan_order scan;
+	for (unsigned id = 0; id < 256; ++id)
+	{
+		unsigned visited[6]{};
+		for (unsigned i = 0; i < 6; ++i)
+		{
+			assert(scan.first(id, 6, false) == id % 6);
+			const unsigned start = scan.first(id, 6, true);
+			for (unsigned k = 0; k < 4; ++k) ++visited[(start + k) % 6];
+		}
+		for (unsigned n : visited) assert(n == 4);
+	}
+	sleep_budget budget;
+	assert(!budget.allow(20, 500, 500, true, true));
+	assert(!budget.allow(20, 1001, 500, true, true));
+	assert(!budget.allow(20, 777, 500, false, true));
+	assert(!budget.allow(20, 777, 500, true, false));
+	assert(!budget.allow(20, 777, 600, true, true));
+	assert(budget.allow(20, 1000, 500, true, true));
+	assert(budget.allow(21, 1000, 500, true, true));
+	assert(!budget.allow(33'352, 501, 500, true, true));
+	assert(budget.allow(33'353, 501, 500, true, true));
 
 	// A store can write one byte of the label or an entire DMA range.
 	// Adjacent, empty and wrapped ranges must not wake another wait.

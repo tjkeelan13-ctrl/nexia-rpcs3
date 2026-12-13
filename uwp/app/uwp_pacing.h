@@ -12,13 +12,15 @@ namespace uwp_pacing
 	using word = std::uint32_t;
 	inline std::atomic<bool> standard{}, active{};
 	inline std::atomic<word> read_peak{};
+	// Cumulative counters. Sample differences on submission as with audio.
+	inline std::atomic<word> stamp_exits{}, short_monitors{}, late_timers{};
 	// Single RSX consumer. Low 32 bits hold the local label, high 32 the
 	// first overlapping SPU write's timestamp. Never export the address.
 	alignas(64) inline std::atomic<us> watched_label{};
 	inline std::atomic<word> label_signals{}, probes{}, probe_hits{};
 	inline std::atomic<word> reservation_wakes{}, ppu_prompts{};
 	inline std::atomic<word> spurs_prompts{}, handoffs{};
-	inline std::atomic<word> early_prompts{};
+
 	inline constexpr us sync_target = 30'000;
 
 	inline bool signal_pending()
@@ -102,49 +104,58 @@ namespace uwp_pacing
 		return false;
 	}
 
-	// A PPU often feeds the same worker just before RSX arms the next
-	// label. Remember only lines that actually had a registered SPU
-	// during a wait. Never extend their lifetime from a prediction.
-	struct worker_lines
+	template<typename Slots>
+	inline bool prompt_spu(word address, bool changed, const Slots& slots)
 	{
-		struct entry { word line{}; us until{}; };
-		std::array<entry, 4> recent{};
-		unsigned next{};
-		us refill_at{};
-		unsigned remaining{};
+		if (!changed || address < 128 || address >= 0xc000'0000) return false;
+		// The first SPU write has already arrived if the timestamp is set.
+		return signal_pending() && has_spu_waiter(address & ~127u, slots);
+	}
 
-		template<typename Slots, typename Clock>
-		bool prompt(word address, bool changed, const Slots& slots, Clock now)
+	// Lower bits encode temporary reservation locks. The outer SPU
+	// check, not this hint, decides whether the reservation was lost.
+	inline constexpr bool stamp_changed(us expected, us current)
+	{
+		return ((expected ^ current) & ~us{127}) != 0;
+	}
+
+	// A waiter's fixed starting index can leave the same two lines
+	// unchecked on every pass. Rotate the existing four-check budget
+	// during a non-flip dependency. Keep the original order otherwise.
+	struct scan_order
+	{
+		unsigned cursor{};
+		unsigned first(unsigned id, unsigned count, bool pending)
 		{
-			if (!changed || address < 128 || address >= 0xc000'0000 ||
-				!active.load(std::memory_order_relaxed)) return false;
-			const word line = address & ~127u;
-			const bool pending = signal_pending();
-			entry* found = nullptr;
-			for (auto& e : recent)
-				if (e.line == line) { found = &e; break; }
-			if (!pending && !found) return false;
-			if (!has_spu_waiter(line, slots)) return false;
-			const us t = now();
-			if (pending)
+			if (!pending) return id % count;
+			const unsigned start = (id % count + cursor) % count;
+			cursor = (cursor + 1) % count;
+			return start;
+		}
+	};
+	inline thread_local scan_order reservation_scan;
+
+	// Xbox OS parks shorter than a tick can lose a full tick. Use a
+	// single interruptible hardware monitor for short guest usleeps
+	// on a frame dependency. Never change a requested guest duration.
+	struct sleep_budget
+	{
+		us refill{}, remaining{};
+		bool allow(us now, us request, us quantum, bool hardware, bool pending)
+		{
+			if (!pending || !hardware || quantum != 500 || request <= quantum || request > 1'000)
+				return false;
+			if (now >= refill)
 			{
-				if (!found) found = &recent[next++ % recent.size()];
-				*found = {line, t + 75'000};
-				return true;
+				refill = now + 33'333;
+				remaining = 2'000;
 			}
-			if (t >= found->until) return false;
-			if (t >= refill_at)
-			{
-				refill_at = t + 33'333;
-				remaining = 8;
-			}
-			if (!remaining) return false;
-			--remaining;
-			early_prompts.fetch_add(1, std::memory_order_relaxed);
+			if (remaining < request) return false;
+			remaining -= request;
 			return true;
 		}
 	};
-	inline thread_local worker_lines recent_workers{};
+	inline thread_local sleep_budget short_sleep;
 
 	// First CellSpurs line. Ignore idling-bit churn and local accounting.
 	// A workload may become runnable when another worker gives up a slot.
@@ -238,7 +249,6 @@ namespace uwp_pacing
 		reservation_wakes = 0;
 		ppu_prompts = 0;
 		spurs_prompts = handoffs = 0;
-		early_prompts = 0;
 		active = !standard.load() && uwp_lbp::supported(id, title);
 	}
 
@@ -398,7 +408,7 @@ namespace uwp_pacing
 		report.waits.spurs = spurs_prompts.exchange(0, std::memory_order_relaxed);
 		report.waits.assisted = handoffs.exchange(0, std::memory_order_relaxed);
 		// The two .42 extended probe fields remain zero for wire compatibility.
-		report.waits.early = early_prompts.exchange(0, std::memory_order_relaxed);
+		// The .43 pre-emptive worker count remains zero as well.
 		report.longest_read = read_peak.exchange(0, std::memory_order_relaxed);
 		report.enabled = active.load(std::memory_order_relaxed);
 		return report;

@@ -14,7 +14,7 @@ namespace uwp_gameplay
 {
 	using word = std::uint32_t;
 	using wide = std::uint64_t;
-	using row = std::array<word, 132>;
+	using row = std::array<word, 140>;
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
@@ -39,6 +39,9 @@ namespace uwp_gameplay
 		word inserted{}, empty_peak{}, quiet_peak{}, guarded{}, rescued{}, queue_full{};
 		word extended{}, returned{}, advanced{}, hold_peak{}, partial_peak{}, partial_quiet{};
 		word period_peak{}, oversleep_peak{}, advance_peak{}, send_peak{}, tag_peak{}, long_sleeps{}, long_sends{};
+		word partial_covered{}, starvation_skips{}, direct_blocks{}, queue_samples{};
+		wide queue_us{};
+		word stamp_exits{}, short_monitors{}, late_timers{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -55,7 +58,10 @@ namespace uwp_gameplay
 			a.extended.load(), a.returned.load(), a.advanced.load(), a.hold_peak.exchange(0),
 			a.partial_peak.exchange(0), a.partial_quiet.load(),
 			a.period_peak.exchange(0), a.oversleep_peak.exchange(0), a.advance_peak.exchange(0),
-			a.send_peak.exchange(0), a.tag_peak.exchange(0), a.long_sleeps.load(), a.long_sends.load()};
+			a.send_peak.exchange(0), a.tag_peak.exchange(0), a.long_sleeps.load(), a.long_sends.load(),
+			a.partial_covered.load(), a.starvation_skips.load(), a.direct_blocks.load(),
+			a.queue_samples.load(), a.queue_us.load(), uwp_pacing::stamp_exits.load(),
+			uwp_pacing::short_monitors.load(), uwp_pacing::late_timers.load()};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -63,7 +69,7 @@ namespace uwp_gameplay
 
 	struct window
 	{
-		wide time{}, requested{}, missing{};
+		wide time{}, requested{}, missing{}, queue_sum{};
 		row data{};
 		std::array<word, 1001> bins{}; // Ceiling ms, with a final overflow bucket.
 
@@ -202,6 +208,14 @@ namespace uwp_gameplay
 			data[129] += narrow(delta(now.long_sleeps, prev.long_sleeps));
 			data[130] += narrow(delta(now.long_sends, prev.long_sends));
 			data[131] += waits.early;
+			data[132] += narrow(delta(now.partial_covered, prev.partial_covered));
+			data[133] += narrow(delta(now.starvation_skips, prev.starvation_skips));
+			data[134] += narrow(delta(now.direct_blocks, prev.direct_blocks));
+			queue_sum += delta(now.queue_us, prev.queue_us);
+			data[136] += narrow(delta(now.queue_samples, prev.queue_samples));
+			data[137] += narrow(delta(now.stamp_exits, prev.stamp_exits));
+			data[138] += narrow(delta(now.short_monitors, prev.short_monitors));
+			data[139] += narrow(delta(now.late_timers, prev.late_timers));
 			data[15] += narrow(delta(now.pipelines, prev.pipelines));
 			data[16] += narrow(delta(now.spu, prev.spu));
 			requested += delta(now.requested, prev.requested);
@@ -235,6 +249,7 @@ namespace uwp_gameplay
 			result[24] = uwp_audio::totals.target_ms.load();
 			result[25] = uwp_audio::totals.stretching.load();
 			result[29] = reason;
+			result[135] = data[136] ? narrow(queue_sum / data[136]) : 0;
 			return result;
 		}
 	};

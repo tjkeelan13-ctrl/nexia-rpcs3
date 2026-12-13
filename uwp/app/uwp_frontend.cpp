@@ -2291,7 +2291,7 @@ namespace uwp_frontend
 			auto menu = std::make_unique<list_menu>();
 			menu->title = "Audio recovery";
 			menu->header = [] {
-				return std::string("Applies on launch. Requires at least 75 ms of buffering. Manual time stretching takes priority. Recovery can slow audio briefly. The buffer adapts to delays up to a 180 ms target and eases back when stable.");
+				return std::string("Applies on launch. Requires at least 75 ms of buffering. LittleBigPlanet always plays at 100% tempo. Recovery refills from ready blocks and adapts up to a 180 ms target.");
 			};
 			menu->build = []()
 			{
@@ -4120,7 +4120,7 @@ namespace uwp_frontend
 			add("Audio", "Volume", &g_cfg.audio.volume, {"0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100", "125", "150", "175", "200"}, {}, "%");
 			add("Audio", "Audio buffering", &g_cfg.audio.enable_buffering, on_off, "Smooths out crackling when the game runs below full speed.");
 			add("Audio", "Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "Longer is smoother, with more delay.", " ms");
-			add("Audio", "Time stretching", &g_cfg.audio.enable_time_stretching, on_off, "Manual time stretching overrides Audio recovery. Requires buffering.");
+			add("Audio", "Time stretching", &g_cfg.audio.enable_time_stretching, on_off, "Requires buffering. Ignored in LittleBigPlanet 1–3, which always use 100% tempo.");
 			add("Audio", "Time stretching threshold", &g_cfg.audio.time_stretching_threshold, range(0, 100, 5), "Buffer fill below which stretching starts.", "%");
 
 			add("Stats overlay", "Stats overlay", &g_cfg.video.perf_overlay.enabled, on_off, "FPS, CPU and GPU load while a game runs.");

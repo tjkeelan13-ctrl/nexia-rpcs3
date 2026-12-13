@@ -629,3 +629,22 @@ Update in place from .42 or .43 with the same storage connected. Keep **App type
 ### Listening test
 
 Start **View + Menu → 30-second test** just before the customization tutorial after the caches have warmed. Use the same player count. Listen for the end of each sentence, music under the voice and whether the sound is delayed. Compare **Max** and **Sync max** to 50 ms and 30 ms. An **Audio short** reading of zero alone cannot establish that every word played.
+
+## Xbox beta 0.1.35.45
+
+### Original tempo and mixed audio
+
+- Recognized LittleBigPlanet 1–3 titles now use **100% tempo** even with a saved time stretching setting or recovery off. Recovery also uses direct PCM when explicitly enabled for other games. Other titles with manual time stretching keep their own setting. The device consumes the original number of samples per supplied block. The emulator cannot reconstruct speech that the game never supplied.
+- Start with **Audio recovery → LittleBigPlanet**, buffering on and **100 ms**. Restart the game after changing settings. Recovery needs a base of at least 75 ms. The mixer primes before playback starts and keeps real blocks that arrive before the first device callback. The target adapts to queue drain, repeated empty blocks and late mixer wakes. It can rise to 180 ms with the default settings, adding delay. It eases back toward the base after sustained healthy output. A higher user-selected base remains in effect.
+- Only ready, complete blocks qualify for early refill. A second complete slot on every active port allows faster refill. Two successive fully empty blocks temporarily suspend extra waits so the game can get the next MIX event. A longer or recurring stall extends this backoff.
+- When a previously active port disappears during a pending frame dependency after starvation, the mixer can draw on already buffered sound across an exactly zero partial mix. This is limited to nine partial slots within a run of 27 slots, with at least 65 ms queued, no queue pressure or imminent wrap, and no next block waiting on the missing port. Complete silent mixes and nonzero mixes are never removed by this rule. A genuine silent pause on a partly missing mix could be shortened. There is no looping or generated speech.
+
+### Frame timing
+
+**LBP frame pacing → Low latency** drops speculative early worker wakeups. Worker registration comes before the short probe again. The SPU can leave a repeated host wait to recheck a changed reservation generation, even with identical data. During an outstanding frame dependency, the scheduler varies which waiting workers it checks first. On supported devices a thread can use up to 2 ms per 33.333 ms for interruptible hardware waits on short guest sleeps. Normal deadlines and signal checks still apply. Rendering resolution, frame cap, saves and controller assignments are unchanged.
+
+### Checking a run
+
+Warm the caches, then start **View + Menu → 30-second test** just before the customization narration. Keep the same scene and player count. Listen for complete sentences, gaps in the music and any extra sound delay. Compare the count of gaps over 50 ms, **Max** and **Sync max** against the previous run. The goals are 30 FPS, at most 50 ms per frame and at most 30 ms for sync. **Audio short** measures device starvation. Missing game audio can still be audible when this reads zero.
+
+If paired reports are enabled, gameplay fields 132–139 add counts of covered zero partial mixes, newly missing ports during backoff, direct blocks committed during playback, mean queued microseconds and its sample count, reservation rechecks, short hardware waits and short sleeps over 1 ms late. These are numeric summaries. They contain no sound recordings.

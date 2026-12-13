@@ -13,6 +13,18 @@ int main()
 	assert(!enabled(mode::all, "BCUS98148", "Other", true, false, 50'000));
 	assert(enabled(mode::all, "BCUS98148", "Other", true, false, 75'000));
 	assert(!enabled(mode::all, "", "XMB", true, false, 100'000));
+	for (auto option : {mode::off, mode::lbp, mode::all})
+	for (bool manual : {false, true})
+	for (bool buffered : {false, true})
+	for (us base : {34'000, 75'000, 100'000, 250'000})
+	{
+		const bool use = enabled(option, "BCUS98148", "LittleBigPlanet", buffered, manual, base);
+		assert(use == (option != mode::off && buffered && base >= 75'000));
+		assert(fixed_rate(use, "BCUS98148", "LittleBigPlanet"));
+		assert(fixed_rate(use, "BCUS98245", "LittleBigPlanet 2"));
+		assert(fixed_rate(use, "BCUS98362", "LittleBigPlanet 3"));
+		assert(fixed_rate(use, "BCUS98148", "Other") == use);
+	}
 	static_assert(after_mix(1, 2) == 1 && after_mix(2, 2) == 1 && after_mix(1, 1) == 0 && after_mix(0, 0) == 0);
 	stream_grace grace;
 	assert(!grace.defer(2, 6'000, 5'333, 100'000));
@@ -43,21 +55,21 @@ int main()
 		assert(grace.bridge(80'000, 5'333));
 	}
 	grace.finish(1);
-	assert(!grace.bridge(55'332, 5'333));
+	assert(!grace.bridge(37'330, 5'333));
 	assert(!grace.bridge(100'000, 5'333));
 	grace.finish(1);
-	assert(grace.bridge(55'333, 5'333));
+	assert(grace.bridge(37'331, 5'333));
 	grace.finish(1);
 	for (unsigned i = 0; i < 21; ++i)
 	{
 		grace.finish(0);
-		assert(grace.bridge(150'000 - 5333 * i, 5333) == (i < 18));
+		assert(grace.bridge(150'000 - 5333 * i, 5333) == (i < 21));
 	}
 	assert(grace.cooldown > 32);
 	for (us held : {75'000, 100'000, 150'000, 180'000, 250'000})
 	{
 		stream_grace silence;
-		const us blocks = (std::min<us>(held, 180'000) - 50'000) / 5333;
+		const us blocks = (std::min<us>(held, 180'000) - 31'998) / 5333;
 		for (unsigned i = 0; i <= blocks; ++i)
 			assert(silence.bridge(held - 5333 * i, 5333) == (i < blocks));
 		assert(!silence.bridge(250'000, 5333));
@@ -195,19 +207,87 @@ int main()
 		[&](us v){clock += v == 650 ? 300 : v;});
 	assert(clock == 5083);
 
+	// A stalled producer needs a new MIX notification. Do not hold
+	// another slot while both ports repeatedly miss their deadlines.
+	stream_grace stall;
+	stall.finish(3);
+	stall.finish(0);
+	assert(stall.bridge(100'000, 5333));
+	stall.finish(0);
+	assert(stall.starved == 188);
+	stall.finish(3);
+	for (unsigned i = 0; i < 187; ++i)
+	{
+		assert(!stall.defer(1, 5333, 5333, 130'000, true));
+		assert(stall.finish(3).advanced);
+	}
+	assert(stall.defer(1, 5333, 5333, 130'000, true));
+	assert(stall.finish(3).recovered);
+
+	stall.finish(0);
+	assert(stall.bridge(100'000, 5333));
+	stall.finish(0);
+	assert(stall.bridge(95'000, 5333));
+	stall.finish(0);
+	assert(stall.starved == 376);
+	for (unsigned i = 0; i < 376; ++i) stall.finish(3);
+	assert(!stall.starved);
+
+	partial_gap gap;
+	float pcm[2048]{};
+	auto blank = [&] { return gap.bridge(true, true, false, 0, 110'000, pcm, 2048); };
+	for (unsigned length : {16u, 25u, 28u})
+	{
+		gap.advance(3, 0);
+		gap.advance(3, 0);
+		for (unsigned i = 0; i < length; ++i)
+		{
+			gap.advance(3, 3);
+			assert(!blank());
+		}
+		for (unsigned i = 1; i <= 12; ++i)
+		{
+			gap.advance(3, 2);
+			assert(blank() == (i <= 9 && length + i <= 27));
+			assert(!gap.bridge(true, false, false, 0, 110'000, pcm, 2048));
+		}
+		gap.advance(3, 0);
+		assert(!blank());
+	}
+	gap = {};
+	gap.advance(3, 2);
+	assert(!blank());
+	gap.advance(3, 0);
+	gap.advance(3, 0);
+	assert(!blank());
+	gap.advance(3, 2);
+	assert(blank());
+	assert(!gap.bridge(false, true, false, 0, 110'000, pcm, 2048));
+	assert(!gap.bridge(true, false, false, 0, 110'000, pcm, 2048));
+	assert(!gap.bridge(true, true, false, 0, 64'999, pcm, 2048));
+	assert(!gap.bridge(true, true, true, 0, 110'000, pcm, 2048));
+	assert(!gap.bridge(true, true, false, 2, 110'000, pcm, 2048));
+	for (float& sample : pcm)
+	{
+		sample = .0000001f;
+		assert(!blank());
+		sample = -0.f;
+	}
+	for (unsigned i = 1; i < 9; ++i) { gap.advance(3, 2); assert(blank()); }
+	gap.advance(3,2);
+	assert(!blank());
+	gap.advance(3,0);
+	gap.advance(3,0);
+	gap.advance(3,2);
+	gap.advance(3,1);
+	assert(!blank());
 	block_clock refill;
-	for (unsigned i = 0; i < 32; ++i) refill.borrowed(5333, true);
-	assert(refill.skipped == 5333 * 18);
 	assert(refill.period(1000, 5333, 80'000, 150'000, false) == 5333);
-	assert(refill.ready_period(5333, 80'000, 150'000) == 4445);
-	assert(refill.ready_period(5333, 130'000, 150'000) == 5333);
+	assert(refill.ready_period(5333, 80'000, 150'000) == 2666);
+	assert(refill.ready_period(5333, 80'000, 150'000, false) == 4445);
+	assert(refill.ready_period(5333, 145'000, 150'000) == 5333);
 	refill.accept(4445);
-	assert(refill.skipped == 5333 * 18 - 888);
-	refill.borrowed(5333, false);
-	assert(!refill.skipped);
-	refill.borrowed(5333, true);
-	refill.period(5445, 5333, 140'000, 150'000);
-	assert(!refill.skipped);
+	assert(refill.due == 5445 && !refill.debt && refill.recovery_step == 888);
 
 	block_clock mixer;
 	assert(mixer.period(1, 5333, 100'000, 100'000) == 5333);
@@ -216,65 +296,68 @@ int main()
 	assert(mixer.period(300'000, 5333, 0, 100'000) == 4445);
 	assert(mixer.debt == 95'994 - 622);
 	const auto debt = mixer.debt;
-	assert(mixer.ready_period(5333, 75'000, 100'000) == 4445);
-	assert(mixer.ready_period(5333, 30'000, 100'000) == 3557);
-	assert(mixer.ready_period(5333, 31'000, 100'000) == 3557);
+	assert(mixer.ready_period(5333, 75'000, 100'000) == 3134);
+	assert(mixer.ready_period(5333, 30'000, 100'000) == 2666);
+	assert(mixer.ready_period(5333, 31'000, 100'000) == 2666);
 	assert(mixer.debt == debt && mixer.due == 304'445);
-	mixer.accept(3557);
-	assert(mixer.debt == debt - 888 && mixer.due == 303'557);
-	mixer.accept(3557);
-	assert(mixer.debt == debt - 888);
+	mixer.accept(2666);
+	assert(mixer.debt == debt - 1779 && mixer.due == 302'666);
+	mixer.accept(2666);
+	assert(mixer.debt == debt - 1779);
 	assert(mixer.period(304'445, 5333, 10'000, 100'000) == 4445);
 	assert(mixer.period(308'890, 5333, 10'000, 100'000, false) == 5333);
 	assert(!mixer.debt && !mixer.recovery_step);
-	assert(mixer.ready_period(5333, 0, 100'000) == 5333);
+	assert(mixer.ready_period(5333, 0, 100'000) == 2666);
 	assert(mixer.period(314'223, 5333, 200'000, 100'000) == 6399);
 	reserve r;
 	r.restart(100'000, 91'000, true);
-	assert(r.update(1, 90'000, 91'000, 1.f) == 1.f && r.target == 100'000);
-	float rate = r.update(5001, 0, 99'000, 1.f);
-	assert(r.target == 158'000 && rate == 0.98f && r.update(5050, 0, 99'000, rate) == rate);
-	assert(r.target == 158'000); // Re-reading a callback counter cannot double-charge it.
-	for (unsigned i = 1; i < 80; ++i)
-	{
-		const float next = r.update(5001 + 5333 * i, i < 30 ? 0 : 158'000, 99'000, rate);
-		assert(next >= .88f && next <= 1.f && next - rate <= .01001f && rate - next <= .02001f);
-		rate = next;
-	}
-	assert(rate == 1.f);
+	r.observe(1, 90'000, 91'000, 0);
+	assert(r.target == 100'000);
+	r.observe(5001, 0, 99'000, 0);
+	assert(r.target == 158'000);
+	r.observe(5050, 0, 99'000, 0);
+	assert(r.target == 158'000);
 	r.restart(100'000, 110'000, false);
 	assert(r.target == 158'000);
 	r.restart(100'000, 110'000, true);
 	assert(r.target == 100'000);
 	for (unsigned i = 0; i < 80; ++i)
-		assert(r.update(1 + 5333 * i, i % 2 ? 77'000 : 100'000, 110'000, 1.f) == 1.f);
+		r.observe(1 + 5333 * i, i % 2 ? 77'000 : 100'000, 110'000, 0);
 	assert(r.target == 100'000);
 	// A 65 ms draw and a second 20 ms drain before refilling.
-	r.update(500'000, 35'000, 110'000, 1.f, 65'000);
+	r.observe(500'000, 35'000, 110'000, 65'000);
 	assert(r.target == 115'000);
-	r.update(520'000, 15'000, 110'000, 1.f, 20'000);
+	r.observe(520'000, 15'000, 110'000, 20'000);
 	assert(r.target == 135'000);
-	r.update(525'000, 15'000, 110'000, 1.f, 25'000);
+	r.observe(525'000, 15'000, 110'000, 25'000);
 	assert(r.target == 135'000);
-	r.update(700'000, 135'000, 110'000, 1.f, 5'333);
-	r.update(5'524'999, 130'000, 110'000, 1.f, 5'333);
+	r.observe(700'000, 135'000, 110'000, 5'333);
+	r.observe(5'524'999, 130'000, 110'000, 5'333);
 	assert(r.target == 135'000);
-	r.update(5'525'000, 130'000, 110'000, 1.f, 5'333);
+	r.observe(5'525'000, 130'000, 110'000, 5'333);
 	assert(r.target == 134'000);
-	r.update(5'530'000, 130'000, 110'000, 1.f, 5'333);
+	r.observe(5'530'000, 130'000, 110'000, 5'333);
 	assert(r.target == 134'000);
 	for (unsigned i = 1; i <= 60; ++i)
-		r.update(5'525'000 + 250'000 * i, r.target, 110'000, 1.f, 5'333);
+		r.observe(5'525'000 + 250'000 * i, r.target, 110'000, 5'333);
 	assert(r.target == 100'000);
-	r.update(21'000'000, 70'000, 110'000, 1.f, 108'300);
+	r.observe(21'000'000, 70'000, 110'000, 108'300);
 	assert(r.target == 159'000);
-	r.update(21'500'000, 0, 180'000, 1.f, 450'000);
+	r.observe(21'500'000, 0, 180'000, 450'000);
 	assert(r.target == 180'000);
 	r.restart(100'000, 180'000, false);
 	assert(r.target == 180'000);
 	r.restart(75'000, 180'000, false);
 	assert(r.target == 75'000);
 	r.restart(200'000, 0, true);
-	r.update(1, 0, 20'000, 1.f);
+	r.observe(1, 0, 20'000, 0);
 	assert(r.target == 200'000);
+
+	r.restart(100'000, 0, true);
+	r.observe(90'000, 80'000, 0, 80'000);
+	for (unsigned i = 0; i < 10; ++i) r.track(100'000 + 5333*i, 5333, true);
+	r.observe(160'000, 60'000, 0, 5333);
+	assert(r.target == 180'000);
+	r.restart(100'000, 0, true);
+	assert(!r.run && !r.wake && !r.gap && r.target == 100'000);
 }

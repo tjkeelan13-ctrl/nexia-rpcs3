@@ -2373,7 +2373,7 @@ std::string uwp_timing::pause_summary()
 		w.time / 1'000'000., w.fps(), w.slow, w.spu_jobs, w.pipelines,
 		w.longest / 1000., w.fence_us / 1000., w.copy_us / 1000.,
 		w.source_us / 1000., w.idle_us / 1000., w.wait_us / 1000.,
-		w.missing_us / 1000., uwp_audio::totals.recovery.load() ? "Adaptive" : "Buffer", uwp_audio::totals.target_ms.load(), uwp_output::active.height);
+		w.missing_us / 1000., uwp_audio::totals.recovery.load() ? "100% tempo   Adaptive" : "Buffer", uwp_audio::totals.target_ms.load(), uwp_output::active.height);
 	return out;
 }
 
