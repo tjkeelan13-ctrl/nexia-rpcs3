@@ -18,7 +18,7 @@ namespace uwp_pacing
 	inline std::atomic<word> label_signals{}, probes{}, probe_hits{};
 	inline std::atomic<word> reservation_wakes{}, ppu_prompts{};
 	inline std::atomic<word> spurs_prompts{}, handoffs{};
-	inline std::atomic<word> second_checks{}, second_hits{};
+	inline std::atomic<word> early_prompts{};
 	inline constexpr us sync_target = 30'000;
 
 	inline bool signal_pending()
@@ -33,8 +33,6 @@ namespace uwp_pacing
 	{
 		us expires{}, refill_at{}, next_handoff{};
 		unsigned credit{}, remaining{};
-		word line{};
-		unsigned hits{}, misses{};
 		void signaled(us now)
 		{
 			expires = now + 50'000;
@@ -57,7 +55,6 @@ namespace uwp_pacing
 			if (!credit) return false;
 			if (now >= refill_at)
 			{
-				if (now - refill_at > 33'333) hits = misses = 0;
 				refill_at = now + 33'333;
 				remaining = 24;
 			}
@@ -71,37 +68,11 @@ namespace uwp_pacing
 		{
 			if (changed) credit = std::min(credit + 1, 4u);
 		}
-
-		// Only a line with two consecutive successful handoffs can use
-		// another monitor before an OS wait. Both checks debit the same
-		// per-worker allowance. Back off during long stretches of misses.
-		template<typename Wait>
-		bool monitor(word address, Wait wait)
-		{
-			const word current = address & ~127u;
-			// A slow producer must not shorten the first wait for a
-			// different reservation line when two workloads alternate.
-			if (line != current) hits = misses = 0;
-			line = current;
-			bool changed = wait(misses >= 3 ? 12u : 30u);
-			if (!changed && hits >= 2 && remaining && signal_pending())
-			{
-				--remaining;
-				changed = wait(30u);
-				second_checks.fetch_add(1, std::memory_order_relaxed);
-				if (changed) second_hits.fetch_add(1, std::memory_order_relaxed);
-			}
-			hits = changed ? std::min(2u, hits + 1) : 0;
-			misses = changed ? 0 : std::min(3u, misses + 1);
-			completed(changed);
-			return changed;
-		}
 	};
 	inline thread_local producer_budget producer{};
-	template<typename Wait>
-	inline void probe(word address, Wait wait)
+	inline void end_probe(bool changed)
 	{
-		const bool changed = producer.monitor(address, wait);
+		producer.completed(changed);
 		probes.fetch_add(1, std::memory_order_relaxed);
 		if (changed) probe_hits.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -131,13 +102,49 @@ namespace uwp_pacing
 		return false;
 	}
 
-	template<typename Slots>
-	inline bool prompt_spu(word address, bool changed, const Slots& slots)
+	// A PPU often feeds the same worker just before RSX arms the next
+	// label. Remember only lines that actually had a registered SPU
+	// during a wait. Never extend their lifetime from a prediction.
+	struct worker_lines
 	{
-		if (!changed || address < 128 || address >= 0xc000'0000) return false;
-		// The first SPU write has already arrived if the timestamp is set.
-		return signal_pending() && has_spu_waiter(address & ~127u, slots);
-	}
+		struct entry { word line{}; us until{}; };
+		std::array<entry, 4> recent{};
+		unsigned next{};
+		us refill_at{};
+		unsigned remaining{};
+
+		template<typename Slots, typename Clock>
+		bool prompt(word address, bool changed, const Slots& slots, Clock now)
+		{
+			if (!changed || address < 128 || address >= 0xc000'0000 ||
+				!active.load(std::memory_order_relaxed)) return false;
+			const word line = address & ~127u;
+			const bool pending = signal_pending();
+			entry* found = nullptr;
+			for (auto& e : recent)
+				if (e.line == line) { found = &e; break; }
+			if (!pending && !found) return false;
+			if (!has_spu_waiter(line, slots)) return false;
+			const us t = now();
+			if (pending)
+			{
+				if (!found) found = &recent[next++ % recent.size()];
+				*found = {line, t + 75'000};
+				return true;
+			}
+			if (t >= found->until) return false;
+			if (t >= refill_at)
+			{
+				refill_at = t + 33'333;
+				remaining = 8;
+			}
+			if (!remaining) return false;
+			--remaining;
+			early_prompts.fetch_add(1, std::memory_order_relaxed);
+			return true;
+		}
+	};
+	inline thread_local worker_lines recent_workers{};
 
 	// First CellSpurs line. Ignore idling-bit churn and local accounting.
 	// A workload may become runnable when another worker gives up a slot.
@@ -231,7 +238,7 @@ namespace uwp_pacing
 		reservation_wakes = 0;
 		ppu_prompts = 0;
 		spurs_prompts = handoffs = 0;
-		second_checks = second_hits = 0;
+		early_prompts = 0;
 		active = !standard.load() && uwp_lbp::supported(id, title);
 	}
 
@@ -281,7 +288,7 @@ namespace uwp_pacing
 		word attempted{}, changed{};
 		word wakes{}, known{}, confirmed{}, ppu{};
 		word spurs{}, assisted{};
-		word rechecks{}, second_changes{};
+		word rechecks{}, second_changes{}, early{};
 	};
 	struct timings
 	{
@@ -390,8 +397,8 @@ namespace uwp_pacing
 		report.waits.ppu = ppu_prompts.exchange(0, std::memory_order_relaxed);
 		report.waits.spurs = spurs_prompts.exchange(0, std::memory_order_relaxed);
 		report.waits.assisted = handoffs.exchange(0, std::memory_order_relaxed);
-		report.waits.rechecks = second_checks.exchange(0, std::memory_order_relaxed);
-		report.waits.second_changes = second_hits.exchange(0, std::memory_order_relaxed);
+		// The two .42 extended probe fields remain zero for wire compatibility.
+		report.waits.early = early_prompts.exchange(0, std::memory_order_relaxed);
 		report.longest_read = read_peak.exchange(0, std::memory_order_relaxed);
 		report.enabled = active.load(std::memory_order_relaxed);
 		return report;

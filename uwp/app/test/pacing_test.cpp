@@ -20,19 +20,32 @@ int main()
 	begin("", "LittleBigPlanet");
 	assert(!active);
 
-	// PPU stores only expedite a registered worker before a watched write.
+	// A registered worker can earn early wakes on the same reservation
+	// for at most 75 ms. A collision cannot earn or consume the budget.
 	std::atomic<us> workers[6]{};
 	workers[5] = (us{0xabcd} << 32) | 0x120081;
-	assert(!prompt_spu(0x120080, true, workers));
+	worker_lines learned;
+	us now = 100;
+	auto prompt = [&](word address, bool changed = true)
+	{
+		return learned.prompt(address, changed, workers, [&] { return now; });
+	};
 	watched_label = 0x60200010;
-	assert(prompt_spu(0x1200fc, true, workers));
-	assert(!prompt_spu(0x1200fc, false, workers));
-	assert(!prompt_spu(0x120100, true, workers));
-	assert(!prompt_spu(0x210080, true, workers)); // same VM bucket
-	assert(!prompt_spu(0, true, workers));
-	watched_label = (us{72} << 32) | 0x60200010;
-	assert(!prompt_spu(0x120080, true, workers));
+	assert(!prompt(0x120080)); // inactive
+	begin("BCUS98148", "LittleBigPlanet");
+	assert(prompt(0x1200fc) && !prompt(0x1200fc, false));
+	assert(!prompt(0x120100) && !prompt(0x210080) && !prompt(0));
 	watched_label = 0;
+	workers[5] = 0;
+	assert(!prompt(0x120080));
+	workers[5] = 0x120081;
+	for (unsigned i = 0; i < 8; ++i) assert(prompt(0x120080));
+	assert(!prompt(0x120080));
+	now += 33'333;
+	assert(prompt(0x120080));
+	now = 75'100;
+	assert(!prompt(0x120080) && early_prompts == 9);
+	active = false;
 
 	// A store can write one byte of the label or an entire DMA range.
 	// Adjacent, empty and wrapped ranges must not wake another wait.
@@ -99,45 +112,6 @@ int main()
 	producer_test.completed(false);
 	assert(producer_test.credit == 3);
 	assert(!producer_test.take(50'050));
-	{
-		producer_budget b;
-		b.signaled(1);
-		label_watch watch;
-		assert(watch.arm(0x2000));
-		unsigned calls = 0, budget = 0;
-		auto check = [&](unsigned line, unsigned arrival)
-		{
-			assert(b.take(2));
-			unsigned elapsed = 0;
-			return b.monitor(line, [&](unsigned n) {
-				++calls;
-				budget += n;
-				elapsed += n;
-				return elapsed >= arrival;
-			});
-		};
-		assert(check(0x180, 25) && check(0x1c0, 20));
-		assert(check(0x180, 45) && calls == 4 && b.remaining == 20);
-		assert(!check(0x280, 45) && calls == 5);
-		assert(!check(0x280, 45) && !check(0x280, 45));
-		assert(check(0x280, 12) && budget == 7 * 30 + 12);
-		assert(check(0x280, 20));
-		note_write(0x2000, 5);
-		assert(!check(0x280, 45) && calls == 10);
-		assert(second_checks == 1 && second_hits == 1);
-	}
-	{
-		producer_budget b;
-		for (unsigned k = 0; k < 6; ++k)
-		{
-			b.signaled(10);
-			assert(b.take(11));
-			assert(!b.monitor(0x100, [](unsigned) { return false; }));
-		}
-		b.signaled(12);
-		assert(b.take(13));
-		assert(b.monitor(0x180, [](unsigned limit) { return limit >= 25; }));
-	}
 	// Only check live registrations. A hash collision, a zero-length
 	// write or an adjacent line cannot wake the waiter.
 	unsigned hits = 0;

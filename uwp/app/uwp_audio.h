@@ -128,6 +128,8 @@ namespace uwp_audio
 		std::atomic<u32_t> extended{}, returned{}, advanced{}, partial_quiet{};
 		// The frame sampler drains these peaks, unlike the totals above.
 		std::atomic<u32_t> empty_peak{}, quiet_peak{}, hold_peak{}, partial_peak{};
+		std::atomic<u32_t> period_peak{}, oversleep_peak{}, advance_peak{}, send_peak{}, tag_peak{};
+		std::atomic<u32_t> long_sleeps{}, long_sends{};
 		std::atomic<u64_t> delay_us{};
 		std::atomic<u32_t> target_ms{};
 		std::atomic<bool> stretching{}, recovery{};
@@ -146,6 +148,12 @@ namespace uwp_audio
 	{
 		auto prev = peak.load(std::memory_order_relaxed);
 		while (prev < n && !peak.compare_exchange_weak(prev, n, std::memory_order_relaxed)) {}
+	}
+
+	inline void record_delay(std::atomic<u32_t>& peak, u64_t elapsed, std::atomic<u32_t>* long_count = nullptr)
+	{
+		record_peak(peak, static_cast<u32_t>(std::min<u64_t>(elapsed, UINT32_MAX)));
+		if (long_count && elapsed >= 30'000) long_count->fetch_add(1, std::memory_order_relaxed);
 	}
 
 	// One writer on the mixer thread. Preserve streaks that cross frames.

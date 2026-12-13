@@ -57,19 +57,39 @@ int main()
 	grace.finish(3);
 	assert(!grace.defer(4, 5333, 5333, 120'000, true));
 	assert(!grace.defer(1, 5333, 5333, 70'332, true));
+	// A long renderer wait cannot re-arm after a missed audio slot.
+	assert(!grace.defer(1, 7998, 5333, 120'000, true));
+	grace = {};
+	grace.finish(3);
 	assert(grace.defer(1, 7998, 5333, 120'000, true));
-	assert(grace.defer(1, 7999, 5333, 120'000, true));
-	assert(grace.defer(1, 26664, 5333, 100'000, true));
-	assert(!grace.defer(1, 26665, 5333, 100'000, true));
-	auto late_voice = grace.finish(3);
-	assert(late_voice.rescued && late_voice.extended && late_voice.returned);
-	assert(late_voice.extension == 26664 - 5333);
+	assert(!grace.defer(1, 7999, 5333, 120'000, true));
+	const auto voice = grace.finish(3);
+	assert(voice.rescued && voice.extended && voice.returned && voice.extension == 2665);
 	assert(!grace.defer(3, 8000, 5333, 120'000, true, true));
 	for (unsigned i = 0; i < 16; ++i) grace.finish(3);
-	assert(grace.defer(3, 10665, 5333, 120'000, true, true));
-	assert(grace.defer(3, 47996, 5333, 80'000, true, true));
-	assert(!grace.defer(3, 47997, 5333, 80'000, true, true));
+	assert(grace.defer(3, 9331, 5333, 120'000, true, true));
+	assert(!grace.defer(3, 9332, 5333, 120'000, true, true));
 	assert(!grace.finish(0).rescued);
+	// The same stream earns additional time only after a real return.
+	// Neither an unrelated port nor a completely empty mix may use it.
+	stream_grace speech;
+	speech.finish(3);
+	for (unsigned hits = 0; hits < 5; ++hits)
+	{
+		const unsigned end = 5333 + 2666 + 5333 * std::min(3u, hits);
+		assert(!speech.defer(2, 7999, 5333, 130'000, true));
+		assert(!speech.defer(1, 7999, 5333, 99'999, true));
+		assert(!speech.defer(3, 9332, 5333, 130'000, true, true));
+		assert(speech.defer(1, end - 1, 5333, 130'000, true));
+		assert(!speech.defer(1, end, 5333, 130'000, true));
+		assert(speech.finish(3).rescued);
+		for (unsigned i = 0; i < 16; ++i) speech.finish(3);
+	}
+	auto expired = speech;
+	for (unsigned i = 0; i < 240; ++i) expired.finish(3);
+	assert(!expired.successes && !expired.defer(1, 7999, 5333, 130'000, true));
+	assert(speech.defer(1, 12'000, 5333, 130'000, true));
+	assert(!speech.finish(2).rescued && !speech.successes && speech.cooldown);
 	for (bool pressure : {false, true})
 	{
 		stream_grace g;
@@ -77,21 +97,28 @@ int main()
 		assert(!g.defer(1, 5333, 5333, 150'000, true, false, pressure ? 0 : 1, pressure));
 		assert(g.finish(2).advanced);
 	}
+	// No second sleep after an OS overshoot. An already late mixer
+	// does not burn CPU trying to catch up to a past deadline.
+	for (bool hardware : {false, true})
+	for (us jitter : {0u, 249u, 500u, 1000u, 105'000u})
 	{
-		stream_grace g;
-		g.finish(3);
-		assert(g.defer(1, 5333, 5333, 130'000, true, false, 2));
-		assert(g.defer(1, 8500, 5333, 120'000, false));
-		assert(g.defer(1, 11165, 5333, 120'000, true));
-		assert(!g.defer(1, 11166, 5333, 120'000, true));
-		const auto result = g.finish(2);
-		assert(result.extended && !result.returned && !result.recovered);
-		assert(!g.defer(1, 5333, 5333, 120'000, true));
-		g = {};
-		g.finish(3);
-		assert(g.defer(3, 5333, 5333, 71'000, true, true));
-		assert(!g.defer(3, 17000, 5333, 60'332, true, true));
+		us current = 0;
+		unsigned parks = 0, monitors = 0;
+		const auto slip = wait_until(5333, 250, hardware, [&]{ return current; },
+			[&](us interval) { current += interval + jitter; ++parks; },
+			[&](us interval) { assert(interval <= 650); current += interval; ++monitors; });
+		assert(parks == 1 && monitors <= 1 && current >= 5083);
+		assert(slip == (jitter > (hardware ? 900u : 250u) ? jitter - (hardware ? 900u : 250u) : 0u));
+		if (!hardware || jitter >= 650) assert(!monitors);
 	}
+	assert(wait_until(5, 1, true, []{ return 30; }, [](us){assert(false);}, [](us){assert(false);}) == 25);
+	unsigned spurious = 0;
+	wait_until(600, 250, true, []{return 0;}, [](us){assert(false);}, [&](us){++spurious;});
+	assert(spurious == 4);
+	us clock = 0;
+	wait_until(5333, 250, true, [&]{return clock;}, [&](us v){clock += v;},
+		[&](us v){clock += v == 650 ? 300 : v;});
+	assert(clock == 5083);
 
 	block_clock refill;
 	for (unsigned i = 0; i < 32; ++i) refill.borrowed(5333, true);
@@ -147,8 +174,16 @@ int main()
 		assert(r.update(1 + 5333 * i, i % 2 ? 77'000 : 100'000, 110'000, 1.f) == 1.f);
 	r.update(500'000, 90'000, 110'000, 1.f, 29'999);
 	assert(r.target == 100'000);
-	r.update(530'000, 60'000, 110'000, 1.f, 30'000);
+	r.update(530'000, 60'000, 116'000, 1.f, 30'000);
 	assert(r.target == 150'000);
+	r.update(535'000, 80'000, 118'000, 1.f, 30'000);
+	assert(r.target == 150'000);
+	r.update(540'000, 100'000, 124'000, 1.f);
+	assert(r.target == 180'000);
+	r.restart(100'000, 118'000, false);
+	assert(r.target == 180'000);
+	r.restart(100'000, 118'000, true);
+	assert(r.target == 100'000);
 	r.restart(200'000, 0, true);
 	r.update(1, 0, 20'000, 1.f);
 	assert(r.target == 200'000);

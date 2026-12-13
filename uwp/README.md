@@ -590,3 +590,25 @@ After caching, start **View + Menu → 30-second test** just before the customiz
 ### Optional .42 report fields
 
 Eight numeric fields follow the existing 116. They count extended audio checks, late streams present after an extended check, checks bypassed because of data ahead or pressure, the longest observed recheck past the nominal deadline in microseconds, the longest run of partial blocks, very quiet partial mixes, second worker checks and second checks that observed a change. The longest run can start before the window. These counters cannot identify a speaker or prove that a particular word played. Older report formats are still accepted. No sound, names, file paths or memory addresses are sent.
+
+## Xbox beta 0.1.35.43
+
+Update .42 in place. Keep **App type → Game**, **LBP frame pacing → Low latency** and **Audio recovery → LittleBigPlanet**. Leave manual time stretching off and start with the default 100 ms buffer. Restart the game after changing these options. Xbox manages the app deployment drive. This update keeps the same package identity, PS3 data selection, saves, profiles and report pairing.
+
+### Speech and music
+
+- A missing block can delay the next MIX event that the game needs to produce audio. At 48 kHz the mixer initially allows about 2.7 ms of extra time for a late port during a pending signal, or 4 ms for a completely empty block. After a miss it backs off for 32 to 256 blocks, even if the signal is still pending. The actual wake time depends on the scheduler.
+- If the same port keeps returning during these checks, each success earns up to one more block of waiting, capped at three additional blocks. This requires another port playing and at least 100 ms in reserve. Credit expires after 256 blocks without a new success. A miss, data already ahead or pressure can cut it short. Unpredictably late speech can still be lost. The existing 96 ms limit on covering fully empty blocks is unchanged.
+- On CPUs with a timed hardware wait, the mixer can use up to 650 microseconds of it at the end of a scheduled sleep. The normal 100 ms target can grow to 150 ms after an interruption and to 180 ms if the device subsequently runs at least 8 ms short. This can add audible delay. A new game launch resets the target. The XAudio callback does no extra waiting.
+- **Audio short** measures device shortages. A full device stream can still contain a gap in the voice track. Listen for complete sentences and whether background music also drops out.
+
+### Frame pacing
+
+- Low latency mode uses one short check of the SPU reservation followed by the normal validation. The limit stays at 24 checks of up to 30 microseconds per SPU per 33.3 ms. The check no longer needs the shared waiter registry. Blocking waits still register and recheck their data.
+- After an SPU waits on a memory line during a graphics signal, the PPU can wake a registered waiter on a changed store to that same line for up to 75 ms. The limit is eight early notifications per PPU thread per 33.3 ms. Only the game can satisfy the signal. **Standard** disables these LBP optimizations. Graphics quality and frame limits are unchanged.
+
+After caching, start **View + Menu → 30-second test** just before the same customization speech with the same player count. Compare **Max** with 50 ms and **Sync max** with 30 ms. Check the number of gaps over 50 and 100 ms, even when the average approaches 30 FPS.
+
+### Optional .43 report fields
+
+Eight numeric readings follow the existing 124. Five peaks in microseconds cover mixer intervals of at least 10 ms, wake lateness, processing before MIX notifications, notification time and port marker checks. The last three count wakes and notification batches at least 30 ms late or long, and early worker prompts. The retired second-check counts stay at zero. No voice recordings, user names, file paths or memory addresses are added.

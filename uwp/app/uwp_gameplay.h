@@ -14,7 +14,7 @@ namespace uwp_gameplay
 {
 	using word = std::uint32_t;
 	using wide = std::uint64_t;
-	using row = std::array<word, 124>;
+	using row = std::array<word, 132>;
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
@@ -38,6 +38,7 @@ namespace uwp_gameplay
 		word unmarked{}, accelerated{};
 		word inserted{}, empty_peak{}, quiet_peak{}, guarded{}, rescued{}, queue_full{};
 		word extended{}, returned{}, advanced{}, hold_peak{}, partial_peak{}, partial_quiet{};
+		word period_peak{}, oversleep_peak{}, advance_peak{}, send_peak{}, tag_peak{}, long_sleeps{}, long_sends{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -52,7 +53,9 @@ namespace uwp_gameplay
 			a.empty_peak.exchange(0), a.quiet_peak.exchange(0),
 			a.guarded.load(), a.rescued.load(), a.queue_full.load(),
 			a.extended.load(), a.returned.load(), a.advanced.load(), a.hold_peak.exchange(0),
-			a.partial_peak.exchange(0), a.partial_quiet.load()};
+			a.partial_peak.exchange(0), a.partial_quiet.load(),
+			a.period_peak.exchange(0), a.oversleep_peak.exchange(0), a.advance_peak.exchange(0),
+			a.send_peak.exchange(0), a.tag_peak.exchange(0), a.long_sleeps.load(), a.long_sends.load()};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -191,6 +194,14 @@ namespace uwp_gameplay
 			data[121] += narrow(delta(now.partial_quiet, prev.partial_quiet));
 			data[122] += waits.rechecks;
 			data[123] += waits.second_changes;
+			data[124] = std::max(data[124], now.period_peak);
+			data[125] = std::max(data[125], now.oversleep_peak);
+			data[126] = std::max(data[126], now.advance_peak);
+			data[127] = std::max(data[127], now.send_peak);
+			data[128] = std::max(data[128], now.tag_peak);
+			data[129] += narrow(delta(now.long_sleeps, prev.long_sleeps));
+			data[130] += narrow(delta(now.long_sends, prev.long_sends));
+			data[131] += waits.early;
 			data[15] += narrow(delta(now.pipelines, prev.pipelines));
 			data[16] += narrow(delta(now.spu, prev.spu));
 			requested += delta(now.requested, prev.requested);

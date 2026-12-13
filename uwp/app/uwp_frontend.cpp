@@ -2291,7 +2291,7 @@ namespace uwp_frontend
 			auto menu = std::make_unique<list_menu>();
 			menu->title = "Audio recovery";
 			menu->header = [] {
-				return std::string("Applies on launch. Requires buffering at 75 ms or more. Manual time stretching takes priority. Recovery can slow audio briefly and raise the target to 150 ms after dropouts.");
+				return std::string("Applies on launch. Requires at least 75 ms of buffering. Manual time stretching takes priority. Recovery can slow audio briefly and raise the target to 150 ms, then 180 ms if output still runs short.");
 			};
 			menu->build = []()
 			{

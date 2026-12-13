@@ -4629,31 +4629,27 @@ bool spu_thread::process_mfc_cmd()
 
 						usz cache_line_waiter_index = umax;
 
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+						// Short monitors observe the reservation itself. No shared
+						// waiter slot, hash, or OS notifier is needed until parking.
+						// Revalidate the stamp and both full data snapshots below.
+						if (uwp_pacing::producer.credit && uwp_pacing::signal_pending() &&
+							utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
+						{
+							const u64 observed = rtime;
+							utils::spin_on_cacheline_once(res, observed, 30);
+							uwp_pacing::end_probe(res.load() != observed);
+						}
+						else
+#endif
 						if (auto [wait_var, flag_val] = vm::reservation_notifier_begin_wait(addr, rtime); wait_var)
 						{
 							cache_line_waiter_index = register_cache_line_waiter(addr);
 							auto& signal = *utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag);
-#if defined(RPCS3_UWP) && defined(ARCH_X64)
-							// Repeated GETLLAR loops use the same per-writer budget as
-							// RdEventStat. Keep notification registration and both data
-							// checks below, including when the monitor times out.
-							if (uwp_pacing::producer.credit && uwp_pacing::signal_pending() &&
-								utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
-							{
-								uwp_pacing::probe(addr, [&](u32 limit)
-								{
-									utils::spin_on_cacheline_once(signal, static_cast<u32>(flag_val), limit);
-									return signal.load() != flag_val;
-								});
-							}
-							else
-#endif
-							{
-								signal.wait(flag_val, atomic_wait_timeout{100'000});
+							signal.wait(flag_val, atomic_wait_timeout{100'000});
 #ifdef RPCS3_UWP
-								uwp_worker_woke(addr, rtime, signal, flag_val);
+							uwp_worker_woke(addr, rtime, signal, flag_val);
 #endif
-							}
 							vm::reservation_notifier_end_wait(*wait_var);
 						}
 
@@ -5970,7 +5966,16 @@ s64 spu_thread::get_ch_value(u32 ch)
 			// Optimized check
 			if (is_LR_wait)
 			{
-				if (cache_line_waiter_index == umax)
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+				// A monitor does not block in the OS. Register only on the
+				// next iteration, before validation, if it needs to park.
+				const bool monitor = is_first && mask1 == SPU_EVENT_LR && eventstat_busy_waiting_switch != 1 &&
+					uwp_pacing::producer.credit && uwp_pacing::signal_pending() &&
+					utils::has_um_wait() && uwp_pacing::producer.take(get_system_time());
+#else
+				constexpr bool monitor = false;
+#endif
+				if (!monitor && cache_line_waiter_index == umax)
 				{
 					cache_line_waiter_index = register_cache_line_waiter(raddr);
 				}
@@ -6015,17 +6020,12 @@ s64 spu_thread::get_ch_value(u32 ch)
 #if defined(RPCS3_UWP) && defined(ARCH_X64)
 				// A short hardware monitor can avoid parking a recently active
 				// producer. Re-enter the full validation above in either case.
-				if (is_first && mask1 == SPU_EVENT_LR && eventstat_busy_waiting_switch != 1 &&
-					uwp_pacing::producer.credit && uwp_pacing::signal_pending() &&
-					utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
+				if (monitor)
 				{
 					auto& reservation = vm::reservation_acquire(raddr);
 					const u64 observed = rtime;
-					uwp_pacing::probe(raddr, [&](u32 limit)
-					{
-						utils::spin_on_cacheline_once(reservation, observed, limit);
-						return reservation.load() != observed;
-					});
+					utils::spin_on_cacheline_once(reservation, observed, 30);
+					uwp_pacing::end_probe(reservation.load() != observed);
 					continue;
 				}
 #endif

@@ -26,6 +26,47 @@ namespace uwp_recovery
 
 	using us = std::uint64_t;
 	constexpr us capacity(us base) { return std::max<us>(base, 150'000); }
+	// Only use the extra 30 ms after a real device shortage at the
+	// ordinary high target. Reserve the space before opening the stream.
+	constexpr us emergency_capacity(us base) { return std::max<us>(base, 180'000); }
+
+	// The Windows scheduler rounds a short sleep up to a tick. Leave
+	// part of the last tick for a timed hardware wait, and always use
+	// the original deadline on spurious wakes. The callback never waits.
+	struct mixer_wait
+	{
+		us park{}, tail{};
+	};
+
+	inline constexpr mixer_wait plan_wait(us left, us margin, bool hardware)
+	{
+		if (left <= margin) return {};
+		if (!hardware) return {left - margin, 0};
+		const us tail = std::min<us>(left - margin, 650);
+		return {left - margin - tail, tail};
+	}
+
+	// Re-read time after the OS wait. Keep hardware residency bounded
+	// even if the CPU keeps returning from its monitor immediately.
+	template<typename Clock, typename Park, typename Monitor>
+	inline us wait_until(us deadline, us margin, bool hardware, Clock now, Park park, Monitor monitor)
+	{
+		us current = now();
+		if (current >= deadline) return current - deadline;
+		const auto plan = plan_wait(deadline - current, margin, hardware);
+		if (plan.park)
+		{
+			park(plan.park);
+			current = now();
+		}
+		const us start = current;
+		for (unsigned n = 0; n < 4 && current - start < plan.tail && current < deadline && deadline - current > margin; ++n)
+		{
+			monitor(std::min(plan.tail - (current - start), deadline - current));
+			current = now();
+		}
+		return current > deadline ? current - deadline : 0;
+	}
 
 	// Per mixer, with no additional work on XAudio callbacks. The reserve
 	// grows after an underrun or a long interruption. Restore the base on boot.
@@ -46,7 +87,16 @@ namespace uwp_recovery
 
 		float update(us timestamp, us queued, us missing, float current, us elapsed = 0)
 		{
-			if ((missing >= baseline && missing - baseline >= 8'000) || elapsed >= 30'000) target = capacity(target);
+			if (missing >= baseline && missing - baseline >= 8'000)
+			{
+				target = target >= 150'000 ? emergency_capacity(target) : capacity(target);
+				baseline = missing;
+			}
+			else if (elapsed >= 30'000 && target < capacity(target))
+			{
+				target = capacity(target);
+				baseline = missing;
+			}
 			if (!target || (last_change && timestamp - last_change < 5'000)) return current;
 
 			// Respond before the next long frame can drain the reserve.
@@ -140,8 +190,9 @@ namespace uwp_recovery
 		unsigned last_written{}, waiting{};
 		unsigned empty_run{}, cooldown{}, consecutive_misses{};
 		unsigned guarded{}, guard_cooldown{};
-		bool exhausted{}, advanced{}, released{};
-		us deadline{}, extension{};
+		unsigned responsive{}, successes{}, lifetime{};
+		bool exhausted{}, advanced{};
+		us extension{};
 		unsigned extended{};
 
 		bool defer(unsigned missing, us age, us period, us queued, bool signal_pending = false,
@@ -156,27 +207,20 @@ namespace uwp_recovery
 				advanced = true;
 				return false;
 			}
-			// One bounded hold at the transition from written to missing.
-			// Keep the same guest index until the worker catches up. Never
-			// restart a deadline if a new signal arrives during this block.
-			if (signal_pending && !guarded && !guard_cooldown && queued >= 65'000 + period)
-				deadline = period + period * (all_missing ? 8 : 4);
-			if (guarded && !signal_pending && !released)
-			{
-				released = true;
-				deadline = std::min(deadline, age + period / 2);
-			}
-			if (!all_missing) deadline = std::min(deadline, period * 5);
-			if (age < deadline && queued >= 55'000 + period)
+			// A graphics stall is not evidence that audio will arrive. In
+			// particular, a producer can need the *next* MIX event. Allow
+			// more time only for the same returning stream, with another
+			// stream active and enough reserve. Misses revoke that credit.
+			if (cooldown) return false;
+			const bool repeat = !all_missing && late == responsive && queued >= 100'000;
+			const us extra = all_missing ? period * 3 / 4 : period / 2 + (repeat ? successes * period : 0);
+			if (signal_pending && !guard_cooldown && queued >= 65'000 + period && age < period + extra)
 			{
 				guarded |= late;
-				if (age > period)
-				{
-					extension = age - period;
-					if (extension >= (all_missing ? period : period / 2)) extended |= late;
-				}
+				if (age > period) extension = age - period;
+				if (extension >= 1'000) extended |= late;
 			}
-			else if (cooldown || age >= period + 1'000) return false;
+			else if (age >= period + 1'000) return false;
 			waiting |= late;
 			return true;
 		}
@@ -191,9 +235,23 @@ namespace uwp_recovery
 		{
 			const result r{waiting != 0, (waiting & written) != 0, guarded != 0, (guarded & written) != 0,
 				extended != 0, (extended & written) != 0, advanced, extension};
-			advanced = released = false;
-			deadline = extension = 0;
+			advanced = false;
+			extension = 0;
 			extended = 0;
+			// Require an observed late return, not a timely slot or an
+			// unrelated channel. A new port starts with one success.
+			if (r.rescued && !r.advanced && (guarded & written) == guarded)
+			{
+				successes = responsive == guarded ? std::min(successes + 1, 3u) : 1u;
+				responsive = guarded;
+				lifetime = 256;
+			}
+			else if (lifetime)
+			{
+				--lifetime;
+				if (!lifetime || (written & responsive) != responsive || r.advanced || (waiting & responsive))
+					responsive = successes = lifetime = 0;
+			}
 			if (guarded) guard_cooldown = 16;
 			else if (guard_cooldown) --guard_cooldown;
 			guarded = 0;

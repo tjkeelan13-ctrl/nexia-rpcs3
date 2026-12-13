@@ -178,7 +178,7 @@ audio_ringbuffer::audio_ringbuffer(cell_audio_config& _cfg)
 		if (cfg.buffering_enabled)
 		{
 #ifdef RPCS3_UWP
-			if (low_latency) return uwp_recovery::capacity(cfg.desired_buffer_duration) / 1'000'000.0 + 0.02;
+			if (low_latency) return uwp_recovery::emergency_capacity(cfg.desired_buffer_duration) / 1'000'000.0 + 0.02;
 #endif
 			return cfg.desired_buffer_duration / 1'000'000.0 + 0.02; // Add 20ms to buffer to keep buffering algorithm happy
 		}
@@ -760,6 +760,9 @@ void cell_audio_thread::reset_ports(s32 offset)
 
 void cell_audio_thread::advance(u64 timestamp)
 {
+#ifdef RPCS3_UWP
+	const u64 advance_start = cfg.uwp_recovery_enabled ? get_system_time() : 0;
+#endif
 	ringbuffer->process_resampled_data();
 
 	std::unique_lock lock(mutex);
@@ -798,6 +801,7 @@ void cell_audio_thread::advance(u64 timestamp)
 	if (cfg.uwp_recovery_enabled && m_counter && timestamp >= m_last_period_end + 10'000)
 	{
 		const u64 duration = timestamp - m_last_period_end;
+		uwp_audio::record_delay(uwp_audio::totals.period_peak, duration);
 		++uwp_audio::totals.delayed_periods;
 		if (duration >= 30'000) ++uwp_audio::totals.interrupted;
 		if (duration > cfg.audio_block_period)
@@ -851,6 +855,10 @@ void cell_audio_thread::advance(u64 timestamp)
 
 	lock.unlock();
 
+#ifdef RPCS3_UWP
+	const u64 send_start = advance_start ? get_system_time() : 0;
+	if (advance_start) uwp_audio::record_delay(uwp_audio::totals.advance_peak, send_start - advance_start);
+#endif
 	for (u32 i = 0; i < queue_count; i++)
 	{
 		lv2_obj::notify_all_t notify;
@@ -865,6 +873,10 @@ void cell_audio_thread::advance(u64 timestamp)
 		}
 #endif
 	}
+#ifdef RPCS3_UWP
+	if (send_start && queue_count)
+		uwp_audio::record_delay(uwp_audio::totals.send_peak, get_system_time() - send_start, &uwp_audio::totals.long_sends);
+#endif
 }
 
 namespace audio
@@ -974,6 +986,8 @@ void cell_audio_thread::operator()()
 	uwp_recovery::reserve recovery;
 	uwp_recovery::stream_grace grace;
 	uwp_recovery::block_clock mixer_clock;
+	atomic_t<u32, 128> idle_line{0};
+	const bool timed_idle = utils::has_um_wait();
 	uwp_audio::run_length empty_run, quiet_run, partial_run;
 	const auto finish_grace = [&](u32 written)
 	{
@@ -1157,7 +1171,13 @@ void cell_audio_thread::operator()()
 			const u64 enqueued_playtime = ringbuffer->get_enqueued_playtime();
 			const u64 enqueued_buffers = enqueued_samples / AUDIO_BUFFER_SAMPLES;
 
+#ifdef RPCS3_UWP
+			const auto tags_start = cfg.uwp_recovery_enabled ? get_system_time() : 0;
+#endif
 			const auto tag_info = count_port_buffer_tags();
+#ifdef RPCS3_UWP
+			if (tags_start) uwp_audio::record_delay(uwp_audio::totals.tag_peak, get_system_time() - tags_start);
+#endif
 			const u32 active_ports = std::get<0>(tag_info);
 			const u32 in_progress  = std::get<1>(tag_info);
 			u32 untouched          = std::get<2>(tag_info);
@@ -1254,6 +1274,17 @@ void cell_audio_thread::operator()()
 			const s64 time_left = m_dynamic_period - time_since_last_period;
 			if (time_left > cfg.period_comparison_margin)
 			{
+#ifdef RPCS3_UWP
+				if (cfg.uwp_recovery_enabled)
+				{
+					const auto slip = uwp_recovery::wait_until(timestamp + time_left, cfg.period_comparison_margin,
+						timed_idle, [] { return get_system_time(); },
+						[](u64 delay) { thread_ctrl::wait_for(delay); },
+						[&](u64 delay) { utils::spin_on_cacheline_once(idle_line, 0u, delay); });
+					uwp_audio::record_delay(uwp_audio::totals.oversleep_peak, slip, &uwp_audio::totals.long_sleeps);
+					continue;
+				}
+#endif
 				thread_ctrl::wait_for(time_left - cfg.period_comparison_margin);
 				continue;
 			}
