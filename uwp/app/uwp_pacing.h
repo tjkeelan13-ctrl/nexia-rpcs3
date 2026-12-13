@@ -17,18 +17,36 @@ namespace uwp_pacing
 	alignas(64) inline std::atomic<us> watched_label{};
 	inline std::atomic<word> label_signals{}, probes{}, probe_hits{};
 	inline std::atomic<word> reservation_wakes{}, ppu_prompts{};
+	inline std::atomic<word> spurs_prompts{}, handoffs{};
 	inline constexpr us sync_target = 30'000;
 
-	// Only a recent writer may briefly monitor its next reservation.
+	inline bool signal_pending()
+	{
+		const auto label = watched_label.load(std::memory_order_relaxed);
+		return label && !(label >> 32);
+	}
+
+	// A recent writer or a woken worker may monitor its next reservation.
 	// Productive handoffs earn another check, up to 720 us / 33 ms.
 	struct producer_budget
 	{
-		us expires{}, refill_at{};
+		us expires{}, refill_at{}, next_handoff{};
 		unsigned credit{}, remaining{};
 		void signaled(us now)
 		{
 			expires = now + 50'000;
 			credit = 4;
+		}
+		bool handoff(us now)
+		{
+			// A worker feeding the writer need not itself write the label.
+			// A real changed reservation earns one short-lived check. Share
+			// the same 24-probe ceiling, even across a change of role.
+			if (now < next_handoff || (credit && now < expires)) return false;
+			if (now < refill_at && !remaining) return false;
+			credit = 1;
+			expires = next_handoff = now + 4'000;
+			return true;
 		}
 		bool take(us now)
 		{
@@ -87,9 +105,29 @@ namespace uwp_pacing
 	inline bool prompt_spu(word address, bool changed, const Slots& slots)
 	{
 		if (!changed || address < 128 || address >= 0xc000'0000) return false;
-		const auto label = watched_label.load(std::memory_order_relaxed);
 		// The first SPU write has already arrived if the timestamp is set.
-		return label && !(label >> 32) && has_spu_waiter(address & ~127u, slots);
+		return signal_pending() && has_spu_waiter(address & ~127u, slots);
+	}
+
+	// First CellSpurs line. Ignore idling-bit churn and local accounting.
+	// A workload may become runnable when another worker gives up a slot.
+	template<typename Line>
+	inline bool workload_changed(const Line& before, const Line& after)
+	{
+		for (unsigned i = 0; i < 16; ++i)
+		{
+			if (before[i] != after[i] || before[i + 16] != after[i + 16]) return true;
+			if (static_cast<unsigned>(after[i]) == 0 &&
+				static_cast<unsigned>(after[i + 16]) == 0) continue;
+			for (unsigned base : {0x20u, 0x30u})
+			{
+				const unsigned a = static_cast<unsigned>(before[base + i]);
+				const unsigned b = static_cast<unsigned>(after[base + i]);
+				if ((b & 15) < (a & 15) || (b >> 4) < (a >> 4)) return true;
+			}
+		}
+		return before[0x70] != after[0x70] || before[0x71] != after[0x71] ||
+			before[0x72] != after[0x72] || before[0x78] != after[0x78] || before[0x79] != after[0x79];
 	}
 
 	// Normal SPU DMA writes need not change the reservation timestamp.
@@ -162,6 +200,7 @@ namespace uwp_pacing
 		probes = probe_hits = 0;
 		reservation_wakes = 0;
 		ppu_prompts = 0;
+		spurs_prompts = handoffs = 0;
 		active = !standard.load() && uwp_lbp::supported(id, title);
 	}
 
@@ -210,6 +249,7 @@ namespace uwp_pacing
 		us observed{}, before_max{}, after_max{}, before_late{}, after_late{};
 		word attempted{}, changed{};
 		word wakes{}, known{}, confirmed{}, ppu{};
+		word spurs{}, assisted{};
 	};
 	struct timings
 	{
@@ -316,6 +356,8 @@ namespace uwp_pacing
 		report.waits.changed = probe_hits.exchange(0, std::memory_order_relaxed);
 		report.waits.wakes = reservation_wakes.exchange(0, std::memory_order_relaxed);
 		report.waits.ppu = ppu_prompts.exchange(0, std::memory_order_relaxed);
+		report.waits.spurs = spurs_prompts.exchange(0, std::memory_order_relaxed);
+		report.waits.assisted = handoffs.exchange(0, std::memory_order_relaxed);
 		report.longest_read = read_peak.exchange(0, std::memory_order_relaxed);
 		report.enabled = active.load(std::memory_order_relaxed);
 		return report;

@@ -67,6 +67,14 @@ int main()
 	samples[0] = 0.001f;
 	assert(!uwp_audio::quiet_mix(samples, 512));
 	using namespace uwp_audio;
+	run_length quiet;
+	std::atomic<u32_t> peak{};
+	for (int i = 0; i < 5; ++i) quiet.record(true, peak);
+	assert(peak.exchange(0) == 5);
+	quiet.record(true, peak);
+	quiet.record(false, peak);
+	quiet.record(true, peak);
+	assert(peak == 6 && quiet.length == 1);
 	// Only the left channel was written. The right channel markers are
 	// still negative zero, even though there is real audio between them.
 	std::array<float, 2048> guest{};

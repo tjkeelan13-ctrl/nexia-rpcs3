@@ -53,6 +53,31 @@ int main()
 	}
 	assert(!watched_label);
 	producer_budget producer_test;
+	producer_budget helper;
+	assert(helper.handoff(1) && helper.take(1) && !helper.take(1));
+	assert(!helper.handoff(4000) && helper.handoff(4001));
+	helper.signaled(5000);
+	assert(!helper.handoff(9000) && helper.credit == 4);
+	assert(helper.handoff(55000) && !helper.take(59000));
+	assert(helper.handoff(60000));
+	for (unsigned i = 0; i < 24; ++i)
+	{
+		assert(helper.take(60000));
+		helper.completed(true);
+	}
+	assert(!helper.take(60000) && !helper.handoff(64000));
+	std::array<unsigned char, 128> initial{}, next{};
+	next[0x73] = 2;
+	assert(!workload_changed(initial, next));
+	next[0x25] = 2;
+	assert(!workload_changed(initial, next) && !workload_changed(next, initial));
+	initial[5] = next[5] = 1;
+	assert(workload_changed(next, initial) && !workload_changed(initial, next));
+	next[5] = 0;
+	assert(workload_changed(initial, next));
+	next = initial;
+	next[0x78] = 4;
+	assert(workload_changed(initial, next));
 	assert(!producer_test.take(1));
 	for (unsigned i = 0; i < 6; ++i)
 	{

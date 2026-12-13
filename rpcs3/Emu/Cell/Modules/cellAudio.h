@@ -458,6 +458,7 @@ public:
 #ifdef RPCS3_UWP
 	// Written and read exclusively by the mixer during the same tag check.
 	u32 m_uwp_started_mask{}, m_uwp_missing_mask{}, m_uwp_front_mask{};
+	u32 m_uwp_queue_pressure{};
 #endif
 
 	// Periods since each port last moved one of its buffer tags, saturating. Tells a port that fills only

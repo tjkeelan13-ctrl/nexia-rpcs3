@@ -62,6 +62,14 @@ int main()
 	extra.catchup = 8;
 	extra.unmarked = 5;
 	extra.accelerated = 13;
+	extra.inserted = 1;
+	extra.empty_peak = 2;
+	extra.quiet_peak = 3;
+	extra.guarded = 5;
+	extra.rescued = 4;
+	extra.queue_full = 6;
+	waits.spurs = 7;
+	waits.assisted = 8;
 	extra.rsx.graphics.idle_overlay = extra.rsx.graphics.direct = true;
 	waits.ppu = 4;
 	waits.wakes = 7;
@@ -77,9 +85,12 @@ int main()
 	assert(t[96] == 9 && t[97] == 2 && t[98] == 65'000 && t[99] == 8);
 	assert(t[100] == 7 && t[101] == 3 && t[102] == 2 && !t[103]);
 	assert(t[104] == 4 && t[105] == 5 && t[106] == 13 && t[107] == 1);
+	assert(t[108] == 1 && t[109] == 2 && t[110] == 3 && t[111] == 5);
+	assert(t[112] == 4 && t[113] == 6 && t[114] == 7 && t[115] == 8);
 	more.add(50'001, 0, 0, before, extra);
 	more.add(60'000, 0, 0, extra, extra);
 	assert(more.data[103] == 1);
+	assert(more.data[108] == 2 && more.data[109] == 2 && more.data[110] == 3 && more.data[115] == 24);
 	window stalls;
 	uwp_timing::window screen;
 	for (const auto& [gap, fence] : {std::pair{266'675, 266'168}, {50'000, 50'000},
@@ -197,10 +208,12 @@ int main()
 	assert(sync[56] == meter.trial.sync_max && sync[57] == meter.trial.single_max && sync[58] == meter.trial.sync_misses);
 	using namespace uwp_diagnostics;
 	const std::string id(32, 'a');
-	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.40", values); };
+	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.41", values); };
 	const auto body = encode_row(*data);
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
+	for (unsigned i = 0; i < 8; ++i) legacy.resize(legacy.rfind(','));
+	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	for (unsigned i = 0; i < 4; ++i) legacy.resize(legacy.rfind(','));
 	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	for (unsigned i = 0; i < 8; ++i) legacy.resize(legacy.rfind(','));

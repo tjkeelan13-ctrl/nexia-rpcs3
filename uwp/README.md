@@ -556,3 +556,20 @@ After caching, run **View + Menu → 30-second test** just before the customizat
 ### Optional .40 report fields
 
 The 104 existing fields are followed by four counts, in order. They record PPU notifications brought forward, blocks with audio outside the normal markers that would have been discarded, complete blocks scheduled for faster refill and direct copies made with only hidden message or cursor overlays present. Older queued reports remain readable. These counters contain no audio, images, addresses or profile names.
+
+## Xbox beta 0.1.35.41
+
+Install the update over the existing app on the same drive to keep your profiles, saves, caches and report pairing. For LittleBigPlanet 1–3, keep **LBP frame pacing → Low latency** and **Audio recovery → LittleBigPlanet** selected with manual time stretching off. Restart the game after changing a setting.
+
+### Narration and timing
+
+- While the renderer waits for a game signal, the mixer can recheck a recently active stream for up to one extra block before clearing it. If another stream is playing, the extension is limited to half a block. This check requires a healthy reserve and has a 16-block cooldown. It never runs on the device callback.
+- When the game leaves an entire block untouched, recovery can use up to 18 blocks of queued sound in one burst, about 96 ms at 48 kHz. It keeps at least 50 ms in reserve at the decision point. The guest read position and MIX events still advance. Silence written by the game is played normally. The mixer cannot recreate words that the game never supplies.
+- Four consecutive covered blocks can raise the rolling target to 150 ms, as an interruption could in .40. This can add audio latency. Only longer gaps earn extra refill time and only complete blocks can use it. A full guest MIX event queue suspends accelerated scheduling for eight periods.
+- While a non-flip signal is pending, a changed liblv2 store or SPURS workload update can wake a matching worker. A worker woken by a changed reservation can earn a short hardware check within the existing budget of 24 checks of up to 30 microseconds per worker per 33.3 ms. Workers still verify guest data and the renderer still waits for the actual signal. **Standard** disables these scheduling changes. Graphics quality and frame limits are unchanged.
+
+After caching, choose **View + Menu → 30-second test** just before the customization narration. Keep the same player count. Listen for missing words, a music gap at the same instant and delayed sound after the line. Compare **Max**, gaps above 50 ms, gaps above 100 ms, **Sync max** and **Audio short** on the same route. The goals are a maximum frame gap of 50 ms and Sync max of 30 ms. Zero host shortfall can coexist with missing game audio.
+
+### Optional .41 report fields
+
+Paired reports append eight numeric measurements to the 108 existing fields. In order, they record silence blocks added after exhausting coverage, longest consecutive untouched run, longest consecutive very quiet mix, blocks given extra time during a signal wait, blocks where a waiting stream arrived, full MIX queue responses, SPURS workload notifications and worker probe credits. Runs count 256-sample blocks and may start before the window. A quiet mix can be intentional. These measurements contain no audio, profile names, memory addresses or game files. Older reports remain readable.

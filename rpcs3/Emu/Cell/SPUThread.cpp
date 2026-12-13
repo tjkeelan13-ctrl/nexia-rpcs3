@@ -2126,6 +2126,20 @@ void spu_thread::push_in_mbox(u32 value)
 }
 
 #ifdef RPCS3_UWP
+static inline void uwp_worker_woke(u32 line, u64 stamp, const atomic_t<u32>& flag, u32 observed)
+{
+#if defined(ARCH_X64)
+	// The flag can be shared by unrelated lines. Require both a wake and
+	// a changed generation on this reservation before earning a probe.
+	if (line && uwp_pacing::signal_pending() && flag.load() != observed &&
+		(vm::reservation_acquire(line).load() & ~127ull) != stamp && utils::has_um_wait() &&
+		uwp_pacing::producer.handoff(get_system_time()))
+	{
+		uwp_pacing::handoffs.fetch_add(1, std::memory_order_relaxed);
+	}
+#endif
+}
+
 static inline void uwp_spu_dma_finished(u32 addr, u32 size)
 {
 	uwp_pacing::notify_label_write(addr, size);
@@ -3677,6 +3691,21 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 				{
 					vm::reservation_notifier_notify(addr, rtime);
 				}
+#ifdef RPCS3_UWP
+				else if (uwp_pacing::signal_pending() && vm::reservation_notifier_count(addr, rtime) &&
+					uwp_pacing::has_spu_waiter(addr, g_spu_waiters_by_value) &&
+					uwp_pacing::workload_changed(rdata, _ref<spu_rdata_t>(args.lsa & 0x3ff80)))
+				{
+					// A successful SPURS update can hand off work without
+					// changing the writer's idle bit. Wake only registered
+					// waiters. They still validate the reservation themselves.
+					if (auto flag = vm::reservation_notifier_notify(addr, rtime, true))
+					{
+						flag->notify_all();
+						uwp_pacing::spurs_prompts.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+#endif
 			}
 
 			raddr = 0;
@@ -4608,7 +4637,7 @@ bool spu_thread::process_mfc_cmd()
 							// Repeated GETLLAR loops use the same per-writer budget as
 							// RdEventStat. Keep notification registration and both data
 							// checks below, including when the monitor times out.
-							if (uwp_pacing::producer.credit && uwp_pacing::watched_label.load(std::memory_order_relaxed) &&
+							if (uwp_pacing::producer.credit && uwp_pacing::signal_pending() &&
 								utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
 							{
 								utils::spin_on_cacheline_once(signal, static_cast<u32>(flag_val), 30);
@@ -4618,6 +4647,9 @@ bool spu_thread::process_mfc_cmd()
 #endif
 							{
 								signal.wait(flag_val, atomic_wait_timeout{100'000});
+#ifdef RPCS3_UWP
+								uwp_worker_woke(addr, rtime, signal, flag_val);
+#endif
 							}
 							vm::reservation_notifier_end_wait(*wait_var);
 						}
@@ -5981,7 +6013,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 				// A short hardware monitor can avoid parking a recently active
 				// producer. Re-enter the full validation above in either case.
 				if (is_first && mask1 == SPU_EVENT_LR && eventstat_busy_waiting_switch != 1 &&
-					uwp_pacing::producer.credit && uwp_pacing::watched_label.load(std::memory_order_relaxed) &&
+					uwp_pacing::producer.credit && uwp_pacing::signal_pending() &&
 					utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
 				{
 					auto& reservation = vm::reservation_acquire(raddr);
@@ -6101,7 +6133,11 @@ s64 spu_thread::get_ch_value(u32 ch)
 							}
 							else if (check_cache_line_waiter())
 							{
-								utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{200'000});
+								auto& signal = *utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag);
+								signal.wait(flag_val, atomic_wait_timeout{200'000});
+#ifdef RPCS3_UWP
+								uwp_worker_woke(raddr, rtime, signal, flag_val);
+#endif
 							}
 
 							vm::reservation_notifier_end_wait(*wait_var);
@@ -6202,7 +6238,11 @@ s64 spu_thread::get_ch_value(u32 ch)
 						else if (check_cache_line_waiter())
 						{
 							atomic_wait_engine::set_one_time_use_wait_callback(wait_cb);
-							utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{100'000});
+							auto& signal = *utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag);
+							signal.wait(flag_val, atomic_wait_timeout{100'000});
+#ifdef RPCS3_UWP
+							uwp_worker_woke(raddr, rtime, signal, flag_val);
+#endif
 						}
 
 						vm::reservation_notifier_end_wait(*wait_var);

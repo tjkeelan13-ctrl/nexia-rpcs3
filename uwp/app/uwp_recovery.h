@@ -72,7 +72,14 @@ namespace uwp_recovery
 	// to one guest period. Repeated tag polls must not change the deadline.
 	struct block_clock
 	{
-		us due{}, previous{}, interval{}, debt{}, recovery_step{};
+		us due{}, previous{}, interval{}, debt{}, recovery_step{}, skipped{};
+
+		// Repay only time actually borrowed from the output queue. Never
+		// build up a backlog through a sustained gap that fed silence.
+		void borrowed(us nominal, bool covered)
+		{
+			skipped = covered ? std::min(skipped + nominal, 18 * nominal) : 0;
+		}
 
 		us period(us last, us nominal, us queued, us target, bool supplied = true)
 		{
@@ -81,6 +88,7 @@ namespace uwp_recovery
 			const us excess = queued > target ? queued - target : 0;
 			const us late = due && last > due ? last - due : 0;
 			const us early = due > last ? std::min(due - last, nominal / 12) : 0;
+			if (shortfall <= nominal * 2) skipped = 0;
 			// Do not accumulate time from an empty stream or a full queue.
 			const bool refill = supplied && shortfall > nominal * 2;
 			debt = refill ? std::min(nominal * 18, debt + std::min(late, nominal * 18)) : 0;
@@ -100,15 +108,17 @@ namespace uwp_recovery
 		// period, and stop well before reaching the target. Polls are pure.
 		us ready_period(us nominal, us queued, us target) const
 		{
-			if (!debt || queued >= target * 3 / 4) return interval;
-			return interval - std::min(debt, nominal / 6);
+			if (queued >= target * 3 / 4) return interval;
+			return interval - std::min(debt + skipped, nominal / 6);
 		}
 
 		void accept(us scheduled)
 		{
 			if (scheduled >= interval) return;
-			const us extra = std::min(debt, interval - scheduled);
-			debt -= extra;
+			const us extra = std::min(debt + skipped, interval - scheduled);
+			const us from_late = std::min(debt, extra);
+			debt -= from_late;
+			skipped -= extra - from_late;
 			due -= extra;
 			recovery_step += extra;
 			interval -= extra;
@@ -129,19 +139,33 @@ namespace uwp_recovery
 	{
 		unsigned last_written{}, waiting{};
 		unsigned empty_run{}, cooldown{}, consecutive_misses{};
+		unsigned guarded{}, guard_cooldown{};
+		bool exhausted{};
 
-		bool defer(unsigned missing, us age, us period, us queued)
+		bool defer(unsigned missing, us age, us period, us queued, bool signal_pending = false, bool all_missing = false)
 		{
 			const unsigned late = missing & last_written;
-			if (!late || cooldown || queued < 50'000 || age >= period + 1'000) return false;
+			if (!late || queued < 50'000) return false;
+			// While a producer is behind, recheck the same slot before
+			// clearing it. Cap the extension at one period (half if other
+			// ports are ready). Some games need the next MIX event to run.
+			if (signal_pending && !guard_cooldown && queued >= 65'000 + period &&
+				age < period + (all_missing ? period : period / 2))
+			{
+				guarded |= late;
+			}
+			else if (cooldown || age >= period + 1'000) return false;
 			waiting |= late;
 			return true;
 		}
 
-		struct result { bool attempted, recovered; };
+		struct result { bool attempted, recovered, guarded, rescued; };
 		result finish(unsigned written)
 		{
-			const result r{waiting != 0, (waiting & written) != 0};
+			const result r{waiting != 0, (waiting & written) != 0, guarded != 0, (guarded & written) != 0};
+			if (guarded) guard_cooldown = 16;
+			else if (guard_cooldown) --guard_cooldown;
+			guarded = 0;
 			if (cooldown) --cooldown;
 			if (r.recovered) consecutive_misses = 0;
 			else if (r.attempted)
@@ -149,7 +173,11 @@ namespace uwp_recovery
 				cooldown = 32u << consecutive_misses;
 				consecutive_misses = std::min(3u, consecutive_misses + 1);
 			}
-			if (written) empty_run = 0;
+			if (written)
+			{
+				empty_run = 0;
+				exhausted = false;
+			}
 			last_written = written;
 			waiting = 0;
 			return r;
@@ -161,9 +189,13 @@ namespace uwp_recovery
 		// Explicitly written silence always goes through the normal mix.
 		bool bridge(us queued, us period)
 		{
-			if (empty_run >= 6) return false;
-			++empty_run;
-			return queued >= (empty_run <= 3 ? 50'000 : 85'000) + period;
+			// At 48 kHz, 18 blocks cover 96 ms. Preserve 50 ms for the
+			// device and SoundTouch. Once exhausted, keep real-time output
+			// until data returns, even if the queue happens to rise again.
+			if (empty_run < 18) ++empty_run;
+			else exhausted = true;
+			if (queued < 50'000 + period) exhausted = true;
+			return !exhausted;
 		}
 	};
 }

@@ -14,7 +14,7 @@ namespace uwp_gameplay
 {
 	using word = std::uint32_t;
 	using wide = std::uint64_t;
-	using row = std::array<word, 108>;
+	using row = std::array<word, 116>;
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
@@ -36,17 +36,20 @@ namespace uwp_gameplay
 		word shallow{}, interrupted{}, catchup{};
 		wide delay_us{};
 		word unmarked{}, accelerated{};
+		word inserted{}, empty_peak{}, quiet_peak{}, guarded{}, rescued{}, queue_full{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
 	{
-		const auto& a = uwp_audio::totals;
+		auto& a = uwp_audio::totals;
 		return {rsx, a.requested_us.load(), a.missing_us.load(), a.short_callbacks.load(),
 			a.rejected.load(), a.mixed_blocks.load(), a.empty_blocks.load(), a.partial_blocks.load(), pipelines, spu,
 			a.recovered_blocks.load(), a.grace_blocks.load(), a.quiet_blocks.load(),
 			a.bridged.load(), a.fades.load(), a.front_mix.load(), a.delayed_periods.load(),
 			a.shallow.load(), a.interrupted.load(), a.catchup.load(), a.delay_us.load(),
-			a.unmarked.load(), a.accelerated.load()};
+			a.unmarked.load(), a.accelerated.load(), a.inserted.load(),
+			a.empty_peak.exchange(0), a.quiet_peak.exchange(0),
+			a.guarded.load(), a.rescued.load(), a.queue_full.load()};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -169,6 +172,14 @@ namespace uwp_gameplay
 			data[105] += narrow(delta(now.unmarked, prev.unmarked));
 			data[106] += narrow(delta(now.accelerated, prev.accelerated));
 			data[107] += gpu.direct && gpu.idle_overlay;
+			data[108] += narrow(delta(now.inserted, prev.inserted));
+			data[109] = std::max(data[109], now.empty_peak);
+			data[110] = std::max(data[110], now.quiet_peak);
+			data[111] += narrow(delta(now.guarded, prev.guarded));
+			data[112] += narrow(delta(now.rescued, prev.rescued));
+			data[113] += narrow(delta(now.queue_full, prev.queue_full));
+			data[114] += waits.spurs;
+			data[115] += waits.assisted;
 			data[15] += narrow(delta(now.pipelines, prev.pipelines));
 			data[16] += narrow(delta(now.spu, prev.spu));
 			requested += delta(now.requested, prev.requested);

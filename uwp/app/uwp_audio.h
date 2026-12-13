@@ -111,6 +111,9 @@ namespace uwp_audio
 		std::atomic<u32_t> bridged{}, fades{}, front_mix{}, delayed_periods{};
 		std::atomic<u32_t> shallow{}, interrupted{}, catchup{};
 		std::atomic<u32_t> unmarked{}, accelerated{};
+		std::atomic<u32_t> inserted{}, guarded{}, rescued{}, queue_full{};
+		// The frame sampler drains these two peaks, unlike the totals above.
+		std::atomic<u32_t> empty_peak{}, quiet_peak{};
 		std::atomic<u64_t> delay_us{};
 		std::atomic<u32_t> target_ms{};
 		std::atomic<bool> stretching{}, recovery{};
@@ -124,6 +127,19 @@ namespace uwp_audio
 		}
 	};
 	inline stats totals;
+
+	// One writer on the mixer thread. Preserve streaks that cross frames.
+	struct run_length
+	{
+		u32_t length{};
+		void record(bool matches, std::atomic<u32_t>& peak)
+		{
+			if (!matches) { length = 0; return; }
+			if (length != UINT32_MAX) ++length;
+			auto prev = peak.load(std::memory_order_relaxed);
+			while (prev < length && !peak.compare_exchange_weak(prev, length, std::memory_order_relaxed)) {}
+		}
+	};
 
 	// Fade a truncated quantum to zero and the next one back in over 1 ms.
 	// The normal, complete callback goes through unchanged. Avoid holding a

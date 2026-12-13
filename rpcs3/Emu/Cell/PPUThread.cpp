@@ -3776,6 +3776,22 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 		// Avoid notifications from lwmutex or sys_spinlock
 		const bool is_liblv2_or_null = (ppu.cia >= liblv2_begin && ppu.cia < liblv2_end);
 
+#ifdef RPCS3_UWP
+		// The lock fast path normally suppresses notifications for liblv2
+		// stores. An SPU waiting for this same line can still be on the
+		// path to the next frame. Wake it only after a committed change.
+		if (is_liblv2_or_null && new_data != old_data && uwp_pacing::signal_pending() &&
+			vm::reservation_notifier_count(addr, rtime) &&
+			uwp_pacing::prompt_spu(addr, true, spu_thread::g_spu_waiters_by_value))
+		{
+			if (auto waiter = vm::reservation_notifier_notify(addr, rtime, true))
+			{
+				ppu.state += cpu_flag::wait;
+				waiter->notify_all();
+				uwp_pacing::ppu_prompts.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+#endif
 		if (!is_liblv2_or_null)
 		{
 			// Try to postpone notification to when PPU is asleep or join notifications on the same address

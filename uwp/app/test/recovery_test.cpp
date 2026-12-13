@@ -40,18 +40,45 @@ int main()
 	for (unsigned i = 0; i < 8; ++i)
 	{
 		grace.finish(0);
-		assert(grace.bridge(80'000, 5'333) == (i < 3));
+		assert(grace.bridge(80'000, 5'333));
 	}
 	grace.finish(1);
 	assert(!grace.bridge(55'332, 5'333));
+	assert(!grace.bridge(100'000, 5'333));
+	grace.finish(1);
 	assert(grace.bridge(55'333, 5'333));
 	grace.finish(1);
-	for (unsigned i = 0; i < 7; ++i)
+	for (unsigned i = 0; i < 21; ++i)
 	{
 		grace.finish(0);
-		assert(grace.bridge(150'000 - 5333 * i, 5333) == (i < 6));
+		assert(grace.bridge(150'000 - 5333 * i, 5333) == (i < 18));
 	}
 	assert(grace.cooldown > 32);
+	grace.finish(3);
+	assert(!grace.defer(4, 5333, 5333, 120'000, true));
+	assert(!grace.defer(1, 5333, 5333, 70'332, true));
+	assert(grace.defer(1, 7998, 5333, 120'000, true));
+	assert(!grace.defer(1, 7999, 5333, 120'000, true));
+	assert(grace.finish(3).rescued);
+	assert(!grace.defer(3, 8000, 5333, 120'000, true, true));
+	for (unsigned i = 0; i < 16; ++i) grace.finish(3);
+	assert(grace.defer(3, 10665, 5333, 120'000, true, true));
+	assert(!grace.defer(3, 10666, 5333, 120'000, true, true));
+	assert(!grace.finish(0).rescued);
+
+	block_clock refill;
+	for (unsigned i = 0; i < 32; ++i) refill.borrowed(5333, true);
+	assert(refill.skipped == 5333 * 18);
+	assert(refill.period(1000, 5333, 80'000, 150'000, false) == 5333);
+	assert(refill.ready_period(5333, 80'000, 150'000) == 4445);
+	assert(refill.ready_period(5333, 130'000, 150'000) == 5333);
+	refill.accept(4445);
+	assert(refill.skipped == 5333 * 18 - 888);
+	refill.borrowed(5333, false);
+	assert(!refill.skipped);
+	refill.borrowed(5333, true);
+	refill.period(5445, 5333, 140'000, 150'000);
+	assert(!refill.skipped);
 
 	block_clock mixer;
 	assert(mixer.period(1, 5333, 100'000, 100'000) == 5333);
