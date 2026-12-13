@@ -67,6 +67,16 @@ int main()
 	samples[0] = 0.001f;
 	assert(!uwp_audio::quiet_mix(samples, 512));
 	using namespace uwp_audio;
+	float marks[16]{};
+	assert(!slot_written(marks, 16, 8, false));
+	assert(slot_written(marks, 16, 8, true));
+	marks[15] = marks[9] = -0.f;
+	assert(!slot_written(marks, 16, 8, true) && !slot_written(marks, 16, 2, true));
+	marks[9] = 0.2f;
+	assert(slot_written(marks, 16, 8, true) && !slot_written(marks, 16, 2, true));
+	marks[15] = -0.1f;
+	assert(slot_written(marks, 16, 2, false));
+	assert(!slot_written(marks, 1, 8, true) && !slot_written(marks, 16, 0, true));
 	run_length quiet;
 	std::atomic<u32_t> peak{};
 	for (int i = 0; i < 5; ++i) quiet.record(true, peak);

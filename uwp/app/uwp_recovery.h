@@ -140,29 +140,60 @@ namespace uwp_recovery
 		unsigned last_written{}, waiting{};
 		unsigned empty_run{}, cooldown{}, consecutive_misses{};
 		unsigned guarded{}, guard_cooldown{};
-		bool exhausted{};
+		bool exhausted{}, advanced{}, released{};
+		us deadline{}, extension{};
+		unsigned extended{};
 
-		bool defer(unsigned missing, us age, us period, us queued, bool signal_pending = false, bool all_missing = false)
+		bool defer(unsigned missing, us age, us period, us queued, bool signal_pending = false,
+			bool all_missing = false, unsigned ahead = 0, bool pressure = false)
 		{
 			const unsigned late = missing & last_written;
 			if (!late || queued < 50'000) return false;
-			// While a producer is behind, recheck the same slot before
-			// clearing it. Cap the extension at one period (half if other
-			// ports are ready). Some games need the next MIX event to run.
-			if (signal_pending && !guard_cooldown && queued >= 65'000 + period &&
-				age < period + (all_missing ? period : period / 2))
+			// If the writer is already ahead of the reader, the current
+			// hole may be intentional. Never delay a nearly full ring.
+			if (pressure || (late & ahead))
+			{
+				advanced = true;
+				return false;
+			}
+			// One bounded hold at the transition from written to missing.
+			// Keep the same guest index until the worker catches up. Never
+			// restart a deadline if a new signal arrives during this block.
+			if (signal_pending && !guarded && !guard_cooldown && queued >= 65'000 + period)
+				deadline = period + period * (all_missing ? 8 : 4);
+			if (guarded && !signal_pending && !released)
+			{
+				released = true;
+				deadline = std::min(deadline, age + period / 2);
+			}
+			if (!all_missing) deadline = std::min(deadline, period * 5);
+			if (age < deadline && queued >= 55'000 + period)
 			{
 				guarded |= late;
+				if (age > period)
+				{
+					extension = age - period;
+					if (extension >= (all_missing ? period : period / 2)) extended |= late;
+				}
 			}
 			else if (cooldown || age >= period + 1'000) return false;
 			waiting |= late;
 			return true;
 		}
 
-		struct result { bool attempted, recovered, guarded, rescued; };
+		struct result
+		{
+			bool attempted, recovered, guarded, rescued;
+			bool extended, returned, advanced;
+			us extension;
+		};
 		result finish(unsigned written)
 		{
-			const result r{waiting != 0, (waiting & written) != 0, guarded != 0, (guarded & written) != 0};
+			const result r{waiting != 0, (waiting & written) != 0, guarded != 0, (guarded & written) != 0,
+				extended != 0, (extended & written) != 0, advanced, extension};
+			advanced = released = false;
+			deadline = extension = 0;
+			extended = 0;
 			if (guarded) guard_cooldown = 16;
 			else if (guard_cooldown) --guard_cooldown;
 			guarded = 0;

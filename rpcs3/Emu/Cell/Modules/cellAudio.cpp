@@ -582,6 +582,8 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 #ifdef RPCS3_UWP
 	static_assert(AUDIO_PORT_COUNT <= 32);
 	m_uwp_started_mask = m_uwp_missing_mask = m_uwp_front_mask = 0;
+	m_uwp_ahead = 0;
+	m_uwp_near_wrap = false;
 #endif
 
 	for (u32 port_index = 0; port_index < ports.size(); port_index++)
@@ -594,6 +596,16 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 		if (!port.num_channels) continue;
 #ifdef RPCS3_UWP
 		m_uwp_started_mask |= 1u << port_index;
+		if (cfg.uwp_recovery_enabled && port.num_blocks > 1 && (port.num_channels == 2 || port.num_channels == 8))
+		{
+			// Read-only lookahead under the same mutex as the tag reader.
+			// A writer filling the most recently cleared slot is about to
+			// wrap around. Let it progress instead of holding any port.
+			if (uwp_audio::slot_written(get_buffer(port, 1), port.block_size(), port.num_channels,
+				port.active_counter >= port.num_blocks)) m_uwp_ahead |= 1u << port_index;
+			if (port.active_counter && uwp_audio::slot_written(get_buffer(port, port.num_blocks - 1),
+				port.block_size(), port.num_channels, true)) m_uwp_near_wrap = true;
+		}
 #endif
 
 		auto port_buf = get_buffer(port);
@@ -962,13 +974,18 @@ void cell_audio_thread::operator()()
 	uwp_recovery::reserve recovery;
 	uwp_recovery::stream_grace grace;
 	uwp_recovery::block_clock mixer_clock;
-	uwp_audio::run_length empty_run, quiet_run;
+	uwp_audio::run_length empty_run, quiet_run, partial_run;
 	const auto finish_grace = [&](u32 written)
 	{
 		if (ringbuffer->get_enqueued_playtime() < 30'000) ++uwp_audio::totals.shallow;
 		if (written && mixer_clock.recovery_step && m_dynamic_period < cfg.audio_block_period)
 			++uwp_audio::totals.catchup;
 		const auto result = grace.finish(written);
+		if (result.extended) ++uwp_audio::totals.extended;
+		if (result.returned) ++uwp_audio::totals.returned;
+		if (result.advanced) ++uwp_audio::totals.advanced;
+		if (result.extension) uwp_audio::record_peak(uwp_audio::totals.hold_peak, static_cast<u32>(result.extension));
+		partial_run.record(written && m_uwp_missing_mask, uwp_audio::totals.partial_peak);
 		empty_run.record(!written, uwp_audio::totals.empty_peak);
 		if (!written) quiet_run = {};
 		if (result.guarded) ++uwp_audio::totals.guarded;
@@ -1064,7 +1081,7 @@ void cell_audio_thread::operator()()
 				{
 					grace = {};
 					mixer_clock = {};
-					empty_run = quiet_run = {};
+					empty_run = quiet_run = partial_run = {};
 					m_uwp_queue_pressure = 0;
 					recovery.restart(cfg.desired_buffer_duration, uwp_audio::totals.missing_us.load(), !m_counter);
 					uwp_audio::totals.target_ms = static_cast<u32>(recovery.target / 1000);
@@ -1175,8 +1192,11 @@ void cell_audio_thread::operator()()
 				if (tempo != frequency_ratio) ringbuffer->set_frequency_ratio(tempo);
 				m_dynamic_period = mixer_clock.period(m_last_period_end, cfg.audio_block_period, enqueued_playtime,
 					recovery.target, !grace.empty_run && !m_uwp_queue_pressure);
-				// Never accelerate a partially written, silent or late channel.
-				if (!m_uwp_queue_pressure && active_ports && !untouched && !in_progress && !incomplete)
+				// Use the extra refill step only with another slot ready on
+				// every stream, or to protect a nearly empty output queue.
+				// A slot that needed a recheck has already used its period.
+				if (!m_uwp_queue_pressure && !grace.waiting && active_ports && !untouched && !in_progress && !incomplete &&
+					(enqueued_playtime < 50'000 || (m_uwp_ahead & m_uwp_started_mask) == m_uwp_started_mask))
 					m_dynamic_period = mixer_clock.ready_period(cfg.audio_block_period, enqueued_playtime, recovery.target);
 				// Never clear a late stream just because catch-up advanced
 				// its deadline. Keep polling until the ordinary mix time.
@@ -1246,7 +1266,7 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 				grace = {};
 				mixer_clock = {};
-				empty_run = quiet_run = {};
+				empty_run = quiet_run = partial_run = {};
 #endif
 				ringbuffer->enqueue_silence();
 				untouched_expected = 0;
@@ -1261,7 +1281,8 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 			if (cfg.uwp_recovery_enabled && untouched && !g_cfg.audio.disable_sampling_skip &&
 				grace.defer(m_uwp_missing_mask, time_since_last_period, cfg.audio_block_period, enqueued_playtime,
-					!m_uwp_queue_pressure && uwp_pacing::signal_pending(), untouched == active_ports))
+					uwp_pacing::signal_pending(), untouched == active_ports, m_uwp_ahead,
+					m_uwp_queue_pressure || m_uwp_near_wrap))
 			{
 				// Re-check the guest data and queue reserve on each poll. Keep
 				// this entirely on the mixer thread, away from XAudio callbacks.
@@ -1470,6 +1491,7 @@ void cell_audio_thread::operator()()
 		if (cfg.buffering_enabled)
 		{
 			const bool quiet = uwp_audio::quiet_mix(buf, cfg.audio_buffer_length);
+			if (quiet && m_uwp_missing_mask) ++uwp_audio::totals.partial_quiet;
 			quiet_run.record(quiet, uwp_audio::totals.quiet_peak);
 			if (quiet) ++uwp_audio::totals.quiet_blocks;
 		}

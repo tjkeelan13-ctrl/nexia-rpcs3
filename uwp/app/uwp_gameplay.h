@@ -14,7 +14,7 @@ namespace uwp_gameplay
 {
 	using word = std::uint32_t;
 	using wide = std::uint64_t;
-	using row = std::array<word, 116>;
+	using row = std::array<word, 124>;
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
@@ -37,6 +37,7 @@ namespace uwp_gameplay
 		wide delay_us{};
 		word unmarked{}, accelerated{};
 		word inserted{}, empty_peak{}, quiet_peak{}, guarded{}, rescued{}, queue_full{};
+		word extended{}, returned{}, advanced{}, hold_peak{}, partial_peak{}, partial_quiet{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -49,7 +50,9 @@ namespace uwp_gameplay
 			a.shallow.load(), a.interrupted.load(), a.catchup.load(), a.delay_us.load(),
 			a.unmarked.load(), a.accelerated.load(), a.inserted.load(),
 			a.empty_peak.exchange(0), a.quiet_peak.exchange(0),
-			a.guarded.load(), a.rescued.load(), a.queue_full.load()};
+			a.guarded.load(), a.rescued.load(), a.queue_full.load(),
+			a.extended.load(), a.returned.load(), a.advanced.load(), a.hold_peak.exchange(0),
+			a.partial_peak.exchange(0), a.partial_quiet.load()};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -180,6 +183,14 @@ namespace uwp_gameplay
 			data[113] += narrow(delta(now.queue_full, prev.queue_full));
 			data[114] += waits.spurs;
 			data[115] += waits.assisted;
+			data[116] += narrow(delta(now.extended, prev.extended));
+			data[117] += narrow(delta(now.returned, prev.returned));
+			data[118] += narrow(delta(now.advanced, prev.advanced));
+			data[119] = std::max(data[119], now.hold_peak);
+			data[120] = std::max(data[120], now.partial_peak);
+			data[121] += narrow(delta(now.partial_quiet, prev.partial_quiet));
+			data[122] += waits.rechecks;
+			data[123] += waits.second_changes;
 			data[15] += narrow(delta(now.pipelines, prev.pipelines));
 			data[16] += narrow(delta(now.spu, prev.spu));
 			requested += delta(now.requested, prev.requested);

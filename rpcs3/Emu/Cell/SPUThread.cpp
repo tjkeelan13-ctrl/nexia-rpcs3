@@ -4640,8 +4640,11 @@ bool spu_thread::process_mfc_cmd()
 							if (uwp_pacing::producer.credit && uwp_pacing::signal_pending() &&
 								utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
 							{
-								utils::spin_on_cacheline_once(signal, static_cast<u32>(flag_val), 30);
-								uwp_pacing::end_probe(signal.load() != flag_val);
+								uwp_pacing::probe(addr, [&](u32 limit)
+								{
+									utils::spin_on_cacheline_once(signal, static_cast<u32>(flag_val), limit);
+									return signal.load() != flag_val;
+								});
 							}
 							else
 #endif
@@ -6018,8 +6021,11 @@ s64 spu_thread::get_ch_value(u32 ch)
 				{
 					auto& reservation = vm::reservation_acquire(raddr);
 					const u64 observed = rtime;
-					utils::spin_on_cacheline_once(reservation, observed, 30);
-					uwp_pacing::end_probe(reservation.load() != observed);
+					uwp_pacing::probe(raddr, [&](u32 limit)
+					{
+						utils::spin_on_cacheline_once(reservation, observed, limit);
+						return reservation.load() != observed;
+					});
 					continue;
 				}
 #endif

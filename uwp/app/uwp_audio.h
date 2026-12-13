@@ -56,6 +56,19 @@ namespace uwp_audio
 		return true;
 	}
 
+	// Inspect the last surround and front-right marks without advancing
+	// the tag reader. A never-used slot is initialized with positive zeros.
+	template<typename Sample>
+	inline bool slot_written(const Sample* data, u32_t count, u32_t channels, bool tagged)
+	{
+		const auto written = [tagged](float value)
+		{
+			return value != 0.f || (tagged && !std::signbit(value));
+		};
+		if ((channels != 2 && channels != 8) || count < channels) return false;
+		return written(data[count - 1]) || (channels == 8 && written(data[count - channels + 1]));
+	}
+
 	// All six stereo tags are in the right channel. A left-only signal,
 	// or a short burst between two marks, can leave every tag untouched.
 	// Only inspect a block the mixer is already about to clear as empty.
@@ -112,8 +125,9 @@ namespace uwp_audio
 		std::atomic<u32_t> shallow{}, interrupted{}, catchup{};
 		std::atomic<u32_t> unmarked{}, accelerated{};
 		std::atomic<u32_t> inserted{}, guarded{}, rescued{}, queue_full{};
-		// The frame sampler drains these two peaks, unlike the totals above.
-		std::atomic<u32_t> empty_peak{}, quiet_peak{};
+		std::atomic<u32_t> extended{}, returned{}, advanced{}, partial_quiet{};
+		// The frame sampler drains these peaks, unlike the totals above.
+		std::atomic<u32_t> empty_peak{}, quiet_peak{}, hold_peak{}, partial_peak{};
 		std::atomic<u64_t> delay_us{};
 		std::atomic<u32_t> target_ms{};
 		std::atomic<bool> stretching{}, recovery{};
@@ -128,6 +142,12 @@ namespace uwp_audio
 	};
 	inline stats totals;
 
+	inline void record_peak(std::atomic<u32_t>& peak, u32_t n)
+	{
+		auto prev = peak.load(std::memory_order_relaxed);
+		while (prev < n && !peak.compare_exchange_weak(prev, n, std::memory_order_relaxed)) {}
+	}
+
 	// One writer on the mixer thread. Preserve streaks that cross frames.
 	struct run_length
 	{
@@ -136,8 +156,7 @@ namespace uwp_audio
 		{
 			if (!matches) { length = 0; return; }
 			if (length != UINT32_MAX) ++length;
-			auto prev = peak.load(std::memory_order_relaxed);
-			while (prev < length && !peak.compare_exchange_weak(prev, length, std::memory_order_relaxed)) {}
+			record_peak(peak, length);
 		}
 	};
 

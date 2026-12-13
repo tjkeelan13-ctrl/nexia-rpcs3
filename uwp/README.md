@@ -573,3 +573,20 @@ After caching, choose **View + Menu → 30-second test** just before the customi
 ### Optional .41 report fields
 
 Paired reports append eight numeric measurements to the 108 existing fields. In order, they record silence blocks added after exhausting coverage, longest consecutive untouched run, longest consecutive very quiet mix, blocks given extra time during a signal wait, blocks where a waiting stream arrived, full MIX queue responses, SPURS workload notifications and worker probe credits. Runs count 256-sample blocks and may start before the window. A quiet mix can be intentional. These measurements contain no audio, profile names, memory addresses or game files. Older reports remain readable.
+
+## Xbox beta 0.1.35.42
+
+Install over .41 on the same drive to retain saves, profiles, caches and report pairing. For LittleBigPlanet 1–3 use **LBP frame pacing → Low latency**, **Audio recovery → LittleBigPlanet** and leave manual time stretching off. Restart the game after changing settings.
+
+### Keeping late streams in order
+
+- During a pending game signal, the mixer can keep the current slot open for a recently active stream. At 48 kHz the extra check window is about 21 ms if another stream is playing or 43 ms if all streams are late. Poll timing depends on the host scheduler. A signal release shortens the remaining window to half a block. This can delay the next MIX event, so the mixer limits the wait to one slot and keeps the 16-block cooldown.
+- The mixer looks ahead at the audio markers without moving the read position. It lets playback proceed if the late channel already has another block ready, a writer is about to wrap around, or the event queue is full. It ends the extra wait as the playback reserve runs down. The most aggressive refill step normally requires a second slot ready on every port. A low output reserve can still trigger emergency refill.
+- The existing maximum of 96 ms of reserve coverage for entirely untouched blocks is unchanged. There is no new mixing, recording or waiting on the XAudio callback. A missing word can be preserved only if the game supplies the samples in time.
+- Low latency mode can try one more hardware monitor after two successful handoffs on the same SPU reservation line. Repeated misses shorten future checks. The limit remains 24 checks of up to 30 microseconds per worker per 33.3 ms. Guest synchronization, resolution, effects and frame limits remain in place.
+
+After caching, start **View + Menu → 30-second test** just before the customization narration with the same player count. Listen for whether sentences finish, whether the music continues underneath and whether the voice lags behind the prompts. Check **Max** and **Sync max** against the 50 ms and 30 ms targets. Audio short measures what the device could not pull from the queue. It cannot tell whether the narrator was present in the mix.
+
+### Optional .42 report fields
+
+Eight numeric fields follow the existing 116. They count extended audio checks, late streams present after an extended check, checks bypassed because of data ahead or pressure, the longest observed recheck past the nominal deadline in microseconds, the longest run of partial blocks, very quiet partial mixes, second worker checks and second checks that observed a change. The longest run can start before the window. These counters cannot identify a speaker or prove that a particular word played. Older report formats are still accepted. No sound, names, file paths or memory addresses are sent.

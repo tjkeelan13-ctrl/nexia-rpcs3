@@ -18,6 +18,7 @@ namespace uwp_pacing
 	inline std::atomic<word> label_signals{}, probes{}, probe_hits{};
 	inline std::atomic<word> reservation_wakes{}, ppu_prompts{};
 	inline std::atomic<word> spurs_prompts{}, handoffs{};
+	inline std::atomic<word> second_checks{}, second_hits{};
 	inline constexpr us sync_target = 30'000;
 
 	inline bool signal_pending()
@@ -32,6 +33,8 @@ namespace uwp_pacing
 	{
 		us expires{}, refill_at{}, next_handoff{};
 		unsigned credit{}, remaining{};
+		word line{};
+		unsigned hits{}, misses{};
 		void signaled(us now)
 		{
 			expires = now + 50'000;
@@ -54,6 +57,7 @@ namespace uwp_pacing
 			if (!credit) return false;
 			if (now >= refill_at)
 			{
+				if (now - refill_at > 33'333) hits = misses = 0;
 				refill_at = now + 33'333;
 				remaining = 24;
 			}
@@ -67,11 +71,35 @@ namespace uwp_pacing
 		{
 			if (changed) credit = std::min(credit + 1, 4u);
 		}
+
+		// Only a line with two consecutive successful handoffs can use
+		// another monitor before an OS wait. Both checks debit the same
+		// per-worker allowance. Back off during long stretches of misses.
+		template<typename Wait>
+		bool monitor(word address, Wait wait)
+		{
+			const word current = address & ~127u;
+			if (line != current) hits = 0;
+			line = current;
+			bool changed = wait(misses >= 3 ? 12u : 30u);
+			if (!changed && hits >= 2 && remaining && signal_pending())
+			{
+				--remaining;
+				changed = wait(30u);
+				second_checks.fetch_add(1, std::memory_order_relaxed);
+				if (changed) second_hits.fetch_add(1, std::memory_order_relaxed);
+			}
+			hits = changed ? std::min(2u, hits + 1) : 0;
+			misses = changed ? 0 : std::min(3u, misses + 1);
+			completed(changed);
+			return changed;
+		}
 	};
 	inline thread_local producer_budget producer{};
-	inline void end_probe(bool changed)
+	template<typename Wait>
+	inline void probe(word address, Wait wait)
 	{
-		producer.completed(changed);
+		const bool changed = producer.monitor(address, wait);
 		probes.fetch_add(1, std::memory_order_relaxed);
 		if (changed) probe_hits.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -201,6 +229,7 @@ namespace uwp_pacing
 		reservation_wakes = 0;
 		ppu_prompts = 0;
 		spurs_prompts = handoffs = 0;
+		second_checks = second_hits = 0;
 		active = !standard.load() && uwp_lbp::supported(id, title);
 	}
 
@@ -250,6 +279,7 @@ namespace uwp_pacing
 		word attempted{}, changed{};
 		word wakes{}, known{}, confirmed{}, ppu{};
 		word spurs{}, assisted{};
+		word rechecks{}, second_changes{};
 	};
 	struct timings
 	{
@@ -358,6 +388,8 @@ namespace uwp_pacing
 		report.waits.ppu = ppu_prompts.exchange(0, std::memory_order_relaxed);
 		report.waits.spurs = spurs_prompts.exchange(0, std::memory_order_relaxed);
 		report.waits.assisted = handoffs.exchange(0, std::memory_order_relaxed);
+		report.waits.rechecks = second_checks.exchange(0, std::memory_order_relaxed);
+		report.waits.second_changes = second_hits.exchange(0, std::memory_order_relaxed);
 		report.longest_read = read_peak.exchange(0, std::memory_order_relaxed);
 		report.enabled = active.load(std::memory_order_relaxed);
 		return report;

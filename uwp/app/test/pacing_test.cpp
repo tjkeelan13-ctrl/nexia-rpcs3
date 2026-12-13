@@ -99,6 +99,33 @@ int main()
 	producer_test.completed(false);
 	assert(producer_test.credit == 3);
 	assert(!producer_test.take(50'050));
+	{
+		producer_budget b;
+		b.signaled(1);
+		label_watch watch;
+		assert(watch.arm(0x2000));
+		unsigned calls = 0, budget = 0;
+		auto check = [&](unsigned line, unsigned arrival)
+		{
+			assert(b.take(2));
+			unsigned elapsed = 0;
+			return b.monitor(line, [&](unsigned n) {
+				++calls;
+				budget += n;
+				elapsed += n;
+				return elapsed >= arrival;
+			});
+		};
+		assert(check(0x180, 25) && check(0x1c0, 20));
+		assert(check(0x180, 45) && calls == 4 && b.remaining == 20);
+		assert(!check(0x280, 45) && calls == 5);
+		assert(!check(0x280, 45) && !check(0x280, 45));
+		assert(check(0x280, 12) && budget == 7 * 30 + 12);
+		assert(check(0x280, 20));
+		note_write(0x2000, 5);
+		assert(!check(0x280, 45) && calls == 10);
+		assert(second_checks == 1 && second_hits == 1);
+	}
 	// Only check live registrations. A hash collision, a zero-length
 	// write or an adjacent line cannot wake the waiter.
 	unsigned hits = 0;

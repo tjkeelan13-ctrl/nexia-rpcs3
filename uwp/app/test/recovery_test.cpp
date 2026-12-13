@@ -58,13 +58,40 @@ int main()
 	assert(!grace.defer(4, 5333, 5333, 120'000, true));
 	assert(!grace.defer(1, 5333, 5333, 70'332, true));
 	assert(grace.defer(1, 7998, 5333, 120'000, true));
-	assert(!grace.defer(1, 7999, 5333, 120'000, true));
-	assert(grace.finish(3).rescued);
+	assert(grace.defer(1, 7999, 5333, 120'000, true));
+	assert(grace.defer(1, 26664, 5333, 100'000, true));
+	assert(!grace.defer(1, 26665, 5333, 100'000, true));
+	auto late_voice = grace.finish(3);
+	assert(late_voice.rescued && late_voice.extended && late_voice.returned);
+	assert(late_voice.extension == 26664 - 5333);
 	assert(!grace.defer(3, 8000, 5333, 120'000, true, true));
 	for (unsigned i = 0; i < 16; ++i) grace.finish(3);
 	assert(grace.defer(3, 10665, 5333, 120'000, true, true));
-	assert(!grace.defer(3, 10666, 5333, 120'000, true, true));
+	assert(grace.defer(3, 47996, 5333, 80'000, true, true));
+	assert(!grace.defer(3, 47997, 5333, 80'000, true, true));
 	assert(!grace.finish(0).rescued);
+	for (bool pressure : {false, true})
+	{
+		stream_grace g;
+		g.finish(3);
+		assert(!g.defer(1, 5333, 5333, 150'000, true, false, pressure ? 0 : 1, pressure));
+		assert(g.finish(2).advanced);
+	}
+	{
+		stream_grace g;
+		g.finish(3);
+		assert(g.defer(1, 5333, 5333, 130'000, true, false, 2));
+		assert(g.defer(1, 8500, 5333, 120'000, false));
+		assert(g.defer(1, 11165, 5333, 120'000, true));
+		assert(!g.defer(1, 11166, 5333, 120'000, true));
+		const auto result = g.finish(2);
+		assert(result.extended && !result.returned && !result.recovered);
+		assert(!g.defer(1, 5333, 5333, 120'000, true));
+		g = {};
+		g.finish(3);
+		assert(g.defer(3, 5333, 5333, 71'000, true, true));
+		assert(!g.defer(3, 17000, 5333, 60'332, true, true));
+	}
 
 	block_clock refill;
 	for (unsigned i = 0; i < 32; ++i) refill.borrowed(5333, true);
