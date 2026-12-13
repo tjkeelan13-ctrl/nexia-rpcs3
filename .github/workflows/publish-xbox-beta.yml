@@ -20,11 +20,11 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
-      TAG: v0.1.35.32
-      SOURCE_SHA: 20f0c5bd075548eeabf3b90e65736be27ae17dca
-      BUILD_RUN: '49043027103'
-      ARTIFACT_ID: '16645743403'
-      ARCHIVE_SHA256: 5e2481b227a1f61f78071ebf3b7257b0098ac258c400bf0307ad60f0af762564
+      TAG: v0.1.35.33
+      SOURCE_SHA: 240b9818176ab6ea0d68c48f2f5b8b2c7fe67fb1
+      BUILD_RUN: '49046140116'
+      ARTIFACT_ID: '16647048463'
+      ARCHIVE_SHA256: fac31afcd06182230bdc84dc90c74b25a0931aad1ea0db01d807d86af71137ed
     steps:
       - name: Verify the original signed package
         shell: bash
@@ -43,7 +43,7 @@ jobs:
 
           expected=$(gh api "$api/contents/uwp/share/NexiaGameShare.py?ref=$SOURCE_SHA" --jq .sha)
           test "$(sed 's/\r$//' NexiaGameShare.py | git hash-object --stdin)" = "$expected"
-          gh api "$api/actions/runs/49043027145" | jq -e --arg sha "$SOURCE_SHA" '
+          gh api "$api/actions/runs/49046140142" | jq -e --arg sha "$SOURCE_SHA" '
             .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/firmware-source.yml"' >/dev/null
 
       - name: Verify the app and its packaged dependencies for a fresh Xbox
@@ -102,11 +102,21 @@ jobs:
           fi
 
           cat > notes.md <<'NOTES'
-          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.32.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
+          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.33.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
+
+          ## Loading hotfix
+
+          **Update in place with the same game drive.** Keep the installed firmware, profiles and compiled caches. If a game stopped at **Function aborted: cellSslCertificateLoader**, launch it again with the same settings and check whether it reaches the title screen.
+
+          The PS3 certificate loader now checks the output buffer and handles empty requests, missing files and incomplete reads. It copies only complete certificate data, without clearing the rest of the requested buffer. This change leaves network certificate verification intact.
+
+          Paired diagnostic reports now distinguish a certificate loader abort from a general PPU error. They include numeric results for size queries, completed copies and rejected requests. Certificate contents, memory addresses, profiles and raw logs stay on Xbox.
+
+          Host tests cover the faulty buffer cases, guard bytes and changed files. Xbox gameplay still needs a console check. [Details and test steps](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/240b9818176ab6ea0d68c48f2f5b8b2c7fe67fb1/uwp/README.md#xbox-beta-013533)
 
           ## Profiles and game saves
 
-          **Update in place with the same game drive.** To keep your progress and change the name shown in games, choose **Settings → Profiles → Rename Player 1**. The original user keeps the same PS3 ID, saves, trophies and save states. New profiles start empty.
+          To keep your progress and change the name shown in games, choose **Settings → Profiles → Rename Player 1**. The original user keeps the same PS3 ID, saves, trophies and save states. New profiles start empty.
 
           - Open **View + Menu → Profiles** in the Xbox pause menu in any game. Hold RT to identify a pad. The menu shows the active player and counts completed PS3 save requests.
           - Choose a slot to create or assign a user. Quit to Games and relaunch to change Player 1. Restart keeps the current save owner.
@@ -119,7 +129,7 @@ jobs:
 
           **View + Menu → 30-second test** resumes play and measures one scene. Pause again for FPS, gaps over 50 ms, the longest gap and missing audio. Paired consoles send a labeled result to the diagnostics inbox. Repeat with the same players, settings and section of a level. A silent source can still register zero missing output.
 
-          Tests cover local user and save separation, the recovery controller and pause timing. Actual FPS, tutorial audio and multiplayer still need Xbox testing. [Profile and audio guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/20f0c5bd075548eeabf3b90e65736be27ae17dca/uwp/README.md#xbox-beta-013532)
+          Tests cover local user and save separation, the recovery controller and pause timing. Actual FPS, tutorial audio and multiplayer still need Xbox testing. [Profile and audio guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/240b9818176ab6ea0d68c48f2f5b8b2c7fe67fb1/uwp/README.md#xbox-beta-013532)
 
           ## LittleBigPlanet Online
 
@@ -127,7 +137,7 @@ jobs:
 
           Install the matching game updates and back up the drive first. Follow the community server guide for registration and Patchwork. Quit Nexia before moving the drive to a computer. Choose the drive's **dev_hdd0** in [Refresher](https://github.com/LittleBigRefresh/Refresher/releases) using its LBP1/2/3 RPCS3 mode. Reconnect the drive before launching Nexia. Keep the community server URL separate from your RPCN host. Never enter a Sony password.
 
-          The Xbox checks file presence and RPCN login separately. It cannot verify the game patch or guarantee matchmaking. [Setup and test details](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/20f0c5bd075548eeabf3b90e65736be27ae17dca/uwp/README.md#xbox-beta-013528)
+          The Xbox checks file presence and RPCN login separately. It cannot verify the game patch or guarantee matchmaking. [Setup and test details](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/240b9818176ab6ea0d68c48f2f5b8b2c7fe67fb1/uwp/README.md#xbox-beta-013528)
 
           ## Optional diagnostics
 
@@ -155,11 +165,11 @@ jobs:
 
           No games, firmware, licenses, disc keys or public key service are included. Use only trusted sources.
 
-          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/20f0c5bd075548eeabf3b90e65736be27ae17dca/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49043027103) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49043027145)
+          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/240b9818176ab6ea0d68c48f2f5b8b2c7fe67fb1/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49046140116) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49046140142)
 
-          Automated checks cover the audio reserve, buffer reuse, paired reports, command buffer cleanup, frame delivery, failed GPU waits, pipeline eviction, worker limits, parallel cache budgeting, concurrent shader reads, failed cache writes, controller swaps, pause shortcuts, frame timing, padded YUV frame copies, SPU buffering and work distribution, firmware backup reads, old and new checkpoint formats, the QR flow, ZIP handling and synthetic downloads. Hardware testing is still required.
+          Automated checks cover PS3 certificate loading, the audio reserve, buffer reuse, paired reports, command buffer cleanup, frame delivery, failed GPU waits, pipeline eviction, worker limits, parallel cache budgeting, concurrent shader reads, failed cache writes, controller swaps, pause shortcuts, frame timing, padded YUV frame copies, SPU buffering and work distribution, firmware backup reads, old and new checkpoint formats, the QR flow, ZIP handling and synthetic downloads. Hardware testing is still required.
 
-          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/20f0c5bd075548eeabf3b90e65736be27ae17dca/uwp/app/third_party/qrcodegen/qrcodegen.c).
+          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/240b9818176ab6ea0d68c48f2f5b8b2c7fe67fb1/uwp/app/third_party/qrcodegen/qrcodegen.c).
           NOTES
 
           # The complete ZIP is the primary download for updates and new consoles alike.
