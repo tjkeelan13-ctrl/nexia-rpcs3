@@ -28,6 +28,7 @@ int main()
 	assert(!s[35] && !s[36] && s[37] == 1 && !s[38] && s[39] == 1 && s[40] == 1 && s[41] == 71'200);
 	assert(s[42] == 2 && s[43] == 70 && s[44] == 20 && s[45] == 5 && s[46] == 40 && s[47] == 2 && s[48] == 30);
 	assert(s[53] == 1 && s[54] == 1 && s[55] == 1);
+	assert(s[56] == 90 && s[57] == 70 && !s[58] && !s[59]);
 	window boundary;
 	uwp_timing::window display;
 	auto next = after;
@@ -101,12 +102,41 @@ int main()
 	meter.frame(99'000'000);
 	meter.frame(99'200'000);
 	assert(meter.trial.time == 30'000'000);
+	// The largest semaphore delay need not be in the longest frame.
+	// Sum by frame, count only values over 30 ms, and ignore paused time.
+	meter.start_test();
+	c.start_test();
+	counters signal{};
+	std::uint64_t now = 1;
+	auto emit = [&](unsigned interval, unsigned waited, unsigned longest)
+	{
+		now += interval;
+		signal.rsx.detail.semaphore += waited;
+		signal.rsx.detail.waits.longest = longest;
+		signal.rsx.detail.waits.dma = waited ? 1 : 0;
+		meter.frame(now, 0, 0, 0, 0, signal.rsx);
+		c.frame(interval, 0, 0, signal, 720);
+	};
+	emit(0, 0, 0);
+	emit(33'333, 30'000, 30'000);
+	emit(40'000, 30'001, 16'000);
+	c.boundary(false);
+	meter.gap();
+	emit(10'000'000, 8'000'000, 8'000'000);
+	emit(49'000, 40'000, 20'000);
+	emit(80'000, 10'000, 10'000);
+	while (meter.trial.time < 30'000'000) emit(33'333, 0, 0);
+	const auto sync = c.take().value();
+	assert(sync[6] == 80'000 && sync[33] == 10'000 && sync[43] == 10'000);
+	assert(sync[56] == 40'000 && sync[57] == 30'000 && sync[58] == 2 && sync[59] == 4);
+	assert(sync[56] == meter.trial.sync_max && sync[57] == meter.trial.single_max && sync[58] == meter.trial.sync_misses);
 	using namespace uwp_diagnostics;
 	const std::string id(32, 'a');
 	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.36", values); };
 	const auto body = encode_row(*data);
 	auto legacy = body;
-	for (unsigned i = 0; i < 14; ++i) legacy.resize(legacy.rfind(','));
+	assert(valid(encode_row(sync)));
+	for (unsigned i = 0; i < 18; ++i) legacy.resize(legacy.rfind(','));
 	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	for (unsigned i = 0; i < 12; ++i) legacy.resize(legacy.rfind(','));
 	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
@@ -118,7 +148,7 @@ int main()
 	assert(!valid(body.substr(0, body.size() - 1)) && !valid(encode_gameplay(id, "0.1.35.31/name", *data)));
 	for (const auto& [index, n] : {std::pair{25, 2}, {26, 480}, {4, 1001}, {27, 5}, {3, 50}, {29, 0}, {29, 6},
 		{30, 2}, {35, 1}, {36, 10}, {37, 2}, {38, 2}, {39, 2}, {40, 2}, {41, 1}, {48, 41},
-		{49, 2}, {50, 2}, {51, 2}, {52, 2}, {55, 2}})
+		{49, 2}, {50, 2}, {51, 2}, {52, 2}, {55, 2}, {56, 89}, {57, 69}, {58, 1}})
 	{
 		auto bad = *data;
 		bad[index] = n;

@@ -77,6 +77,7 @@ namespace rsx
 			const bool paced = uwp_pacing::active.load(std::memory_order_relaxed);
 			const bool flip = addr == ctx->fw.label_addr + 0x10;
 			const bool hardware = utils::has_um_wait();
+			uwp_pacing::label_watch watch;
 			auto& timer = uwp_pacing::clock;
 			auto& stats = uwp_pacing::work;
 			timer.enter(start, flip, hardware);
@@ -157,8 +158,14 @@ namespace rsx
 						continue;
 					}
 
-					// A posted flip or flush wakes the renderer even when the
-					// guest cannot advance until that work has been processed.
+					// Catch a guest write that happened before we published the
+					// watched address. Subsequent SPU transfers overlapping this
+					// label can wake the timed wait just like a flip or flush.
+					if (watch.arm(addr) && atomic_sema.load() == arg)
+					{
+						++stats.waits.released;
+						break;
+					}
 					uwp_pacing::generation.wait(ticket, atomic_wait_timeout{u64{g_uwp_rsx_idle_sleep_us} * 1000});
 					timer.woke(stats, get_system_time() - now, ticket != uwp_pacing::generation.load());
 					continue;

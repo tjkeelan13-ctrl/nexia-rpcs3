@@ -1,4 +1,7 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "Emu/RSX/uwp_rsx_wake.h"
+#endif
 #include "Utilities/JIT.h"
 #include "Utilities/date_time.h"
 #include "Emu/Memory/vm.h"
@@ -2582,6 +2585,9 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 
 			//atomic_fence_seq_cst();
 
+#ifdef RPCS3_UWP
+			uwp_pacing::notify_label_write(args.eal, args.size);
+#endif
 			if (g_cfg.core.mfc_debug && _this)
 			{
 				auto& dump = _this->mfc_history[_this->mfc_dump_idx++ % spu_thread::max_mfc_dump_idx];
@@ -2795,6 +2801,9 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			std::memcpy(dump.data, is_get ? dst : src, std::min<u32>(args.size, 128));
 		}
 
+#ifdef RPCS3_UWP
+		if (!is_get) uwp_pacing::notify_label_write(args.eal, args.size);
+#endif
 		return;
 	}
 
@@ -2871,6 +2880,9 @@ plain_access:
 		dump.block_hash = _this->block_hash;
 		std::memcpy(dump.data, is_get ? dst : src, std::min<u32>(args.size, 128));
 	}
+#ifdef RPCS3_UWP
+	if (!is_get) uwp_pacing::notify_label_write(args.eal, args.size);
+#endif
 }
 
 bool spu_thread::do_dma_check(const spu_mfc_cmd& args)
@@ -3431,6 +3443,9 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 			}
 			}
 
+#ifdef RPCS3_UWP
+			uwp_pacing::notify_label_write(addr, size);
+#endif
 			arg_lsa += utils::align<u32>(size, 16);
 		}
 		else if (size)

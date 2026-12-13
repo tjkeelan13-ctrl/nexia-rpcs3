@@ -14,6 +14,8 @@ namespace uwp_timing
 		std::uint64_t time{}, longest{}, fence_us{}, copy_us{};
 		std::uint32_t count{}, slow{}, severe{}, spu_jobs{}, pipelines{};
 		std::uint64_t missing_us{}, source_us{}, idle_us{}, wait_us{};
+		std::uint64_t sync_max{}, single_max{};
+		std::uint32_t sync_misses{};
 
 		void add(std::uint64_t us, std::uint64_t fence = 0, std::uint64_t copy = 0)
 		{
@@ -69,6 +71,10 @@ namespace uwp_timing
 			{
 				trial.add(now - last, fence, copy);
 				trial.missing_us += missed;
+				const auto sync = uwp_gameplay::delta(source.detail.semaphore, old.detail.semaphore);
+				trial.sync_max = std::max(trial.sync_max, sync);
+				trial.single_max = std::max(trial.single_max, source.detail.waits.longest);
+				trial.sync_misses += sync > uwp_pacing::sync_target;
 			}
 			current.spu_jobs += added;
 			current.pipelines += created;

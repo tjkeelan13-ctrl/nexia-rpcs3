@@ -465,16 +465,19 @@ Gameplay rows keep the existing 30 counters and append 12 numbers. The first sev
 
 The previous timing experiment has been removed. Both modes now use the earlier PPU timer and idle FIFO behavior. **Settings → LBP frame pacing** offers **Low latency** by default for LittleBigPlanet 1–3. A saved **Standard** choice still selects the original behavior. Other titles keep the standard wait policy.
 
-In Low latency mode the renderer checks the actual PS3 semaphore again after handling graphics work. If the label was updated during that call, the renderer can continue immediately. A display request or a Vulkan flush can wake a sleeping renderer so it can service the request. The renderer always checks the label again. Ordinary guest writes still have a timed fallback. Supported CPUs can monitor a guest-written label briefly after the first millisecond, with a shared budget for these extra checks. The app preserves the driver timeout, pause, stop and context shutdown checks.
+In Low latency mode the renderer checks the actual PS3 semaphore again after handling graphics work. If the label was updated during that call, the renderer can continue immediately. A display request, a Vulkan flush or a completed SPU transfer overlapping the watched label can wake a sleeping renderer. The wake is a request to recheck the signal. The renderer always checks the label again. Ordinary guest writes still have a timed fallback. Supported CPUs can monitor a guest-written label briefly after the first millisecond, with a shared budget for these extra checks. The app preserves the driver timeout, pause, stop and context shutdown checks.
 
 For a comparison, stop the game after changing modes and launch the same level again. After caching, hold **View + Menu** and choose **30-second test**. Play the same route with the same player count, then pause. Compare **Max**, the counts over 50 and 100 ms, FPS and missing audio. The first 30 seconds of startup are separate. The target remains zero frame gaps over 50.000 ms. These changes need testing on Xbox.
 
+**Sync max** is the largest total semaphore time in any measured frame. **Single** is the longest individual wait segment. The count over 30 ms uses the total for each frame. A frame at exactly 30.000 ms of sync meets the sync goal. No timeout is shortened to force a pass.
+
 ### Reading a paired report
 
-The Xbox still sends only numbers and the existing report identifiers. The two retired FIFO check counters are zero. Pacing mode 1 now denotes Low latency. The 14 appended counters cover the following measurements.
+The Xbox still sends only numbers and the existing report identifiers. The two retired FIFO check counters are zero. Pacing mode 1 now denotes Low latency. The 18 appended counters cover the following measurements.
 
 - For the longest interval, the number of semaphore wait segments, longest segment, time waiting for the flip label, renderer service time, total timed sleep, number of timed sleeps and longest timed sleep.
 - Counts of late intervals where at least half was spent in a single wait, a flip wait, a renderer callback or timed sleep. These categories overlap.
 - Counts of sleeps that observed a renderer notification and waits that saw the required value after servicing the renderer, plus whether hardware monitoring was available during any wait.
+- Maximum total semaphore time per frame, maximum individual segment, number of frames with over 30 ms of synchronization, and completed SPU writes that overlapped the watched label.
 
 Durations are in microseconds. A renderer callback can itself submit an image. In that case the wait is split at submission so time already measured does not carry over to the following frame. No semaphore addresses, values, game data or filenames are sent. Older queued reports remain supported.

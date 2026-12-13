@@ -13,7 +13,7 @@ namespace uwp_gameplay
 {
 	using word = std::uint32_t;
 	using wide = std::uint64_t;
-	using row = std::array<word, 56>;
+	using row = std::array<word, 60>;
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
@@ -104,6 +104,10 @@ namespace uwp_gameplay
 			data[53] = narrow(data[53] + waits.signals);
 			data[54] = narrow(data[54] + waits.released);
 			data[55] |= waits.hardware;
+			data[56] = std::max(data[56], narrow(semaphore));
+			data[57] = std::max(data[57], narrow(waits.longest));
+			data[58] += semaphore > uwp_pacing::sync_target;
+			data[59] = narrow(wide{data[59]} + waits.dma);
 			data[15] += narrow(delta(now.pipelines, prev.pipelines));
 			data[16] += narrow(delta(now.spu, prev.spu));
 			requested += delta(now.requested, prev.requested);

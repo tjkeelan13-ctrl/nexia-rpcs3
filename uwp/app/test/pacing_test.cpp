@@ -20,6 +20,25 @@ int main()
 	begin("", "LittleBigPlanet");
 	assert(!active);
 
+	// A store can write one byte of the label or an entire DMA range.
+	// Adjacent, empty and wrapped ranges must not wake another wait.
+	static_assert(!overlaps_label(0, 0, 16));
+	static_assert(overlaps_label(0x2000, 0x1ff0, 17));
+	static_assert(overlaps_label(0x2000, 0x2003, 1));
+	static_assert(overlaps_label(0x2000, 0x2000, 4));
+	static_assert(!overlaps_label(0x2000, 0x2000, 0));
+	static_assert(!overlaps_label(0x2000, 0x2004, 4));
+	static_assert(!overlaps_label(0x2000, 0x1ff0, 16));
+	static_assert(!overlaps_label(1, UINT32_MAX, 4));
+	{
+		label_watch watch;
+		assert(!watched_label && watch.arm(0x2000));
+		assert(!watch.arm(0x2000));
+		std::thread writer([]() { assert(overlaps_label(watched_label.load(), 0x2000, 16)); });
+		writer.join();
+	}
+	assert(!watched_label);
+
 	// A pending interrupt only asks the renderer to check again. It cannot
 	// release an unsatisfied semaphore, even after a long wait.
 	wait_policy p;

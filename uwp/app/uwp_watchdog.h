@@ -202,10 +202,12 @@ namespace uwp_diagnostics
 			// Total excess must cover at least the single worst interval.
 			if (width >= 42 && ((counts[6] > 50'000) != (counts[2] > 0) ||
 				(counts[2] ? counts[41] < counts[6] - 50'000 : counts[41] != 0))) return false;
-			if (width == 56)
+			if (width == 60)
 			{
 				if (counts[35] || counts[36] || counts[48] > counts[46]) return false;
 				for (number j = 49; j <= 52; ++j) if (counts[j] > counts[2]) return false;
+				if (counts[58] > counts[1] || counts[56] < counts[33] || counts[57] < counts[43] ||
+					(counts[56] > uwp_pacing::sync_target) != (counts[58] != 0)) return false;
 			}
 			return counts[0] >= 5000 && counts[1] >= 2 && counts[3] <= counts[2] && counts[2] <= counts[1] &&
 				counts[4] <= counts[5] && (counts[26] == 720 || counts[26] == 1080) &&

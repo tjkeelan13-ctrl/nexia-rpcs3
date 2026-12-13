@@ -11,10 +11,40 @@ namespace uwp_pacing
 	using word = std::uint32_t;
 	inline std::atomic<bool> standard{}, active{};
 	inline std::atomic<word> read_peak{};
+	// One RSX consumer. Only an outstanding timed sleep publishes a
+	// semaphore address. It is local and is never part of a snapshot.
+	alignas(64) inline std::atomic<word> watched_label{};
+	inline std::atomic<word> label_signals{};
+	inline constexpr us sync_target = 30'000;
+
+	inline constexpr bool overlaps_label(word label, word address, word size)
+	{
+		return label && size && us{address} < us{label} + 4 && us{label} < us{address} + size;
+	}
+
+	struct label_watch
+	{
+		bool armed{};
+		bool arm(word address)
+		{
+			if (armed) return false;
+			watched_label.store(address);
+			armed = true;
+			return true;
+		}
+		~label_watch()
+		{
+			if (armed) watched_label.store(0, std::memory_order_relaxed);
+		}
+		label_watch() = default;
+		label_watch(const label_watch&) = delete;
+		label_watch& operator=(const label_watch&) = delete;
+	};
 
 	inline void begin(std::string_view id, std::string_view title)
 	{
 		read_peak = 0;
+		label_signals = 0;
 		active = !standard.load() && uwp_lbp::supported(id, title);
 	}
 
@@ -56,6 +86,7 @@ namespace uwp_pacing
 		us count{}, longest{}, flip{}, service{}, slept{}, sleeps{}, longest_sleep{};
 		us signals{}, released{};
 		bool hardware{};
+		word dma{};
 	};
 	struct timings
 	{
@@ -133,6 +164,7 @@ namespace uwp_pacing
 		clock.split(work, now);
 		auto report = work;
 		work.waits = {};
+		report.waits.dma = label_signals.exchange(0, std::memory_order_relaxed);
 		report.longest_read = read_peak.exchange(0, std::memory_order_relaxed);
 		report.enabled = active.load(std::memory_order_relaxed);
 		return report;

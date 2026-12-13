@@ -18,4 +18,16 @@ namespace uwp_pacing
 			generation.notify_one();
 		}
 	}
+
+	inline void notify_label_write(u32 address, u32 size)
+	{
+		// Only the dynamically mapped PS3 context region can contain GCM
+		// labels. No shared atomic access for main RAM or video memory.
+		if (address < 0x1000'0000 || address >= 0xc000'0000) return;
+		if (overlaps_label(watched_label.load(std::memory_order_relaxed), address, size)) [[unlikely]]
+		{
+			label_signals.fetch_add(1, std::memory_order_relaxed);
+			notify_renderer_work();
+		}
+	}
 }

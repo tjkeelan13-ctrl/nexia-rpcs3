@@ -19,6 +19,7 @@ on:
       - 'uwp/app/uwp_pacing.h'
       - 'rpcs3/Emu/RSX/Core/RSXDisplayEngine.cpp'
       - 'rpcs3/Emu/RSX/uwp_rsx_wake.h'
+      - 'rpcs3/Emu/Cell/SPUThread.cpp'
       - 'rpcs3/Emu/RSX/RSXFIFO.cpp'
       - 'rpcs3/Emu/RSX/NV47/HW/nv406e.cpp'
       - 'rpcs3/Emu/Cell/lv2/lv2.cpp'
