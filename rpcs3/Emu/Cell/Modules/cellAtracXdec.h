@@ -288,7 +288,7 @@ struct AtracXdecContext
 
 static_assert(std::is_standard_layout_v<AtracXdecContext>);
 CHECK_SIZE_ALIGN(AtracXdecContext, 0x268, 8);
-CHECK_MEMBER_OFFSET(AtracXdecContext, decoder, 0x1c0);
+static_assert(offsetof(AtracXdecContext, decoder) == 0x1c0, "Invalid offset of decoder in AtracXdecContext");
 
 constexpr u32 ATXDEC_SPURS_STRUCTS_SIZE = 0x1cf00; // CellSpurs, CellSpursTaskset, context, etc.
 constexpr u16 ATXDEC_SAMPLES_PER_FRAME = 0x800;
