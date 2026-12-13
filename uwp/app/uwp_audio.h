@@ -39,6 +39,49 @@ namespace uwp_audio
 		return false;
 	}
 
+	// A non-finite value in one guest channel must not poison an entire
+	// combined speaker, especially when another port is playing over it.
+	inline float finite_sample(float sample)
+	{
+		return std::isfinite(sample) ? sample : 0.f;
+	}
+
+	// The PS3 may request no downmix or Type B even when the configured
+	// sink has only two channels. Keep fronts at unity, put center in
+	// both speakers and fold side/rear on the corresponding side. Do not
+	// add bass effects to full-range speakers or reprocess Type A.
+	inline float stereo_fold(float front, float center, float side, float rear)
+	{
+		const float add = center * 0.70710678f + (side + rear) * 0.5f;
+		return front + std::clamp(add, std::min(0.f, -1.f - front), std::max(0.f, 1.f - front));
+	}
+
+	// XAudio2 uses ascending speaker bits. A quad + LFE buffer arrives
+	// from AudioBackend as FL FR BL BR LFE, so put LFE before BL BR.
+	inline void order_quad_lfe(float* samples, u32_t frames)
+	{
+		for (u32_t i = 0; i < frames; ++i, samples += 5)
+		{
+			const float bass = samples[4];
+			samples[4] = samples[3];
+			samples[3] = samples[2];
+			samples[2] = bass;
+		}
+	}
+
+	inline constexpr u32_t speaker_mask(unsigned channels)
+	{
+		switch (channels)
+		{
+		case 3: return 0x00b; // stereo + LFE
+		case 4: return 0x033; // quad
+		case 5: return 0x03b; // quad + LFE
+		case 6: return 0x60f; // 5.1 with side speakers
+		case 8: return 0x63f; // 7.1
+		default: return 0;   // standard mono or stereo format
+		}
+	}
+
 	// With two ports a newly silent stream must not stall music on the
 	// other port for four blocks. Give it half a block past the normal
 	// deadline, or mix now if the next output callback is already at risk.
@@ -133,6 +176,9 @@ namespace uwp_audio
 		std::atomic<u64_t> delay_us{};
 		std::atomic<u32_t> target_ms{}, partial_covered{}, starvation_skips{}, direct_blocks{}, queue_samples{};
 		std::atomic<u64_t> queue_us{};
+		std::atomic<u32_t> media_ticks{}, multi_ticks{}, media_limited{}, center_blocks{};
+		std::atomic<u32_t> primary_sound{}, other_sound{}, other_written{}, other_muted{};
+		std::atomic<u32_t> pcm_ready{}, pcm_taken{}, pcm_errors{}, pcm_empty{};
 		std::atomic<bool> stretching{}, recovery{};
 		void output(u32_t requested, u32_t supplied, u32_t rate)
 		{

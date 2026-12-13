@@ -191,7 +191,7 @@ namespace uwp_diagnostics
 			uwp_gameplay::row counts{};
 			const auto width = std::count(s.begin(), s.end(), ',') + 1;
 			if (width != 30 && width != 42 && width != 60 && width != 78 && width != 92 &&
-				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != static_cast<int>(counts.size())) return false;
+				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != static_cast<int>(counts.size())) return false;
 			for (number j = 0; j < static_cast<number>(width); ++j)
 			{
 				const number max = j == 4 || j == 5 ? 1000 : j == 24 ? 250 : j == 25 || j == 30 || j == 55 ? 1 :

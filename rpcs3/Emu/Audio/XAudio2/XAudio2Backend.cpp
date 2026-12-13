@@ -282,7 +282,29 @@ bool XAudio2Backend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSi
 	waveformatex.wBitsPerSample = get_sample_size() * 8;
 	waveformatex.cbSize = 0;
 
-	if (HRESULT hr = m_xaudio2_instance->CreateSourceVoice(&m_source_voice, &waveformatex, 0, XAUDIO2_DEFAULT_FREQ_RATIO, this); FAILED(hr))
+	auto create_source = [&](const WAVEFORMATEX* format)
+	{
+		return m_xaudio2_instance->CreateSourceVoice(&m_source_voice, format, 0, XAUDIO2_DEFAULT_FREQ_RATIO, this);
+	};
+	HRESULT source_result = E_FAIL;
+#ifdef RPCS3_UWP
+	// Plain WAVEFORMATEX leaves the >2-channel layout up to the device.
+	// Set speaker positions explicitly and preserve the legacy fallback.
+	if (const auto mask = uwp_audio::speaker_mask(waveformatex.nChannels))
+	{
+		WAVEFORMATEXTENSIBLE fmt{};
+		fmt.Format = waveformatex;
+		fmt.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+		fmt.Format.cbSize = sizeof(fmt) - sizeof(fmt.Format);
+		fmt.Samples.wValidBitsPerSample = waveformatex.wBitsPerSample;
+		fmt.dwChannelMask = mask;
+		fmt.SubFormat = GUID{waveformatex.wFormatTag, 0, 0x10, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+		source_result = create_source(&fmt.Format);
+	}
+#endif
+	if (FAILED(source_result))
+		source_result = create_source(&waveformatex);
+	if (const HRESULT hr = source_result; FAILED(hr))
 	{
 		XAudio.error("CreateSourceVoice() failed: %s (0x%08x)", std::system_category().message(hr), static_cast<u32>(hr));
 		CloseUnlocked();

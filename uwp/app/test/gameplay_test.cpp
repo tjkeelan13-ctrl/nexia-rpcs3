@@ -94,6 +94,22 @@ int main()
 	extra.stamp_exits = 12;
 	extra.short_monitors = 113;
 	extra.late_timers = 9;
+	extra.media_ticks = 40;
+	extra.multi_ticks = 41;
+	extra.media_limited = 42;
+	extra.center_blocks = 43;
+	extra.primary_sound = 44;
+	extra.other_sound = 45;
+	extra.other_written = 46;
+	extra.other_muted = 47;
+	extra.pcm_ready = 48;
+	extra.pcm_taken = 49;
+	extra.pcm_errors = 50;
+	extra.pcm_empty = 51;
+	extra.video_decoded = 52;
+	extra.video_output = 53;
+	extra.extra_checks = 54;
+	extra.extra_hits = 55;
 	extra.rsx.graphics.idle_overlay = extra.rsx.graphics.direct = true;
 	waits.ppu = 4;
 	waits.wakes = 7;
@@ -116,6 +132,7 @@ int main()
 	assert(t[124] == 40001 && t[125] == 35780 && t[126] == 873 && t[127] == 612);
 	assert(t[128] == 47 && t[129] == 4 && t[130] == 3 && t[131] == 11);
 	assert(t[132] == 3 && t[133] == 17 && t[134] == 22 && t[135] == 94'213);
+	for (unsigned i = 140; i < 156; ++i) assert(t[i] == i - 100);
 	assert(t[136] == 28 && t[137] == 12 && t[138] == 113 && t[139] == 9);
 	more.add(50'001, 0, 0, before, extra);
 	more.add(60'000, 0, 0, extra, extra);
@@ -238,11 +255,11 @@ int main()
 	assert(sync[56] == meter.trial.sync_max && sync[57] == meter.trial.single_max && sync[58] == meter.trial.sync_misses);
 	using namespace uwp_diagnostics;
 	const std::string id(32, 'a');
-	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.45", values); };
+	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.46", values); };
 	const auto body = encode_row(*data);
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
-	for (unsigned trailing : {8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	for (unsigned trailing : {16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
 	{
 		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));

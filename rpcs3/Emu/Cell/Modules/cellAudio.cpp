@@ -17,6 +17,7 @@
 #include "cellAudio.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_audio.h"
+#include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_recovery.h"
 #endif
@@ -124,6 +125,7 @@ void cell_audio_config::reset(bool backend_changed)
 #ifdef RPCS3_UWP
 	uwp_recovery_enabled = uwp_recovery::enabled(uwp_recovery::selected.load(), Emu.GetTitleID(), Emu.GetTitle(),
 		buffering_enabled, raw.enable_time_stretching, desired_buffer_duration);
+	uwp_lbp_media = uwp_recovery_enabled && uwp_lbp::supported(Emu.GetTitleID(), Emu.GetTitle());
 	// Send PCM straight to the device ring. Even SoundTouch at 1.0
 	// batches samples and withholds the tail until a future input block.
 	if (uwp_recovery::fixed_rate(uwp_recovery_enabled, Emu.GetTitleID(), Emu.GetTitle()))
@@ -332,6 +334,10 @@ void audio_ringbuffer::commit_data(f32* buf, u32 sample_cnt)
 
 	// Downmix if necessary
 	AudioBackend::downmix(sample_cnt_in, cfg.audio_channels, cfg.backend_channel_layout, buf, buf);
+#ifdef RPCS3_UWP
+	if (cfg.backend_ch_cnt == 5)
+		uwp_audio::order_quad_lfe(buf, sample_cnt);
+#endif
 
 	if (cfg.backend->get_convert_to_s16())
 	{
@@ -1005,6 +1011,8 @@ void cell_audio_thread::operator()()
 	uwp_recovery::stream_grace grace;
 	uwp_recovery::partial_gap blanks;
 	uwp_recovery::block_clock mixer_clock;
+	uwp_recovery::media_clock media;
+	bool limited = false;
 	atomic_t<u32, 128> idle_line{0};
 	const bool timed_idle = utils::has_um_wait();
 	uwp_audio::run_length empty_run, quiet_run, partial_run;
@@ -1016,10 +1024,17 @@ void cell_audio_thread::operator()()
 		{
 			uwp_audio::totals.queue_us.fetch_add(depth, std::memory_order_relaxed);
 			uwp_audio::totals.queue_samples.fetch_add(1, std::memory_order_relaxed);
-			if (grace.starved && (m_uwp_missing_mask & grace.last_written))
+			if (media.active)
+			{
+				media.finish(now, m_uwp_missing_mask, written != 0);
+				++uwp_audio::totals.media_ticks;
+				if (limited) ++uwp_audio::totals.media_limited;
+				if (m_uwp_started_mask & (m_uwp_started_mask - 1)) ++uwp_audio::totals.multi_ticks;
+			}
+			if (!media.active && grace.starved && (m_uwp_missing_mask & grace.last_written))
 				++uwp_audio::totals.starvation_skips;
 		}
-		if (written && mixer_clock.recovery_step && m_dynamic_period < cfg.audio_block_period)
+		if (written && (media.active || mixer_clock.recovery_step) && m_dynamic_period < cfg.audio_block_period)
 			++uwp_audio::totals.catchup;
 		blanks.advance(m_uwp_started_mask, m_uwp_missing_mask);
 		recovery.track(now, cfg.audio_block_period, !written);
@@ -1131,6 +1146,10 @@ void cell_audio_thread::operator()()
 					grace = {};
 					blanks = {};
 					mixer_clock = {};
+					media = {};
+					media.pictures = uwp_diagnostics::video_decoded.load(std::memory_order_relaxed);
+					media.audio = uwp_audio::totals.pcm_ready.load(std::memory_order_relaxed);
+					limited = false;
 					empty_run = quiet_run = partial_run = {};
 					m_uwp_queue_pressure = 0;
 					recovery.restart(cfg.desired_buffer_duration, uwp_audio::totals.missing_us.load(), !m_counter);
@@ -1253,9 +1272,23 @@ void cell_audio_thread::operator()()
 					const bool ahead = (m_uwp_ahead & m_uwp_started_mask) == m_uwp_started_mask;
 					m_dynamic_period = mixer_clock.ready_period(cfg.audio_block_period, enqueued_playtime, recovery.target, ahead);
 				}
-				// Never consume a missing, partial or in-progress block early.
+				const bool dormant = cfg.uwp_lbp_media && media.dormant(m_uwp_missing_mask,
+					m_uwp_started_mask & ~m_uwp_missing_mask, m_uwp_ahead);
+				if (cfg.uwp_lbp_media && media.select(timestamp, active_ports,
+					uwp_diagnostics::video_decoded.load(std::memory_order_relaxed),
+					uwp_audio::totals.pcm_ready.load(std::memory_order_relaxed)))
+				{
+					const bool complete = m_uwp_started_mask && (!untouched || dormant) && !in_progress &&
+						!incomplete && !m_uwp_queue_pressure && !m_uwp_near_wrap;
+					const bool ahead = (m_uwp_ahead & m_uwp_started_mask) == m_uwp_started_mask;
+					const auto period = media.period(m_last_period_end, AUDIO_BUFFER_SAMPLES, cfg.audio_sampling_rate,
+						enqueued_playtime, uwp_recovery::emergency_capacity(cfg.desired_buffer_duration), complete, ahead);
+					limited = m_dynamic_period < period;
+					m_dynamic_period = period;
+				}
+				// Do not advance a new hole or an in-progress write early.
 				if (m_dynamic_period < cfg.audio_block_period &&
-					(m_uwp_queue_pressure || untouched || in_progress || incomplete))
+					(m_uwp_queue_pressure || (untouched && !dormant) || in_progress || incomplete))
 					m_dynamic_period = cfg.audio_block_period;
 			}
 			else
@@ -1345,7 +1378,7 @@ void cell_audio_thread::operator()()
 			bool waited_long_enough = false;
 
 #ifdef RPCS3_UWP
-			if (cfg.uwp_recovery_enabled && untouched && !g_cfg.audio.disable_sampling_skip &&
+			if (cfg.uwp_recovery_enabled && !media.active && untouched && !g_cfg.audio.disable_sampling_skip &&
 				grace.defer(m_uwp_missing_mask, time_since_last_period, cfg.audio_block_period, enqueued_playtime,
 					uwp_pacing::signal_pending(), untouched == active_ports, m_uwp_ahead,
 					m_uwp_queue_pressure || m_uwp_near_wrap))
@@ -1358,7 +1391,7 @@ void cell_audio_thread::operator()()
 			// A left-only stream can miss every marker. At the ordinary
 			// discard point, check a candidate once before treating it as
 			// absent across MIX events. Never shorten an in-progress write.
-			const u32 salvage = untouched == active_ports ? m_uwp_missing_mask :
+			const u32 salvage = (media.active || untouched == active_ports) ? m_uwp_missing_mask :
 				m_uwp_missing_mask & (grace.partial.candidate | grace.partial.follow);
 			if (cfg.uwp_recovery_enabled && salvage && !g_cfg.audio.disable_sampling_skip)
 			{
@@ -1379,9 +1412,19 @@ void cell_audio_thread::operator()()
 			}
 			if (cfg.uwp_recovery_enabled && untouched == active_ports && !g_cfg.audio.disable_sampling_skip)
 			{
+				if (media.active && grace.last_written && media.wait_for_writer(timestamp, enqueued_playtime,
+					uwp_pacing::signal_pending(), m_uwp_queue_pressure || m_uwp_near_wrap || m_uwp_ahead))
+				{
+					grace.waiting |= grace.last_written;
+					grace.guarded |= grace.last_written;
+					thread_ctrl::wait_for(500);
+					continue;
+				}
 				finish_grace(0, timestamp);
 				++uwp_audio::totals.empty_blocks;
-				const bool covered = grace.bridge(enqueued_playtime, cfg.audio_block_period);
+				// Keep the movie on its original timeline. A hole in
+				// input cannot be repaid by speeding up the next line.
+				const bool covered = !media.active && grace.bridge(enqueued_playtime, cfg.audio_block_period);
 				if (covered)
 				{
 					// The next queue observation accounts for the borrowed
@@ -1476,7 +1519,7 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 			if (cfg.uwp_recovery_enabled)
 			{
-				if (m_dynamic_period < mixer_clock.interval)
+				if (!media.active && m_dynamic_period < mixer_clock.interval)
 				{
 					mixer_clock.accept(m_dynamic_period);
 					++uwp_audio::totals.accelerated;
@@ -1556,7 +1599,7 @@ void cell_audio_thread::operator()()
 			if (quiet && m_uwp_missing_mask) ++uwp_audio::totals.partial_quiet;
 			quiet_run.record(quiet, uwp_audio::totals.quiet_peak);
 			if (quiet) ++uwp_audio::totals.quiet_blocks;
-			if (quiet && m_uwp_missing_mask && cfg.uwp_recovery_enabled &&
+			if (!media.active && quiet && m_uwp_missing_mask && cfg.uwp_recovery_enabled &&
 				blanks.bridge(grace.starved != 0, uwp_pacing::signal_pending(),
 					m_uwp_queue_pressure || m_uwp_near_wrap, m_uwp_ahead,
 					ringbuffer->get_enqueued_playtime(), buf, cfg.audio_buffer_length))
@@ -1703,6 +1746,9 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 	// Reset out_buffer
 	std::memset(out_buffer, 0, out_buffer_sz * sizeof(float));
 
+#ifdef RPCS3_UWP
+	unsigned ordinal = 0;
+#endif
 	// mixing
 	for (audio_port& port : ports)
 	{
@@ -1717,6 +1763,9 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 		// spread port volume changes over 13ms
 #ifdef RPCS3_UWP
 		// cellAudioSetPortLevel holds the same mutex. A block needs only one load.
+		// Attribute activity by active port order, without storing samples.
+		const bool other = ordinal++ != 0;
+		bool has_audio = false, center_used = false;
 		const auto param = port.level_set.load();
 		auto step_volume = [master_volume, &m, param, increment = param.inc](audio_port& channel) mutable
 		{
@@ -1752,15 +1801,28 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 		};
 #endif
 
+		const auto scaled = [&](float value)
+		{
+			const float sample = value * m;
+#ifdef RPCS3_UWP
+			if (cfg.uwp_lbp_media)
+			{
+				const float clean = uwp_audio::finite_sample(sample);
+				has_audio |= std::abs(clean) > 0.0001f;
+				return clean;
+			}
+#endif
+			return sample;
+		};
+
 		if (port.num_channels == 2)
 		{
 			for (u32 out = 0, in = 0; out < out_buffer_sz; out += out_channels, in += 2)
 			{
 				step_volume(port);
 
-				const float left  = buf[in + 0] * m;
-				const float right = buf[in + 1] * m;
-
+				const float left  = scaled(buf[in + 0]);
+				const float right = scaled(buf[in + 1]);
 				out_buffer[out + 0] += left;
 				out_buffer[out + 1] += right;
 			}
@@ -1771,15 +1833,27 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 			{
 				step_volume(port);
 
-				const float left       = buf[in + 0] * m;
-				const float right      = buf[in + 1] * m;
-				const float center     = buf[in + 2] * m;
-				const float low_freq   = buf[in + 3] * m;
-				const float side_left  = buf[in + 4] * m;
-				const float side_right = buf[in + 5] * m;
-				const float rear_left  = buf[in + 6] * m;
-				const float rear_right = buf[in + 7] * m;
+				const float left       = scaled(buf[in + 0]);
+				const float right      = scaled(buf[in + 1]);
+				const float center     = scaled(buf[in + 2]);
+				const float low_freq   = scaled(buf[in + 3]);
+				const float side_left  = scaled(buf[in + 4]);
+				const float side_right = scaled(buf[in + 5]);
+				const float rear_left  = scaled(buf[in + 6]);
+				const float rear_right = scaled(buf[in + 7]);
 
+#ifdef RPCS3_UWP
+				if constexpr (out_channels == 2 && downmix != AudioChannelCnt::STEREO)
+				{
+					if (cfg.uwp_lbp_media)
+					{
+						center_used |= std::abs(center) > 0.0001f;
+						out_buffer[out + 0] += uwp_audio::stereo_fold(left, center, side_left, rear_left);
+						out_buffer[out + 1] += uwp_audio::stereo_fold(right, center, side_right, rear_right);
+						continue;
+					}
+				}
+#endif
 				if constexpr (downmix == AudioChannelCnt::STEREO)
 				{
 					// Don't mix in the lfe as per dolby specification and based on documentation
@@ -1823,6 +1897,13 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 						{
 							out_buffer[out + 4] += side_left;
 							out_buffer[out + 5] += side_right;
+#ifdef RPCS3_UWP
+							if (cfg.uwp_lbp_media)
+							{
+								out_buffer[out + 4] += rear_left;
+								out_buffer[out + 5] += rear_right;
+							}
+#endif
 						}
 						else
 						{
@@ -1841,7 +1922,7 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 			{
 				step_volume(port);
 
-				const float sample = buf[in] * m;
+				const float sample = scaled(buf[in]);
 				out_buffer[out + 0] += sample;
 				out_buffer[out + 1] += sample;
 			}
@@ -1850,6 +1931,15 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 		{
 			fmt::throw_exception("Unknown channel count (port=%u, channel=%d)", port.number, port.num_channels);
 		}
+#ifdef RPCS3_UWP
+		if (cfg.uwp_lbp_media)
+		{
+			if (center_used) ++uwp_audio::totals.center_blocks;
+			if (has_audio) ++(other ? uwp_audio::totals.other_sound : uwp_audio::totals.primary_sound);
+			if (other && !(m_uwp_missing_mask & (1u << port.number))) ++uwp_audio::totals.other_written;
+			if (other && m == 0.0f) ++uwp_audio::totals.other_muted;
+		}
+#endif
 	}
 }
 

@@ -7,6 +7,13 @@
 
 namespace uwp_playback
 {
+	// cellVdec waits only while size > max. Wake on the pop that makes
+	// the producer runnable, before it pays another 10 ms poll.
+	inline constexpr bool freed_slot(std::size_t after_pop, std::size_t maximum)
+	{
+		return after_pop == maximum;
+	}
+
 	// Reuse the constant alpha channel until either its size or value changes.
 	class alpha_plane
 	{

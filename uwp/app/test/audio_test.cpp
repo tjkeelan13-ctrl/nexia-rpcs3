@@ -58,6 +58,20 @@ namespace
 
 int main()
 {
+	{
+		using namespace uwp_audio;
+		assert(finite_sample(NAN) == 0.f && finite_sample(INFINITY) == 0.f && finite_sample(-0.25f) == -0.25f);
+		assert(stereo_fold(0.7f, 0, 0, 0) == 0.7f);
+		assert(std::abs(stereo_fold(0, 1, 0, 0) - 0.70710678f) < 1e-6f);
+		assert(stereo_fold(0, 0, 1, 0) == 0.5f && stereo_fold(0, 0, 0, -1) == -0.5f);
+		assert(stereo_fold(0.9f, 1, 1, 0) == 1.f && stereo_fold(-0.9f, -1, 0, -1) == -1.f);
+		assert(stereo_fold(0.3f, 0, 1, -1) == 0.3f);
+		static_assert(speaker_mask(1) == 0 && speaker_mask(2) == 0 && speaker_mask(3) == 11 &&
+			speaker_mask(4) == 51 && speaker_mask(5) == 59 && speaker_mask(6) == 0x60f && speaker_mask(8) == 0x63f);
+		float quad[]{1, 2, 4, 5, 3, 6, 7, 9, 10, 8};
+		order_quad_lfe(quad, 2);
+		for (unsigned i = 0; i < 10; ++i) assert(quad[i] == i + 1.f);
+	}
 	float samples[512]{};
 	assert(uwp_audio::quiet_mix(samples, 512));
 	samples[511] = -0.25f;

@@ -8,6 +8,9 @@
 
 int main()
 {
+	static_assert(!uwp_playback::freed_slot(61, 60));
+	static_assert(uwp_playback::freed_slot(60, 60));
+	static_assert(!uwp_playback::freed_slot(59, 60));
 	// Compare every visible byte with a reference planar image including odd pitches
 	// and check that output padding never changes.
 	for (const auto width : {2, 16, 1280, 1920})

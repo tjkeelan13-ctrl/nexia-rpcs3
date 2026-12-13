@@ -2,6 +2,44 @@
 #include <cassert>
 int main()
 {
+	{
+		uwp_recovery::media_clock clock;
+		assert(!clock.select(1, 1, 0, 0));
+		assert(clock.select(2, 1, 1, 0));
+		assert(clock.select(500'001, 1, 1, 0));
+		assert(!clock.select(500'002, 1, 1, 0));
+		assert(clock.select(500'003, 1, 1, 1));
+		assert(!clock.select(500'004, 0, 1, 1));
+		assert(clock.select(1'500'000, 2, 1, 1));
+		uwp_recovery::us last = 1'500'000;
+		for (unsigned i = 0; i < 5625; ++i)
+		{
+			const auto tick = clock.period(last, 256, 48000, 50'000, 180'000, true, true);
+			assert(tick == (i % 3 == 2 ? 5334 : 5333));
+			assert(clock.period(last, 256, 48000, 10'000, 180'000, false, false) == tick);
+			last += tick;
+		}
+		assert(last == 31'500'000);
+		assert(clock.period(last + 80'000, 256, 48000, 60'000, 180'000, false, true) == 5333);
+		assert(clock.period(last + 80'000, 256, 48000, 60'000, 180'000, true, true) == 2666);
+		assert(clock.period(last + 80'000, 256, 48000, 195'000, 180'000, true, true) > 5333);
+		assert(clock.period(last + 500'000, 256, 48000, 10'000, 180'000, true, true) == 5333);
+		assert(!clock.select(last + 500'000, 1, 1, 1));
+		assert(!clock.due && !clock.fraction);
+		assert(!clock.wait_for_writer(0, 100'000, false, false));
+		assert(!clock.wait_for_writer(0, 100'000, true, true));
+		assert(!clock.wait_for_writer(0, 60'000, true, false));
+		assert(clock.wait_for_writer(10, 100'000, true, false));
+		assert(!clock.wait_for_writer(60'010, 180'000, true, false));
+		clock.finish(60'010, 3, false);
+		assert(!clock.wait_for_writer(1'800'010, 180'000, true, false));
+		assert(clock.wait_for_writer(2'060'010, 180'000, true, false));
+		clock.finish(2'065'010, 0, true);
+		for (unsigned i = 0; i < 9; ++i) clock.finish(2'070'010 + i * 5333, 2, true);
+		assert(clock.dormant(2, 1, 1) && !clock.dormant(2, 1, 2) && !clock.dormant(1, 2, 2));
+		clock.finish(2'120'000, 0, true);
+		assert(!clock.dormant(2, 1, 1));
+	}
 	using namespace uwp_recovery;
 	static_assert(parse("bad") == mode::lbp && parse("Off") == mode::off && parse(label(mode::all)) == mode::all);
 	for (const char* title : {"LittleBigPlanet™", "LittleBigPlanet 2", "LittleBigPlanet™3", "LittleBigPlanet Game of the Year Edition"})

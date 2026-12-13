@@ -293,6 +293,7 @@ struct cell_audio_config
 	bool time_stretching_enabled = false;
 #ifdef RPCS3_UWP
 	bool uwp_recovery_enabled = false;
+	bool uwp_lbp_media = false;
 #endif
 
 	f32 time_stretching_threshold = 0.0f; // we only apply time stretching below this buffer fill rate (adjusted for average period)

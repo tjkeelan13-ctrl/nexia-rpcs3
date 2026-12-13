@@ -2126,6 +2126,24 @@ void spu_thread::push_in_mbox(u32 value)
 }
 
 #ifdef RPCS3_UWP
+#if defined(ARCH_X64)
+template <typename T, usz Align>
+static inline void uwp_monitor_worker(const atomic_t<T, Align>& word, T observed)
+{
+	utils::spin_on_cacheline_once(word, observed, 30);
+	bool changed = word.load() != observed;
+	if (!changed && uwp_pacing::producer.productive && uwp_pacing::signal_pending() &&
+		uwp_pacing::producer.retry(get_system_time()))
+	{
+		utils::spin_on_cacheline_once(word, observed, 30);
+		changed = word.load() != observed;
+		uwp_pacing::extra_checks.fetch_add(1, std::memory_order_relaxed);
+		if (changed) uwp_pacing::extra_hits.fetch_add(1, std::memory_order_relaxed);
+	}
+	uwp_pacing::end_probe(changed);
+}
+#endif
+
 static inline void uwp_worker_woke(u32 line, u64 stamp, const atomic_t<u32>& flag, u32 observed)
 {
 #if defined(ARCH_X64)
@@ -4640,8 +4658,7 @@ bool spu_thread::process_mfc_cmd()
 							if (uwp_pacing::producer.credit && uwp_pacing::signal_pending() &&
 								utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
 							{
-								utils::spin_on_cacheline_once(signal, static_cast<u32>(flag_val), 30);
-								uwp_pacing::end_probe(signal.load() != flag_val);
+								uwp_monitor_worker(signal, static_cast<u32>(flag_val));
 							}
 							else
 #endif
@@ -6018,8 +6035,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 				{
 					auto& reservation = vm::reservation_acquire(raddr);
 					const u64 observed = rtime;
-					utils::spin_on_cacheline_once(reservation, observed, 30);
-					uwp_pacing::end_probe(reservation.load() != observed);
+					uwp_monitor_worker(reservation, observed);
 					continue;
 				}
 #endif

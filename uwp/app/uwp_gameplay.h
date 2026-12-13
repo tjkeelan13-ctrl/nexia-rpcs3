@@ -14,7 +14,7 @@ namespace uwp_gameplay
 {
 	using word = std::uint32_t;
 	using wide = std::uint64_t;
-	using row = std::array<word, 140>;
+	using row = std::array<word, 156>;
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
@@ -42,6 +42,10 @@ namespace uwp_gameplay
 		word partial_covered{}, starvation_skips{}, direct_blocks{}, queue_samples{};
 		wide queue_us{};
 		word stamp_exits{}, short_monitors{}, late_timers{};
+		word media_ticks{}, multi_ticks{}, media_limited{}, center_blocks{};
+		word primary_sound{}, other_sound{}, other_written{}, other_muted{};
+		word pcm_ready{}, pcm_taken{}, pcm_errors{}, pcm_empty{};
+		word video_decoded{}, video_output{}, extra_checks{}, extra_hits{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -61,7 +65,12 @@ namespace uwp_gameplay
 			a.send_peak.exchange(0), a.tag_peak.exchange(0), a.long_sleeps.load(), a.long_sends.load(),
 			a.partial_covered.load(), a.starvation_skips.load(), a.direct_blocks.load(),
 			a.queue_samples.load(), a.queue_us.load(), uwp_pacing::stamp_exits.load(),
-			uwp_pacing::short_monitors.load(), uwp_pacing::late_timers.load()};
+			uwp_pacing::short_monitors.load(), uwp_pacing::late_timers.load(),
+			a.media_ticks.load(), a.multi_ticks.load(), a.media_limited.load(), a.center_blocks.load(),
+			a.primary_sound.load(), a.other_sound.load(), a.other_written.load(), a.other_muted.load(),
+			a.pcm_ready.load(), a.pcm_taken.load(), a.pcm_errors.load(), a.pcm_empty.load(),
+			uwp_diagnostics::video_decoded.load(), uwp_diagnostics::video_output.load(),
+			uwp_pacing::extra_checks.load(), uwp_pacing::extra_hits.load()};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -216,6 +225,22 @@ namespace uwp_gameplay
 			data[137] += narrow(delta(now.stamp_exits, prev.stamp_exits));
 			data[138] += narrow(delta(now.short_monitors, prev.short_monitors));
 			data[139] += narrow(delta(now.late_timers, prev.late_timers));
+			data[140] += narrow(delta(now.media_ticks, prev.media_ticks));
+			data[141] += narrow(delta(now.multi_ticks, prev.multi_ticks));
+			data[142] += narrow(delta(now.media_limited, prev.media_limited));
+			data[143] += narrow(delta(now.center_blocks, prev.center_blocks));
+			data[144] += narrow(delta(now.primary_sound, prev.primary_sound));
+			data[145] += narrow(delta(now.other_sound, prev.other_sound));
+			data[146] += narrow(delta(now.other_written, prev.other_written));
+			data[147] += narrow(delta(now.other_muted, prev.other_muted));
+			data[148] += narrow(delta(now.pcm_ready, prev.pcm_ready));
+			data[149] += narrow(delta(now.pcm_taken, prev.pcm_taken));
+			data[150] += narrow(delta(now.pcm_errors, prev.pcm_errors));
+			data[151] += narrow(delta(now.pcm_empty, prev.pcm_empty));
+			data[152] += narrow(delta(now.video_decoded, prev.video_decoded));
+			data[153] += narrow(delta(now.video_output, prev.video_output));
+			data[154] += narrow(delta(now.extra_checks, prev.extra_checks));
+			data[155] += narrow(delta(now.extra_hits, prev.extra_hits));
 			data[15] += narrow(delta(now.pipelines, prev.pipelines));
 			data[16] += narrow(delta(now.spu, prev.spu));
 			requested += delta(now.requested, prev.requested);

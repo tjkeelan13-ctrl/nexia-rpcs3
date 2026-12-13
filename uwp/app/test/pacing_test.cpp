@@ -4,6 +4,24 @@
 
 int main()
 {
+	{
+		uwp_pacing::producer_budget worker;
+		worker.signaled(10);
+		assert(worker.take(11) && !worker.retry(12));
+		worker.completed(true);
+		assert(worker.take(13) && worker.retry(43) && !worker.retry(44));
+		assert(worker.remaining == 21);
+		worker.completed(true);
+		assert(!worker.retry(50'011));
+		uwp_pacing::sleep_budget timer;
+		assert(!timer.allow(1, 400, 500, true, true));
+		timer.late(2);
+		for (unsigned i = 0; i < 10; ++i) assert(timer.allow(3 + 400 * i, 400, 500, true, true));
+		assert(!timer.allow(4003, 400, 500, true, true));
+		assert(!timer.allow(34'003, 400, 500, true, false));
+		assert(!timer.allow(34'003, 400, 500, false, true));
+		assert(!timer.allow(250'002, 400, 500, true, true));
+	}
 	using namespace uwp_pacing;
 	begin("BCUS98148", "LittleBigPlanet");
 	assert(active);

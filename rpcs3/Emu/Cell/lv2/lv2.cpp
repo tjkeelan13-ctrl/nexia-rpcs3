@@ -2204,7 +2204,7 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 	auto old_state = +state;
 
 #if defined(RPCS3_UWP) && defined(ARCH_X64)
-	bool tried_monitor = false;
+	unsigned monitors = 0;
 #endif
 	auto wait_for = [&](u64 timeout)
 	{
@@ -2256,11 +2256,12 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 #if defined(RPCS3_UWP) && defined(ARCH_X64)
 			// Check the CPU state and deadline again through the normal
 			// loop, including on interrupts and spurious monitor wakes.
-			if (!tried_monitor && !passed && cpu && is_usleep && uwp_pacing::signal_pending() &&
-				uwp_pacing::short_sleep.allow(start_time, remaining, host_min_quantum, utils::has_um_wait(), true))
+			// Charge the original duration once. If a monitor wakes early
+			// recheck the CPU flags and only wait out the original deadline.
+			if (cpu && is_usleep && monitors < 4 && uwp_pacing::signal_pending() &&
+				(monitors || (!passed && uwp_pacing::short_sleep.allow(start_time, remaining, host_min_quantum, utils::has_um_wait(), true))))
 			{
-				tried_monitor = true;
-				uwp_pacing::short_monitors.fetch_add(1, std::memory_order_relaxed);
+				if (!monitors++) uwp_pacing::short_monitors.fetch_add(1, std::memory_order_relaxed);
 				utils::spin_on_cacheline_once(state, old_state, remaining);
 			}
 			else
@@ -2309,7 +2310,10 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 	}
 #ifdef RPCS3_UWP
 	if (cpu && is_usleep && usec <= 1'000 && passed > usec + 1'000 && uwp_pacing::active.load(std::memory_order_relaxed))
+	{
 		uwp_pacing::late_timers.fetch_add(1, std::memory_order_relaxed);
+		uwp_pacing::short_sleep.late(start_time + passed);
+	}
 #endif
 	return true;
 }

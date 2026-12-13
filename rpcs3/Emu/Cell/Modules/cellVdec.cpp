@@ -1953,8 +1953,12 @@ error_code cellVdecGetPictureExt(ppu_thread& ppu, u32 handle, vm::cptr<CellVdecP
 		sequence_id = vdec->seq_id;
 
 		vdec->out_queue.pop_front();
+#ifdef RPCS3_UWP
+		notify = uwp_playback::freed_slot(vdec->out_queue.size(), vdec->out_max);
+#else
 		if (vdec->out_queue.size() + 1 == vdec->out_max)
 			notify = true;
+#endif
 	}
 
 	if (notify)

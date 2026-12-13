@@ -648,3 +648,28 @@ Start **View + Menu → 30-second test** just before the customization tutorial 
 Warm the caches, then start **View + Menu → 30-second test** just before the customization narration. Keep the same scene and player count. Listen for complete sentences, gaps in the music and any extra sound delay. Compare the count of gaps over 50 ms, **Max** and **Sync max** against the previous run. The goals are 30 FPS, at most 50 ms per frame and at most 30 ms for sync. **Audio short** measures device starvation. Missing game audio can still be audible when this reads zero.
 
 If paired reports are enabled, gameplay fields 132–139 add counts of covered zero partial mixes, newly missing ports during backoff, direct blocks committed during playback, mean queued microseconds and its sample count, reservation rechecks, short hardware waits and short sleeps over 1 ms late. These are numeric summaries. They contain no sound recordings.
+
+## Xbox beta 0.1.35.46
+
+### Customization TV and other mixed audio
+
+This update builds on .45. It keeps LittleBigPlanet 1–3 at **100% tempo** and leaves the rendering settings alone. Update the installed package in place. Keep the same storage connected and retain **App type → Game** in Dev Home.
+
+- Keep **Audio recovery → LittleBigPlanet**, buffering on, and a **100 ms** base, then restart the game. The media changes need recovery and a base of at least 75 ms. Other games keep their normal guest mixer.
+- Mono goes to both fronts. Stereo keeps its left and right gain. An eight-channel port going to stereo now includes the center in both speakers and the side and rear channels on their respective sides, even when the guest requested no downmix or Type B. This fallback preserves front gain and limits extra signal to available headroom. Explicit Type A still uses the PS3 stereo coefficients.
+- 5.1 picks up the rear pair. Native 7.1 keeps side and rear separate. The bass effects channel stays separate on layouts that carry it and is excluded from ordinary stereo. The Xbox output now specifies multichannel speaker positions and corrects the 4.1 bass position. It retries the legacy format if necessary.
+- A malformed sample is isolated to its own input. Before clearing a missing port, the media mixer also checks for samples between the ordinary write markers. Port mute and gain ramps still apply.
+
+### Scheduling during playback
+
+Multiple active ports or recent audio/video decoding select a clock based on 256 frames per guest block. At 48 kHz that means 5,625 advances in 30 seconds of uninterrupted playback. A low device buffer alone no longer makes the guest run through dialogue early. After a scheduling interruption, complete blocks can recover elapsed time. A consistently dormant port can also allow catch-up if every supplying port has its next block ready.
+
+If every port stops supplying audio while a frame is waiting for a signal, the mixer can briefly use already queued sound to give the writer time. This needs more than 60 ms queued, ends on a return or signal release, keeps a three-callback margin, and stops after at most 60 ms. A failed attempt causes a two-second backoff. No other track has to wait for an absent voice. A genuinely absent block can still sound silent. Blank media slots occupy their time, so repeated source gaps can be more apparent than in .45.
+
+**LBP frame pacing → Low latency** gives a recently productive worker one more check inside the existing probe budget. A thread with measured timer overruns can use more short, interruptible waits while a frame is pending. The video queue wakes a waiting decoder when it first has space. None of these paths bypass the game's synchronization signal.
+
+### Checking a run
+
+Start **View + Menu → 30-second test** just before the customization TV starts talking. Listen to the complete first sentence, the music underneath, and the next line. Check whether sound follows the picture. Compare the same scene with the same player count and warm caches. Check maximum frame time, gaps over 50 ms, and waits over 30 ms. A zero output shortage only means the device received enough samples. Those samples can include silence.
+
+With reports enabled, fields 140–155 count media periods, multi-port periods, limited refills, center fallback blocks, signal on the first and other ports, later port writes and mutes, decoded audio available and read, errors and empty reads, video pictures decoded and output, and extra worker probes and hits. Active port order can change. A game can decode privately and bypass the decoder counters. The report contains no audio samples, recordings or speaker identities.

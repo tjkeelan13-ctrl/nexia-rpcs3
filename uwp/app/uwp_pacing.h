@@ -14,6 +14,7 @@ namespace uwp_pacing
 	inline std::atomic<word> read_peak{};
 	// Cumulative counters. Sample differences on submission as with audio.
 	inline std::atomic<word> stamp_exits{}, short_monitors{}, late_timers{};
+	inline std::atomic<word> extra_checks{}, extra_hits{};
 	// Single RSX consumer. Low 32 bits hold the local label, high 32 the
 	// first overlapping SPU write's timestamp. Never export the address.
 	alignas(64) inline std::atomic<us> watched_label{};
@@ -35,6 +36,7 @@ namespace uwp_pacing
 	{
 		us expires{}, refill_at{}, next_handoff{};
 		unsigned credit{}, remaining{};
+		bool productive{};
 		void signaled(us now)
 		{
 			expires = now + 50'000;
@@ -47,6 +49,7 @@ namespace uwp_pacing
 			// the same 24-probe ceiling, even across a change of role.
 			if (now < next_handoff || (credit && now < expires)) return false;
 			if (now < refill_at && !remaining) return false;
+			productive = false;
 			credit = 1;
 			expires = next_handoff = now + 4'000;
 			return true;
@@ -66,8 +69,18 @@ namespace uwp_pacing
 			return true;
 		}
 
+		// A worker which just handed off successfully may spend one more
+		// 30 us slot on the same handoff. Share the 24-slot time budget.
+		bool retry(us now)
+		{
+			if (!productive || !remaining || now >= refill_at || now >= expires) return false;
+			--remaining;
+			productive = false;
+			return true;
+		}
 		void completed(bool changed)
 		{
+			productive = changed;
 			if (changed) credit = std::min(credit + 1, 4u);
 		}
 	};
@@ -135,20 +148,22 @@ namespace uwp_pacing
 	};
 	inline thread_local scan_order reservation_scan;
 
-	// Xbox OS parks shorter than a tick can lose a full tick. Use a
-	// single interruptible hardware monitor for short guest usleeps
-	// on a frame dependency. Never change a requested guest duration.
+	// A very short OS sleep can cost a full timer tick on Xbox. Keep
+	// the normal limit unless short guest sleeps have actually been
+	// late on this same thread. Use only during a pending frame wait.
 	struct sleep_budget
 	{
-		us refill{}, remaining{};
+		us refill{}, remaining{}, late_until{};
+		void late(us now) { late_until = now + 250'000; }
 		bool allow(us now, us request, us quantum, bool hardware, bool pending)
 		{
-			if (!pending || !hardware || quantum != 500 || request <= quantum || request > 1'000)
+			if (!pending || !hardware || quantum != 500 || !request || request > 1'000 ||
+				(request <= quantum && now >= late_until))
 				return false;
 			if (now >= refill)
 			{
 				refill = now + 33'333;
-				remaining = 2'000;
+				remaining = now < late_until ? 4'000 : 2'000;
 			}
 			if (remaining < request) return false;
 			remaining -= request;

@@ -150,6 +150,94 @@ namespace uwp_recovery
 
 	};
 
+	// During a movie or a multi-port mix the guest must see the same
+	// 256-sample clock as the decoder. Refilling a host queue is not a
+	// reason to consume another guest slot. Carry the fractional part
+	// (5333, 5333, 5334 us at 48 kHz) and charge each index exactly once.
+	struct media_clock
+	{
+		us previous{}, due{}, fraction{}, through{};
+		us wait_until{}, retry_at{};
+		unsigned pictures{}, audio{}, missing{}, repeats{};
+		bool active{};
+
+		bool select(us now, unsigned ports, unsigned frames, unsigned pcm)
+		{
+			if (frames != pictures || pcm != audio)
+				through = now + 500'000;
+			pictures = frames;
+			audio = pcm;
+			const bool use = ports > 1 || (ports && now < through);
+			if (!use && active)
+			{
+				previous = due = fraction = wait_until = retry_at = 0;
+				missing = repeats = 0;
+			}
+			active = use;
+			return use;
+		}
+
+		// Only a stalled *whole* mix can borrow time. Do not hold up
+		// a ready channel, a queued successor or a guest awaiting MIX.
+		// Poll the tags and the frame dependency again each half ms.
+		bool wait_for_writer(us now, us queued, bool pending, bool pressure)
+		{
+			constexpr us floor = 30'000; // Keep at least three device callbacks.
+			if (pressure || !pending || queued <= floor || now < retry_at) return false;
+			if (!wait_until)
+			{
+				if (queued <= 60'000) return false;
+				wait_until = now + std::min<us>(60'000, queued - floor);
+			}
+			return now < wait_until;
+		}
+
+		void finish(us now, unsigned absent, bool written)
+		{
+			// A producer that needs the next event cannot be helped by
+			// waiting again on every slot. Back off after a failed probe.
+			if (wait_until && !written) retry_at = now + 2'000'000;
+			wait_until = 0;
+			repeats = written && absent && absent == missing ? std::min(repeats + 1, 8u) : 0;
+			missing = absent;
+		}
+
+		// A continuously dormant port must not leave the active port
+		// behind forever after a scheduling interruption. Require a
+		// ready successor on every supplying port before catching up.
+		bool dormant(unsigned absent, unsigned supplied, unsigned ahead) const
+		{
+			return repeats >= 8 && missing == absent && supplied && (ahead & supplied) == supplied;
+		}
+
+		us period(us last, us samples, us rate, us queued, us ceiling, bool complete, bool ahead)
+		{
+			const us numerator = samples * 1'000'000;
+			const us tick = numerator / rate;
+			if (!due || last != previous)
+			{
+				// Rebase across suspension or a stopped device. Retire no
+				// more than one queue of backlog, even after a long pause.
+				if (!due || last < previous || (last > due && last - due > ceiling))
+				{
+					due = last;
+					fraction = 0;
+				}
+				previous = last;
+				fraction += numerator;
+				due += fraction / rate;
+				fraction %= rate;
+			}
+			const us left = due > last ? due - last : 0;
+			// Catch up genuine lateness using only completed slots. A
+			// partial mix still gets a full period for its other writer.
+			const us minimum = !complete ? tick : ahead ? tick / 2 : tick - tick / 6;
+			if (queued > ceiling + 10'000)
+				return std::max(left, tick + std::min(tick / 5, (queued - ceiling) / 10));
+			return std::max(left, minimum);
+		}
+	};
+
 	// Recover missed mixer time gradually, only as long as real blocks
 	// arrive and the output queue has space. Each advance still corresponds
 	// to one guest period. Repeated tag polls must not change the deadline.
