@@ -11,6 +11,8 @@ on:
       - 'uwp/package/AppxManifest.xml'
       - 'uwp/app/uwp_frontend.*'
       - 'uwp/app/uwp_main.cpp'
+      - 'uwp/app/uwp_heap_guard.*'
+      - 'uwp/app/uwp_d3d12_watch.cpp'
       - 'uwp/app/uwp_xmb.h'
       - 'uwp/app/uwp_couch.h'
       - 'uwp/app/uwp_input.cpp'

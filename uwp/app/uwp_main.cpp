@@ -15,6 +15,7 @@
 #include "uwp_frontend.h"
 #include "uwp_firmware.h"
 #include "uwp_diagnostics.h"
+#include "uwp_heap_guard.h"
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
 #include "uwp_compile_work.h"
@@ -645,7 +646,10 @@ namespace
 		UINT64 limit = 0;
 		const UINT64 usage = get_app_memory_usage(&limit);
 		sys_log.notice("UWP: app memory %.3f GB of %.3f GB (%s)", usage / 1073741824.0, limit / 1073741824.0, when);
-		log_memory_breakdown();
+		// A process-wide VirtualQuery walk, per-allocation hash table and
+		// sort can stall main-thread requests while the game is running.
+		if (uwp_heap::detailed.load(std::memory_order_relaxed))
+			log_memory_breakdown();
 		// Also in a small file of its own: the console ends an app silently when it runs out of
 		// memory, and RPCS3.log may have stopped at its size cap long before that.
 		if (fs::file f{g_local_dir + "memory.log", fs::write + fs::create + fs::append})
@@ -877,6 +881,7 @@ namespace
 	{
 		{
 			g_local_dir = get_local_state_dir();
+			uwp_heap::detailed = fs::is_file(g_local_dir + "detailed_memory");
 
 			// Desktop RPCS3 starts Winsock in main(); without it every guest socket call fails
 			// with WSANOTINITIALISED (10093), which sys_net treats as fatal (seen in the XMB).

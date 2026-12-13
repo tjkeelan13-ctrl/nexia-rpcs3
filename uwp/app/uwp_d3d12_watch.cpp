@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <mutex>
 #include <unordered_map>
+#include "uwp_heap_guard.h"
 
 extern "C" void* uwp_lazy_lookup(const wchar_t* dll, const char* name);
 
@@ -337,6 +338,10 @@ namespace
 // Called once before the Vulkan device is created (Dozen has loaded d3d12.dll by then).
 extern "C" void uwp_d3d12_watch_install()
 {
+	// Resource lifetime tracing takes a shared lock on create/release.
+	// Normal runs use the independent app and Vulkan memory budgets.
+	if (!uwp_heap::detailed.load(std::memory_order_relaxed))
+		return;
 	static bool done = false;
 	if (done)
 		return;

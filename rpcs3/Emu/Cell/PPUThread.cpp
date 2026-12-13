@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_xmb.h"
 #endif
 #include "Utilities/ppu_patch.h"
@@ -27,6 +28,9 @@
 #include "PPUDisAsm.h"
 #include "Common.h"
 #include "SPURecompiler.h"
+#ifdef RPCS3_UWP
+#include "SPUThread.h"
+#endif
 #include "timers.hpp"
 #include "lv2/sys_sync.h"
 #include "lv2/sys_prx.h"
@@ -3789,7 +3793,19 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 			{
 				// Postpone notifications if there is no pending one OR if there is likely a complex operation on reservation going on
 				// Which consists of multiple used addresses
-				if (ppu.res_notify_postpone_streak <= 4)
+				bool postpone = ppu.res_notify_postpone_streak <= 4;
+#ifdef RPCS3_UWP
+				// During an outstanding LBP label wait, a worker may need this
+				// store before it can finish the frame. Take the normal immediate
+				// notification path, preserving any earlier deferred wake below.
+				if (postpone && (!notify || (notify & -128) == (addr & -128)) &&
+					uwp_pacing::prompt_spu(addr, new_data != old_data, spu_thread::g_spu_waiters_by_value))
+				{
+					postpone = false;
+					uwp_pacing::ppu_prompts.fetch_add(1, std::memory_order_relaxed);
+				}
+#endif
+				if (postpone)
 				{
 					if (!notify || ((notify & -128) == (addr & -128) && new_data != old_data))
 					{

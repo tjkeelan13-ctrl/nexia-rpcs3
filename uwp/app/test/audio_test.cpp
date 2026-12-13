@@ -67,6 +67,17 @@ int main()
 	samples[0] = 0.001f;
 	assert(!uwp_audio::quiet_mix(samples, 512));
 	using namespace uwp_audio;
+	// Only the left channel was written. The right channel markers are
+	// still negative zero, even though there is real audio between them.
+	std::array<float, 2048> guest{};
+	for (unsigned i = 1; i < 512; i += 102) guest[i] = -0.f;
+	assert(!unmarked_samples(guest.data(), 512));
+	guest[300] = -0.125f;
+	assert(unmarked_samples(guest.data(), 512));
+	guest[300] = 0.f;
+	guest[1026] = 0.25f;
+	assert(!unmarked_samples(guest.data(), 512));
+	assert(unmarked_samples(guest.data(), 2048));
 	for (const float start : {0.f, 1.f})
 	{
 		float gain = start;

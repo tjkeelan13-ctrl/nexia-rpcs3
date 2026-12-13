@@ -2139,9 +2139,7 @@ static inline void uwp_spu_dma_finished(u32 addr, u32 size)
 		return vm::reservation_notifier_count(line, 0) || vm::reservation_notifier_count(line, 128);
 	}, [](u32 line)
 	{
-		for (const auto& slot : spu_thread::g_spu_waiters_by_value)
-			if ((static_cast<u32>(slot.load()) & ~127u) == line) return true;
-		return false;
+		return uwp_pacing::has_spu_waiter(line, spu_thread::g_spu_waiters_by_value);
 	}, [](u32 line)
 	{
 		// The notifier indexes one bit of the timestamp. Cover both

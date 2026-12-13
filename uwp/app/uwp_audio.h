@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 
 namespace uwp_audio
 {
@@ -55,6 +56,20 @@ namespace uwp_audio
 		return true;
 	}
 
+	// All six stereo tags are in the right channel. A left-only signal,
+	// or a short burst between two marks, can leave every tag untouched.
+	// Only inspect a block the mixer is already about to clear as empty.
+	template<typename Sample>
+	inline bool unmarked_samples(const Sample* samples, u32_t count)
+	{
+		for (u32_t i = 0; i < count; ++i)
+		{
+			const float value = samples[i];
+			if (value != 0.f && std::isfinite(value)) return true;
+		}
+		return false;
+	}
+
 	// XAudio owns submitted storage until OnBufferEnd, even across callbacks.
 	// No allocation, waiting, logging or I/O on the audio thread.
 	struct slot_pool
@@ -95,6 +110,7 @@ namespace uwp_audio
 		std::atomic<u32_t> grace_blocks{}, recovered_blocks{}, quiet_blocks{};
 		std::atomic<u32_t> bridged{}, fades{}, front_mix{}, delayed_periods{};
 		std::atomic<u32_t> shallow{}, interrupted{}, catchup{};
+		std::atomic<u32_t> unmarked{}, accelerated{};
 		std::atomic<u64_t> delay_us{};
 		std::atomic<u32_t> target_ms{};
 		std::atomic<bool> stretching{}, recovery{};

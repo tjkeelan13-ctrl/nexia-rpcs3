@@ -58,10 +58,20 @@ int main()
 	assert(mixer.period(1, 5333, 0, 100'000) == 5333); // polling tags
 	assert(mixer.period(5434, 5333, 100'000, 100'000) == 5233);
 	assert(mixer.period(300'000, 5333, 0, 100'000) == 4445);
-	assert(mixer.debt == 53'330 - 622);
+	assert(mixer.debt == 95'994 - 622);
+	const auto debt = mixer.debt;
+	assert(mixer.ready_period(5333, 75'000, 100'000) == 4445);
+	assert(mixer.ready_period(5333, 30'000, 100'000) == 3557);
+	assert(mixer.ready_period(5333, 31'000, 100'000) == 3557);
+	assert(mixer.debt == debt && mixer.due == 304'445);
+	mixer.accept(3557);
+	assert(mixer.debt == debt - 888 && mixer.due == 303'557);
+	mixer.accept(3557);
+	assert(mixer.debt == debt - 888);
 	assert(mixer.period(304'445, 5333, 10'000, 100'000) == 4445);
 	assert(mixer.period(308'890, 5333, 10'000, 100'000, false) == 5333);
 	assert(!mixer.debt && !mixer.recovery_step);
+	assert(mixer.ready_period(5333, 0, 100'000) == 5333);
 	assert(mixer.period(314'223, 5333, 200'000, 100'000) == 6399);
 	reserve r;
 	r.restart(100'000, 91'000, true);

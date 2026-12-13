@@ -1125,7 +1125,7 @@ void cell_audio_thread::operator()()
 			const auto tag_info = count_port_buffer_tags();
 			const u32 active_ports = std::get<0>(tag_info);
 			const u32 in_progress  = std::get<1>(tag_info);
-			const u32 untouched    = std::get<2>(tag_info);
+			u32 untouched          = std::get<2>(tag_info);
 			const u32 incomplete   = std::get<3>(tag_info);
 
 #ifdef RPCS3_UWP
@@ -1157,6 +1157,9 @@ void cell_audio_thread::operator()()
 				if (tempo != frequency_ratio) ringbuffer->set_frequency_ratio(tempo);
 				m_dynamic_period = mixer_clock.period(m_last_period_end, cfg.audio_block_period, enqueued_playtime,
 					recovery.target, !grace.empty_run);
+				// Never accelerate a partially written, silent or late channel.
+				if (active_ports && !untouched && !in_progress && !incomplete)
+					m_dynamic_period = mixer_clock.ready_period(cfg.audio_block_period, enqueued_playtime, recovery.target);
 				// Never clear a late stream just because catch-up advanced
 				// its deadline. Keep polling until the ordinary mix time.
 				if (untouched && m_dynamic_period < cfg.audio_block_period &&
@@ -1244,6 +1247,25 @@ void cell_audio_thread::operator()()
 				// this entirely on the mixer thread, away from XAudio callbacks.
 				thread_ctrl::wait_for(500);
 				continue;
+			}
+			if (cfg.uwp_recovery_enabled && untouched == active_ports && !g_cfg.audio.disable_sampling_skip)
+			{
+				// At the normal discard deadline, salvage untagged audio before
+				// advance() clears the port. A partial mix already reads all
+				// ports, so it never needs this extra scan.
+				std::lock_guard lock(mutex);
+				for (u32 index = 0; index < ports.size(); ++index)
+				{
+					const auto& port = ports[index];
+					if (!(m_uwp_missing_mask & (1u << index)) || port.state != audio_port_state::started ||
+						(port.num_channels != 2 && port.num_channels != 8)) continue;
+					if (uwp_audio::unmarked_samples(get_buffer(port), port.block_size()))
+					{
+						m_uwp_missing_mask &= ~(1u << index);
+						--untouched;
+					}
+				}
+				if (untouched < active_ports) ++uwp_audio::totals.unmarked;
 			}
 			if (cfg.uwp_recovery_enabled && untouched == active_ports && !g_cfg.audio.disable_sampling_skip)
 			{
@@ -1336,6 +1358,11 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 			if (cfg.uwp_recovery_enabled)
 			{
+				if (m_dynamic_period < mixer_clock.interval)
+				{
+					mixer_clock.accept(m_dynamic_period);
+					++uwp_audio::totals.accelerated;
+				}
 				finish_grace(m_uwp_started_mask & ~m_uwp_missing_mask);
 				if (m_uwp_front_mask) ++uwp_audio::totals.front_mix;
 				untouched_expected = uwp_recovery::after_mix(untouched_expected, active_ports);

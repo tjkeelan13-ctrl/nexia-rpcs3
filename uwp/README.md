@@ -171,6 +171,7 @@ Empty files in the app's `LocalState` folder (via Device Portal file explorer):
 - `background_compile` enables extra firmware preparation after the XMB has run for 30 seconds and produced frames. It defaults to off. The older `no_background_compile` override still takes priority. A completed pass is remembered for the firmware, cache location and compilation mode.
 - `xmb_standard` selects normal compilation for Home. Both options are available under **Settings > PS3 Home cache**.
 - `no_network`, `null_audio`, `null_renderer`, `heap_guard`, `ext_host_mem`: debugging switches.
+- `detailed_memory` enables process memory scans, allocation caller totals and Direct3D resource tracing on the next app launch. Remove the file and restart to turn tracing off. Leave it off for gameplay tests.
 - `compile_headroom`, `compile_job_mb`: a new PPU/SPU compile job starts only while
   headroom + job_mb per running job is left of the app's memory (defaults 1280 and 128 MB).
 - `default_timer`: don't raise the system timer resolution (the app raises it to the finest the
@@ -541,3 +542,17 @@ After caching, use **View + Menu → 30-second test** just before the customizat
 ### Optional report fields
 
 The gameplay summary appends eight values to the 96 fields from .38. In order, they count active mixer blocks with less than 30 ms queued, mixer intervals of at least 30 ms, total time beyond the nominal period for intervals of at least 10 ms (microseconds), mixes scheduled with catch-up, reservation wake notifications from SPU transfers, waits on recently learned labels, those waits with another observed write, and frame gaps over 50 ms sharing a delivery interval with a mixer interruption of at least 30 ms. Coincidence does not establish causation. The report contains no audio samples, guest addresses, profile names or game files. Older queued reports remain readable.
+
+## Xbox beta 0.1.35.40
+
+Install over the existing app on the same drive to retain saves, profiles and report pairing. For LittleBigPlanet 1–3, use **Settings → LBP frame pacing → Low latency** and **Audio recovery → LittleBigPlanet** with manual time stretching off. Relaunch the game after changing settings. Resolution, effects and frame limits are unchanged.
+
+- The Xbox shell leaves detailed memory tracing off during normal use. This avoids shared counter updates on every C++ allocation and release, individual Direct3D object tracking and periodic address-space scans. Memory budgets, the memory trend log, crash reporting and heap corruption checks still run. For local debugging, create an empty `LocalState/detailed_memory` file and restart the app. Caller totals cover allocations made after the switch is read. A bounded lookup groups overflow under "other".
+- In Low latency mode, a changed PPU conditional store can notify a waiting SPU immediately when its full cache line matches and the renderer is awaiting a game signal. The worker still checks guest data. A hidden message or cursor manager can now stay registered without forcing a second full-frame transfer. Visible and unknown overlays, captures, scaling and calibration retain the compositor. **Standard** disables both changes.
+- With audio recovery enabled, the mixer can repay up to 18 late periods. Below three quarters of the target reserve, a completely written block can advance by up to an extra sixth of a period. This can temporarily increase mixer work after a stall. The buffer target and pitch limits are unchanged. Before clearing an apparently empty block, the mixer checks for samples between its normal markers. Audio the game never produces cannot be restored.
+
+After caching, run **View + Menu → 30-second test** just before the customization narration with the same player count. Check the number of gaps over 50 ms, **Max**, **Sync max** and **Audio short**. Listen for skipped words and music breaks. Compare a repeat pass through the same section. The goals remain a 50 ms maximum gap and 30 ms maximum sync time.
+
+### Optional .40 report fields
+
+The 104 existing fields are followed by four counts, in order. They record PPU notifications brought forward, blocks with audio outside the normal markers that would have been discarded, complete blocks scheduled for faster refill and direct copies made with only hidden message or cursor overlays present. Older queued reports remain readable. These counters contain no audio, images, addresses or profile names.

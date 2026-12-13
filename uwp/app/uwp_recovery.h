@@ -83,7 +83,7 @@ namespace uwp_recovery
 			const us early = due > last ? std::min(due - last, nominal / 12) : 0;
 			// Do not accumulate time from an empty stream or a full queue.
 			const bool refill = supplied && shortfall > nominal * 2;
-			debt = refill ? std::min(nominal * 10, debt + std::min(late, nominal * 10)) : 0;
+			debt = refill ? std::min(nominal * 18, debt + std::min(late, nominal * 18)) : 0;
 			const us trim = supplied ? std::min(nominal / 20, shortfall / 100) : 0;
 			const us adjust = refill ? std::min(debt, nominal / 6 - trim) :
 				(supplied ? std::min(late, nominal / 12) : 0);
@@ -93,6 +93,25 @@ namespace uwp_recovery
 			previous = last;
 			due = last + interval;
 			return interval;
+		}
+
+		// A second stall can drain the reserve while repaying the first one.
+		// Only shorten fully written blocks, at most one extra sixth of a
+		// period, and stop well before reaching the target. Polls are pure.
+		us ready_period(us nominal, us queued, us target) const
+		{
+			if (!debt || queued >= target * 3 / 4) return interval;
+			return interval - std::min(debt, nominal / 6);
+		}
+
+		void accept(us scheduled)
+		{
+			if (scheduled >= interval) return;
+			const us extra = std::min(debt, interval - scheduled);
+			debt -= extra;
+			due -= extra;
+			recovery_step += extra;
+			interval -= extra;
 		}
 	};
 

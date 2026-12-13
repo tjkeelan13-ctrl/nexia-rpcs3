@@ -16,7 +16,7 @@ namespace uwp_pacing
 	// first overlapping SPU write's timestamp. Never export the address.
 	alignas(64) inline std::atomic<us> watched_label{};
 	inline std::atomic<word> label_signals{}, probes{}, probe_hits{};
-	inline std::atomic<word> reservation_wakes{};
+	inline std::atomic<word> reservation_wakes{}, ppu_prompts{};
 	inline constexpr us sync_target = 30'000;
 
 	// Only a recent writer may briefly monitor its next reservation.
@@ -68,6 +68,28 @@ namespace uwp_pacing
 	inline constexpr bool overlaps_label(word label, word address, word size)
 	{
 		return label && size && us{address} < us{label} + 4 && us{label} < us{address} + size;
+	}
+
+	// The VM notifier hashes multiple reservations to the same bucket.
+	// Check the full 128-byte line in the SPU waiter registry as well.
+	template<typename Slots>
+	inline bool has_spu_waiter(word line, const Slots& slots)
+	{
+		for (const auto& slot : slots)
+		{
+			const word entry = static_cast<word>(slot.load());
+			if ((entry & 127u) && (entry & ~127u) == line) return true;
+		}
+		return false;
+	}
+
+	template<typename Slots>
+	inline bool prompt_spu(word address, bool changed, const Slots& slots)
+	{
+		if (!changed || address < 128 || address >= 0xc000'0000) return false;
+		const auto label = watched_label.load(std::memory_order_relaxed);
+		// The first SPU write has already arrived if the timestamp is set.
+		return label && !(label >> 32) && has_spu_waiter(address & ~127u, slots);
 	}
 
 	// Normal SPU DMA writes need not change the reservation timestamp.
@@ -139,6 +161,7 @@ namespace uwp_pacing
 		label_signals = 0;
 		probes = probe_hits = 0;
 		reservation_wakes = 0;
+		ppu_prompts = 0;
 		active = !standard.load() && uwp_lbp::supported(id, title);
 	}
 
@@ -186,7 +209,7 @@ namespace uwp_pacing
 		word dma{};
 		us observed{}, before_max{}, after_max{}, before_late{}, after_late{};
 		word attempted{}, changed{};
-		word wakes{}, known{}, confirmed{};
+		word wakes{}, known{}, confirmed{}, ppu{};
 	};
 	struct timings
 	{
@@ -292,6 +315,7 @@ namespace uwp_pacing
 		report.waits.attempted = probes.exchange(0, std::memory_order_relaxed);
 		report.waits.changed = probe_hits.exchange(0, std::memory_order_relaxed);
 		report.waits.wakes = reservation_wakes.exchange(0, std::memory_order_relaxed);
+		report.waits.ppu = ppu_prompts.exchange(0, std::memory_order_relaxed);
 		report.longest_read = read_peak.exchange(0, std::memory_order_relaxed);
 		report.enabled = active.load(std::memory_order_relaxed);
 		return report;

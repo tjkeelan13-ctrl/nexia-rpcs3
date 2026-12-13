@@ -10,28 +10,14 @@
 #include <cstdio>
 #include <cstdint>
 #include <new>
-#include <atomic>
+#include "uwp_heap_guard.h"
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 namespace
 {
-	constexpr std::uint64_t c_magic_live = 0x4b4f4c4c414d4e57ull; // "WNMALLOK"
-	constexpr std::uint64_t c_magic_dead = 0x44414544474e5557ull;
-	constexpr unsigned char c_canary = 0xA5;
-	constexpr std::size_t c_tail = 16;
-
-	struct alignas(16) header
-	{
-		std::size_t size;
-		void* caller;
-		void* raw;       // what malloc returned
-		std::uint32_t align; // 0 for plain new
-		std::uint32_t pad;
-		std::uint64_t magic;
-		std::uint64_t magic_inv;
-	};
-	static_assert(sizeof(header) == 48);
+	using namespace uwp_heap;
+	static_assert(MEMORY_ALLOCATION_ALIGNMENT >= 16);
 
 	HANDLE s_log = INVALID_HANDLE_VALUE;
 
@@ -63,11 +49,11 @@ namespace
 		n += std::snprintf(buf + n, sizeof(buf) - n, "  head:");
 		for (int i = 0; i < 64 && n < 1200; i++)
 			n += std::snprintf(buf + n, sizeof(buf) - n, " %02x", b[i]);
-		if (h->magic == c_magic_live && h->size < (1ull << 40))
+		if (h->magic == c_magic_live && h->magic_inv == ~c_magic_live && h->size < (1ull << 40))
 		{
 			const auto* t = static_cast<const unsigned char*>(user) + h->size;
 			n += std::snprintf(buf + n, sizeof(buf) - n, "\n  tail:");
-			for (int i = -16; i < 48 && n < 1900; i++)
+			for (int i = -16; i < static_cast<int>(c_tail) && n < 1900; i++)
 				n += std::snprintf(buf + n, sizeof(buf) - n, " %02x", t[i]);
 		}
 		n += std::snprintf(buf + n, sizeof(buf) - n, "\n  stack:");
@@ -80,87 +66,10 @@ namespace
 		__fastfail(50); // FAST_FAIL_HEAP_METADATA_CORRUPTION
 	}
 
-	// Live operator new bytes per caller (open addressing, never removed), for memory logs.
-	struct caller_slot
-	{
-		std::atomic<std::uintptr_t> caller{0};
-		std::atomic<std::int64_t> bytes{0};
-		std::atomic<std::int64_t> count{0};
-	};
-	constexpr std::size_t c_slots = 16384;
-	caller_slot s_callers[c_slots];
-	std::atomic<std::int64_t> s_live_bytes{0}, s_live_count{0};
-
-	caller_slot* find_slot(void* caller_ptr)
-	{
-		const std::uintptr_t caller = reinterpret_cast<std::uintptr_t>(caller_ptr) | 1;
-		std::size_t i = (caller * 0x9E3779B97F4A7C15ull) >> 50;
-		for (std::size_t n = 0; n < c_slots; n++, i = (i + 1) % c_slots)
-		{
-			std::uintptr_t cur = s_callers[i].caller.load(std::memory_order_relaxed);
-			if (cur == caller)
-				return &s_callers[i];
-			if (cur == 0 && s_callers[i].caller.compare_exchange_strong(cur, caller))
-				return &s_callers[i];
-			if (cur == caller)
-				return &s_callers[i];
-		}
-		return nullptr;
-	}
-
-	void account(void* caller, std::int64_t size, std::int64_t count)
-	{
-		s_live_bytes.fetch_add(size, std::memory_order_relaxed);
-		s_live_count.fetch_add(count, std::memory_order_relaxed);
-		if (caller_slot* slot = find_slot(caller))
-		{
-			slot->bytes.fetch_add(size, std::memory_order_relaxed);
-			slot->count.fetch_add(count, std::memory_order_relaxed);
-		}
-	}
-
-	void* guarded_alloc(std::size_t size, std::size_t align, void* caller)
-	{
-		const std::size_t a = align > 16 ? align : 16;
-		void* raw = std::malloc(sizeof(header) + a + size + c_tail);
-		if (!raw)
-			return nullptr;
-		const std::uintptr_t user_addr = (reinterpret_cast<std::uintptr_t>(raw) + sizeof(header) + a - 1) & ~(a - 1);
-		auto* user = reinterpret_cast<unsigned char*>(user_addr);
-		auto* h = reinterpret_cast<header*>(user) - 1;
-		h->size = size;
-		h->caller = caller;
-		h->raw = raw;
-		h->align = static_cast<std::uint32_t>(align); // 0 only for plain new (aligned new may ask for <= 16)
-		h->pad = 0;
-		h->magic = c_magic_live;
-		h->magic_inv = ~c_magic_live;
-		std::memset(user + size, c_canary, c_tail);
-		account(caller, static_cast<std::int64_t>(size), 1);
-		return user;
-	}
-
 	void guarded_free(void* p, bool aligned)
 	{
-		if (!p)
-			return;
-		auto* h = static_cast<header*>(p) - 1;
-		if (h->magic == c_magic_dead && h->magic_inv == ~c_magic_dead)
-			report("double delete", h, p);
-		if (h->magic != c_magic_live || h->magic_inv != ~c_magic_live)
-			report("header overwritten (or memory not from operator new)", h, p);
-		if (aligned != (h->align != 0))
-			report(aligned ? "plain new freed by aligned delete" : "aligned new freed by plain delete", h, p);
-		const auto* tail = static_cast<const unsigned char*>(p) + h->size;
-		for (std::size_t i = 0; i < c_tail; i++)
-		{
-			if (tail[i] != c_canary)
-				report("block overrun", h, p);
-		}
-		h->magic = c_magic_dead;
-		h->magic_inv = ~c_magic_dead;
-		account(h->caller, -static_cast<std::int64_t>(h->size), -1);
-		std::free(h->raw);
+		if (const char* error = uwp_heap::release(p, aligned))
+			report(error, static_cast<header*>(p) - 1, p);
 	}
 
 	void* alloc_or_throw(std::size_t size, std::size_t align, void* caller)
@@ -191,19 +100,25 @@ extern "C" void uwp_heap_guard_summary(char* buf, std::size_t size, unsigned top
 	struct entry { std::uintptr_t caller; std::int64_t bytes, count; };
 	entry best[16]{};
 	top = top > 16 ? 16 : top;
+	const auto overflow = s_overflow.bytes.load(std::memory_order_relaxed);
+	auto total = overflow;
+	auto blocks = s_overflow.count.load(std::memory_order_relaxed);
 	for (auto& slot : s_callers)
 	{
 		const std::uintptr_t caller = slot.caller.load(std::memory_order_relaxed);
 		const std::int64_t bytes = slot.bytes.load(std::memory_order_relaxed);
+		const auto count = slot.count.load(std::memory_order_relaxed);
+		total += bytes;
+		blocks += count;
 		if (!caller || top == 0 || bytes <= best[top - 1].bytes)
 			continue;
 		unsigned i = top - 1;
 		for (; i > 0 && best[i - 1].bytes < bytes; i--)
 			best[i] = best[i - 1];
-		best[i] = {caller & ~std::uintptr_t{1}, bytes, slot.count.load(std::memory_order_relaxed)};
+		best[i] = {caller, bytes, count};
 	}
-	int n = std::snprintf(buf, size, "operator new live %lld MB in %lld blocks; top callers:",
-		static_cast<long long>(s_live_bytes.load() >> 20), static_cast<long long>(s_live_count.load()));
+	int n = std::snprintf(buf, size, "profiled new live %lld MB in %lld blocks (%lld MB other); top callers:",
+		static_cast<long long>(total >> 20), static_cast<long long>(blocks), static_cast<long long>(overflow >> 20));
 	for (unsigned i = 0; i < top && best[i].caller && n > 0 && static_cast<std::size_t>(n) < size; i++)
 		n += std::snprintf(buf + n, size - n, " exe+0x%llx %lld MB/%lld", static_cast<unsigned long long>(rva(reinterpret_cast<void*>(best[i].caller))),
 			static_cast<long long>(best[i].bytes >> 20), static_cast<long long>(best[i].count));

@@ -5,6 +5,25 @@
 int main()
 {
 	using namespace uwp_graphics;
+	struct overlay { word type_index; std::atomic<bool> visible; word status_flags; };
+	overlay message{3, false, 0}, cursor{7, false, 0}, dialog{9, false, 0};
+	std::vector<overlay*> views;
+	const auto composite = [&] { return needs_compositor(views, 3, 7, 1u); };
+	assert(!composite());
+	views = {&message, &cursor};
+	assert(!composite());
+	for (auto* item : views)
+	{
+		item->visible = true;
+		assert(composite());
+		item->visible = false;
+		item->status_flags = 1;
+		assert(composite());
+		item->status_flags = 0;
+		assert(!composite());
+	}
+	views.push_back(&dialog);
+	assert(composite());
 	static_assert(direct_copy(true, true, false, 1280, 720, 1280, 720, 0, 0, 1280, 720));
 	static_assert(direct_copy(true, true, false, 1920, 1080, 1920, 1080, 0, 0, 1920, 1080));
 	static_assert(!direct_copy(false, true, false, 1280, 720, 1280, 720, 0, 0, 1280, 720));

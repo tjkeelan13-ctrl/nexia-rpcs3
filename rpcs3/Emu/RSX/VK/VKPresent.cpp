@@ -15,6 +15,8 @@
 
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_gameplay.h"
+#include "Emu/RSX/Overlays/overlay_cursor.h"
+#include "Emu/RSX/Overlays/overlay_message.h"
 namespace vk { extern atomic_t<u64> g_uwp_fence_wait_us, g_uwp_submit_us; }
 u32 g_uwp_pipeline_limit = 512; // LocalState/pipeline_limit (uwp_main.cpp)
 #endif
@@ -732,7 +734,24 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	rsx::simple_array<vk::viewable_image*> calibration_src;
 
 	const auto overlay_manager = RSX(m_ctx)->overlay_manager();
+#ifdef RPCS3_UWP
+	const bool has_overlay = [&]()
+	{
+		if (!overlay_manager) return false;
+		// Snapshot under the list lock. Release it before capture, GPU
+		// submission or the render loop, which takes its own lock.
+		std::lock_guard lock(*overlay_manager);
+		if (!uwp_pacing::active.load(std::memory_order_relaxed)) return overlay_manager->has_visible();
+		const bool needed = uwp_graphics::needs_compositor(overlay_manager->get_views(),
+			stx::typeindex<id_manager::typeinfo, rsx::overlays::message>(),
+			stx::typeindex<id_manager::typeinfo, rsx::overlays::cursor_manager>(),
+			rsx::overlays::status_bits::invalidate_image_cache);
+		m_uwp_graphics.current.idle_overlay = !needed && !overlay_manager->get_views().empty();
+		return needed;
+	}();
+#else
 	const bool has_overlay = (overlay_manager && overlay_manager->has_visible());
+#endif
 	const bool user_asked_for_screenshot = g_user_asked_for_screenshot.exchange(false);
 	const bool user_is_recording = (g_recording_mode != recording_mode::stopped && m_frame->can_consume_frame());
 	const bool need_media_capture = user_asked_for_screenshot || user_is_recording;

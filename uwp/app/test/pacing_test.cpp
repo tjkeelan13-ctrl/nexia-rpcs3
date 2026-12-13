@@ -20,6 +20,20 @@ int main()
 	begin("", "LittleBigPlanet");
 	assert(!active);
 
+	// PPU stores only expedite a registered worker before a watched write.
+	std::atomic<us> workers[6]{};
+	workers[5] = (us{0xabcd} << 32) | 0x120081;
+	assert(!prompt_spu(0x120080, true, workers));
+	watched_label = 0x60200010;
+	assert(prompt_spu(0x1200fc, true, workers));
+	assert(!prompt_spu(0x1200fc, false, workers));
+	assert(!prompt_spu(0x120100, true, workers));
+	assert(!prompt_spu(0x210080, true, workers)); // same VM bucket
+	assert(!prompt_spu(0, true, workers));
+	watched_label = (us{72} << 32) | 0x60200010;
+	assert(!prompt_spu(0x120080, true, workers));
+	watched_label = 0;
+
 	// A store can write one byte of the label or an entire DMA range.
 	// Adjacent, empty and wrapped ranges must not wake another wait.
 	static_assert(!overlaps_label(0, 0, 16));

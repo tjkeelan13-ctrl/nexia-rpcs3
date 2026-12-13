@@ -10,6 +10,21 @@ namespace uwp_graphics
 	using word = std::uint32_t;
 	using us = std::uint64_t;
 
+	// Message and cursor managers remain registered when empty. Both their
+	// update and draw methods return immediately while invisible. Other
+	// overlays can need updates even when their visible flag is false.
+	template<typename Views, typename Flag>
+	inline bool needs_compositor(const Views& views, word message, word cursor, Flag invalidate)
+	{
+		for (const auto& view : views)
+		{
+			if ((view->type_index != message && view->type_index != cursor) ||
+				view->visible || (view->status_flags & invalidate))
+				return true;
+		}
+		return false;
+	}
+
 	// The raw copy is legal only for a pixel-for-pixel presentation. Calibration,
 	// stereo, FSR, overlays and capture all retain the complete compositor.
 	inline constexpr bool direct_copy(bool compatible, bool single_sample, bool effects,
@@ -46,7 +61,7 @@ namespace uwp_graphics
 		bool direct{}, trimmed{};
 		bool overlapped{}, padded{};
 		word fallback{};
-		bool queued{}, rgba{};
+		bool queued{}, rgba{}, idle_overlay{};
 		us handoff_us{};
 	};
 
