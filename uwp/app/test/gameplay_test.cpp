@@ -56,6 +56,13 @@ int main()
 	extra.fades = 3;
 	extra.front_mix = 4;
 	extra.delayed_periods = 5;
+	extra.shallow = 9;
+	extra.interrupted = 2;
+	extra.delay_us = 65'000;
+	extra.catchup = 8;
+	waits.wakes = 7;
+	waits.known = 3;
+	waits.confirmed = 2;
 	window more;
 	more.add(40'000, 500, 400, before, extra);
 	const auto t = more.summarize(1);
@@ -63,6 +70,11 @@ int main()
 	assert(t[83] == 3 && t[84] == 2 && t[85] == 1 && t[86] == 1 && !t[87]);
 	assert(t[88] == 2 && t[89] == 3 && t[90] == 4 && t[91] == 5);
 	assert(t[92] == 1 && t[93] == 400 && t[94] == 400 && t[95] == 1);
+	assert(t[96] == 9 && t[97] == 2 && t[98] == 65'000 && t[99] == 8);
+	assert(t[100] == 7 && t[101] == 3 && t[102] == 2 && !t[103]);
+	more.add(50'001, 0, 0, before, extra);
+	more.add(60'000, 0, 0, extra, extra);
+	assert(more.data[103] == 1);
 	window stalls;
 	uwp_timing::window screen;
 	for (const auto& [gap, fence] : {std::pair{266'675, 266'168}, {50'000, 50'000},
@@ -180,10 +192,12 @@ int main()
 	assert(sync[56] == meter.trial.sync_max && sync[57] == meter.trial.single_max && sync[58] == meter.trial.sync_misses);
 	using namespace uwp_diagnostics;
 	const std::string id(32, 'a');
-	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.38", values); };
+	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.39", values); };
 	const auto body = encode_row(*data);
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
+	for (unsigned i = 0; i < 8; ++i) legacy.resize(legacy.rfind(','));
+	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	for (unsigned i = 0; i < 4; ++i) legacy.resize(legacy.rfind(','));
 	assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
 	for (unsigned i = 0; i < 14; ++i) legacy.resize(legacy.rfind(','));
@@ -204,7 +218,8 @@ int main()
 		{30, 2}, {35, 1}, {36, 10}, {37, 2}, {38, 2}, {39, 2}, {40, 2}, {41, 1}, {48, 41},
 		{49, 2}, {50, 2}, {51, 2}, {52, 2}, {55, 2}, {56, 89}, {57, 69}, {58, 1},
 		{60, 24}, {60, 801}, {61, 2}, {62, 1}, {63, 3199}, {64, 1000}, {67, 0},
-		{69, 0}, {70, 0}, {71, 899}, {72, 3}, {77, 0}, {81, 1}, {82, 1}, {85, 2}, {86, 2}, {87, 64}, {92, 899}, {93, 1}, {95, 2}})
+		{69, 0}, {70, 0}, {71, 899}, {72, 3}, {77, 0}, {81, 1}, {82, 1}, {85, 2}, {86, 2}, {87, 64}, {92, 899}, {93, 1}, {95, 2},
+		{102, 1}, {103, 1}})
 	{
 		auto bad = *data;
 		bad[index] = n;

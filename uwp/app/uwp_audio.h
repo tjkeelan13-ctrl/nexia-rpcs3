@@ -94,6 +94,8 @@ namespace uwp_audio
 		std::atomic<u32_t> short_callbacks{}, empty_blocks{}, partial_blocks{}, mixed_blocks{}, rejected{};
 		std::atomic<u32_t> grace_blocks{}, recovered_blocks{}, quiet_blocks{};
 		std::atomic<u32_t> bridged{}, fades{}, front_mix{}, delayed_periods{};
+		std::atomic<u32_t> shallow{}, interrupted{}, catchup{};
+		std::atomic<u64_t> delay_us{};
 		std::atomic<u32_t> target_ms{};
 		std::atomic<bool> stretching{}, recovery{};
 		void output(u32_t requested, u32_t supplied, u32_t rate)

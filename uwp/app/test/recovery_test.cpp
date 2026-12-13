@@ -45,22 +45,33 @@ int main()
 	grace.finish(1);
 	assert(!grace.bridge(55'332, 5'333));
 	assert(grace.bridge(55'333, 5'333));
+	grace.finish(1);
+	for (unsigned i = 0; i < 7; ++i)
+	{
+		grace.finish(0);
+		assert(grace.bridge(150'000 - 5333 * i, 5333) == (i < 6));
+	}
+	assert(grace.cooldown > 32);
 
 	block_clock mixer;
 	assert(mixer.period(1, 5333, 100'000, 100'000) == 5333);
 	assert(mixer.period(1, 5333, 0, 100'000) == 5333); // polling tags
 	assert(mixer.period(5434, 5333, 100'000, 100'000) == 5233);
-	assert(mixer.period(300'000, 5333, 0, 100'000) == 4623); // cap catch-up
-	assert(mixer.period(304'623, 5333, 200'000, 100'000) == 6399);
+	assert(mixer.period(300'000, 5333, 0, 100'000) == 4445);
+	assert(mixer.debt == 53'330 - 622);
+	assert(mixer.period(304'445, 5333, 10'000, 100'000) == 4445);
+	assert(mixer.period(308'890, 5333, 10'000, 100'000, false) == 5333);
+	assert(!mixer.debt && !mixer.recovery_step);
+	assert(mixer.period(314'223, 5333, 200'000, 100'000) == 6399);
 	reserve r;
 	r.restart(100'000, 91'000, true);
 	assert(r.update(1, 90'000, 98'999, 1.f) == 1.f && r.target == 100'000);
 	float rate = r.update(5001, 0, 99'000, 1.f);
-	assert(r.target == 150'000 && rate == 0.99f && r.update(5050, 0, 99'000, rate) == rate);
+	assert(r.target == 150'000 && rate == 0.98f && r.update(5050, 0, 99'000, rate) == rate);
 	for (unsigned i = 1; i < 80; ++i)
 	{
 		const float next = r.update(5001 + 5333 * i, i < 30 ? 0 : 150'000, 99'000, rate);
-		assert(next >= .88f && next <= 1.f && std::abs(next - rate) <= .01001f);
+		assert(next >= .88f && next <= 1.f && next - rate <= .01001f && rate - next <= .02001f);
 		rate = next;
 	}
 	assert(rate == 1.f);
@@ -69,7 +80,11 @@ int main()
 	r.restart(100'000, 110'000, true);
 	assert(r.target == 100'000);
 	for (unsigned i = 0; i < 80; ++i)
-		assert(r.update(1 + 5333 * i, i % 2 ? 61'000 : 84'000, 110'000, 1.f) == 1.f);
+		assert(r.update(1 + 5333 * i, i % 2 ? 77'000 : 100'000, 110'000, 1.f) == 1.f);
+	r.update(500'000, 90'000, 110'000, 1.f, 29'999);
+	assert(r.target == 100'000);
+	r.update(530'000, 60'000, 110'000, 1.f, 30'000);
+	assert(r.target == 150'000);
 	r.restart(200'000, 0, true);
 	r.update(1, 0, 20'000, 1.f);
 	assert(r.target == 200'000);

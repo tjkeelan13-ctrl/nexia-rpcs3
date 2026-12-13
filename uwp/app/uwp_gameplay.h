@@ -14,7 +14,7 @@ namespace uwp_gameplay
 {
 	using word = std::uint32_t;
 	using wide = std::uint64_t;
-	using row = std::array<word, 96>;
+	using row = std::array<word, 104>;
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
@@ -33,6 +33,8 @@ namespace uwp_gameplay
 		word short_calls{}, rejected{}, mixed{}, empty{}, partial{}, pipelines{}, spu{};
 		word recovered{}, grace{}, quiet{};
 		word bridged{}, fades{}, front_mix{}, delayed_periods{};
+		word shallow{}, interrupted{}, catchup{};
+		wide delay_us{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -41,7 +43,8 @@ namespace uwp_gameplay
 		return {rsx, a.requested_us.load(), a.missing_us.load(), a.short_callbacks.load(),
 			a.rejected.load(), a.mixed_blocks.load(), a.empty_blocks.load(), a.partial_blocks.load(), pipelines, spu,
 			a.recovered_blocks.load(), a.grace_blocks.load(), a.quiet_blocks.load(),
-			a.bridged.load(), a.fades.load(), a.front_mix.load(), a.delayed_periods.load()};
+			a.bridged.load(), a.fades.load(), a.front_mix.load(), a.delayed_periods.load(),
+			a.shallow.load(), a.interrupted.load(), a.catchup.load(), a.delay_us.load()};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -150,6 +153,16 @@ namespace uwp_gameplay
 			data[93] = std::max(data[93], narrow(gpu.handoff_us));
 			data[94] = narrow(wide{data[94]} + gpu.handoff_us);
 			data[95] += gpu.rgba;
+			data[96] += narrow(delta(now.shallow, prev.shallow));
+			data[97] += narrow(delta(now.interrupted, prev.interrupted));
+			data[98] = narrow(wide{data[98]} + delta(now.delay_us, prev.delay_us));
+			data[99] += narrow(delta(now.catchup, prev.catchup));
+			data[100] += waits.wakes;
+			data[101] += waits.known;
+			data[102] += waits.confirmed;
+			// The callback can finish between two submissions. This measures
+			// coincidence in a delivery interval, not which thread stalled first.
+			data[103] += us > 50'000 && now.interrupted > prev.interrupted;
 			data[15] += narrow(delta(now.pipelines, prev.pipelines));
 			data[16] += narrow(delta(now.spu, prev.spu));
 			requested += delta(now.requested, prev.requested);

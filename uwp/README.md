@@ -525,3 +525,19 @@ With reporting enabled, gameplay summaries append 18 numbers to the 78 fields fr
 - Frames submitted with an earlier copy outstanding, maximum and total time in the handoff to the copier in microseconds, and direct RGBA copies. A queued frame can arrive close to the previous frame when a stall clears. Measurements reflect delivery to the shell, which can present only the most recent image at each refresh.
 
 Reports contain counts and timings. No label addresses, profile names, voice recordings or game content are included.
+
+## Xbox beta 0.1.35.39
+
+### Tutorial speech and frame pacing
+
+Update in place to keep profiles, saves and report pairing. In **Settings**, keep **LBP frame pacing → Low latency** and **Audio recovery → LittleBigPlanet**. Keep manual time stretching off to use adaptive recovery. Changes to these settings take effect at the next game launch.
+
+- After a pause the Xbox primes the mixer to its learned playable depth, including the time SoundTouch needs before returning samples. A mixer interruption of at least 30 ms can now raise the target to 150 ms before the first dropout. A larger reserve can add audio delay. Larger manually configured buffers keep their target.
+- The mixer spreads a late wake over subsequent periods while sound is available, retaining at most ten periods of missed time. It still advances and notifies the game once per block. A recently active stream keeps its ordinary deadline. Repeated unsuccessful extra waits back off. With enough reserve, up to six completely untouched blocks can draw on buffered sound. Deliberately written silence still plays. Missing dialogue cannot be reconstructed.
+- In LittleBigPlanet 1–3, a small SPU memory transfer during a renderer wait can now wake SPUs waiting on the affected memory line. A recent signal writer can make further short hardware checks when its previous ones saw changes, up to 24 checks of 30 microseconds per 33 ms per worker. The renderer remembers up to eight recently observed labels for 250 ms, including alternating labels. A missed write clears that hint. Wakes always recheck guest data. **Standard** disables these pacing changes. Resolution, effects, frame limits and required graphics fences are unchanged.
+
+After caching, use **View + Menu → 30-second test** just before the customization narration. Compare the same section with the same players. Check **Max** against 50 ms and **Sync max** against 30 ms. Listen for skipped words, music dropouts or sound trailing the picture. The output counter alone cannot distinguish every audible problem.
+
+### Optional report fields
+
+The gameplay summary appends eight values to the 96 fields from .38. In order, they count active mixer blocks with less than 30 ms queued, mixer intervals of at least 30 ms, total time beyond the nominal period for intervals of at least 10 ms (microseconds), mixes scheduled with catch-up, reservation wake notifications from SPU transfers, waits on recently learned labels, those waits with another observed write, and frame gaps over 50 ms sharing a delivery interval with a mixer interruption of at least 30 ms. Coincidence does not establish causation. The report contains no audio samples, guest addresses, profile names or game files. Older queued reports remain readable.

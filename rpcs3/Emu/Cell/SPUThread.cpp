@@ -2125,6 +2125,40 @@ void spu_thread::push_in_mbox(u32 value)
 	thread_ctrl::wait_for_accurate(g_cfg.core.spu_mmio_delay_enabled ? +g_cfg.core.spu_mmio_delay : 3);
 }
 
+#ifdef RPCS3_UWP
+static inline void uwp_spu_dma_finished(u32 addr, u32 size)
+{
+	uwp_pacing::notify_label_write(addr, size);
+	if (size > 128 || addr >= 0xc000'0000 || !uwp_pacing::watched_label.load(std::memory_order_relaxed)) return;
+
+	// A plain DMA PUT can change data underneath a sleeping SPU without
+	// touching its reservation stamp. Prompt the existing waiter to check
+	// the line now. Never change the guest data, stamp or event flags here.
+	uwp_pacing::wake_reservations(addr, size, [](u32 line)
+	{
+		return vm::reservation_notifier_count(line, 0) || vm::reservation_notifier_count(line, 128);
+	}, [](u32 line)
+	{
+		for (const auto& slot : spu_thread::g_spu_waiters_by_value)
+			if ((static_cast<u32>(slot.load()) & ~127u) == line) return true;
+		return false;
+	}, [](u32 line)
+	{
+		// The notifier indexes one bit of the timestamp. Cover both
+		// generations, as in lv2_obj::notify_all. A concurrent unregister
+		// or a collision is harmless because every wake revalidates.
+		for (u64 stamp : {0ull, 128ull})
+		{
+			if (auto flag = vm::reservation_notifier_notify(line, stamp, true))
+			{
+				flag->notify_all();
+				uwp_pacing::reservation_wakes.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	});
+}
+#endif
+
 void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8* ls)
 {
 	perf_meter<"DMA"_u32> perf_;
@@ -2586,7 +2620,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			//atomic_fence_seq_cst();
 
 #ifdef RPCS3_UWP
-			uwp_pacing::notify_label_write(args.eal, args.size);
+			uwp_spu_dma_finished(args.eal, args.size);
 #endif
 			if (g_cfg.core.mfc_debug && _this)
 			{
@@ -2802,7 +2836,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 		}
 
 #ifdef RPCS3_UWP
-		if (!is_get) uwp_pacing::notify_label_write(args.eal, args.size);
+		if (!is_get) uwp_spu_dma_finished(args.eal, args.size);
 #endif
 		return;
 	}
@@ -2881,7 +2915,7 @@ plain_access:
 		std::memcpy(dump.data, is_get ? dst : src, std::min<u32>(args.size, 128));
 	}
 #ifdef RPCS3_UWP
-	if (!is_get) uwp_pacing::notify_label_write(args.eal, args.size);
+	if (!is_get) uwp_spu_dma_finished(args.eal, args.size);
 #endif
 }
 
@@ -3444,7 +3478,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 			}
 
 #ifdef RPCS3_UWP
-			uwp_pacing::notify_label_write(addr, size);
+			uwp_spu_dma_finished(addr, size);
 #endif
 			arg_lsa += utils::align<u32>(size, 16);
 		}
@@ -4580,8 +4614,7 @@ bool spu_thread::process_mfc_cmd()
 								utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
 							{
 								utils::spin_on_cacheline_once(signal, static_cast<u32>(flag_val), 30);
-								++uwp_pacing::probes;
-								if (signal.load() != flag_val) ++uwp_pacing::probe_hits;
+								uwp_pacing::end_probe(signal.load() != flag_val);
 							}
 							else
 #endif
@@ -5956,8 +5989,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 					auto& reservation = vm::reservation_acquire(raddr);
 					const u64 observed = rtime;
 					utils::spin_on_cacheline_once(reservation, observed, 30);
-					++uwp_pacing::probes;
-					if (reservation.load() != observed) ++uwp_pacing::probe_hits;
+					uwp_pacing::end_probe(reservation.load() != observed);
 					continue;
 				}
 #endif

@@ -80,7 +80,7 @@ namespace rsx
 			uwp_pacing::label_watch watch;
 			auto& timer = uwp_pacing::clock;
 			auto& stats = uwp_pacing::work;
-			timer.enter(start, flip, hardware);
+			timer.enter(start, flip, hardware, paced ? addr : 0u);
 			if (paced && !flip) watch.arm(addr);
 #endif
 
@@ -146,7 +146,7 @@ namespace rsx
 					const auto observed = atomic_sema.load();
 					const auto action = uwp_pacing::policy.next(now, now - start,
 						g_uwp_rsx_idle_sleep_us, hardware, flip, observed == arg,
-						ticket != uwp_pacing::generation.load(), addr == uwp_pacing::prior_signaler);
+						ticket != uwp_pacing::generation.load(), timer.known);
 					if (action == uwp_pacing::step::complete)
 					{
 						++stats.waits.released;

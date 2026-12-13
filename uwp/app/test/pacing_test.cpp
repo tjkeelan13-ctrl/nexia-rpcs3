@@ -40,7 +40,7 @@ int main()
 	assert(!watched_label);
 	producer_budget producer_test;
 	assert(!producer_test.take(1));
-	for (unsigned i = 0; i < 4; ++i)
+	for (unsigned i = 0; i < 6; ++i)
 	{
 		producer_test.signaled(10);
 		for (unsigned j = 0; j < 4; ++j) assert(producer_test.take(10));
@@ -48,6 +48,42 @@ int main()
 	}
 	producer_test.signaled(20);
 	assert(!producer_test.take(33'342) && producer_test.take(33'343) && !producer_test.take(50'020));
+	producer_test = {};
+	producer_test.signaled(50);
+	for (unsigned i = 0; i < 24; ++i)
+	{
+		assert(producer_test.take(50 + i * 30));
+		producer_test.completed(true);
+	}
+	assert(!producer_test.take(800));
+	assert(producer_test.take(33'383));
+	producer_test.completed(false);
+	assert(producer_test.credit == 3);
+	assert(!producer_test.take(50'050));
+	// Only check live registrations. A hash collision, a zero-length
+	// write or an adjacent line cannot wake the waiter.
+	unsigned hits = 0;
+	const auto transfer = [&](word start, word size)
+	{
+		wake_reservations(start, size, [](word addr) { return addr != 0x2080; },
+			[](word addr) { return addr == 0x2000 || addr == 0x2080; },
+			[&](word addr) { assert(addr == 0x2000); ++hits; });
+	};
+	transfer(0x2000, 0);
+	transfer(0x1ff0, 16);
+	transfer(0x2000, 129);
+	transfer(0x2080, 4);
+	transfer(UINT32_MAX, 128);
+	assert(hits == 0);
+	transfer(0x1ff0, 17);
+	transfer(0x2000, 128);
+	transfer(0x207f, 2);
+	assert(hits == 3);
+	label_history recent;
+	for (unsigned i = 0; i < 12; ++i) recent.remember(0x2000 + i * 16, 1, true);
+	assert(!recent.known(0x2000, 2) && recent.known(0x2040, 2));
+	recent.remember(0x2040, 3, false);
+	assert(!recent.known(0x2040, 3) && !recent.known(0x2050, 250'001));
 	{
 		label_watch watch;
 		wait_clock signals;
@@ -59,9 +95,26 @@ int main()
 		note_write(0x2000, crossing + 31'000);
 		note_write(0x2000, crossing + 32'000);
 		signals.leave(results, crossing + 32'100);
-		assert(prior_signaler == 0x2000 && results.waits.observed == 1);
+		assert(signals.history.known(0x2000, crossing + 32'100) && results.waits.observed == 1);
 		assert(results.waits.before_max == 31'000 && results.waits.after_max == 1100);
 		assert(results.waits.before_late == 1 && results.waits.after_late == 1);
+	}
+	{
+		wait_clock signals;
+		timings results;
+		for (unsigned i = 0; i < 6; ++i)
+		{
+			const word addr = i % 2 ? 0x2010 : 0x2020;
+			const us when = 30'000 * i;
+			label_watch watch;
+			assert(watch.arm(addr));
+			signals.enter(when, false, true, addr);
+			assert(signals.known == (i >= 2));
+			if (i != 5) note_write(addr, when + 300);
+			signals.leave(results, when + 305);
+		}
+		assert(!signals.history.known(0x2010, 160'000) && signals.history.known(0x2020, 160'000));
+		assert(results.waits.observed == 5 && results.waits.known == 4 && results.waits.confirmed == 3);
 	}
 
 	// A pending interrupt only asks the renderer to check again. It cannot

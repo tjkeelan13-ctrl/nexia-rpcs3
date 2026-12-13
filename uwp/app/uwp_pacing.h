@@ -2,6 +2,7 @@
 
 #include "uwp_lbp_online.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 
@@ -15,11 +16,11 @@ namespace uwp_pacing
 	// first overlapping SPU write's timestamp. Never export the address.
 	alignas(64) inline std::atomic<us> watched_label{};
 	inline std::atomic<word> label_signals{}, probes{}, probe_hits{};
-	inline thread_local word prior_signaler{};
+	inline std::atomic<word> reservation_wakes{};
 	inline constexpr us sync_target = 30'000;
 
-	// Only a recent writer may briefly monitor its next reservation. Cap
-	// the total additional monitor time on each producer to 480 us / 33 ms.
+	// Only a recent writer may briefly monitor its next reservation.
+	// Productive handoffs earn another check, up to 720 us / 33 ms.
 	struct producer_budget
 	{
 		us expires{}, refill_at{};
@@ -36,15 +37,26 @@ namespace uwp_pacing
 			if (now >= refill_at)
 			{
 				refill_at = now + 33'333;
-				remaining = 16;
+				remaining = 24;
 			}
 			if (!remaining) return false;
 			--credit;
 			--remaining;
 			return true;
 		}
+
+		void completed(bool changed)
+		{
+			if (changed) credit = std::min(credit + 1, 4u);
+		}
 	};
 	inline thread_local producer_budget producer{};
+	inline void end_probe(bool changed)
+	{
+		producer.completed(changed);
+		probes.fetch_add(1, std::memory_order_relaxed);
+		if (changed) probe_hits.fetch_add(1, std::memory_order_relaxed);
+	}
 
 	inline void note_write(word address, us now)
 	{
@@ -57,6 +69,50 @@ namespace uwp_pacing
 	{
 		return label && size && us{address} < us{label} + 4 && us{label} < us{address} + size;
 	}
+
+	// Normal SPU DMA writes need not change the reservation timestamp.
+	// Only look up small control transfers, at most two 128-byte lines.
+	// A hash hit alone is insufficient, confirm a registered full address.
+	template<typename Pending, typename Registered, typename Wake>
+	inline void wake_reservations(word address, word size, Pending pending, Registered registered, Wake wake)
+	{
+		if (!size || size > 128 || address >= 0xc000'0000) return;
+		const word end = (address + size - 1) & ~127u;
+		for (word line = address & ~127u; line <= end; line += 128)
+		{
+			if (line && pending(line) && registered(line)) wake(line);
+		}
+	}
+
+	// Some games rotate several command buffers. A single previous label
+	// misses every handoff in an alternating pair. Only learn from observed
+	// writes, expire quickly and forget a label on its first missed write.
+	struct label_history
+	{
+		struct entry { word address{}; us until{}; };
+		std::array<entry, 8> recent{};
+		unsigned next{};
+
+		bool known(word address, us now) const
+		{
+			for (const auto& e : recent)
+				if (address && address == e.address && now < e.until) return true;
+			return false;
+		}
+
+		void remember(word address, us now, bool seen)
+		{
+			if (!address) return;
+			const entry update = seen ? entry{address, now + 250'000} : entry{};
+			for (auto& e : recent)
+			{
+				if (e.address != address) continue;
+				e = update;
+				return;
+			}
+			if (seen) recent[next++ % recent.size()] = update;
+		}
+	};
 
 	struct label_watch
 	{
@@ -82,6 +138,7 @@ namespace uwp_pacing
 		read_peak = 0;
 		label_signals = 0;
 		probes = probe_hits = 0;
+		reservation_wakes = 0;
 		active = !standard.load() && uwp_lbp::supported(id, title);
 	}
 
@@ -129,6 +186,7 @@ namespace uwp_pacing
 		word dma{};
 		us observed{}, before_max{}, after_max{}, before_late{}, after_late{};
 		word attempted{}, changed{};
+		word wakes{}, known{}, confirmed{};
 	};
 	struct timings
 	{
@@ -142,9 +200,12 @@ namespace uwp_pacing
 	{
 		us start{}, service_start{};
 		bool waiting{}, flip{}, servicing{}, hardware{};
+		label_history history{};
+		bool known{};
 
-		void enter(us now, bool display, bool hw)
+		void enter(us now, bool display, bool hw, word address = 0)
 		{
+			known = !display && address && history.known(address, now);
 			start = now;
 			waiting = true;
 			flip = display;
@@ -188,7 +249,14 @@ namespace uwp_pacing
 			const word stamp = static_cast<word>(record >> 32);
 			// Subtraction modulo 2^32 also covers a wait across a wrap.
 			const word after = static_cast<word>(now) - stamp;
-			if (!flip && waiting && stamp && now >= start && after <= now - start)
+			const bool seen = !flip && waiting && stamp && now >= start && after <= now - start;
+			if (!flip && waiting && record)
+			{
+				history.remember(static_cast<word>(record), now, seen);
+				result.waits.known += known;
+				result.waits.confirmed += known && seen;
+			}
+			if (seen)
 			{
 				const us before = now - start - after;
 				auto& w = result.waits;
@@ -197,9 +265,7 @@ namespace uwp_pacing
 				w.after_max = std::max<us>(w.after_max, after);
 				w.before_late += before > sync_target;
 				w.after_late += after > 1'000;
-				prior_signaler = static_cast<word>(record);
 			}
-			else if (!flip) prior_signaler = 0;
 			split(result, now);
 			waiting = servicing = false;
 		}
@@ -225,6 +291,7 @@ namespace uwp_pacing
 		report.waits.dma = label_signals.exchange(0, std::memory_order_relaxed);
 		report.waits.attempted = probes.exchange(0, std::memory_order_relaxed);
 		report.waits.changed = probe_hits.exchange(0, std::memory_order_relaxed);
+		report.waits.wakes = reservation_wakes.exchange(0, std::memory_order_relaxed);
 		report.longest_read = read_peak.exchange(0, std::memory_order_relaxed);
 		report.enabled = active.load(std::memory_order_relaxed);
 		return report;
