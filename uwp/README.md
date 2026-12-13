@@ -614,3 +614,18 @@ After caching, start **View + Menu → 30-second test** just before the same cus
 ### Optional .43 report fields
 
 Eight numeric readings follow the existing 124. Five peaks in microseconds cover mixer intervals of at least 10 ms, wake lateness, processing before MIX notifications, notification time and port marker checks. The last three count wakes and notification batches at least 30 ms late or long, and early worker prompts. The retired second-check counts stay at zero. No voice recordings, user names, file paths or memory addresses are added.
+
+## Xbox beta 0.1.35.44
+
+Update in place from .42 or .43 with the same storage connected. Keep **App type → Game**, **Audio recovery → LittleBigPlanet**, a 100 ms starting buffer and manual time stretching off. Restart the game after changing settings. The .43 adaptive reserve and **LBP frame pacing → Low latency** remain enabled for supported games.
+
+### Keeping a second audio stream playing
+
+- A late port may need the next MIX notification to produce audio. The mixer keeps the short first check. If a single port that supplied both previous blocks stays empty while another port is playing, it can recheck the same port on up to three following blocks. Each block still advances normally and sends its scheduled notifications. An already long first check reduces the number of retries.
+- A return during a recheck can earn earlier protection on the next gap for that port for about two seconds. A return already available at the next notification cannot earn this credit. The mixer backs off after a failed hold. Missing ports with data already ahead, a full event queue, a writer about to wrap or too little queued audio bypass the extra checks. An unmarked short or left-only sound is checked before treating the port as absent across notifications.
+- Each new check is limited to 20 ms past the normal deadline and protects at least 65 ms of queued audio when scheduling the wait. If an interruption threatens half the current target, the new checks shorten to 13 ms for five seconds. Actual wake times depend on the scheduler. On a busy system this can still increase the time between mixer notifications. No speech is invented, duplicated or recorded.
+- The existing numeric reports count extended checks and returns across these follow-up slots. The report format, graphics, CPU scheduling and controller profiles remain the same as .43.
+
+### Listening test
+
+Start **View + Menu → 30-second test** just before the customization tutorial after the caches have warmed. Use the same player count. Listen for the end of each sentence, music under the voice and whether the sound is delayed. Compare **Max** and **Sync max** to 50 ms and 30 ms. An **Audio short** reading of zero alone cannot establish that every word played.

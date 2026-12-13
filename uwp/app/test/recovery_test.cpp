@@ -107,6 +107,64 @@ int main()
 	assert(!expired.successes && !expired.defer(1, 7999, 5333, 130'000, true));
 	assert(speech.defer(1, 12'000, 5333, 130'000, true));
 	assert(!speech.finish(2).rescued && !speech.successes && speech.cooldown);
+	// One slot missing on an established port still advances on time.
+	// If a MIX event was sufficient, never delay the following slot.
+	stream_grace pair;
+	pair.finish(3);
+	pair.finish(3);
+	assert(pair.defer(2, 5333, 5333, 150'000, false));
+	assert(!pair.defer(2, 6333, 5333, 149'000, false));
+	assert(!pair.finish(1).recovered && pair.partial.follow == 2);
+	auto ready = pair;
+	assert(!ready.finish(3).attempted && !ready.partial.follow && !ready.partial.learned);
+	auto delayed = pair;
+	auto two = pair;
+	assert(two.defer(2, 5333, 5333, 150'000));
+	two.finish(1);
+	two.finish(3);
+	assert(!two.partial.follow && two.partial.rest == 96 && !two.partial.misses && !two.partial.learned);
+	auto interrupted = pair;
+	interrupted.partial.observe(120'000, 90'000, 150'000);
+	assert(interrupted.defer(2, 5333, 5333, 130'000));
+	interrupted.partial.observe(5'120'000, 18'333, 150'000);
+	assert(!interrupted.defer(2, 18'333, 5333, 117'000));
+	interrupted.finish(1);
+	interrupted.partial.observe(5'125'333, 5333, 150'000);
+	assert(interrupted.defer(2, 20'333, 5333, 130'000));
+	assert(!delayed.defer(4, 5333, 5333, 150'000));
+	assert(delayed.defer(2, 5333, 5333, 150'000));
+	assert(delayed.defer(2, 25'332, 5333, 130'000));
+	assert(!delayed.defer(2, 25'333, 5333, 130'000));
+	assert(delayed.finish(3).returned && delayed.partial.learned == 2);
+	for (unsigned i = 0; i < 48; ++i) delayed.finish(3);
+	auto expired_port = delayed;
+	for (unsigned i = 48; i < 384; ++i) expired_port.finish(3);
+	assert(!expired_port.partial.learned);
+	assert(!delayed.defer(1, 12'333, 5333, 130'000));
+	assert(delayed.defer(2, 12'333, 5333, 130'000));
+	delayed.finish(1);
+	assert(delayed.partial.slots == 2);
+	for (unsigned i = 0; i < 3; ++i)
+	{
+		auto blocked = pair;
+		assert(!blocked.defer(2, 5333, 5333, i == 0 ? 84'999 : 100'000, false, false,
+			i == 1 ? 2 : 0, i == 2));
+		blocked.finish(1);
+		assert(!blocked.partial.follow);
+	}
+	for (unsigned i = 0; i < 3; ++i)
+	{
+		assert(pair.defer(2, 5333, 5333, 150'000));
+		assert(!pair.defer(2, 25'333, 5333, 130'000));
+		assert(!pair.finish(1).recovered);
+	}
+	assert(!pair.partial.follow && pair.partial.rest == 96);
+	assert(!pair.defer(2, 5333, 5333, 150'000));
+	pair.finish(3);
+	pair.finish(3);
+	pair.defer(2, 5333, 5333, 150'000);
+	pair.finish(1);
+	assert(!pair.partial.follow);
 	for (bool pressure : {false, true})
 	{
 		stream_grace g;

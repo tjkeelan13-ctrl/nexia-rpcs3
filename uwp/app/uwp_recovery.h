@@ -208,11 +208,98 @@ namespace uwp_recovery
 		return active ? std::min(expected, active - 1) : 0;
 	}
 
+	// A short first check preserves the next MIX notification. If the
+	// same port still has no data after that notification, recheck up
+	// to three subsequent slots. Each slot still advances and sends its
+	// ordinary event. A return during a check earns earlier protection
+	// on the next gap. A return already present at MIX time does not.
+	struct late_port
+	{
+		unsigned prior{}, candidate{}, follow{}, slots{}, checked{};
+		unsigned learned{}, lease{}, rest{}, misses{};
+		bool spent{};
+		us protect_until{}, extra = 20'000;
+		static constexpr us margin = 65'000;
+
+		void observe(us now, us elapsed, us target)
+		{
+			// A schedule interruption can overlap a late port. Protect
+			// refill for five seconds if half the target was at risk.
+			// Never lengthen an ongoing check when protection expires.
+			if (target && elapsed >= target / 2) protect_until = now + 5'000'000;
+			if (!checked) extra = now < protect_until ? 13'000 : 20'000;
+		}
+
+		bool check(unsigned late, unsigned missing, us age, us period, us queued)
+		{
+			unsigned port = follow & missing;
+			if (!follow && !rest && (late & prior) && !(late & (late - 1)))
+			{
+				if (queued >= margin + extra) candidate = late;
+				if (late == learned) port = late;
+			}
+			if (!port || age >= period + extra || queued < margin + (period + extra - age))
+				return false;
+			checked = port;
+			return true;
+		}
+
+		void finish(unsigned previous, unsigned written, bool bypass, bool held)
+		{
+			prior = previous;
+			if (rest) --rest;
+			if (lease && --lease == 0) learned = 0;
+			if (checked) spent = true;
+			if (checked && !bypass && (checked & written))
+			{
+				learned = checked;
+				lease = 384;
+				misses = 0;
+				rest = 48;
+				follow = slots = 0;
+			}
+			else if (follow)
+			{
+				if (!checked || !written || bypass || --slots == 0)
+				{
+					// Even when this slot was ready at its first check,
+					// charge a failed hold on a preceding slot in this gap.
+					if (spent && !checked && (written & follow))
+					{
+						// The next event delivered the port. Leave it alone
+						// for half a second without treating it as a lost
+						// stream that exhausted every retry.
+						rest = 96;
+						misses = 0;
+					}
+					else if (spent)
+					{
+						rest = 96u << misses;
+						misses = std::min(2u, misses + 1);
+					}
+					learned = lease = follow = slots = 0;
+				}
+			}
+			else if (candidate && !bypass && written && !(written & candidate))
+			{
+				follow = candidate;
+				slots = checked || held ? 2 : 3;
+			}
+			else if (bypass || !(written & learned))
+			{
+				learned = lease = 0;
+			}
+			if (!follow) spent = false;
+			checked = candidate = 0;
+		}
+	};
+
 	// A count of silent ports cannot distinguish a quiet effects channel
 	// from a newly late voice channel. Only protect ports written in the
-	// preceding period, and only when the usual policy would give up.
+	// preceding period or tracked across a bounded partial gap.
 	struct stream_grace
 	{
+		late_port partial{};
 		unsigned last_written{}, waiting{};
 		unsigned empty_run{}, cooldown{}, consecutive_misses{};
 		unsigned guarded{}, guard_cooldown{};
@@ -225,19 +312,27 @@ namespace uwp_recovery
 			bool all_missing = false, unsigned ahead = 0, bool pressure = false)
 		{
 			const unsigned late = missing & last_written;
-			if (!late || queued < 50'000) return false;
+			const unsigned affected = late | (missing & partial.follow);
+			if (!affected || queued < 50'000) return false;
 			// If the writer is already ahead of the reader, the current
 			// hole may be intentional. Never delay a nearly full ring.
-			if (pressure || (late & ahead))
+			if (pressure || (affected & ahead))
 			{
 				advanced = true;
 				return false;
+			}
+			if (!all_missing && !advanced && partial.check(late, missing, age, period, queued))
+			{
+				waiting |= partial.checked;
+				if (age > period) extension = age - period;
+				if (extension >= 1'000) extended |= partial.checked;
+				return true;
 			}
 			// A graphics stall is not evidence that audio will arrive. In
 			// particular, a producer can need the *next* MIX event. Allow
 			// more time only for the same returning stream, with another
 			// stream active and enough reserve. Misses revoke that credit.
-			if (cooldown) return false;
+			if (!late || cooldown || partial.checked) return false;
 			const bool repeat = !all_missing && late == responsive;
 			// Two actual returns can earn the full partial-stream window.
 			// A single miss takes it back. Never extend a fully empty mix.
@@ -272,6 +367,7 @@ namespace uwp_recovery
 		{
 			const result r{waiting != 0, (waiting & written) != 0, guarded != 0, (guarded & written) != 0,
 				extended != 0, (extended & written) != 0, advanced, extension};
+			partial.finish(last_written, written, advanced, extension >= 5'000);
 			advanced = false;
 			extension = release_end = 0;
 			extended = 0;

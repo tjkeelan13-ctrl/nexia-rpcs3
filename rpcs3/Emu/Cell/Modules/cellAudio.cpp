@@ -1205,6 +1205,7 @@ void cell_audio_thread::operator()()
 			if (cfg.uwp_recovery_enabled)
 			{
 				const auto before = recovery.target;
+				grace.partial.observe(timestamp, time_since_last_period, before);
 				const f32 tempo = recovery.update(timestamp, enqueued_playtime,
 					uwp_audio::totals.missing_us.load(std::memory_order_relaxed), frequency_ratio, time_since_last_period);
 				if (before != recovery.target)
@@ -1221,7 +1222,8 @@ void cell_audio_thread::operator()()
 				// Never clear a late stream just because catch-up advanced
 				// its deadline. Keep polling until the ordinary mix time.
 				if (m_dynamic_period < cfg.audio_block_period && (m_uwp_queue_pressure ||
-					(untouched && (untouched == active_ports || (m_uwp_missing_mask & grace.last_written)))))
+					(untouched && (untouched == active_ports ||
+						(m_uwp_missing_mask & (grace.last_written | grace.partial.follow))))))
 					m_dynamic_period = cfg.audio_block_period;
 			}
 			else
@@ -1320,16 +1322,19 @@ void cell_audio_thread::operator()()
 				thread_ctrl::wait_for(500);
 				continue;
 			}
-			if (cfg.uwp_recovery_enabled && untouched == active_ports && !g_cfg.audio.disable_sampling_skip)
+			// A left-only stream can miss every marker. At the ordinary
+			// discard point, check a candidate once before treating it as
+			// absent across MIX events. Never shorten an in-progress write.
+			const u32 salvage = untouched == active_ports ? m_uwp_missing_mask :
+				m_uwp_missing_mask & (grace.partial.candidate | grace.partial.follow);
+			if (cfg.uwp_recovery_enabled && salvage && !g_cfg.audio.disable_sampling_skip)
 			{
-				// At the normal discard deadline, salvage untagged audio before
-				// advance() clears the port. A partial mix already reads all
-				// ports, so it never needs this extra scan.
+				const u32 before = untouched;
 				std::lock_guard lock(mutex);
 				for (u32 index = 0; index < ports.size(); ++index)
 				{
 					const auto& port = ports[index];
-					if (!(m_uwp_missing_mask & (1u << index)) || port.state != audio_port_state::started ||
+					if (!(salvage & (1u << index)) || port.state != audio_port_state::started ||
 						(port.num_channels != 2 && port.num_channels != 8)) continue;
 					if (uwp_audio::unmarked_samples(get_buffer(port), port.block_size()))
 					{
@@ -1337,7 +1342,7 @@ void cell_audio_thread::operator()()
 						--untouched;
 					}
 				}
-				if (untouched < active_ports) ++uwp_audio::totals.unmarked;
+				if (untouched < before) ++uwp_audio::totals.unmarked;
 			}
 			if (cfg.uwp_recovery_enabled && untouched == active_ports && !g_cfg.audio.disable_sampling_skip)
 			{
