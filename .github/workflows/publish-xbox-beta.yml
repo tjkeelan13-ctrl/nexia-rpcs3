@@ -20,11 +20,11 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
-      TAG: v0.1.35.44
-      SOURCE_SHA: 4067f7cb0394f6740899d3aa8d8056bce1beeb33
-      BUILD_RUN: '49100202408'
-      ARTIFACT_ID: '16670602193'
-      ARCHIVE_SHA256: dc4837249b75a85d0c4f2e1a100df6dd3f194e0b55141a5ddc3931f7accecb69
+      TAG: v0.1.35.45
+      SOURCE_SHA: 21406faa67ccc4797ac2966b9594e59038efdc06
+      BUILD_RUN: '49104214736'
+      ARTIFACT_ID: '16671977821'
+      ARCHIVE_SHA256: f966bc36b79f4b49a4d0562dc1b7af6dbb98e8e540f735e9d38f75820130ccb7
     steps:
       - name: Verify the original signed package
         shell: bash
@@ -43,7 +43,7 @@ jobs:
 
           expected=$(gh api "$api/contents/uwp/share/NexiaGameShare.py?ref=$SOURCE_SHA" --jq .sha)
           test "$(sed 's/\r$//' NexiaGameShare.py | git hash-object --stdin)" = "$expected"
-          gh api "$api/actions/runs/49100202409" | jq -e --arg sha "$SOURCE_SHA" '
+          gh api "$api/actions/runs/49104214723" | jq -e --arg sha "$SOURCE_SHA" '
             .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/firmware-source.yml"' >/dev/null
 
       - name: Verify the app and its packaged dependencies for a fresh Xbox
@@ -102,18 +102,18 @@ jobs:
           fi
 
           cat > notes.md <<'NOTES'
-          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.44.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
+          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.45.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
 
-          ## Irregular audio and frame timing
+          ## Original tempo and frame timing
 
-          Update in place from .42 or .43 with the same storage connected. This keeps the existing app identity, profiles, saves, caches and report pairing. Keep **App type → Game** in Dev Home. Xbox manages the deployment drive. For LittleBigPlanet 1–3 use **LBP frame pacing → Low latency**, **Audio recovery → LittleBigPlanet** and manual stretching off. Restart the game after changing settings.
+          Update in place from .44 with the same storage connected. Keep **App type → Game** in Dev Home. Xbox manages the deployment drive. The app identity, controller profiles, saves and report pairing carry forward. Restart the game after changing settings.
 
-          - The mixer can recheck late streams on up to three following blocks if one established port stays empty after a MIX event while another port is playing. It learns from an actual return. A failed hold triggers a cooldown. Each new check allows up to **20 ms** extra, falling to **13 ms** for five seconds after an interruption threatens half the target. Low reserve, data ahead or queue pressure can stop it sooner.
-          - Start with the **100 ms** buffer. The target can grow to **180 ms** and ease back after five healthy seconds. A larger reserve can add sound delay. The previous increase from 96 ms to 128 ms of coverage for completely empty blocks at 48 kHz remains in place. No per-game graphics or frame limit changes. **Standard** turns off the LBP scheduling changes.
-          - In ten 30-second tests with irregular delays up to 60 ms, total silence on the second track averaged 448 ms in .42, 888 ms in .43 and **195 ms** in .44. The average longest gap fell from 58.7 ms in .43 to **17.8 ms** in .44. There were still 23 gaps per run, down from 29 in .43 and up from 20 in .42. These measurements use simulated timing and generated tones. Actual narration, frame rate and multiplayer still need Xbox testing.
-          - In the same test, average queued audio rose from 110 to 137 ms and the mean peak interval between mixer events rose from 8.6 to 25.6 ms. Under repeated 100 ms delays the mean worst gap increased from 101.33 to 101.48 ms. A full output queue can still contain silent sections.
-          - After caching, start **View + Menu → 30-second test** just before the customization narration. Listen for missing words, music gaps and speech lagging behind prompts. Keep the same players and settings. The goals remain **50 ms or less per frame** and **30 ms or less for Sync max**.
-          - Paired reports keep the eight numeric readings introduced in .43 and count extended checks across follow-up blocks. They contain no audio recordings. [Guide and test steps](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/4067f7cb0394f6740899d3aa8d8056bce1beeb33/uwp/README.md#xbox-beta-013544)
+          - **100% tempo** for recognized LittleBigPlanet 1–3 titles, even with a saved manual stretch setting. Sound goes directly to the playback queue. The mixer fills it before playback starts and retains blocks arriving before the first callback.
+          - Use **Audio recovery → LittleBigPlanet**, buffering on and a **100 ms** base. The target can rise to **180 ms** and ease back after healthy playback. More reserve can add sound delay. Only complete blocks qualify for faster refill. Repeated missing mixes now back off extra waits to keep game audio notifications moving.
+          - During a frame stall, the mixer can use queued sound when an established port disappears and the remaining mix is exactly zero. That can shorten a real pause in a partly missing mix. Complete silent blocks and nonzero mixes bypass this rule. Missing speech cannot be recreated.
+          - **LBP frame pacing → Low latency** restores earlier worker registration, checks for changed reservations and limits extra wakes to active waits. **Standard** disables the LBP scheduling changes. Resolution and frame limits are unchanged.
+          - **View + Menu → 30-second test** measures the same scene after warm-up. Listen for full sentences, music and extra delay. Aim for **Max** of 50 ms or less and **Sync max** of 30 ms or less. Zero device shortage can still accompany missing speech. Gameplay performance and narration need verification on Xbox.
+          - Paired reports add eight numeric readings for audio supply, queue depth and waiting workers. There are no audio recordings. [Guide and test steps](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/21406faa67ccc4797ac2966b9594e59038efdc06/uwp/README.md#xbox-beta-013545)
 
           ## Profile names and player switching
 
@@ -129,15 +129,15 @@ jobs:
 
           If no PS3 certificates are readable, LittleBigPlanet offers **Repair and play** before caching. Confirm to install PS3 firmware 4.93 from a verified saved copy or an official PlayStation download (about 197 MiB). This replaces the installed firmware and keeps profiles, game saves and compiled caches. The app checks for readable certificates again before launching. You can also install your own PS3UPDAT.PUP from **Install**.
 
-          Games that close with a missing certificate request and no successful query or copy can offer **Repair firmware**. The app rechecks the requested selection locally. The cellSslCertificateLoader buffer safeguards and certificate verification stay enabled. [Guide and Xbox test steps](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/4067f7cb0394f6740899d3aa8d8056bce1beeb33/uwp/README.md#xbox-beta-013534)
+          Games that close with a missing certificate request and no successful query or copy can offer **Repair firmware**. The app rechecks the requested selection locally. The cellSslCertificateLoader buffer safeguards and certificate verification stay enabled. [Guide and Xbox test steps](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/21406faa67ccc4797ac2966b9594e59038efdc06/uwp/README.md#xbox-beta-013534)
 
           ## Audio and frame timing
 
-          **Settings → Audio recovery** defaults to the LittleBigPlanet trilogy. It can slow audio briefly while preserving pitch and adapt the queue target to playback interruptions. The configured buffer stays as the minimum. This can add sound delay. Choose **Off** for the original mixer or **All games** to try other titles. A buffer under 75 ms or manual time stretching takes priority. Detailed RSX thread sampling is optional.
+          **Settings → Audio recovery** defaults to the LittleBigPlanet trilogy. Choose **Off** to disable adaptive recovery or **All games** to try other titles. Recovery requires buffering at 75 ms or higher. LittleBigPlanet keeps its original tempo in all three modes. Other games with manual time stretching keep that setting. Detailed RSX thread sampling is optional.
 
           **View + Menu → 30-second test** resumes play and measures one scene. Pause again for FPS, gaps over 50 ms, the longest gap and missing audio. Paired consoles send a labeled result to the diagnostics inbox. Repeat with the same players, settings and section of a level. A silent source can still register zero missing output.
 
-          Tests cover local user and save separation, the recovery controller and pause timing. Actual FPS, tutorial audio and multiplayer still need Xbox testing. [Profile and audio guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/4067f7cb0394f6740899d3aa8d8056bce1beeb33/uwp/README.md#xbox-beta-013532)
+          Tests cover local user and save separation, the recovery controller and pause timing. Actual FPS, tutorial audio and multiplayer still need Xbox testing. [Profile and audio guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/21406faa67ccc4797ac2966b9594e59038efdc06/uwp/README.md#xbox-beta-013532)
 
           ## LittleBigPlanet Online
 
@@ -145,7 +145,7 @@ jobs:
 
           Install the matching game updates and back up the drive first. Follow the community server guide for registration and Patchwork. Quit Nexia before moving the drive to a computer. Choose the drive's **dev_hdd0** in [Refresher](https://github.com/LittleBigRefresh/Refresher/releases) using its LBP1/2/3 RPCS3 mode. Reconnect the drive before launching Nexia. Keep the community server URL separate from your RPCN host. Never enter a Sony password.
 
-          The Xbox checks file presence and RPCN login separately. It cannot verify the game patch or guarantee matchmaking. [Setup and test details](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/4067f7cb0394f6740899d3aa8d8056bce1beeb33/uwp/README.md#xbox-beta-013528)
+          The Xbox checks file presence and RPCN login separately. It cannot verify the game patch or guarantee matchmaking. [Setup and test details](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/21406faa67ccc4797ac2966b9594e59038efdc06/uwp/README.md#xbox-beta-013528)
 
           ## Optional diagnostics
 
@@ -173,11 +173,11 @@ jobs:
 
           No games, firmware, licenses, disc keys or public key service are included. Use only trusted sources.
 
-          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/4067f7cb0394f6740899d3aa8d8056bce1beeb33/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49100202408) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49100202409)
+          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/21406faa67ccc4797ac2966b9594e59038efdc06/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49104214736) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49104214723)
 
           Automated checks cover direct copy eligibility, render batch limits, audio port timing, wait timing, SPU write overlap, the 30 ms and 50 ms thresholds, profile renaming, controller swaps, PS3 certificate loading, the audio reserve, buffer reuse, paired reports, command buffer cleanup, frame delivery, failed GPU waits, pipeline eviction, worker limits, parallel cache budgeting, concurrent shader reads, failed cache writes, pause shortcuts, frame timing, padded YUV frame copies, SPU buffering and work distribution, firmware backup reads, old and new checkpoint formats, the QR flow, ZIP handling and synthetic downloads. Hardware testing is still required.
 
-          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/4067f7cb0394f6740899d3aa8d8056bce1beeb33/uwp/app/third_party/qrcodegen/qrcodegen.c).
+          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/21406faa67ccc4797ac2966b9594e59038efdc06/uwp/app/third_party/qrcodegen/qrcodegen.c).
           NOTES
 
           # The complete ZIP is the primary download for updates and new consoles alike.
