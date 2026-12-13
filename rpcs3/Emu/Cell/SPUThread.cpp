@@ -2127,6 +2127,23 @@ void spu_thread::push_in_mbox(u32 value)
 
 #ifdef RPCS3_UWP
 #if defined(ARCH_X64)
+// On Windows the timed park below can occupy a full scheduler tick.
+// Check after notifier registration so a write between the data check
+// and registration cannot go unnoticed. An unchanged counter does not
+// imply unchanged bytes (ordinary PPU stores and DMA).
+template <typename Changed>
+static inline bool uwp_before_park(u32 addr, u64 stamp, atomic_t<u32>& signal, u32 expected, Changed data_changed)
+{
+	if (!uwp_pacing::active.load(std::memory_order_relaxed) || !utils::has_um_wait()) return false;
+	const auto now = get_system_time();
+	const bool audio = uwp_pacing::audio_pending(now);
+	return uwp_pacing::check_dispatch(now, addr, audio || uwp_pacing::signal_pending(), [&]
+	{
+		return signal.load() != expected || uwp_pacing::stamp_changed(stamp, vm::reservation_acquire(addr).load()) ||
+			data_changed();
+	}, [&] { utils::spin_on_cacheline_once(signal, expected, 50); });
+}
+
 template <typename T, usz Align>
 static inline void uwp_monitor_worker(const atomic_t<T, Align>& word, T observed)
 {
@@ -4660,7 +4677,7 @@ bool spu_thread::process_mfc_cmd()
 							{
 								uwp_monitor_worker(signal, static_cast<u32>(flag_val));
 							}
-							else
+							else if (!uwp_before_park(addr, rtime, signal, flag_val, [&] { return !cmp_rdata(rdata, data); }))
 #endif
 							{
 								signal.wait(flag_val, atomic_wait_timeout{100'000});
@@ -6265,12 +6282,18 @@ s64 spu_thread::get_ch_value(u32 ch)
 						}
 						else if (check_cache_line_waiter())
 						{
-							atomic_wait_engine::set_one_time_use_wait_callback(wait_cb);
 							auto& signal = *utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag);
-							signal.wait(flag_val, atomic_wait_timeout{100'000});
-#ifdef RPCS3_UWP
-							uwp_worker_woke(raddr, rtime, signal, flag_val);
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+							if (mask1 != SPU_EVENT_LR || !uwp_before_park(_raddr, rtime, signal, flag_val,
+								[&] { return !cmp_rdata(rdata, *resrv_mem); }))
 #endif
+							{
+								atomic_wait_engine::set_one_time_use_wait_callback(wait_cb);
+								signal.wait(flag_val, atomic_wait_timeout{100'000});
+#ifdef RPCS3_UWP
+								uwp_worker_woke(raddr, rtime, signal, flag_val);
+#endif
+							}
 						}
 
 						vm::reservation_notifier_end_wait(*wait_var);

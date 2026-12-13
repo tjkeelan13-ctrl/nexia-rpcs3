@@ -60,6 +60,39 @@ int main()
 {
 	{
 		using namespace uwp_continuity;
+		writer_guard guard;
+		counters stats;
+		// One audible writer, two quiet writers, no MIX subscriber.
+		for (unsigned i = 1; i <= 10; ++i) guard.finish(5333 * i, 7, 0, 1, stats);
+		assert(guard.last_sound() == 1);
+		assert(!guard.check(59000, 180000, 7, 6, 0, false, true, stats, true));
+		guard.finish(59000, 7, 6, 1, stats);
+		assert(guard.check(64000, 180000, 7, 7, 0, false, true, stats, true));
+		assert(!guard.short_probe && guard.protect == 1);
+		assert(!guard.check(184000, 60000, 7, 7, 0, false, true, stats, true));
+		guard.finish(184000, 7, 7, 0, stats);
+		for (unsigned i = 1; i <= 55; ++i) guard.finish(184000 + 5333 * i, 7, 0, 1, stats);
+		assert(guard.check(484000, 180000, 7, 7, 0, false, true, stats, true));
+		assert(guard.short_probe && guard.protect == 1);
+		assert(guard.check(485499, 180000, 7, 7, 0, false, true, stats, true));
+		assert(!guard.check(485500, 180000, 7, 7, 0, false, true, stats, true));
+		guard.finish(485500, 7, 7, 0, stats);
+		assert(!guard.last_sound());
+		assert(!guard.check(491000, 180000, 7, 1, 0, false, true, stats, true));
+		guard.finish(491000, 7, 1, 0, stats);
+		guard.finish(496000, 7, 0, 1, stats);
+		auto a = stats.read();
+		assert(a[spent_us] == 121500 && a[returned_sound] == 0 && a[unsigned(ports) + interrupted] == 2);
+		// A genuinely independent stream still gets its whole deadline.
+		for (unsigned i = 1; i <= 10; ++i) guard.finish(1040000 + 5333 * i, 7, 0, 3, stats);
+		assert(guard.check(1100000, 180000, 7, 2, 0, false, true, stats, true));
+		assert(!guard.short_probe && guard.check(1159999, 120001, 7, 2, 0, false, false, stats, true));
+		assert(!guard.check(1160000, 120000, 7, 0, 0, false, false, stats, true));
+		guard.finish(1160000, 7, 0, 3, stats);
+		assert(stats.read()[returned_sound] == 1);
+	}
+	{
+		using namespace uwp_continuity;
 		counters stats;
 		writer_guard guard;
 		auto warm = [&](us t)

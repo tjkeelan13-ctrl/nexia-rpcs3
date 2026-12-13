@@ -3780,14 +3780,23 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 		// The lock fast path normally suppresses notifications for liblv2
 		// stores. An SPU waiting for this same line can still be on the
 		// path to the next frame. Wake it only after a committed change.
-		if (is_liblv2_or_null && new_data != old_data && uwp_pacing::signal_pending() &&
-			vm::reservation_notifier_count(addr, rtime) &&
-			uwp_pacing::prompt_spu(addr, true, spu_thread::g_spu_waiters_by_value))
+		bool audio_only = false;
+		const auto expedite = [&]()
+		{
+			if (new_data == old_data) return false;
+			if (uwp_pacing::signal_pending()) return true;
+			audio_only = uwp_pacing::audio_deadline.load(std::memory_order_relaxed) && uwp_pacing::audio_pending(get_system_time());
+			return audio_only;
+		};
+		if (is_liblv2_or_null && (uwp_pacing::signal_pending() || uwp_pacing::audio_deadline.load(std::memory_order_relaxed)) &&
+			vm::reservation_notifier_count(addr, rtime) && expedite() &&
+			uwp_pacing::prompt_spu(addr, true, spu_thread::g_spu_waiters_by_value, audio_only))
 		{
 			if (auto waiter = vm::reservation_notifier_notify(addr, rtime, true))
 			{
 				ppu.state += cpu_flag::wait;
 				waiter->notify_all();
+				if (audio_only) uwp_pacing::record(uwp_pacing::audio_prompts);
 				uwp_pacing::ppu_prompts.fetch_add(1, std::memory_order_relaxed);
 			}
 		}
@@ -3815,9 +3824,10 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 				// store before it can finish the frame. Take the normal immediate
 				// notification path, preserving any earlier deferred wake below.
 				if (postpone && (!notify || (notify & -128) == (addr & -128)) &&
-					uwp_pacing::prompt_spu(addr, new_data != old_data, spu_thread::g_spu_waiters_by_value))
+					expedite() && uwp_pacing::prompt_spu(addr, true, spu_thread::g_spu_waiters_by_value, audio_only))
 				{
 					postpone = false;
+					if (audio_only) uwp_pacing::record(uwp_pacing::audio_prompts);
 					uwp_pacing::ppu_prompts.fetch_add(1, std::memory_order_relaxed);
 				}
 #endif

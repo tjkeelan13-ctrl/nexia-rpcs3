@@ -696,3 +696,27 @@ During media playback the last test line shows the following readings.
 - **Quiet** measures near-silence across every channel in accepted XAudio2 buffers, in roughly 1 ms slices. Music can mask missing speech. Intentional pauses can register as quiet. **Audio short** still measures how much output was unavailable.
 
 For paired reports, fields 156–171 include the initial empty and partial counts, completed holds, returning sound, wait costs, reasons for skipping a hold, quiet output, and gaps under other sound. Fields 172–219 separate the eight physical port numbers into active, missing, audible, recovered, interrupted and longest interrupted run. A port can change roles. Fields 220–243 group empty, partial, recovered and quiet readings into six intervals by the start time of the display frame. The report contains counters only. Zero gaps cannot establish whether a particular line was present in the audio the game supplied.
+
+## Xbox beta 0.1.35.48
+
+The LittleBigPlanet customization TV can go quiet while XAudio2 continues to receive every requested sample. In the .47 test, the most active PS3 audio port repeatedly had no block ready. A second port was silent even when written. The counters cannot identify a narrator or prove what the game intended to play.
+
+### Keeping the playback position moving
+
+An audible writer gets its usual opportunity to supply a late block. If it fails, no other stream was audible on the previous period and there is no MIX subscriber, later eligible probes have a 1.5 ms budget after backoff. A successful rescue or 188 consecutive written periods restores the normal budget. Two simultaneous audible writers keep their independent recovery window. An always silent port no longer holds up all the read indices. The budget controls when to stop polling. Host scheduling can still deliver a poll late.
+
+The mixer publishes the PS3 read indices before prompting a worker registered on the same memory line. If a recently audible port lacks a following block, the mixer also opens a 6 ms window for prompt worker notification, without waiting for a graphics stall. Low latency mode rechecks worker reservations after registration and before sleeping. On supported CPUs the extra hardware waits use at most 24 requests of 50 microseconds each per worker per 33.3 ms, with a cooldown after misses. Each worker still checks the guest data and reservation normally. The emulator never completes a graphics signal on the game's behalf.
+
+### Checking a run
+
+Update in place. Use **Game** mode, **Audio recovery → LittleBigPlanet**, buffering enabled at **100 ms** and **LBP frame pacing → Low latency**. Keep the existing cache and the same number of players. The adaptive reserve may rise during play. Output stays at 100% tempo. Resolution and rendering quality are unchanged.
+
+Start **View + Menu → 30-second test** just before the customization TV speaks. Check the end of the first sentence and whether speech continues while the picture moves. Compare **Quiet**, **Empty**, **Partial**, gaps above 50 ms and the longest frame. A partial block can involve a silent port. The counters alone cannot certify intact speech.
+
+Paired gameplay reports append the following totals. No audio samples, dialogue, addresses or profile names are sent.
+
+| Fields, starting at zero | Counts in order |
+| --- | --- |
+| 244–247 | Periods without MIX listeners, calls for early producer help, short holds, read index notifications |
+| 248–251 | Extra worker checks, changes found after a check, changes already present at registration, audio-only PPU prompts |
+| 252–255 | Missing input with no audible port, those periods during a graphics wait, complete writes with no signal, periods with sound on a port missing in the preceding period |

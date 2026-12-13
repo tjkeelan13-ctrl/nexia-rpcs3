@@ -18,6 +18,7 @@ int main()
 			b.empty += 1;
 			b.partial += 2;
 			b.media_ticks += 9;
+			for (unsigned i = 0; i < b.dispatch.size(); ++i) b.dispatch[i] += i + 1;
 			for (unsigned i = 0; i < b.sound.size(); ++i) b.sound[i] += i + 1;
 			b.sound[uwp_continuity::device_peak_us] = 500u - (j % 500);
 			w.add(50'000, 0, 0, a, b);
@@ -28,6 +29,7 @@ int main()
 		assert(m.trial.empty == r[22] && m.trial.partial == r[23] && m.trial.media == r[140]);
 		assert(m.trial.rescued_sound == r[160] && m.trial.quiet_us == r[167] && r[168] == 500);
 		assert(r[219] == 600 * 64 && r[172] == 600 * 17);
+		for (unsigned i = 0; i < a.dispatch.size(); ++i) assert(r[244 + i] == (i + 1) * 600);
 		for (unsigned i = 220; i < 244; i += 4)
 			assert(r[i] == 100 && r[i + 1] == 200 && r[i + 2] == 500 && r[i + 3] == 1200);
 	}
@@ -280,11 +282,11 @@ int main()
 	assert(sync[56] == meter.trial.sync_max && sync[57] == meter.trial.single_max && sync[58] == meter.trial.sync_misses);
 	using namespace uwp_diagnostics;
 	const std::string id(32, 'a');
-	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.47", values); };
+	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.48", values); };
 	const auto body = encode_row(*data);
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
-	for (unsigned trailing : {88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	for (unsigned trailing : {12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
 	{
 		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));

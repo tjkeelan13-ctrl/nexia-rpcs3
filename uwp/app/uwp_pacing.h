@@ -24,6 +24,70 @@ namespace uwp_pacing
 
 	inline constexpr us sync_target = 30'000;
 
+	// Per-run differences, never guest memory, register values or samples.
+	enum measure : unsigned
+	{
+		poll_blocks, deadline_risk, short_holds, index_notifications,
+		worker_checks, worker_changes, registration_races, audio_prompts,
+		starved, starved_wait, quiet_writes, late_releases, measure_count
+	};
+	using measures = std::array<word, measure_count>;
+	inline std::array<std::atomic<word>, measure_count> totals{};
+	inline void record(measure which)
+	{
+		totals[which].fetch_add(1, std::memory_order_relaxed);
+	}
+	inline measures read_measures()
+	{
+		measures out{};
+		for (unsigned i = 0; i < out.size(); ++i) out[i] = totals[i].load(std::memory_order_relaxed);
+		return out;
+	}
+
+	// Open one short handoff window before a previously audible port
+	// runs dry. No worker has to wait for the next graphics semaphore.
+	alignas(64) inline std::atomic<us> audio_deadline{};
+	inline void need_audio(us now)
+	{
+		if (!active.load(std::memory_order_relaxed)) return;
+		audio_deadline.store(now + 6'000, std::memory_order_relaxed);
+		record(deadline_risk);
+	}
+	inline bool audio_pending(us now)
+	{
+		const auto deadline = audio_deadline.load(std::memory_order_relaxed);
+		return now < deadline && deadline - now <= 6'000 && active.load(std::memory_order_relaxed);
+	}
+
+	// The first probe remains shared with the .47 handoff path. Give
+	// short, productive lines a chance to complete after registration
+	// before Windows rounds a 100 us park to a full timer tick. Limit
+	// extra residency to 1.2 ms per worker per 33 ms, with a cold miss
+	// throttle so an idle worker goes back to sleep.
+	struct dispatch_budget
+	{
+		us refresh{}, retry_at{};
+		word last_line{}, remaining{};
+		bool take(us now, word address, bool pressure)
+		{
+			if (!pressure || !address || now < retry_at) return false;
+			if (now >= refresh)
+			{
+				remaining = 24;
+				refresh = now + 33'333;
+			}
+			if (!remaining) return false;
+			--remaining;
+			return true;
+		}
+		void finish(us now, word line, bool changed)
+		{
+			retry_at = changed ? now : now + (line == last_line ? 250 : 1'000);
+			last_line = changed ? line : 0;
+		}
+	};
+	inline thread_local dispatch_budget dispatch{};
+
 	inline bool signal_pending()
 	{
 		const auto label = watched_label.load(std::memory_order_relaxed);
@@ -117,12 +181,33 @@ namespace uwp_pacing
 		return false;
 	}
 
+	// This is a scheduling hint only. Always recheck the normal guest
+	// conditions after a notification, a write without a stamp, or a
+	// spurious return. No wait callbacks are armed until this returns.
+	template<typename Changed, typename Monitor>
+	inline bool check_dispatch(us now, word line, bool pressure, Changed changed, Monitor monitor)
+	{
+		if (!pressure || !line) return false;
+		if (changed())
+		{
+			record(registration_races);
+			return true;
+		}
+		if (!dispatch.take(now, line, pressure)) return false;
+		monitor();
+		const bool ready = changed();
+		dispatch.finish(now, line, ready);
+		record(worker_checks);
+		if (ready) record(worker_changes);
+		return ready;
+	}
+
 	template<typename Slots>
-	inline bool prompt_spu(word address, bool changed, const Slots& slots)
+	inline bool prompt_spu(word address, bool changed, const Slots& slots, bool audio = false)
 	{
 		if (!changed || address < 128 || address >= 0xc000'0000) return false;
 		// The first SPU write has already arrived if the timestamp is set.
-		return signal_pending() && has_spu_waiter(address & ~127u, slots);
+		return (signal_pending() || audio) && has_spu_waiter(address & ~127u, slots);
 	}
 
 	// Lower bits encode temporary reservation locks. The outer SPU
@@ -258,6 +343,7 @@ namespace uwp_pacing
 
 	inline void begin(std::string_view id, std::string_view title)
 	{
+		audio_deadline = 0;
 		read_peak = 0;
 		label_signals = 0;
 		probes = probe_hits = 0;

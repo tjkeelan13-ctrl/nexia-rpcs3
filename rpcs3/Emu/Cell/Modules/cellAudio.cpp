@@ -17,6 +17,8 @@
 #include "cellAudio.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_audio.h"
+#include "Emu/Memory/vm_reservation.h"
+#include "Emu/Cell/SPUThread.h"
 #include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_recovery.h"
@@ -606,6 +608,10 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 #ifdef RPCS3_UWP
 	static_assert(AUDIO_PORT_COUNT == uwp_continuity::port_count);
 	m_uwp_open_mask = 0;
+	m_uwp_polling = cfg.uwp_lbp_media && std::none_of(keys.begin(), keys.end(), [](const key_info& key)
+	{
+		return key.port && !(key.flags & CELL_AUDIO_EVENTFLAG_NOMIX);
+	});
 	m_uwp_started_mask = m_uwp_missing_mask = m_uwp_front_mask = 0;
 	m_uwp_ahead = 0;
 	m_uwp_near_wrap = false;
@@ -880,9 +886,27 @@ void cell_audio_thread::advance(u64 timestamp)
 		}
 	}
 
+#ifdef RPCS3_UWP
+	// Eight 16-byte read indices share a single 128-byte reservation.
+	// Publish all of them first. Outside the mixer lock, prompt only a
+	// registered waiter on this exact line, never synthesize a MIX event.
+	const u32 index_line = cfg.uwp_lbp_media && indices ? shared_address : 0;
+#endif
 	lock.unlock();
 
 #ifdef RPCS3_UWP
+	if (index_line && uwp_pacing::active.load(std::memory_order_relaxed) &&
+		uwp_pacing::has_spu_waiter(index_line, spu_thread::g_spu_waiters_by_value))
+	{
+		for (u64 stamp : {0ull, 128ull})
+		{
+			if (auto flag = vm::reservation_notifier_notify(index_line, stamp, true))
+			{
+				flag->notify_all();
+				uwp_pacing::record(uwp_pacing::index_notifications);
+			}
+		}
+	}
 	const u64 send_start = advance_start ? get_system_time() : 0;
 	if (advance_start) uwp_audio::record_delay(uwp_audio::totals.advance_peak, send_start - advance_start);
 #endif
@@ -1017,6 +1041,25 @@ void cell_audio_thread::operator()()
 	uwp_recovery::media_clock media;
 	uwp_continuity::writer_guard writers;
 	bool limited = false;
+	u32 previous_missing = 0;
+	bool risk_signaled = false;
+	const auto finish_media = [&](u64 now, u32 sound)
+	{
+		if (!cfg.uwp_lbp_media) return;
+		const u32 missing = m_uwp_missing_mask & m_uwp_open_mask;
+		if (m_uwp_polling) uwp_pacing::record(uwp_pacing::poll_blocks);
+		if (writers.held && writers.short_probe) uwp_pacing::record(uwp_pacing::short_holds);
+		if (missing && !sound)
+		{
+			uwp_pacing::record(uwp_pacing::starved);
+			if (uwp_pacing::signal_pending()) uwp_pacing::record(uwp_pacing::starved_wait);
+		}
+		if (!missing && !sound) uwp_pacing::record(uwp_pacing::quiet_writes);
+		if (sound & previous_missing) uwp_pacing::record(uwp_pacing::late_releases);
+		previous_missing = missing;
+		risk_signaled = false;
+		writers.finish(now, m_uwp_open_mask, missing, sound, uwp_continuity::totals);
+	};
 	atomic_t<u32, 128> idle_line{0};
 	const bool timed_idle = utils::has_um_wait();
 	uwp_audio::run_length empty_run, quiet_run, partial_run;
@@ -1152,6 +1195,8 @@ void cell_audio_thread::operator()()
 					mixer_clock = {};
 					media = {};
 					writers = {};
+					previous_missing = 0;
+					risk_signaled = false;
 					media.pictures = uwp_diagnostics::video_decoded.load(std::memory_order_relaxed);
 					media.audio = uwp_audio::totals.pcm_ready.load(std::memory_order_relaxed);
 					limited = false;
@@ -1283,6 +1328,14 @@ void cell_audio_thread::operator()()
 					uwp_diagnostics::video_decoded.load(std::memory_order_relaxed),
 					uwp_audio::totals.pcm_ready.load(std::memory_order_relaxed)))
 				{
+					// A previously audible port is down to its last prepared
+					// slot. Give the producer an opportunity before the next
+					// deadline, even when no RSX label is waiting yet.
+					if (!risk_signaled && (writers.last_sound() & m_uwp_started_mask & ~m_uwp_ahead))
+					{
+						uwp_pacing::need_audio(timestamp);
+						risk_signaled = true;
+					}
 					const bool complete = m_uwp_started_mask && (!untouched || dormant) && !in_progress &&
 						!incomplete && !m_uwp_queue_pressure && !m_uwp_near_wrap;
 					const bool ahead = (m_uwp_ahead & m_uwp_started_mask) == m_uwp_started_mask;
@@ -1371,6 +1424,8 @@ void cell_audio_thread::operator()()
 				blanks = {};
 				mixer_clock = {};
 				writers = {};
+				previous_missing = 0;
+				risk_signaled = false;
 				empty_run = quiet_run = partial_run = {};
 #endif
 				ringbuffer->enqueue_silence();
@@ -1422,7 +1477,7 @@ void cell_audio_thread::operator()()
 			if (media.active && !in_progress && !g_cfg.audio.disable_sampling_skip &&
 				writers.check(timestamp, enqueued_playtime, m_uwp_open_mask, m_uwp_missing_mask,
 					m_uwp_ahead, m_uwp_queue_pressure || m_uwp_near_wrap,
-					uwp_pacing::signal_pending(), uwp_continuity::totals))
+					uwp_pacing::signal_pending(), uwp_continuity::totals, m_uwp_polling))
 			{
 				grace.waiting |= writers.protect;
 				grace.guarded |= writers.protect;
@@ -1431,8 +1486,7 @@ void cell_audio_thread::operator()()
 			}
 			if (cfg.uwp_recovery_enabled && untouched == active_ports && !g_cfg.audio.disable_sampling_skip)
 			{
-				if (cfg.uwp_lbp_media)
-					writers.finish(timestamp, m_uwp_open_mask, m_uwp_missing_mask, 0, uwp_continuity::totals);
+				finish_media(timestamp, 0);
 				finish_grace(0, timestamp);
 				++uwp_audio::totals.empty_blocks;
 				// Keep the movie on its original timeline. A hole in
@@ -1472,8 +1526,7 @@ void cell_audio_thread::operator()()
 					{
 						// There's no audio in any buffer, simply advance time and hope the game recovers
 #ifdef RPCS3_UWP
-						if (cfg.uwp_lbp_media)
-							writers.finish(timestamp, m_uwp_open_mask, m_uwp_missing_mask, 0, uwp_continuity::totals);
+						finish_media(timestamp, 0);
 						finish_grace(0, timestamp);
 						++uwp_audio::totals.empty_blocks;
 #endif
@@ -1503,8 +1556,7 @@ void cell_audio_thread::operator()()
 			{
 				// There's no audio in the buffers, simply advance time
 #ifdef RPCS3_UWP
-				if (cfg.uwp_lbp_media)
-					writers.finish(timestamp, m_uwp_open_mask, m_uwp_missing_mask, 0, uwp_continuity::totals);
+				finish_media(timestamp, 0);
 				finish_grace(0, timestamp);
 				++uwp_audio::totals.empty_blocks;
 #endif
@@ -1612,8 +1664,7 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 		if (cfg.buffering_enabled)
 		{
-			if (cfg.uwp_lbp_media)
-				writers.finish(timestamp, m_uwp_open_mask, m_uwp_missing_mask, m_uwp_sound_mask, uwp_continuity::totals);
+			finish_media(timestamp, m_uwp_sound_mask);
 			const bool quiet = uwp_audio::quiet_mix(buf, cfg.audio_buffer_length);
 			if (quiet && m_uwp_missing_mask) ++uwp_audio::totals.partial_quiet;
 			quiet_run.record(quiet, uwp_audio::totals.quiet_peak);

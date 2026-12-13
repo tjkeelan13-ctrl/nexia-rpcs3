@@ -25,6 +25,28 @@ int main()
 	using namespace uwp_pacing;
 	begin("BCUS98148", "LittleBigPlanet");
 	assert(active);
+	need_audio(100);
+	assert(!audio_pending(99) && audio_pending(100) && audio_pending(6099) && !audio_pending(6100));
+	{
+		dispatch_budget b;
+		assert(!b.take(1, 0, true) && !b.take(1, 128, false));
+		for (unsigned n = 0; n < 24; ++n) assert(b.take(10 + n, 128, true));
+		assert(!b.take(33342, 128, true) && b.take(33343, 128, true));
+		b.finish(33343, 128, false);
+		assert(!b.take(34342, 128, true) && b.take(34343, 128, true));
+		int monitored = 0;
+		bool changed = true;
+		auto read = [&] { return changed; };
+		auto probe = [&] { ++monitored; };
+		assert(!check_dispatch(100, 128, false, read, probe));
+		assert(check_dispatch(100, 128, true, read, probe) && !monitored);
+		changed = false;
+		assert(!check_dispatch(200, 128, true, read, probe) && monitored == 1);
+		assert(!check_dispatch(201, 128, true, read, probe) && monitored == 1);
+		assert(check_dispatch(1200, 128, true, read, [&] { changed = true; }));
+		auto stats = read_measures();
+		assert(stats[registration_races] == 1 && stats[worker_checks] == 2 && stats[worker_changes] == 1);
+	}
 	begin("BCUS98245", "LittleBigPlanet 2");
 	assert(active);
 	begin("BCUS98362", "LittleBigPlanet 3");
@@ -32,6 +54,8 @@ int main()
 	standard = true;
 	begin("BCUS98148", "LittleBigPlanet");
 	assert(!active);
+	need_audio(200);
+	assert(!audio_pending(201));
 	standard = false;
 	begin("BCUS98148", "LittleBigPlanet Karting");
 	assert(!active);
@@ -42,6 +66,8 @@ int main()
 	std::atomic<us> workers[6]{};
 	workers[5] = (us{0xabcd} << 32) | 0x120081;
 	assert(!prompt_spu(0x120080, true, workers));
+	assert(prompt_spu(0x120080, true, workers, true));
+	assert(!prompt_spu(0x120100, true, workers, true));
 	watched_label = 0x60200010;
 	assert(prompt_spu(0x1200fc, true, workers));
 	assert(!prompt_spu(0x1200fc, false, workers));

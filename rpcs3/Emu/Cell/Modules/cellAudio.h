@@ -462,7 +462,7 @@ public:
 	u32 m_uwp_started_mask{}, m_uwp_missing_mask{}, m_uwp_front_mask{};
 	u32 m_uwp_queue_pressure{};
 	u32 m_uwp_ahead{};
-	bool m_uwp_near_wrap{};
+	bool m_uwp_near_wrap{}, m_uwp_polling{};
 #endif
 
 	// Periods since each port last moved one of its buffer tags, saturating. Tells a port that fills only

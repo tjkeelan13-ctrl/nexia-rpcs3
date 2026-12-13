@@ -117,11 +117,21 @@ namespace uwp_continuity
 		};
 		std::array<history, port_count> lanes{};
 		word first_active{}, first_missing{}, protect{};
+		// The game can poll the shared read index instead of subscribing
+		// to MIX events. A missed writer may be waiting for that index.
+		bool short_probe{};
+		word last_sound() const
+		{
+			word sound = 0;
+			for (unsigned i = 0; i < port_count; ++i)
+				if (lanes[i].was_audible && !lanes[i].absent) sound |= 1u << i;
+			return sound;
+		}
 		us opened{}, until{};
 		bool probed{}, held{};
 
 		bool check(us now, us queued, word active, word holes, word ahead, bool pressure_now,
-			bool pending, counters& stats)
+			bool pending, counters& stats, bool index_driven = false)
 		{
 			// Keep two complete 10 ms device callbacks and a guest block.
 			// Recheck actual consumption instead of assuming the next
@@ -138,22 +148,32 @@ namespace uwp_continuity
 				if (pending) stats.add(empty_with_signal);
 				if (queued <= floor + 2'000) { stats.add(low); return false; }
 				if (pressure_now) { stats.add(pressure); return false; }
-				bool recent_sound = false, established = false;
+				bool established = false, proven = false;
+				const word previous = active & last_sound();
 				for (unsigned i = 0; i < port_count; ++i)
 				{
 					const word bit = 1u << i;
 					const auto& h = lanes[i];
 					if (!(first_missing & bit) || (ahead & bit) || h.absent || now < h.retry) continue;
-					if (!h.recent && (!whole || h.complete < 2)) continue;
-					recent_sound |= h.recent != 0;
+					// A stream of written zeros is not evidence of a voice
+					// worth stalling every other writer for.
+					if (!h.recent) continue;
 					established |= h.was_audible && h.complete >= 8;
+					proven |= h.was_audible && !h.misses;
 					protect |= bit;
 				}
 				if (!protect) { stats.add(backoff); return false; }
-				// Spend only existing output. A returning writer can arrive
-				// after the graphics signal clears. Its original deadline
-				// survives that transition and can never extend on a poll.
-				const us limit = !recent_sound ? 6'000 : (pending || whole || established) ? 120'000 : 32'000;
+				// If the only previously audible stream vanished, advancing
+				// the index can be a prerequisite for the next write. A
+				// silent companion must not turn this into a long hold.
+				// Keep the normal reserve for simultaneous audible streams,
+				// including after a one-off producer timeout.
+				const bool alone = (previous & (previous - 1)) == 0;
+				// Give a previously reliable writer the full first chance.
+				// Re-arm after a successful rescue or a clean second.
+				short_probe = index_driven && alone && !proven;
+				const us limit = short_probe ? 1'500 :
+					(pending || whole || established) ? 120'000 : 32'000;
 				opened = now;
 				until = now + std::min(limit, queued - 20'000);
 			}
@@ -226,7 +246,7 @@ namespace uwp_continuity
 			if (masked) stats.add(lost_over_music);
 			first_active = first_missing = protect = 0;
 			opened = until = 0;
-			probed = held = false;
+			probed = held = short_probe = false;
 		}
 	};
 }
