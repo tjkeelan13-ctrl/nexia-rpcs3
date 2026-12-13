@@ -20,11 +20,11 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
-      TAG: v0.1.35.31
-      SOURCE_SHA: f33efd92a7c9a3dad3f1ce79f8505a412470607c
-      BUILD_RUN: '49036365980'
-      ARTIFACT_ID: '16642654841'
-      ARCHIVE_SHA256: b6986ce3956ca360154854c670812d644a3518214501fec896abe473a4ee26b5
+      TAG: v0.1.35.32
+      SOURCE_SHA: 20f0c5bd075548eeabf3b90e65736be27ae17dca
+      BUILD_RUN: '49043027103'
+      ARTIFACT_ID: '16645743403'
+      ARCHIVE_SHA256: 5e2481b227a1f61f78071ebf3b7257b0098ac258c400bf0307ad60f0af762564
     steps:
       - name: Verify the original signed package
         shell: bash
@@ -43,7 +43,7 @@ jobs:
 
           expected=$(gh api "$api/contents/uwp/share/NexiaGameShare.py?ref=$SOURCE_SHA" --jq .sha)
           test "$(sed 's/\r$//' NexiaGameShare.py | git hash-object --stdin)" = "$expected"
-          gh api "$api/actions/runs/49036365889" | jq -e --arg sha "$SOURCE_SHA" '
+          gh api "$api/actions/runs/49043027145" | jq -e --arg sha "$SOURCE_SHA" '
             .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/firmware-source.yml"' >/dev/null
 
       - name: Verify the app and its packaged dependencies for a fresh Xbox
@@ -102,20 +102,24 @@ jobs:
           fi
 
           cat > notes.md <<'NOTES'
-          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.31.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
+          Experimental Xbox Series X|S Developer Mode build. Download and extract **NexiaRPCS3-Xbox-Beta-0.1.35.32.zip**. Use Xbox Device Portal to install **NexiaRPCS3-Xbox-Beta.appx**. On first installation add **Microsoft.UI.Xaml.2.8.appx** as a dependency. Set the app type to **Game** in Dev Home and connect your external game drive. If needed, install PS3 firmware from PlayStation in the **Install** tab.
 
-          ## Speech, music and frame pacing
+          ## Profiles and game saves
 
-          **Update in place** with your usual cache drive connected to keep saves, settings and caches. The new defaults are active on launch.
+          **Update in place with the same game drive.** To keep your progress and change the name shown in games, choose **Settings → Profiles → Rename Player 1**. The original user keeps the same PS3 ID, saves, trophies and save states. New profiles start empty.
 
-          - **Audio** now waits less for a quiet stream when another stream has audio ready. XAudio2 keeps each submitted buffer until playback finishes with it. Short callbacks fade out and back in to avoid a hard edge.
-          - **Settings → Audio buffer length** moves the previous 34 ms global value to 100 ms once if buffering is enabled. This adds delay. Other values and per-game overrides stay in place. Try 75 ms if the sound lags, or 150 ms for persistent shortages. You can select 34 ms again.
-          - **Settings → Xbox output** defaults to 720p in the XAML shell, moving 56% fewer pixels per frame and uploading directly to the display buffer. The image may look softer. Internal resolution stays the same. Choose 1080p and restart Nexia for the previous display path.
-          - **Vulkan** now checks only outstanding primary command buffers for early cleanup. The background RSX sampler also runs less often.
+          - Open **View + Menu → Profiles** in the Xbox pause menu in any game. Hold RT to identify a pad. The menu shows the active player and counts completed PS3 save requests.
+          - Choose a slot to create or assign a user. Quit to Games and relaunch to change Player 1. Restart keeps the current save owner.
+          - Players 2–4 can press Start to suggest their assigned name when a game opens the PS3 user picker. Confirm in the game. Each title decides when to save and whether additional players can keep separate progress.
+          - Local user names, the PS3 nickname and the simulated display name follow your profiles. Games may show a cached name or an online ID. Your RPCN identity stays unchanged.
 
-          Hold **View + Menu** to see the last five seconds of gameplay. **Audio short** shows missing output time before fading. A zero reading can still occur when the source is silent. The longest gap now shows how long the renderer took between submissions, its idle time and GPU waits. These measurements can overlap.
+          ## Audio and frame timing
 
-          **Testing** covered audio callbacks, buffer ownership and display transfers. In a 48 kHz model with an initially full reserve, a simulated 121.2 ms producer interruption left 26 ms unfilled, down from 92 ms. In a 30 FPS software Vulkan test the median delivery time fell from 2.43 ms at the previous default to 1.14 ms at 720p, with one median gap over 50 ms per run in both cases. Actual Xbox gameplay, multiplayer and audio latency need console testing. [Details and counters](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/f33efd92a7c9a3dad3f1ce79f8505a412470607c/uwp/README.md#xbox-beta-013531)
+          **Settings → Audio recovery** defaults to the LittleBigPlanet trilogy. It can slow audio briefly while preserving pitch and raise a 100 ms queue target to 150 ms after dropouts. This can add sound delay. Choose **Off** for the original mixer or **All games** to try other titles. A buffer under 75 ms or manual time stretching takes priority. Detailed RSX thread sampling is now optional.
+
+          **View + Menu → 30-second test** resumes play and measures one scene. Pause again for FPS, gaps over 50 ms, the longest gap and missing audio. Paired consoles send a labeled result to the diagnostics inbox. Repeat with the same players, settings and section of a level. A silent source can still register zero missing output.
+
+          Tests cover local user and save separation, the recovery controller and pause timing. Actual FPS, tutorial audio and multiplayer still need Xbox testing. [Profile and audio guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/20f0c5bd075548eeabf3b90e65736be27ae17dca/uwp/README.md#xbox-beta-013532)
 
           ## LittleBigPlanet Online
 
@@ -123,14 +127,14 @@ jobs:
 
           Install the matching game updates and back up the drive first. Follow the community server guide for registration and Patchwork. Quit Nexia before moving the drive to a computer. Choose the drive's **dev_hdd0** in [Refresher](https://github.com/LittleBigRefresh/Refresher/releases) using its LBP1/2/3 RPCS3 mode. Reconnect the drive before launching Nexia. Keep the community server URL separate from your RPCN host. Never enter a Sony password.
 
-          The Xbox checks file presence and RPCN login separately. It cannot verify the game patch or guarantee matchmaking. [Setup and test details](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/f33efd92a7c9a3dad3f1ce79f8505a412470607c/uwp/README.md#xbox-beta-013528)
+          The Xbox checks file presence and RPCN login separately. It cannot verify the game patch or guarantee matchmaking. [Setup and test details](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/20f0c5bd075548eeabf3b90e65736be27ae17dca/uwp/README.md#xbox-beta-013528)
 
           ## Optional diagnostics
 
           **Settings → Crash reports** shows whether this console is paired. Unpaired consoles keep incident reports local. A paired console, including an existing pairing, automatically sends numeric summaries for every game to the project owner's private inbox. Use **Disconnect Xbox** to stop sharing and clear pending gameplay summaries. An upload already in progress can finish.
 
           - The owner can sign in at [Nexia Xbox Diagnostics](https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/), choose **Get pairing code** and enter it at **Settings → Crash reports → Pair Xbox**. No new code is needed if the console shows **Paired**.
-          - The first summary covers 30 seconds of game frames. Further windows close after five minutes of active frames, on pause after 30 new seconds, or on normal stop after five new seconds. Pauses are excluded. Reports contain a random report ID, version and counters for frame times, audio delivery, memory and compiler activity. Raw logs, game titles, files, recordings, account names, paths and keys stay on the console.
+          - The first summary covers 30 seconds of game frames. Further windows close after five minutes of active frames, on pause after 30 new seconds, or on normal stop after five new seconds. Completed 30-second tests are marked separately. Pauses are excluded. Reports contain a random report ID, version and counters for frame times, audio delivery, memory and compiler activity. Raw logs, game titles, files, recordings, account names, paths and keys stay on the console.
           - Crash reports and the freeze watchdog continue to work separately. Reopen Nexia after a forced exit to deliver saved checkpoints. A forced quit can resemble a crash. The [local log inspector](https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/inspect) runs in your browser.
 
           ## Send a link without typing on the controller
@@ -151,11 +155,11 @@ jobs:
 
           No games, firmware, licenses, disc keys or public key service are included. Use only trusted sources.
 
-          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/f33efd92a7c9a3dad3f1ce79f8505a412470607c/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49036365980) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49036365889)
+          [Installation guide](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/20f0c5bd075548eeabf3b90e65736be27ae17dca/README.md#install-games-from-the-console) · [Signed build and transfer tests](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49043027103) · [Xbox compile checks](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/runs/49043027145)
 
           Automated checks cover the audio reserve, buffer reuse, paired reports, command buffer cleanup, frame delivery, failed GPU waits, pipeline eviction, worker limits, parallel cache budgeting, concurrent shader reads, failed cache writes, controller swaps, pause shortcuts, frame timing, padded YUV frame copies, SPU buffering and work distribution, firmware backup reads, old and new checkpoint formats, the QR flow, ZIP handling and synthetic downloads. Hardware testing is still required.
 
-          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/f33efd92a7c9a3dad3f1ce79f8505a412470607c/uwp/app/third_party/qrcodegen/qrcodegen.c).
+          QR generation uses [Project Nayuki's MIT-licensed QR Code generator](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/blob/20f0c5bd075548eeabf3b90e65736be27ae17dca/uwp/app/third_party/qrcodegen/qrcodegen.c).
           NOTES
 
           # The complete ZIP is the primary download for updates and new consoles alike.
