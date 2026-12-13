@@ -54,6 +54,8 @@ jobs:
           cc -std=c11 -c uwp/app/third_party/qrcodegen/qrcodegen.c -o "$RUNNER_TEMP/qr.o"
           c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_link_inbox.cpp uwp/app/uwp_game_download.cpp uwp/app/test/link_inbox_test.cpp "$RUNNER_TEMP/qr.o" -lcurl -lz -o "$RUNNER_TEMP/inbox-test"
           timeout 45 python3 -B uwp/app/test/link_inbox_test.py "$RUNNER_TEMP/inbox-test"
+      - name: Check audio clip boundaries and queued samples across pause
+        run: bash uwp/app/test/audio_ports/run.sh
       - name: Round-trip a synthetic PS3 folder through Game Share and the native Xbox downloader
         run: |
           c++ -std=c++20 -fno-exceptions -Wall -Wextra -Werror -DNEXIA_TEST_LOOPBACK -Iuwp/app uwp/app/uwp_game_download.cpp uwp/app/test/game_share_test.cpp -lcurl -lz -o "$RUNNER_TEMP/share-test"

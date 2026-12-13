@@ -36,6 +36,9 @@ public:
 
 	void Play() override;
 	void Pause() override;
+#ifdef RPCS3_UWP
+	void SuspendPlayback() override;
+#endif
 
 private:
 	static constexpr u32 INTERNAL_BUF_SIZE_MS = 25;
@@ -53,6 +56,7 @@ private:
 
 	std::vector<u8> m_data_buf{};
 #ifdef RPCS3_UWP
+	bool m_voice_suspended = false;
 	uwp_audio::slot_pool m_slots;
 	uwp_audio::edges m_edges;
 #endif

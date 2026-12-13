@@ -26,6 +26,7 @@
 #include "util/video_provider.h"
 
 #include <cmath>
+#include <utility>
 
 LOG_CHANNEL(cellAudio);
 
@@ -372,6 +373,16 @@ void audio_ringbuffer::play()
 	backend->Play();
 }
 
+#ifdef RPCS3_UWP
+void audio_ringbuffer::suspend_playback()
+{
+	if (!playing) return;
+	backend->SuspendPlayback();
+	backend_active = false;
+	playing = false;
+}
+#endif
+
 void audio_ringbuffer::flush()
 {
 	backend->Pause();
@@ -607,6 +618,7 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 	u32 incomplete = 0;
 #ifdef RPCS3_UWP
 	static_assert(AUDIO_PORT_COUNT == uwp_continuity::port_count);
+	m_uwp_starts_seen = std::exchange(m_uwp_pending_starts, 0u);
 	m_uwp_open_mask = 0;
 	m_uwp_polling = cfg.uwp_lbp_media && std::none_of(keys.begin(), keys.end(), [](const key_info& key)
 	{
@@ -765,6 +777,38 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 	return std::make_tuple(active, in_progress, untouched, incomplete);
 }
 
+// Called under mutex. A start between the tag scan and the commit
+// belongs to the NEXT period. This includes reopening the same slot.
+bool cell_audio_thread::current_port(const audio_port& port) const
+{
+#ifdef RPCS3_UWP
+	if (cfg.uwp_lbp_media && (m_uwp_pending_starts & (1u << port.number))) return false;
+#endif
+	return port.state == audio_port_state::started;
+}
+
+#ifdef RPCS3_UWP
+// A movie decoder can prime its ring before calling cellAudioPortStart.
+// Mark empty blocks at allocation or after a successful stop, before
+// that producer can prepare the following segment. Never tag over PCM.
+void cell_audio_thread::prepare_lbp_port(audio_port& port, bool clear)
+{
+	m_periods_without_tag[port.number] = 0;
+	m_front_only_port[port.number] = false;
+	for (u32 i = 0; i < port.num_blocks; i++)
+	{
+		auto* block = get_buffer(port, i);
+		if (clear) std::memset(block, 0, port.block_size() * sizeof(float));
+		if (port.num_channels) port.tag(block);
+	}
+
+	// Use the retained server mapping, just as the mixer does. A guest
+	// may remove its mapping independently before it stops the port.
+	auto* indices = reinterpret_cast<be_t<u64>*>((*shared_memory->shm.observe())->get());
+	indices[port.server_index * 2] = port.cur_pos;
+}
+#endif
+
 void cell_audio_thread::reset_ports(s32 offset)
 {
 	// Memset buffer to 0 and tag
@@ -772,7 +816,7 @@ void cell_audio_thread::reset_ports(s32 offset)
 	{
 		audio_port& port = ports[port_index];
 
-		if (port.state != audio_port_state::started) continue;
+		if (!current_port(port)) continue;
 
 		auto* buffer = get_buffer(port, offset);
 		memset(buffer, 0, port.block_size() * sizeof(float));
@@ -791,15 +835,10 @@ void cell_audio_thread::reset_ports(s32 offset)
 	}
 }
 
-void cell_audio_thread::advance(u64 timestamp)
+// Caller owns mutex. Publish the new read index in the same critical
+// section as the final read, before any device or diagnostic work.
+bool cell_audio_thread::consume_ports(u64 timestamp)
 {
-#ifdef RPCS3_UWP
-	const u64 advance_start = cfg.uwp_recovery_enabled ? get_system_time() : 0;
-#endif
-	ringbuffer->process_resampled_data();
-
-	std::unique_lock lock(mutex);
-
 	// update ports
 	reset_ports(0);
 
@@ -807,7 +846,7 @@ void cell_audio_thread::advance(u64 timestamp)
 
 	for (audio_port& port : ports)
 	{
-		if (port.state != audio_port_state::started) continue;
+		if (!current_port(port)) continue;
 
 		port.global_counter = m_counter;
 		port.active_counter++;
@@ -822,6 +861,39 @@ void cell_audio_thread::advance(u64 timestamp)
 
 		indices[port.server_index * 2] = port.cur_pos;
 	}
+
+	return indices != nullptr;
+}
+
+#ifdef RPCS3_UWP
+bool cell_audio_thread::consume_empty_ports(u64 timestamp)
+{
+	std::lock_guard lock(mutex);
+	// The last empty scan ran before the writer deadline check. A block
+	// that arrived since then still belongs to this mix. Scan it again
+	// through the ordinary tag path instead of clearing it as silence.
+	for (const audio_port& port : ports)
+	{
+		if (current_port(port) && (port.num_channels == 2 || port.num_channels == 8) &&
+			uwp_audio::unmarked_samples(get_buffer(port), port.block_size()))
+		{
+			return false;
+		}
+	}
+	return consume_ports(timestamp);
+}
+#endif
+
+void cell_audio_thread::advance(u64 timestamp, bool consumed)
+{
+#ifdef RPCS3_UWP
+	const u64 advance_start = cfg.uwp_recovery_enabled ? get_system_time() : 0;
+#endif
+	ringbuffer->process_resampled_data();
+
+	std::unique_lock lock(mutex);
+
+	[[maybe_unused]] const bool moved = consumed || consume_ports(timestamp);
 
 	if (cfg.buffering_enabled)
 	{
@@ -890,7 +962,7 @@ void cell_audio_thread::advance(u64 timestamp)
 	// Eight 16-byte read indices share a single 128-byte reservation.
 	// Publish all of them first. Outside the mixer lock, prompt only a
 	// registered waiter on this exact line, never synthesize a MIX event.
-	const u32 index_line = cfg.uwp_lbp_media && indices ? shared_address : 0;
+	const u32 index_line = cfg.uwp_lbp_media && moved ? shared_address : 0;
 #endif
 	lock.unlock();
 
@@ -1145,6 +1217,17 @@ void cell_audio_thread::operator()()
 		}
 
 		const bool emu_paused = Emu.IsPaused();
+#ifdef RPCS3_UWP
+		// A user pause is not a stream teardown. Retain the audio already
+		// mixed for the paused scene, including the end of the last line.
+		if (emu_paused && cfg.uwp_lbp_media && !m_backend_failed && ringbuffer->get_operational_status())
+		{
+			ringbuffer->suspend_playback();
+			m_audio_should_restart = true;
+			thread_ctrl::wait_for(10000);
+			continue;
+		}
+#endif
 		// Keep the callback stopped until the restart branch below has
 		// primed the device ring. The first callback may run inside Play.
 		const u64 timestamp = ringbuffer->update(emu_paused || m_backend_failed
@@ -1188,6 +1271,7 @@ void cell_audio_thread::operator()()
 				// Restart algorithm
 				cellAudio.trace("restarting audio");
 #ifdef RPCS3_UWP
+				const bool resuming = cfg.uwp_lbp_media && ringbuffer->get_enqueued_samples() != 0;
 				if (cfg.uwp_recovery_enabled)
 				{
 					grace = {};
@@ -1204,11 +1288,13 @@ void cell_audio_thread::operator()()
 					m_uwp_queue_pressure = 0;
 					recovery.restart(cfg.desired_buffer_duration, uwp_audio::totals.missing_us.load(), !m_counter);
 					uwp_audio::totals.target_ms = static_cast<u32>(recovery.target / 1000);
-					// Prime the PCM ring to the learned depth. Leave the
-					// extra ring space available for an early callback.
-					const u64 limit = recovery.target / cfg.audio_block_period + 1;
-					for (u64 i = 0; i < limit && ringbuffer->get_enqueued_playtime() < recovery.target; ++i)
-						ringbuffer->enqueue_silence(1, true);
+					// Never splice priming silence into an existing stream.
+					if (!resuming)
+					{
+						const u64 limit = recovery.target / cfg.audio_block_period + 1;
+						for (u64 i = 0; i < limit && ringbuffer->get_enqueued_playtime() < recovery.target; ++i)
+							ringbuffer->enqueue_silence(1, true);
+					}
 					std::lock_guard lock(mutex);
 					m_last_period_end = ringbuffer->get_timestamp();
 				}
@@ -1217,7 +1303,10 @@ void cell_audio_thread::operator()()
 				{
 					ringbuffer->enqueue_silence(cfg.desired_full_buffers, true);
 				}
-				finish_port_volume_stepping();
+#ifdef RPCS3_UWP
+				if (!resuming)
+#endif
+					finish_port_volume_stepping();
 				m_average_playtime = static_cast<f32>(ringbuffer->get_enqueued_playtime());
 				untouched_expected = 0;
 			}
@@ -1279,6 +1368,14 @@ void cell_audio_thread::operator()()
 #endif
 			const auto tag_info = count_port_buffer_tags();
 #ifdef RPCS3_UWP
+			if (m_uwp_starts_seen)
+			{
+				writers.restart_ports(m_uwp_starts_seen);
+				previous_missing &= ~m_uwp_starts_seen;
+				media.missing &= ~m_uwp_starts_seen;
+				media.repeats = 0;
+				risk_signaled = false;
+			}
 			if (tags_start) uwp_audio::record_delay(uwp_audio::totals.tag_peak, get_system_time() - tags_start);
 #endif
 			const u32 active_ports = std::get<0>(tag_info);
@@ -1461,7 +1558,7 @@ void cell_audio_thread::operator()()
 				for (u32 index = 0; index < ports.size(); ++index)
 				{
 					const auto& port = ports[index];
-					if (!(salvage & (1u << index)) || port.state != audio_port_state::started ||
+					if (!(salvage & (1u << index)) || !current_port(port) ||
 						(port.num_channels != 2 && port.num_channels != 8)) continue;
 					if (uwp_audio::unmarked_samples(get_buffer(port), port.block_size()))
 					{
@@ -1486,6 +1583,7 @@ void cell_audio_thread::operator()()
 			}
 			if (cfg.uwp_recovery_enabled && untouched == active_ports && !g_cfg.audio.disable_sampling_skip)
 			{
+				if (cfg.uwp_lbp_media && !consume_empty_ports(timestamp)) continue;
 				finish_media(timestamp, 0);
 				finish_grace(0, timestamp);
 				++uwp_audio::totals.empty_blocks;
@@ -1504,7 +1602,7 @@ void cell_audio_thread::operator()()
 					ringbuffer->enqueue_silence();
 				}
 				expect_untouched(untouched);
-				advance(timestamp);
+				advance(timestamp, cfg.uwp_lbp_media);
 				continue;
 			}
 #endif
@@ -1609,6 +1707,7 @@ void cell_audio_thread::operator()()
 
 		// Mix
 		float* buf = ringbuffer->get_current_buffer();
+		bool consumed = false;
 
 		switch (cfg.audio_channels)
 		{
@@ -1616,13 +1715,13 @@ void cell_audio_thread::operator()()
 			switch (cfg.audio_downmix)
 			{
 			case AudioChannelCnt::SURROUND_7_1:
-				mix<AudioChannelCnt::STEREO, AudioChannelCnt::SURROUND_7_1>(buf);
+				consumed = mix<AudioChannelCnt::STEREO, AudioChannelCnt::SURROUND_7_1>(buf, timestamp);
 				break;
 			case AudioChannelCnt::STEREO:
-				mix<AudioChannelCnt::STEREO, AudioChannelCnt::STEREO>(buf);
+				consumed = mix<AudioChannelCnt::STEREO, AudioChannelCnt::STEREO>(buf, timestamp);
 				break;
 			case AudioChannelCnt::SURROUND_5_1:
-				mix<AudioChannelCnt::STEREO, AudioChannelCnt::SURROUND_5_1>(buf);
+				consumed = mix<AudioChannelCnt::STEREO, AudioChannelCnt::SURROUND_5_1>(buf, timestamp);
 				break;
 			}
 			break;
@@ -1631,13 +1730,13 @@ void cell_audio_thread::operator()()
 			switch (cfg.audio_downmix)
 			{
 			case AudioChannelCnt::SURROUND_7_1:
-				mix<AudioChannelCnt::SURROUND_5_1, AudioChannelCnt::SURROUND_7_1>(buf);
+				consumed = mix<AudioChannelCnt::SURROUND_5_1, AudioChannelCnt::SURROUND_7_1>(buf, timestamp);
 				break;
 			case AudioChannelCnt::STEREO:
-				mix<AudioChannelCnt::SURROUND_5_1, AudioChannelCnt::STEREO>(buf);
+				consumed = mix<AudioChannelCnt::SURROUND_5_1, AudioChannelCnt::STEREO>(buf, timestamp);
 				break;
 			case AudioChannelCnt::SURROUND_5_1:
-				mix<AudioChannelCnt::SURROUND_5_1, AudioChannelCnt::SURROUND_5_1>(buf);
+				consumed = mix<AudioChannelCnt::SURROUND_5_1, AudioChannelCnt::SURROUND_5_1>(buf, timestamp);
 				break;
 			}
 			break;
@@ -1646,13 +1745,13 @@ void cell_audio_thread::operator()()
 			switch (cfg.audio_downmix)
 			{
 			case AudioChannelCnt::SURROUND_7_1:
-				mix<AudioChannelCnt::SURROUND_7_1, AudioChannelCnt::SURROUND_7_1>(buf);
+				consumed = mix<AudioChannelCnt::SURROUND_7_1, AudioChannelCnt::SURROUND_7_1>(buf, timestamp);
 				break;
 			case AudioChannelCnt::STEREO:
-				mix<AudioChannelCnt::SURROUND_7_1, AudioChannelCnt::STEREO>(buf);
+				consumed = mix<AudioChannelCnt::SURROUND_7_1, AudioChannelCnt::STEREO>(buf, timestamp);
 				break;
 			case AudioChannelCnt::SURROUND_5_1:
-				mix<AudioChannelCnt::SURROUND_7_1, AudioChannelCnt::SURROUND_5_1>(buf);
+				consumed = mix<AudioChannelCnt::SURROUND_7_1, AudioChannelCnt::SURROUND_5_1>(buf, timestamp);
 				break;
 			}
 			break;
@@ -1677,7 +1776,7 @@ void cell_audio_thread::operator()()
 				// Continue guest time and MIX events. Use only audio already
 				// queued instead of adding another completely blank interval.
 				++uwp_audio::totals.partial_covered;
-				advance(timestamp);
+				advance(timestamp, consumed);
 				continue;
 			}
 		}
@@ -1686,7 +1785,7 @@ void cell_audio_thread::operator()()
 		ringbuffer->enqueue();
 
 		// Advance time
-		advance(timestamp);
+		advance(timestamp, consumed);
 	}
 
 	// Destroy ringbuffer
@@ -1762,6 +1861,9 @@ error_code cell_audio_thread::allocate_port(ppu_thread& ppu, audio_port& port)
 		port.mapped = true;
 		port.index = vm::cast(shared_address + port.server_index * 16);
 		std::memset(port.addr.get_ptr(), 0, size);
+#ifdef RPCS3_UWP
+		if (cfg.uwp_lbp_media) prepare_lbp_port(port, false);
+#endif
 		break;
 	}
 
@@ -1802,7 +1904,7 @@ void cell_audio_thread::release_shared_memory(ppu_thread& ppu)
 }
 
 template <AudioChannelCnt channels, AudioChannelCnt downmix>
-void cell_audio_thread::mix(float* out_buffer, s32 offset)
+bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 {
 	std::lock_guard lock(mutex);
 
@@ -1823,9 +1925,9 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 	// mixing
 	for (audio_port& port : ports)
 	{
-		if (port.state != audio_port_state::started) continue;
+		if (!current_port(port)) continue;
 
-		auto buf = get_buffer(port, offset);
+		auto buf = get_buffer(port, 0);
 
 		static constexpr float minus_3db = 0.707f; // value taken from https://www.dolby.com/us/en/technologies/a-guide-to-dolby-metadata.pdf
 		float m = master_volume;
@@ -2016,6 +2118,13 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 		}
 #endif
 	}
+
+#ifdef RPCS3_UWP
+	// A polling producer can write the next block as soon as it sees
+	// this index. Never wipe that write from advance() after enqueue.
+	if (cfg.uwp_lbp_media) return consume_ports(timestamp);
+#endif
+	return false;
 }
 
 void cell_audio_thread::finish_port_volume_stepping()
@@ -2269,7 +2378,9 @@ error_code cellAudioPortOpen(ppu_thread& ppu, vm::ptr<CellAudioPortParam> audioP
 	port->cur_pos        = 0;
 	port->global_counter = g_audio.m_counter;
 	port->active_counter = 0;
-	port->timestamp      = get_guest_system_time(g_audio.m_last_period_end);
+	// Store host time as in consume_ports(). GetPortTimestamp converts it once,
+	// including the interval before the very first block.
+	port->timestamp      = g_audio.m_last_period_end;
 
 	if (attr & CELL_AUDIO_PORTATTR_INITLEVEL)
 	{
@@ -2369,7 +2480,18 @@ error_code cellAudioPortStart(u32 portNum)
 	case audio_port_state::closed: return CELL_AUDIO_ERROR_PORT_NOT_OPEN;
 	case audio_port_state::started: return CELL_AUDIO_ERROR_PORT_ALREADY_RUN;
 	case audio_port_state::opened:
-		std::memset(port.addr.get_ptr(), 0, port.size);
+#ifdef RPCS3_UWP
+		if (g_audio.cfg.uwp_lbp_media)
+		{
+			g_audio.m_uwp_pending_starts |= 1u << port.number;
+			port.timestamp = g_audio.m_last_period_end;
+			port.global_counter = g_audio.m_counter;
+		}
+		else
+#endif
+		{
+			std::memset(port.addr.get_ptr(), 0, port.size);
+		}
 		port.state = audio_port_state::started;
 		return CELL_OK;
 	default: fmt::throw_exception("Invalid port state (%d: %d)", portNum, static_cast<u32>(state));
@@ -2436,7 +2558,17 @@ error_code cellAudioPortStop(ppu_thread& ppu, u32 portNum)
 	switch (audio_port_state state = g_audio.ports[portNum].state.compare_and_swap(audio_port_state::started, audio_port_state::opened))
 	{
 	case audio_port_state::closed: return CELL_AUDIO_ERROR_PORT_NOT_RUN;
-	case audio_port_state::started: return CELL_OK;
+	case audio_port_state::started:
+#ifdef RPCS3_UWP
+		if (g_audio.cfg.uwp_lbp_media)
+		{
+			// Discard the cancelled clip now. A later start must respect
+			// fresh data written by the game while the port was stopped.
+			auto& port = g_audio.ports[portNum];
+			g_audio.prepare_lbp_port(port, true);
+		}
+#endif
+		return CELL_OK;
 	case audio_port_state::opened: return CELL_AUDIO_ERROR_PORT_NOT_RUN;
 	default: fmt::throw_exception("Invalid port state (%d: %d)", portNum, static_cast<u32>(state));
 	}

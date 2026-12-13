@@ -130,6 +130,17 @@ namespace uwp_continuity
 		us opened{}, until{};
 		bool probed{}, held{};
 
+		// Port numbers are reused across movie segments. Never attribute
+		// another clip's sound or backoff to this writer.
+		void restart_ports(word started)
+		{
+			for (unsigned i = 0; i < port_count; ++i)
+				if (started & (1u << i)) lanes[i] = {};
+			first_active &= ~started;
+			first_missing &= ~started;
+			protect &= ~started;
+		}
+
 		bool check(us now, us queued, word active, word holes, word ahead, bool pressure_now,
 			bool pending, counters& stats, bool index_driven = false)
 		{

@@ -353,6 +353,9 @@ public:
 	~audio_ringbuffer();
 
 	void play();
+#ifdef RPCS3_UWP
+	void suspend_playback();
+#endif
 	void flush();
 	u64 update(bool emu_is_paused);
 	void enqueue(bool enqueue_silence = false, bool force = false);
@@ -400,11 +403,16 @@ private:
 	std::unique_ptr<audio_ringbuffer> ringbuffer{};
 	be_t<f32>* get_buffer(const audio_port& port, s32 offset = 0) const;
 
+	bool current_port(const audio_port& port) const;
 	void reset_ports(s32 offset = 0);
-	void advance(u64 timestamp);
+	bool consume_ports(u64 timestamp);
+#ifdef RPCS3_UWP
+	bool consume_empty_ports(u64 timestamp);
+#endif
+	void advance(u64 timestamp, bool consumed = false);
 	std::tuple<u32, u32, u32, u32> count_port_buffer_tags();
 	template <AudioChannelCnt channels, AudioChannelCnt downmix>
-	void mix(float* out_buffer, s32 offset = 0);
+	bool mix(float* out_buffer, u64 timestamp);
 	void finish_port_volume_stepping();
 
 	void update_config(bool backend_changed);
@@ -457,6 +465,11 @@ public:
 	// again, which is harmless and arguably useful.
 	std::array<bool, AUDIO_PORT_COUNT> m_front_only_reported{};
 #ifdef RPCS3_UWP
+	// Pending starts are protected by mutex. The mixer takes them at
+	// the tag scan so that mix, clear and advance see the same lifetime.
+	u32 m_uwp_pending_starts{}, m_uwp_starts_seen{};
+	void prepare_lbp_port(audio_port& port, bool clear);
+
 	// Written and read exclusively by the mixer during the same tag check.
 	u32 m_uwp_open_mask{}, m_uwp_sound_mask{};
 	u32 m_uwp_started_mask{}, m_uwp_missing_mask{}, m_uwp_front_mask{};

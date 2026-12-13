@@ -131,6 +131,7 @@ bool XAudio2Backend::DefaultDeviceChanged()
 
 void XAudio2Backend::Play()
 {
+	std::lock_guard lock(m_cb_mutex);
 	if (m_source_voice == nullptr)
 	{
 		XAudio.error("Play() called uninitialized");
@@ -139,9 +140,37 @@ void XAudio2Backend::Play()
 
 	if (m_playing) return;
 
-	std::lock_guard lock(m_cb_mutex);
+#ifdef RPCS3_UWP
+	if (m_voice_suspended)
+	{
+		if (FAILED(m_source_voice->Start()))
+		{
+			m_reset_req = true;
+			return;
+		}
+		m_voice_suspended = false;
+	}
+#endif
 	m_playing = true;
 }
+
+#ifdef RPCS3_UWP
+void XAudio2Backend::SuspendPlayback()
+{
+	std::lock_guard lock(m_cb_mutex);
+	if (!m_source_voice || !m_playing) return;
+
+	// Stop preserves the current sample cursor and all submitted slots.
+	// OnBufferEnd still owns each slot until playback actually finishes.
+	m_playing = false;
+	if (FAILED(m_source_voice->Stop()))
+	{
+		m_reset_req = true;
+		return;
+	}
+	m_voice_suspended = true;
+}
+#endif
 
 void XAudio2Backend::CloseUnlocked()
 {
@@ -154,6 +183,7 @@ void XAudio2Backend::CloseUnlocked()
 
 		m_source_voice->DestroyVoice();
 #ifdef RPCS3_UWP
+		m_voice_suspended = false;
 		m_slots.reset();
 		m_edges = {};
 #endif
@@ -187,16 +217,19 @@ void XAudio2Backend::Close()
 
 void XAudio2Backend::Pause()
 {
-	if (m_source_voice == nullptr)
-	{
-		XAudio.error("Pause() called uninitialized");
-		return;
-	}
-
-	if (!m_playing) return;
-
 	{
 		std::lock_guard lock(m_cb_mutex);
+		if (m_source_voice == nullptr)
+		{
+			XAudio.error("Pause() called uninitialized");
+			return;
+		}
+
+#ifdef RPCS3_UWP
+		if (!m_playing && !m_voice_suspended) return;
+#else
+		if (!m_playing) return;
+#endif
 		m_playing = false;
 		m_last_sample.fill(0);
 #ifdef RPCS3_UWP

@@ -141,6 +141,18 @@ int main()
 		assert(!guard.check(470'000, 53'000, 7, 2, 0, false, true, stats));
 		guard.finish(470'000, 7, 2, 1, stats);
 		assert(stats.read()[peak_us] == 120'000);
+
+		// A movie restarts on the same port number while its former writer
+		// is late. Keep the music history and don't credit a false rescue.
+		guard = {};
+		for (unsigned i = 0; i < 10; ++i) warm(500'000 + i * 5333);
+		assert(guard.check(560'000, 180'000, 7, 2, 0, false, true, stats, true));
+		guard.restart_ports(2);
+		assert(guard.last_sound() == 1 && !guard.protect && !guard.lanes[1].complete);
+		assert(!guard.check(560'500, 180'000, 7, 2, 0, false, true, stats, true));
+		guard.finish(560'500, 7, 0, 3, stats);
+		assert(stats.read()[returned_sound] == 1 && guard.lanes[1].complete == 1);
+
 		output_meter meter;
 		float pcm[480 * 8]{};
 		const auto* data = reinterpret_cast<const std::uint8_t*>(pcm);
