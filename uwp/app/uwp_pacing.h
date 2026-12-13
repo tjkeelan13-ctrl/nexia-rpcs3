@@ -79,7 +79,9 @@ namespace uwp_pacing
 		bool monitor(word address, Wait wait)
 		{
 			const word current = address & ~127u;
-			if (line != current) hits = 0;
+			// A slow producer must not shorten the first wait for a
+			// different reservation line when two workloads alternate.
+			if (line != current) hits = misses = 0;
 			line = current;
 			bool changed = wait(misses >= 3 ? 12u : 30u);
 			if (!changed && hits >= 2 && remaining && signal_pending())

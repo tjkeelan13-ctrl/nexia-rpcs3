@@ -126,6 +126,18 @@ int main()
 		assert(!check(0x280, 45) && calls == 10);
 		assert(second_checks == 1 && second_hits == 1);
 	}
+	{
+		producer_budget b;
+		for (unsigned k = 0; k < 6; ++k)
+		{
+			b.signaled(10);
+			assert(b.take(11));
+			assert(!b.monitor(0x100, [](unsigned) { return false; }));
+		}
+		b.signaled(12);
+		assert(b.take(13));
+		assert(b.monitor(0x180, [](unsigned limit) { return limit >= 25; }));
+	}
 	// Only check live registrations. A hash collision, a zero-length
 	// write or an adjacent line cannot wake the waiter.
 	unsigned hits = 0;
