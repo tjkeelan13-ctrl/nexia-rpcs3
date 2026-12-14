@@ -74,7 +74,27 @@ int main()
 	assert(preferred(0, allowed, 8101) == 0);
 	start_pressed(1, 100);
 	assert(preferred(UINT32_MAX, allowed, 110) == 3);
+	// A second controller or P1 may open the dialog. No guess in ambiguity.
+	start_pressed(1, 100);
+	start_pressed(2, 101);
+	assert(preferred(0, allowed, 110) == 0);
+	start_pressed(1, 100);
+	start_pressed(0, 101);
+	assert(preferred(0, allowed, 110) == 0);
+	start_pressed(1, 100);
+	clear_join(1);
+	assert(preferred(0, allowed, 110) == 0);
+	start_pressed(1, 100);
+	clear_joins();
+	assert(preferred(0, allowed, 110) == 0);
+	start_pressed(1, 100);
+	assert(preferred(0, allowed, 99) == 0);
+	record_selection(3);
+	record_load(3);
 	record_save(1);
+	assert(activity_for(1).writes == 1 && !activity_for(1).reads);
+	assert(activity_for(3).selections == 1 && activity_for(3).reads == 1 && !activity_for(3).writes);
+	assert(last_selected == 3 && selections == 1 && last_read == 3 && reads == 1);
 	assert(assign(slots, 0, 3) && slots[1] == 1 && users.save(slots));
 	refresh_guests(slots);
 	assert(active == 1 && writes == 1 && last_write == 1);
@@ -82,6 +102,8 @@ int main()
 	assert(preferred(0, allowed, 110) == 0); // the current owner cannot join a second time
 	uwp_profiles::begin(*users.load());
 	assert(active == 3 && !writes && !last_write);
+	assert(!reads && !selections && !last_read && !last_selected);
+	assert(!activity_for(1).writes && !activity_for(3).reads);
 	assert(state_root("states/", 1) == "states/" && state_root("states/", 3) == "states/profiles/00000003/");
 	fs::create_directories(users.path(3) + "savedata/GAME");
 	std::ofstream(users.path(3) + "savedata/GAME/PARAM.SFO") << "other";
