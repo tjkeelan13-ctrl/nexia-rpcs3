@@ -2212,7 +2212,8 @@ static inline void uwp_spu_dma_finished(u32 addr, u32 size)
 	{
 		uwp_pacing::wake_reservations(addr, size, pending, registered, wake);
 	}
-	else if (uwp_pacing::producer_pending(get_system_time()))
+	else if (uwp_pacing::bulk_enabled(uwp_pacing::session_assist.load(std::memory_order_relaxed)) &&
+		uwp_pacing::producer_pending(get_system_time()))
 	{
 		uwp_pacing::wake_bulk_reservations(addr, size, spu_thread::g_spu_waiters_by_value,
 			[&](u32 line) { return pending(line) && registered(line); }, wake);
