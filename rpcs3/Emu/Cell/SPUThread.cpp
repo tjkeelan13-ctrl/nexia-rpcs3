@@ -2149,7 +2149,7 @@ static inline void uwp_monitor_worker(const atomic_t<T, Align>& word, T observed
 {
 	utils::spin_on_cacheline_once(word, observed, 30);
 	bool changed = word.load() != observed;
-	if (!changed && uwp_pacing::producer.productive && uwp_pacing::signal_pending() &&
+	if (!changed && uwp_pacing::producer.productive && uwp_pacing::producer_pending(get_system_time()) &&
 		uwp_pacing::producer.retry(get_system_time()))
 	{
 		utils::spin_on_cacheline_once(word, observed, 30);
@@ -2166,9 +2166,9 @@ static inline void uwp_worker_woke(u32 line, u64 stamp, const atomic_t<u32>& fla
 #if defined(ARCH_X64)
 	// The flag can be shared by unrelated lines. Require both a wake and
 	// a changed generation on this reservation before earning a probe.
-	if (line && uwp_pacing::signal_pending() && flag.load() != observed &&
+	if (line && flag.load() != observed &&
 		(vm::reservation_acquire(line).load() & ~127ull) != stamp && utils::has_um_wait() &&
-		uwp_pacing::producer.handoff(get_system_time()))
+		uwp_pacing::producer_pending(get_system_time()) && uwp_pacing::producer.handoff(get_system_time()))
 	{
 		uwp_pacing::handoffs.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -3732,8 +3732,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 					vm::reservation_notifier_notify(addr, rtime);
 				}
 #ifdef RPCS3_UWP
-				else if (uwp_pacing::signal_pending() && vm::reservation_notifier_count(addr, rtime) &&
-					uwp_pacing::has_spu_waiter(addr, g_spu_waiters_by_value) &&
+				else if ((uwp_pacing::signal_pending() || uwp_pacing::audio_deadline.load(std::memory_order_relaxed)) &&
+					vm::reservation_notifier_count(addr, rtime) && uwp_pacing::has_spu_waiter(addr, g_spu_waiters_by_value) &&
+					uwp_pacing::producer_pending(get_system_time()) &&
 					uwp_pacing::workload_changed(rdata, _ref<spu_rdata_t>(args.lsa & 0x3ff80)))
 				{
 					// A successful SPURS update can hand off work without
@@ -4677,7 +4678,7 @@ bool spu_thread::process_mfc_cmd()
 							// Repeated GETLLAR loops use the same per-writer budget as
 							// RdEventStat. Keep notification registration and both data
 							// checks below, including when the monitor times out.
-							if (uwp_pacing::producer.credit && uwp_pacing::signal_pending() &&
+							if (uwp_pacing::producer.credit && uwp_pacing::producer_pending(get_system_time()) &&
 								utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
 							{
 								uwp_monitor_worker(signal, static_cast<u32>(flag_val));
@@ -6052,7 +6053,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 				// A short hardware monitor can avoid parking a recently active
 				// producer. Re-enter the full validation above in either case.
 				if (is_first && mask1 == SPU_EVENT_LR && eventstat_busy_waiting_switch != 1 &&
-					uwp_pacing::producer.credit && uwp_pacing::signal_pending() &&
+					uwp_pacing::producer.credit && uwp_pacing::producer_pending(get_system_time()) &&
 					utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
 				{
 					auto& reservation = vm::reservation_acquire(raddr);
