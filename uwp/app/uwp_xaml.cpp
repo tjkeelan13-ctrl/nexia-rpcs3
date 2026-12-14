@@ -1452,6 +1452,7 @@ namespace uwp_xaml
 			{
 				if (pause_open || !uwp_frontend::in_game() || loading_shown || error_shown)
 					return;
+				uwp_frontend::set_paused(true);
 				pause_open = true;
 				// Entries for what the game has.
 				set_visible(find_el<IUIElement>(root, L"PauseTrophies"), uwp_frontend::has_trophies());
@@ -1459,7 +1460,6 @@ namespace uwp_xaml
 				show_pause_page(pause_page::main);
 				set_visible(pause_layer, true);
 				update_gating();
-				uwp_frontend::set_paused(true);
 				request_focus(find_el<IInspectable>(root, L"PauseResume"));
 				xaml_log.notice("Pause menu opened");
 			}
