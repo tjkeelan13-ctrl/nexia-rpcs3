@@ -131,6 +131,19 @@ int main()
 		}
 		for (unsigned n : visited) assert(n == 4);
 	}
+	{
+		scan_order larger;
+		for (unsigned id = 0; id < 256; ++id)
+		{
+			unsigned visited[16]{};
+			for (unsigned i = 0; i < 16; ++i)
+			{
+				const auto first = larger.first(id, 16, true);
+				for (unsigned k = 0; k < 4; ++k) ++visited[(first + k) % 16];
+			}
+			for (unsigned n : visited) assert(n == 4);
+		}
+	}
 	sleep_budget budget;
 	assert(!budget.allow(20, 500, 500, true, true));
 	assert(!budget.allow(20, 1001, 500, true, true));
