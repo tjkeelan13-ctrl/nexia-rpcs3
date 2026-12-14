@@ -6148,6 +6148,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 
 				if (true)
 				{
+#ifndef RPCS3_UWP
 					if (u32 work_count = g_spu_work_count)
 					{
 						const u32 true_free = utils::sub_saturate<u32>(utils::get_thread_count(), 10);
@@ -6174,7 +6175,9 @@ s64 spu_thread::get_ch_value(u32 ch)
 						}
 					}
 
-					// Check other reservations in other threads
+#endif
+					// Xbox background LLVM workers already run below guest
+					// priority. Do not add desktop's forced compiler sleeps.
 					lv2_obj::notify_all();
 
 					if (raddr - spurs_addr <= 0x80 && !g_cfg.core.spu_accurate_reservations && mask1 == SPU_EVENT_LR)
@@ -6246,7 +6249,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 						// indefinitely. A reservation can change even when the
 						// data matches and the PPU postponed its notification.
 						// Exit the wait to run the normal LR validation above.
-						if (_this->raddr && uwp_pacing::active.load(std::memory_order_relaxed) &&
+						if (_this->raddr &&
 							uwp_pacing::stamp_changed(_this->rtime, vm::reservation_acquire(_this->raddr).load()))
 						{
 							uwp_pacing::stamp_exits.fetch_add(1, std::memory_order_relaxed);
