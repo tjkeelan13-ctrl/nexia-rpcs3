@@ -59,6 +59,8 @@ private:
 	bool m_voice_suspended = false;
 	uwp_audio::slot_pool m_slots;
 	uwp_audio::edges m_edges;
+	std::atomic<u64> m_next_perf_query{};
+	std::atomic<u32> m_last_engine_glitches{};
 #endif
 	std::array<u8, sizeof(float) * static_cast<u32>(AudioChannelCnt::SURROUND_7_1)> m_last_sample{};
 
