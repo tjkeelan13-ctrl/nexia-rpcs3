@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <mutex>
+#include <map>
 #include <string>
 #include <string_view>
 
@@ -117,8 +118,37 @@ namespace uwp_profiles
 	}
 
 	inline std::array<std::atomic<id>, 4> guests{};
-	inline std::atomic<std::uint64_t> last_join{};
-	inline std::atomic<id> last_write{}, writes{};
+	inline std::array<std::atomic<std::uint64_t>, 4> pending_join{};
+	inline std::atomic<id> last_write{}, writes{}, last_read{}, reads{}, last_selected{}, selections{};
+
+	// These are observations of real PS3 calls, not ownership overrides.
+	// Imported user IDs remain valid; bound the local activity map.
+	struct activity { unsigned writes{}, reads{}, selections{}; };
+	inline std::mutex activity_mutex;
+	inline std::map<id, activity> session_activity;
+	inline void note(id user, unsigned activity::*field)
+	{
+		if (!user || user > max_id) return;
+		std::lock_guard lock(activity_mutex);
+		if (auto found = session_activity.find(user); found != session_activity.end())
+			++(found->second.*field);
+		else if (session_activity.size() < limit)
+			++(session_activity[user].*field);
+	}
+	inline activity activity_for(id user)
+	{
+		std::lock_guard lock(activity_mutex);
+		const auto it = session_activity.find(user);
+		return it == session_activity.end() ? activity{} : it->second;
+	}
+	inline void clear_joins()
+	{
+		for (auto& join : pending_join) join = 0;
+	}
+	inline void clear_join(unsigned index)
+	{
+		if (index < pending_join.size()) pending_join[index] = 0;
+	}
 
 	inline std::uint64_t now_ms()
 	{
@@ -128,7 +158,7 @@ namespace uwp_profiles
 
 	inline void refresh_guests(const bindings& slots)
 	{
-		last_join = 0;
+		clear_joins();
 		for (unsigned i = 1; i < slots.size(); ++i)
 			guests[i] = slots[i] == active.load() ? 0 : slots[i];
 	}
@@ -136,8 +166,12 @@ namespace uwp_profiles
 	inline void begin(const bindings& slots)
 	{
 		active = slots[0];
-		writes = 0;
-		last_write = 0;
+		writes = reads = selections = 0;
+		last_write = last_read = last_selected = 0;
+		{
+			std::lock_guard lock(activity_mutex);
+			session_activity.clear();
+		}
 		refresh_guests(slots);
 	}
 
@@ -145,6 +179,20 @@ namespace uwp_profiles
 	{
 		last_write = user;
 		++writes;
+		note(user, &activity::writes);
+	}
+	inline void record_load(id user)
+	{
+		last_read = user;
+		++reads;
+		note(user, &activity::reads);
+	}
+	inline void record_selection(id user)
+	{
+		if (!user) return;
+		last_selected = user;
+		++selections;
+		note(user, &activity::selections);
 	}
 
 	inline std::string state_root(const std::string& base, id user)
@@ -155,19 +203,28 @@ namespace uwp_profiles
 
 	inline void start_pressed(unsigned index, std::uint64_t now)
 	{
-		last_join = index && index < guests.size() ? (now << 3) | index : 0;
+		if (index < pending_join.size()) pending_join[index] = now + 1;
 	}
 
 	template <typename List>
 	id preferred(id requested, const List& allowed, std::uint64_t now)
 	{
-		const auto join = last_join.exchange(0);
-		const unsigned port = join & 7;
-		if (!port || port >= guests.size() || now - (join >> 3) > 8000) return requested;
-		// Never override a specific focus explicitly supplied by the game.
-		if (requested && requested != UINT32_MAX) return requested;
-		const id user = guests[port].load();
-		return user && user != active && std::find(allowed.begin(), allowed.end(), user) != allowed.end()
-			? user : requested;
+		id suggestion = 0;
+		unsigned recent = 0;
+		for (unsigned port = 0; port < pending_join.size(); ++port)
+		{
+			const auto stamp = pending_join[port].exchange(0);
+			if (!stamp || stamp - 1 > now || now - (stamp - 1) > 8000) continue;
+			// A title does not expose which controller requested this
+			// picker. Two simultaneous presses are ambiguous, including P1.
+			++recent;
+			if (!port) continue;
+			const id user = guests[port].load();
+			if (user && user != active && std::find(allowed.begin(), allowed.end(), user) != allowed.end())
+				suggestion = user;
+		}
+		// Never override a specific focus supplied by the game, or auto
+		// suggest one friend when another could have requested the dialog.
+		return recent == 1 && suggestion && (!requested || requested == UINT32_MAX) ? suggestion : requested;
 	}
 }
