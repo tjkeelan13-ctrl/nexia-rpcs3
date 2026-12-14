@@ -1115,6 +1115,7 @@ void cell_audio_thread::operator()()
 	uwp_recovery::block_clock mixer_clock;
 	uwp_recovery::media_clock media;
 	uwp_continuity::writer_guard writers;
+	uwp_audio::partial_write_guard partial_write;
 	bool limited = false;
 	u32 previous_missing = 0;
 	u32 restarted = 0;
@@ -1140,6 +1141,7 @@ void cell_audio_thread::operator()()
 	uwp_audio::run_length empty_run, quiet_run, partial_run;
 	const auto finish_grace = [&](u32 written, u64 now)
 	{
+		partial_write = {};
 		const u64 depth = ringbuffer->get_enqueued_playtime();
 		if (depth < 30'000) ++uwp_audio::totals.shallow;
 		if (cfg.uwp_recovery_enabled)
@@ -1283,6 +1285,7 @@ void cell_audio_thread::operator()()
 					mixer_clock = {};
 					media = {};
 					writers = {};
+					partial_write = {};
 					previous_missing = 0;
 					restarted = 0;
 					uwp_pacing::update_audio(0, false);
@@ -1523,6 +1526,7 @@ void cell_audio_thread::operator()()
 				blanks = {};
 				mixer_clock = {};
 				writers = {};
+				partial_write = {};
 				previous_missing = 0;
 				uwp_pacing::update_audio(0, false);
 				empty_run = quiet_run = partial_run = {};
@@ -1570,11 +1574,24 @@ void cell_audio_thread::operator()()
 				}
 				if (untouched < before) ++uwp_audio::totals.unmarked;
 			}
+			// A write can resume just after a long scheduling interruption.
+			// The elapsed time since the last MIX is not the time this
+			// writer has had to finish. Re-read the clock and device depth
+			// after scanning the tags; both may have changed during a stall.
+			const bool bounded_partial = media.active && !g_cfg.audio.disable_sampling_skip;
+			if (bounded_partial && in_progress &&
+				partial_write.wait(get_system_time(), m_last_period_end, cfg.audio_block_period,
+					ringbuffer->get_enqueued_playtime(), m_uwp_queue_pressure || m_uwp_near_wrap))
+			{
+				uwp_pacing::update_audio(get_system_time(), true);
+				thread_ctrl::wait_for(500);
+				continue;
+			}
 			// Decide only after the tag and unmarked-sample checks. Keep
 			// the same guest slot and index during retries, with no port
 			// lock held and no duplicate notification to the writer.
-			if (media.active && !in_progress && !g_cfg.audio.disable_sampling_skip &&
-				writers.check(timestamp, enqueued_playtime, m_uwp_open_mask, m_uwp_missing_mask,
+			if (bounded_partial && !in_progress &&
+				writers.check(get_system_time(), ringbuffer->get_enqueued_playtime(), m_uwp_open_mask, m_uwp_missing_mask,
 					m_uwp_ahead, m_uwp_queue_pressure || m_uwp_near_wrap,
 					uwp_pacing::signal_pending(), uwp_continuity::totals, m_uwp_polling))
 			{
@@ -1669,8 +1686,9 @@ void cell_audio_thread::operator()()
 
 			// Wait for buffer(s) to be completely filled
 #ifdef RPCS3_UWP
-			// The shorter partial deadline never overrides a port still being written.
-			if (in_progress > 0 && (!waited_long_enough || time_since_last_period <= cfg.partially_untouched_timeout))
+			// Media writes already had their bounded, queue-aware opportunity
+			// above. Do not restart that wait via the older fallback.
+			if (!bounded_partial && in_progress > 0 && (!waited_long_enough || time_since_last_period <= cfg.partially_untouched_timeout))
 #else
 			if (!waited_long_enough && in_progress > 0)
 #endif
