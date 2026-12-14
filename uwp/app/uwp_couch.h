@@ -63,6 +63,40 @@ namespace uwp_couch
 		}
 	};
 
+	// The XAML shell consumes raw WGI readings independently of the guest.
+	// Only the XInput-shaped gameplay path uses this gate. Caller holds the
+	// controller mutex, so pause/resume cannot race a physical-pad sample.
+	struct input_gate
+	{
+		bool menu{};
+		std::array<bool, ports> release{}, chord{};
+		void set_menu(bool open)
+		{
+			if (menu == open) return;
+			menu = open;
+			release.fill(true);
+		}
+		void require_release(unsigned port)
+		{
+			if (port < ports) release[port] = true;
+		}
+		struct result { unsigned buttons{}; bool neutral{}; };
+		result filter(unsigned port, unsigned buttons, unsigned pause_mask, bool analog_neutral, bool chord_allowed)
+		{
+			if (port >= ports) return {0, true};
+			if (!(buttons & pause_mask)) chord[port] = false;
+			else if (chord_allowed && (buttons & pause_mask) == pause_mask) chord[port] = true;
+			if (menu || release[port])
+			{
+				if (!menu && !buttons && analog_neutral) release[port] = false;
+				return {0, true};
+			}
+			// Hide the whole reserved chord, including a staggered release.
+			// A normal single Start or Select is still available in-game.
+			return {chord[port] ? buttons & ~pause_mask : buttons, false};
+		}
+	};
+
 	template <class Slots, class Packets, class Times>
 	bool swap_slots(Slots& slots, Packets& packet, Times& timestamp, unsigned a, unsigned b)
 	{
