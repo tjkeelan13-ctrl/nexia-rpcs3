@@ -738,3 +738,9 @@ Update .49 in place with the same drive connected. Keep **Audio recovery → Lit
 When one previously audible port falls quiet while another plays, the test can now show the longest such interval and how much of it had no input. A quiet port can also reflect an intentional pause. This detail stays on the console and does not identify a particular voice.
 
 Run `bash uwp/app/test/audio_ports/run.sh` to check the mixer and simulated output device with delayed samples. Run it with `--previous` and the .49 commit in local Git history to compare. The test exercises packet delays from 0.5 to 60 ms at the start, middle and end of a synthetic phrase. Gameplay results still need Xbox testing.
+
+## Xbox test package 0.1.35.51
+
+This build reduces redundant SPU startup work. Saved programs are sorted by descending size and then by their existing code comparison, with duplicate removal in the same pass sequence. Embedded-function preparation indexes the drained list of code sections once, then finds the correct section by binary search instead of scanning the list for each function. Workers still validate every saved program before compilation. The cold-start time budget, LLVM optimization modes, cache format, memory gate, runtime worker count, graphics quality and audio settings are unchanged.
+
+Install over .50, keep the same cache drive and compare the **Game SPU cache** setup time and time from launch to the first interactive screen. Test LittleBigPlanet 1 first, then 2 and 3 if available. Compare repeated launches with the same settings; improvements may be more apparent on large caches or games containing many SPU sections. No FPS gain is assumed without console measurements. The host startup regression test checks equivalent ordering and duplicate removal, empty sections, and section-boundary lookups.
