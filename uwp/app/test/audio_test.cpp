@@ -59,6 +59,47 @@ namespace
 int main()
 {
 	{
+		using namespace uwp_continuity;
+		constexpr us period = 5333;
+		mix_dependency_budget budget;
+		assert(!budget.observe(100'000, 90'000, period, false, true));
+		assert(!budget.observe(100'000, 90'000, period, true, false));
+		assert(budget.observe(100'000, 90'000, period, true, true) == 111'332);
+		assert(budget.observe(110'000, 90'000, period, true, false) == 111'332);
+		assert(budget.observe(115'000, 90'000, period, true, true) == 111'332);
+		budget = {};
+		assert(budget.observe(200'000, 90'000, period, true, true) == 205'333);
+
+		// A pending frame can depend on the next MIX. Its producer may
+		// deliver quickly or need the event first. One deadline covers
+		// both changing tags and missing-writer retries, with no re-arm.
+		counters stats;
+		writer_guard writer;
+		for (unsigned i = 1; i <= 10; ++i)
+			writer.finish(i * period, 3, 0, 3, stats);
+		const auto baseline = writer;
+		assert(writer.check(200'000, 180'000, 3, 2, 0, false, true, stats, false, budget.until));
+		assert(writer.until == 205'333);
+		assert(writer.check(205'332, 175'000, 3, 2, 0, false, false, stats, false, budget.until));
+		assert(!writer.check(205'333, 175'000, 3, 2, 0, false, false, stats, false, budget.until));
+		assert(!writer.check(206'000, 180'000, 3, 2, 0, false, false, stats));
+		auto quick = baseline;
+		assert(quick.check(200'000, 180'000, 3, 2, 0, false, true, stats, false, budget.until));
+		assert(!quick.check(202'000, 178'000, 3, 0, 0, false, true, stats, false, budget.until));
+		quick.finish(202'000, 3, 0, 3, stats);
+		assert(stats.read()[returned_sound] == 1);
+		// A polling stream retains the original, proven late-packet path.
+		auto independent = baseline;
+		assert(independent.check(200'000, 180'000, 3, 2, 0, false, true, stats, true));
+		assert(independent.until == 320'000);
+		// If the dependency arises after a hold opened, shorten it too.
+		auto mid = baseline;
+		assert(mid.check(200'000, 180'000, 3, 2, 0, false, false, stats));
+		assert(mid.check(203'000, 177'000, 3, 2, 0, false, true, stats, false, 205'333));
+		assert(mid.until == 205'333);
+		assert(!mid.check(205'333, 175'000, 3, 2, 0, false, false, stats));
+	}
+	{
 		using uwp_audio::partial_write_guard;
 		constexpr std::uint64_t period = 5333;
 		partial_write_guard normal;
