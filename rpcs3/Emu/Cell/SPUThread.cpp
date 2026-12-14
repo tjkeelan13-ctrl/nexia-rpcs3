@@ -2166,8 +2166,8 @@ static inline void uwp_worker_woke(u32 line, u64 stamp, const atomic_t<u32>& fla
 #if defined(ARCH_X64)
 	// The flag can be shared by unrelated lines. Require both a wake and
 	// a changed generation on this reservation before earning a probe.
-	if (line && flag.load() != observed &&
-		(vm::reservation_acquire(line).load() & ~127ull) != stamp && utils::has_um_wait() &&
+	if (line && (uwp_pacing::signal_pending() || uwp_pacing::audio_deadline.load(std::memory_order_relaxed)) &&
+		flag.load() != observed && (vm::reservation_acquire(line).load() & ~127ull) != stamp && utils::has_um_wait() &&
 		uwp_pacing::producer_pending(get_system_time()) && uwp_pacing::producer.handoff(get_system_time()))
 	{
 		uwp_pacing::handoffs.fetch_add(1, std::memory_order_relaxed);
