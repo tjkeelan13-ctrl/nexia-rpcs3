@@ -51,6 +51,8 @@ namespace uwp_gameplay
 		word video_decoded{}, video_output{}, extra_checks{}, extra_hits{};
 		uwp_continuity::readings sound{};
 		uwp_pacing::measures dispatch{};
+		// Local trial only: keep the existing 256-word telemetry schema.
+		word ring_rejected{}, ring_holds{}, callback_lock_misses{}, engine_glitches{}, engine_queries{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -75,7 +77,8 @@ namespace uwp_gameplay
 			a.primary_sound.load(), a.other_sound.load(), a.other_written.load(), a.other_muted.load(),
 			a.pcm_ready.load(), a.pcm_taken.load(), a.pcm_errors.load(), a.pcm_empty.load(),
 			uwp_diagnostics::video_decoded.load(), uwp_diagnostics::video_output.load(),
-			uwp_pacing::extra_checks.load(), uwp_pacing::extra_hits.load(), uwp_continuity::totals.read(), uwp_pacing::read_measures()};
+			uwp_pacing::extra_checks.load(), uwp_pacing::extra_hits.load(), uwp_continuity::totals.read(), uwp_pacing::read_measures(),
+			a.ring_rejected.load(), a.ring_holds.load(), a.callback_lock_misses.load(), a.engine_glitches.load(), a.engine_queries.load()};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
