@@ -2384,7 +2384,11 @@ void lv2_obj::notify_all() noexcept
 
 	// Bound data hashing to four occupied lines per call.
 #ifdef RPCS3_UWP
-	const usz first = uwp_pacing::reservation_scan.first(cpu->id, total_waiters, uwp_pacing::signal_pending());
+	// Audio can depend on the same reservation handoffs even between
+	// graphics waits. Rotate the existing four-line check budget then too.
+	const bool urgent = uwp_pacing::signal_pending() ||
+		(uwp_pacing::audio_deadline.load(std::memory_order_relaxed) && uwp_pacing::audio_pending(get_system_time()));
+	const usz first = uwp_pacing::reservation_scan.first(cpu->id, total_waiters, urgent);
 #else
 	const usz first = cpu->id;
 #endif
