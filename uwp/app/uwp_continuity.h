@@ -205,7 +205,7 @@ namespace uwp_continuity
 	{
 		struct history
 		{
-			word recent{}, complete{}, absent{}, misses{};
+			word recent{}, complete{}, absent{}, misses{}, ahead_streak{};
 			bool was_audible{}, onset_armed{};
 			us retry{};
 		};
@@ -324,7 +324,7 @@ namespace uwp_continuity
 			return true;
 		}
 
-		void finish(us now, word active, word holes, word sound, counters& stats)
+		void finish(us now, word active, word holes, word sound, counters& stats, word ready_successor = 0)
 		{
 			const bool same = probed && active == first_active;
 			const word returned = same && held ? first_missing & ~holes & sound : 0;
@@ -350,6 +350,7 @@ namespace uwp_continuity
 					stats.add(base + missing);
 					masked |= h.was_audible && sound != 0;
 					h.complete = 0;
+					h.ahead_streak = 0;
 					if (h.absent != UINT32_MAX) ++h.absent;
 					if (same && held && (watched & bit))
 					{
@@ -375,6 +376,17 @@ namespace uwp_continuity
 					h.was_audible = (sound & bit) != 0;
 					h.absent = 0;
 					h.complete = std::min(h.complete + 1, 1024u);
+					// A failed hold can suppress recovery for up to two seconds,
+					// even after an independent writer has resumed. Re-arm only
+					// after four consecutive audible slots with a supplied next
+					// slot. Event-dependent or silent ports keep their backoff.
+					h.ahead_streak = (sound & ready_successor & bit) ?
+						std::min(h.ahead_streak + 1, 4u) : 0u;
+					if (h.ahead_streak == 4)
+					{
+						h.retry = 0;
+						h.misses = 0;
+					}
 					if ((returned & bit) || h.complete >= 188) h.misses = 0;
 				}
 				if (sound & bit) h.recent = 12;
