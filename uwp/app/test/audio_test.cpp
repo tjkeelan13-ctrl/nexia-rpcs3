@@ -59,6 +59,38 @@ namespace
 int main()
 {
 	{
+		using uwp_audio::partial_write_guard;
+		constexpr std::uint64_t period = 5333;
+		partial_write_guard normal;
+		assert(normal.wait(period, 0, period, 100'000, false));
+		assert(normal.until == 4 * period);
+		assert(normal.wait(normal.until - 1, 0, period, 85'000, false));
+		assert(!normal.wait(normal.until, 0, period, 85'000, false));
+		assert(!normal.wait(normal.until + 1, 0, period, 180'000, false));
+
+		// The former timeout is already long past when the writer
+		// first resumes after a frame stall. Give it a bounded chance.
+		partial_write_guard late;
+		assert(late.wait(110'000, 0, period, 90'000, false));
+		assert(late.until == 110'000 + 2 * period);
+		assert(late.wait(115'000, 0, period, 85'000, false));
+		assert(!late.wait(120'666, 0, period, 80'000, false));
+
+		// Only spend real reserve, and never reopen a stopped hold.
+		partial_write_guard shallow;
+		assert(shallow.wait(110'000, 0, period, 29'000, false));
+		assert(shallow.until == 113'000);
+		assert(!shallow.wait(111'000, 0, period, 26'500, false));
+		assert(!shallow.wait(112'000, 0, period, 180'000, false));
+		partial_write_guard pressure;
+		assert(pressure.wait(110'000, 0, period, 180'000, false));
+		assert(!pressure.wait(110'500, 0, period, 180'000, true));
+		assert(!pressure.wait(111'000, 0, period, 180'000, false));
+		partial_write_guard empty;
+		assert(!empty.wait(110'000, 0, period, 0, false));
+		assert(!empty.wait(111'000, 0, period, 180'000, false));
+	}
+	{
 		using namespace uwp_continuity;
 		counters stats;
 		writer_guard guard;
