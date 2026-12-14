@@ -34,7 +34,7 @@ namespace rpcs3::utils
 	// headroom in MB.
 	struct uwp_compile_gate
 	{
-		uwp_compile_gate();
+		explicit uwp_compile_gate(bool background = false);
 		~uwp_compile_gate();
 		uwp_compile_gate(const uwp_compile_gate&) = delete;
 		uwp_compile_gate& operator=(const uwp_compile_gate&) = delete;

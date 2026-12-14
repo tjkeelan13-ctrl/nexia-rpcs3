@@ -355,7 +355,7 @@ namespace uwp_gameplay
 			{
 				current.data[26] = height;
 				current.add(elapsed, fence, copy, previous, values);
-				if (current.time >= (first || testing ? 30'000'000u : 300'000'000u))
+				if (current.time >= (first || testing ? 30'000'000u : 60'000'000u))
 					finish(testing ? 5 : first ? 1 : 2);
 			}
 			previous = values;
@@ -375,6 +375,16 @@ namespace uwp_gameplay
 			std::lock_guard guard(lock);
 			if (end || current.time >= 30'000'000) finish(end ? 4 : 3);
 			started = false;
+		}
+
+		// Non-consuming crash checkpoint using the existing session-end
+		// schema. A periodic snapshot must not reset a manual benchmark.
+		std::optional<row> checkpoint(word* context = nullptr)
+		{
+			std::lock_guard guard(lock);
+			if (current.time < 5'000'000 || current.data[1] < 2) return {};
+			if (context) *context = uwp_diagnostics::flags.load() & uwp_diagnostics::certificate_mask;
+			return current.summarize(4);
 		}
 
 		std::optional<row> take(word* context = nullptr)

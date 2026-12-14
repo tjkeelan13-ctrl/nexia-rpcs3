@@ -1,6 +1,9 @@
 #include "stdafx.h"
 #include "CFG.h"
 #include "FPOpcodes.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_diagnostics.h"
+#endif
 
 #include "Emu/RSX/Common/simple_array.hpp"
 #include "Emu/RSX/Program/RSXFragmentProgram.h"
@@ -189,8 +192,13 @@ namespace rsx::assembler
 			case RSX_FP_OPCODE_BRK:
 				break;
 			case RSX_FP_OPCODE_CAL:
-				// Unimplemented. Also unused by the RSX compiler
-				fmt::throw_exception("Unimplemented FP CAL instruction.");
+				// Not a verified RSX hardware instruction. Keep the decoded
+				// instruction for the existing invalid-ucode path instead of
+				// killing the renderer (upstream issue #19035).
+				rsx_log.error("Unexpected FP CAL instruction; rejecting invalid shader.");
+#ifdef RPCS3_UWP
+				uwp_diagnostics::flags.fetch_or(uwp_diagnostics::graphics);
+#endif
 				break;
 			case RSX_FP_OPCODE_FENCT:
 				break;

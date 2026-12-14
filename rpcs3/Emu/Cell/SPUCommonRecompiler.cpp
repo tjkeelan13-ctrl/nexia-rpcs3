@@ -9227,6 +9227,14 @@ struct spu_llvm_worker
 				break;
 			}
 
+#ifdef RPCS3_UWP
+			// Runtime LLVM workers share the startup compiler's memory budget.
+			// Fast-tier code is already installed, so optional optimization may
+			// wait for memory to recover without holding the guest dispatcher.
+			rpcs3::utils::uwp_compile_gate mem_gate(true);
+			if (thread_ctrl::state() == thread_state::aborting || Emu.IsStopped())
+				break;
+#endif
 			if (!compiler)
 			{
 				// Postponed initialization

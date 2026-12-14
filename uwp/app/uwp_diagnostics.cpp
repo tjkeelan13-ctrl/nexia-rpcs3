@@ -21,6 +21,7 @@ namespace uwp_diagnostics
 		constexpr char endpoint[] = "https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/api/";
 		std::string folder;
 		std::mutex queue_mutex;
+		std::mutex session_mutex; // boot/stop and durable heartbeat
 		std::string token, notice, trace_notice;
 		std::atomic<bool> enabled{}, wake{}, active{}, started{};
 		counter generation{};
@@ -84,8 +85,32 @@ namespace uwp_diagnostics
 			for (number i = 0; i < trace_slots; ++i)
 				if (fs::is_file(trace_slot(i))) fs::remove_file(trace_slot(i));
 			trace_notice.clear();
+			fs::remove_file(folder + "active-gameplay.txt");
 			for (number i = slots; i < slots + performance_slots; ++i)
 				if (fs::is_file(slot(i))) fs::remove_file(slot(i));
+		}
+
+		// Caller holds queue_mutex. Performance summaries never displace
+		// the separate crash queue.
+		bool save_gameplay_locked(const std::string& body)
+		{
+			if (!valid(body) || body.front() != '7') return false;
+			for (number i = 0; i < performance_slots; ++i)
+			{
+				const auto index = (perf_cursor + i) % performance_slots;
+				const auto path = slot(slots + index);
+				if (tail(path, 4096) == body) return true;
+				if (!fs::is_file(path)) { perf_cursor = index; break; }
+			}
+			if (!save(slot(slots + perf_cursor), body))
+			{
+				notice = "Could not save gameplay counters. Check local storage.";
+				return false;
+			}
+			perf_cursor = (perf_cursor + 1) % performance_slots;
+			notice = "Gameplay summary queued.";
+			wake = true;
+			return true;
 		}
 
 		void queue_gameplay(progress memory)
@@ -97,21 +122,24 @@ namespace uwp_diagnostics
 			if (!pending) return;
 			(*pending)[7] = memory.used_mib;
 			(*pending)[8] = memory.limit_mib;
-			const auto body = encode_gameplay(random_id(), RPCS3_XBOX_VERSION, *pending, context);
-			if (!valid(body)) return;
-			for (number i = 0; i < performance_slots; ++i)
+			if (save_gameplay_locked(encode_gameplay(random_id(), RPCS3_XBOX_VERSION, *pending, context)))
+				fs::remove_file(folder + "active-gameplay.txt");
+		}
+
+		void checkpoint_gameplay(progress memory, bool failure)
+		{
+			std::lock_guard guard(queue_mutex);
+			if (!enabled) return;
+			const auto path = folder + "active-gameplay.txt";
+			number context = 0;
+			if (auto pending = uwp_gameplay::reports.checkpoint(&context))
 			{
-				const auto index = (perf_cursor + i) % performance_slots;
-				if (!fs::is_file(slot(slots + index))) { perf_cursor = index; break; }
+				(*pending)[7] = memory.used_mib;
+				(*pending)[8] = memory.limit_mib;
+				const auto body = encode_gameplay(random_id(), RPCS3_XBOX_VERSION, *pending, context);
+				if (valid(body)) save(path, body);
 			}
-			if (!save(slot(slots + perf_cursor), body))
-			{
-				notice = "Could not save gameplay counters. Check local storage.";
-				return;
-			}
-			perf_cursor = (perf_cursor + 1) % performance_slots;
-			notice = "Gameplay summary queued.";
-			wake = true;
+			if (failure && save_gameplay_locked(tail(path, 4096))) fs::remove_file(path);
 		}
 
 		bool enqueue(const std::string& body)
@@ -149,8 +177,19 @@ namespace uwp_diagnostics
 					rotated.core ? tail(config + "RPCS3.prev.log", 256 * 1024, true) : std::string{},
 					rotated.mesa ? tail(local + "mesa.prev.log", 64 * 1024, true) : std::string{},
 					rotated.heap ? tail(local + "heap_guard.prev.log", 4096, true) : std::string{});
-				if (enqueue(with_faults(checkpoint, extra))) fs::remove_file(marker);
+				const bool incident_saved = enqueue(with_faults(checkpoint, extra));
+				bool gameplay_saved = true;
+				{
+					std::lock_guard lock(queue_mutex);
+					const auto path = folder + "active-gameplay.txt";
+					const auto body = tail(path, 4096);
+					if (enabled && valid(body) && body.front() == '7')
+						gameplay_saved = save_gameplay_locked(body);
+					if (gameplay_saved) fs::remove_file(path);
+				}
+				if (incident_saved && gameplay_saved) fs::remove_file(marker);
 			}
+			else fs::remove_file(folder + "active-gameplay.txt");
 			const auto seen = folder + "initialized";
 			if (fs::is_file(seen)) return;
 			const auto log = tail(config + "RPCS3.game.log", 512 * 1024, true);
@@ -314,13 +353,14 @@ namespace uwp_diagnostics
 		{
 			RoInitialize(RO_INIT_MULTITHREADED);
 			const auto marker = folder + "active.txt";
-			number seen = 0, base = 0, built = 0, loaded = 0, last_write = 0;
+			number seen = 0, base = 0, built = 0, loaded = 0, last_write = 0, last_gameplay = 0;
 			bool tracking = false, held = false;
 			auto start = clock_type::now();
 			detector d;
 			while (true)
 			{
 				std::this_thread::sleep_for(500ms);
+				std::lock_guard session_guard(session_mutex);
 				if (enabled) queue_gameplay(d.last.work);
 				const number session = generation;
 				const bool crash = (flags.load() & fatal) != 0;
@@ -339,7 +379,8 @@ namespace uwp_diagnostics
 					base = frames;
 					built = compiled;
 					loaded = linked;
-					last_write = 0;
+					last_write = last_gameplay = 0;
+					held = false;
 					d = detector(observe(base, built, loaded));
 				}
 				if (!tracking || d.failed) continue;
@@ -353,21 +394,34 @@ namespace uwp_diagnostics
 				const bool changed = held != hold;
 				held = hold;
 				if (session != generation) continue;
-				if (kind != event::none)
+				if (kind == event::failure)
 				{
+					checkpoint_gameplay(current.work, true);
 					if (enqueue(encode(kind, random_id(), RPCS3_XBOX_VERSION, flags, gpu_error, d)))
 						fs::remove_file(marker);
-					if (kind == event::failure || kind == event::stall) continue;
+					else
+						save(marker, encode(event::interrupted, random_id(), RPCS3_XBOX_VERSION, flags, gpu_error, d));
+					continue;
 				}
-				if (d.stalled) continue; // the complete incident is already queued
+				if (kind != event::none)
+					enqueue(encode(kind, random_id(), RPCS3_XBOX_VERSION, flags, gpu_error, d));
+				// A hard kill following a reported stall is a separate incident.
 				if (hold)
 				{
 					if (changed || first) fs::remove_file(marker);
 					continue;
 				}
-				// Capture the first minutes and decoder transitions more closely on the monitor thread.
+				if (enabled && (elapsed - last_gameplay >= 5 || video_started || error_seen))
+				{
+					checkpoint_gameplay(current.work, false);
+					last_gameplay = elapsed;
+				}
+				const bool pressure = current.work.limit_mib && std::uint64_t{current.work.used_mib} * 100 >=
+					std::uint64_t{current.work.limit_mib} * 85;
+				const bool busy = current.busy || current.gated || current.pending || d.current[2] >= 2;
+				// Continue fast samples during loading and high memory use.
 				if (first || changed || video_started || error_seen || kind == event::recovery ||
-					elapsed - last_write >= (elapsed <= 180 ? 1u : 5u))
+					elapsed - last_write >= (elapsed <= 180 || pressure || busy ? 1u : 5u))
 				{
 					const auto body = encode(event::interrupted, random_id(), RPCS3_XBOX_VERSION, flags, gpu_error, d);
 					if (valid(body) && save(marker, body)) last_write = elapsed;
@@ -399,6 +453,18 @@ namespace uwp_diagnostics
 
 	void begin()
 	{
+		std::lock_guard session_guard(session_mutex);
+		if (started)
+		{
+			if (flags.load() & fatal)
+			{
+				const auto prior = tail(folder + "active.txt", 4096);
+				if (valid(prior) && prior.front() == '4') enqueue(with_faults(prior, flags.load()));
+				checkpoint_gameplay(read_work(), true);
+			}
+			std::lock_guard lock(queue_mutex);
+			fs::remove_file(folder + "active-gameplay.txt");
+		}
 		uwp_gameplay::reports.begin();
 		paused = false;
 		flags = 0;
@@ -415,6 +481,14 @@ namespace uwp_diagnostics
 		video_errors = 0;
 		++generation;
 		active = true;
+		// BootGame can terminate the app before the monitor first wakes.
+		if (started && read_work)
+		{
+			detector initial;
+			initial.tick(0, observe(frames, compiled, linked), false, false);
+			const auto body = encode(event::interrupted, random_id(), RPCS3_XBOX_VERSION, 0, 0, initial);
+			if (valid(body)) save(folder + "active.txt", body);
+		}
 	}
 
 	void running()
@@ -424,9 +498,16 @@ namespace uwp_diagnostics
 
 	void stop()
 	{
+		std::lock_guard session_guard(session_mutex);
 		uwp_gameplay::reports.boundary(true);
 		active = false;
 		paused = false;
+		if (started && !(flags.load() & fatal))
+		{
+			fs::remove_file(folder + "active.txt");
+			std::lock_guard lock(queue_mutex);
+			fs::remove_file(folder + "active-gameplay.txt");
+		}
 	}
 
 	void signal_fatal(std::string_view channel, std::string_view message)

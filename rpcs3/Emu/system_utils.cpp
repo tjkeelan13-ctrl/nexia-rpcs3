@@ -41,12 +41,12 @@ namespace rpcs3::utils
 	static atomic_t<u64> s_uwp_compile_peak = 0;
 	static atomic_t<u64> s_uwp_compile_wait = 0;
 
-	uwp_compile_gate::uwp_compile_gate()
+	uwp_compile_gate::uwp_compile_gate(bool background)
 	{
 		u64 wait_start = 0;
 		bool reserved = false;
 
-		while (g_uwp_app_memory && !Emu.IsStopped())
+		while (g_uwp_app_memory && !Emu.IsStopped() && (!background || thread_ctrl::state() != thread_state::aborting))
 		{
 			u64 limit = 0;
 			const u64 usage = g_uwp_app_memory(&limit);
@@ -57,7 +57,7 @@ namespace rpcs3::utils
 			reserved = s_uwp_compiles.fetch_op([&](u32& active)
 			{
 				const u64 needed = (u64{headroom_mb} << 20) + u64{active} * (u64{job_mb} << 20);
-				if (active && limit && (usage >= limit || limit - usage <= needed))
+				if ((active || background) && limit && (usage >= limit || limit - usage <= needed))
 					return false;
 				++active;
 				return true;

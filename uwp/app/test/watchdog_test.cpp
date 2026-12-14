@@ -59,6 +59,16 @@ int main()
 	assert((classify("LLVM: Failed to load module E:/private") & link_error) != 0);
 	assert((classify("UWP stall: no new frame") & frame_gap) != 0);
 	assert(classify("unrelated game message https://private") == 0);
+	assert(classify("VK_ERROR_OUT_OF_DATE_KHR") == graphics);
+	assert(classify("Unimplemented FP CAL instruction.") == graphics);
+	assert(recovered_faults("", "VK_ERROR_OUT_OF_HOST_MEMORY", "") == (memory_error | graphics));
+	detector pressure;
+	observation mem;
+	mem.work = {0,0,0,0,4400,5120};
+	assert(pressure.tick(0, mem, false, false) == event::none);
+	++mem.work.used_mib;
+	assert(pressure.tick(2, mem, false, false) == event::none);
+	assert(pressure.history.size() == 2 && pressure.history.back()[7] == 4401);
 	assert(classify("Function aborted: cellSslCertificateLoader") == certificate_abort);
 	assert(!classify("cellSslCertificateLoader(flag=0)"));
 	assert(classify("Access violation writing location 0x00 (unmapped memory)") == guest_access);

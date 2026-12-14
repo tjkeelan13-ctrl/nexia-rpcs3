@@ -120,6 +120,20 @@ int main()
 		for (unsigned i = 220; i < 244; i += 4)
 			assert(r[i] == 100 && r[i + 1] == 200 && r[i + 2] == 500 && r[i + 3] == 1200);
 	}
+	{
+		uwp_gameplay::collector c;
+		c.begin();
+		uwp_gameplay::counters values{};
+		c.frame(0, 0, 0, values, 720);
+		assert(!c.checkpoint());
+		for (unsigned i = 0; i < 160; ++i) c.frame(33'333, 0, 0, values, 720);
+		const auto before = c.checkpoint();
+		assert(before && (*before)[29] == 4 && (*before)[1] == 160);
+		assert(c.checkpoint() == before && !c.take());
+		for (unsigned i = 0; i < 800; ++i) c.frame(33'333, 0, 0, values, 720);
+		const auto complete = c.take();
+		assert(complete && (*complete)[29] == 1);
+	}
 	using namespace uwp_gameplay;
 	static_assert(uwp_output::choose(true, false).height == 720);
 	static_assert(!uwp_output::choose(true, true).direct && !uwp_output::choose(false, false).direct);

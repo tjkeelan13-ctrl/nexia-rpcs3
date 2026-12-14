@@ -47,7 +47,10 @@ namespace uwp_diagnostics
 				now - present_at, o.work.used_mib, o.work.limit_mib, o.built, o.loaded, o.gated, o.busy,
 				o.work.pdone, o.work.ptotal, o.work.fdone, o.work.ftotal, o.pending, number(hold),
 				o.cached, o.prepared, o.queued, o.optimized, o.packets, o.decoded, o.output, o.errors};
-			if (history.empty() || now - sampled_at >= 10)
+			const number previous_memory = history.empty() ? 0 : history.back()[7];
+			const number change = o.work.used_mib > previous_memory ? o.work.used_mib - previous_memory : previous_memory - o.work.used_mib;
+			const bool pressure = o.work.limit_mib && std::uint64_t{o.work.used_mib} * 100 >= std::uint64_t{o.work.limit_mib} * 85;
+			if (history.empty() || now - sampled_at >= 10 || (now - sampled_at >= 2 && (pressure || change >= 128)))
 			{
 				sampled_at = now;
 				history.push_back(current);
@@ -83,13 +86,13 @@ namespace uwp_diagnostics
 		const auto has = [s](std::string_view term) { return s.find(term) != s.npos; };
 		number bits = 0;
 		if (has("GPU device was lost") || has("DEVICE_LOST") || has("DEVICE_REMOVED")) bits |= device_lost;
-		if (has("OUT_OF_") || has("out of memory") || has("Out of memory") || has("out of video") ||
+		if (has("OUT_OF_HOST_MEMORY") || has("OUT_OF_DEVICE_MEMORY") || has("E_OUTOFMEMORY") || has("out of memory") || has("Out of memory") || has("out of video") ||
 			has("bad_alloc") || has("allocation failed")) bits |= memory_error;
 		if (has("PPU") || has("LLVM") || has("ppu_initialize")) bits |= ppu;
 		if (has("Function aborted: cellSslCertificateLoader")) bits |= certificate_abort;
 		if (has("Access violation reading location") || has("Access violation writing location") ||
 			has("Access violation executing location")) bits |= guest_access;
-		if (has("RSX") || has("Vulkan") || has("VK_")) bits |= graphics;
+		if (has("RSX") || has("Vulkan") || has("VK_") || has("FP CAL instruction")) bits |= graphics;
 		if (has("SPU")) bits |= spu;
 		if (has("Stopping emulator took too long")) bits |= stop_timeout;
 		if (has("UWP stall: no new frame")) bits |= frame_gap;
@@ -116,7 +119,8 @@ namespace uwp_diagnostics
 		}
 		if (mesa.find("DXGI_ERROR_DEVICE_REMOVED") != mesa.npos || mesa.find("VK_ERROR_DEVICE_LOST") != mesa.npos)
 			bits |= device_lost | graphics;
-		if (mesa.find("E_OUTOFMEMORY") != mesa.npos || mesa.find("VK_ERROR_OUT_OF_DEVICE_MEMORY") != mesa.npos)
+		if (mesa.find("E_OUTOFMEMORY") != mesa.npos || mesa.find("VK_ERROR_OUT_OF_DEVICE_MEMORY") != mesa.npos ||
+			mesa.find("VK_ERROR_OUT_OF_HOST_MEMORY") != mesa.npos)
 			bits |= memory_error | graphics;
 		if (heap.starts_with("heap guard: "))
 			bits |= heap_error | (classify(heap) & memory_error);
