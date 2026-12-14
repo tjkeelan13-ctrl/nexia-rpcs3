@@ -171,6 +171,52 @@ namespace uwp_spu
 		return end;
 	}
 
+	// Size-first ordering retains the original largest-first scheduling and
+	// lexicographic ordering within each size. Equal programs have equal sizes,
+	// so one sort is enough to place all duplicates together.
+	template <typename Programs>
+	void order_cached_programs(Programs& programs)
+	{
+		std::sort(programs.begin(), programs.end(), [](const auto& lhs, const auto& rhs)
+		{
+			if (lhs.data.size() != rhs.data.size()) return lhs.data.size() > rhs.data.size();
+			return lhs < rhs;
+		});
+		programs.erase(std::unique(programs.begin(), programs.end()), programs.end());
+	}
+
+	// The drained precompile queue is a linked list. Index its immutable sections
+	// once, before launching workers, rather than walking it for every function.
+	template <typename Section>
+	class section_index
+	{
+		struct entry { std::size_t end; const Section* section; };
+		std::vector<entry> entries;
+	public:
+		struct location { const Section* section = nullptr; std::size_t index = 0; };
+
+		template <typename Sections>
+		explicit section_index(const Sections& sections)
+		{
+			std::size_t end = 0;
+			for (const auto& section : sections)
+			{
+				if (section.funcs.empty()) continue;
+				end += section.funcs.size();
+				entries.push_back({end, &section});
+			}
+		}
+
+		location find(std::size_t index) const
+		{
+			const auto it = std::upper_bound(entries.begin(), entries.end(), index,
+				[](std::size_t i, const entry& item) { return i < item.end; });
+			if (it == entries.end()) return {};
+			const auto start = it == entries.begin() ? 0 : (it - 1)->end;
+			return {it->section, index - start};
+		}
+	};
+
 	// Only the scheduler owns the vector. The profiler updates atomic counters
 	// in a node-based map whose entries stay alive until scheduler shutdown.
 	// Keep stable pointers so a burst requires no hash lookups on each scan.
