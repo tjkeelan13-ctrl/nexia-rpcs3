@@ -1298,7 +1298,7 @@ bool FragmentProgramDecompiler::handle_tex_srb(u32 opcode)
 std::string FragmentProgramDecompiler::Decompile()
 {
 	auto graph = deconstruct_fragment_program(m_prog);
-	m_is_valid_ucode = true;
+	m_is_valid_ucode = graph.valid;
 
 	if (!graph.blocks.empty())
 	{
@@ -1336,6 +1336,16 @@ std::string FragmentProgramDecompiler::Decompile()
 	m_loop_count = 0;
 	m_code_level = 1;
 	m_constant_offsets.clear();
+
+	// Do not walk a rejected graph: unsupported opcodes or invalid
+	// register dependencies can otherwise throw again during emission.
+	if (!m_is_valid_ucode)
+	{
+		m_size = m_prog.ucode_length;
+		auto shader = BuildCode();
+		main.clear();
+		return shader;
+	}
 
 	// For GLSL scope wind/unwind. We store the min scope depth and loop count for each block and "unwind" to it.
 	// This should recover information lost when multiple nodes converge on a single merge node or even skip a merge node as is the case with "ELSE" nodes.

@@ -195,6 +195,11 @@ static void test_spu_startup()
 	}
 	assert(!batch::quick() && !batch::defer(0x80000000));
 	for (auto& t : threads) t.join();
+	const auto keys = group.keys();
+	assert(keys.size() == 74 && keys.front() == 0 && keys.back() == 0xfffff000u);
+	assert(std::is_sorted(keys.begin(), keys.end()));
+	assert(std::adjacent_find(keys.begin(), keys.end()) == keys.end());
+	assert(disabled.keys().empty());
 	unsigned count = 0;
 	assert(group.flush([&](unsigned id)
 	{

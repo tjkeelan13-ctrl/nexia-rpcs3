@@ -131,8 +131,9 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 	// The interpreter and live profiled recompiles use their usual codegen.
 	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()),
 		uwp_spu::startup_batch::quick() ? jit_compiler::home_codegen : 0u};
-	std::unique_ptr<optimization_passes> m_startup_passes =
-		uwp_spu::startup_batch::batched() ? std::make_unique<optimization_passes>() : nullptr;
+	// Per compiler instance, lazily reused by both startup and runtime LLVM
+	// workers. Do not construct this for an interpreter-only instance.
+	std::unique_ptr<optimization_passes> m_cached_passes;
 #else
 	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string())};
 #endif
@@ -4163,8 +4164,8 @@ public:
 		// Keep registration and the pass pipeline private to a startup worker.
 		// All per-module results must be gone before LLVM frees the IR.
 #ifdef RPCS3_UWP
-		std::optional<optimization_passes> one_shot;
-		auto& passes = m_startup_passes ? *m_startup_passes : one_shot.emplace();
+		if (!m_cached_passes) m_cached_passes = std::make_unique<optimization_passes>();
+		auto& passes = *m_cached_passes;
 #else
 		optimization_passes passes;
 #endif
@@ -4179,7 +4180,7 @@ public:
 			passes.fpm.run(*f, passes.fam);
 		}
 #ifdef RPCS3_UWP
-		if (m_startup_passes)
+		if (m_cached_passes)
 		{
 			passes.mam.clear();
 			passes.cgam.clear();

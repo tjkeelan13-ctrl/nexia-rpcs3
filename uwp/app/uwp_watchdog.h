@@ -249,6 +249,15 @@ namespace uwp_diagnostics
 		}
 		return false;
 	}
+	// A receipt is only meaningful for an actual incident, not a gameplay
+	// summary or pairing probe. The displayed version comes from validated data.
+	inline std::string_view incident_version(std::string_view body)
+	{
+		if (!valid(body) || body.front() < '1' || body.front() > '4') return {};
+		body.remove_prefix(35);
+		return body.substr(0, body.find('|'));
+	}
+
 	// Keep the interrupted event, original ID, build and samples. Only merge flag bits.
 	inline std::string with_faults(std::string checkpoint, number extra)
 	{

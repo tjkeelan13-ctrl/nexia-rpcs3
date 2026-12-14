@@ -269,6 +269,7 @@ namespace rsx::assembler
 
 		RSXFragmentProgram prog{};
 		prog.data = bytecode.data();
+		prog.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 
 		auto graph = deconstruct_fragment_program(prog);
 		auto bb0 = get_graph_block(graph, 0);
@@ -340,6 +341,7 @@ namespace rsx::assembler
 
 		RSXFragmentProgram prog{};
 		prog.data = bytecode.data();
+		prog.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 		auto graph = deconstruct_fragment_program(prog);
 
 		ASSERT_EQ(graph.blocks.size(), 4);
@@ -425,6 +427,7 @@ namespace rsx::assembler
 
 		RSXFragmentProgram prog{};
 		prog.data = bytecode.data();
+		prog.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 		auto graph = deconstruct_fragment_program(prog);
 
 		ASSERT_EQ(graph.blocks.size(), 6);
@@ -606,6 +609,7 @@ namespace rsx::assembler
 		auto bytecode = ir.compile();
 		RSXFragmentProgram prog{};
 		prog.data = bytecode.data();
+		prog.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 		auto graph = deconstruct_fragment_program(prog);
 
 		// Verify state before
@@ -646,6 +650,7 @@ namespace rsx::assembler
 		auto bytecode = ir.compile();
 		RSXFragmentProgram prog{};
 		prog.data = bytecode.data();
+		prog.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 		auto graph = deconstruct_fragment_program(prog);
 
 		// Verify state before
@@ -693,6 +698,7 @@ namespace rsx::assembler
 		auto bytecode = ir.compile();
 		RSXFragmentProgram prog{};
 		prog.data = bytecode.data();
+		prog.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 		auto graph = deconstruct_fragment_program(prog);
 
 		// Verify state before
@@ -742,6 +748,7 @@ namespace rsx::assembler
 		auto bytecode = ir.compile();
 		RSXFragmentProgram prog{};
 		prog.data = bytecode.data();
+		prog.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 		auto graph = deconstruct_fragment_program(prog);
 
 		// Verify state before

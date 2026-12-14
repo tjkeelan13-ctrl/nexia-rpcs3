@@ -770,7 +770,7 @@ std::deque<spu_program> spu_cache::get()
 
 	m_file.seek(0);
 #ifdef RPCS3_UWP
-	uwp_spu::reader input([&](u8* dest, usz count) { return m_file.read(dest, count); });
+	uwp_spu::reader input([&](u8* dest, usz count) { return m_file.read(dest, count); }, 1024 * 1024);
 #endif
 
 	// TODO: signal truncated or otherwise broken file
@@ -925,7 +925,9 @@ void spu_cache::initialize(bool build_existing_cache)
 	auto func_list = cache.get();
 
 #ifdef RPCS3_UWP
+	const auto read_end = std::chrono::steady_clock::now();
 	uwp_spu::order_cached_programs(func_list);
+	const auto order_end = std::chrono::steady_clock::now();
 #else
 	// Remove duplicates (the runtime treats equal programs as the same function anyway)
 	std::sort(func_list.begin(), func_list.end());
@@ -1423,12 +1425,38 @@ void spu_cache::initialize(bool build_existing_cache)
 	}
 
 #ifdef RPCS3_UWP
-	if (!fail_flag && !Emu.IsStopped() && !dispatch.flush([](u32 key)
+	const auto compile_end = std::chrono::steady_clock::now();
+	const auto keys = dispatch.keys();
+	if (!fail_flag && !Emu.IsStopped() && !keys.empty())
 	{
-		return !Emu.IsStopped() && g_fxo->get<spu_runtime>().rebuild_ubertrampoline(key) != nullptr;
-	}))
+		// Each key owns a separate dispatcher slot. The scratch vectors are
+		// thread-local, and the existing JIT allocator supports concurrent
+		// compilation. No worker may rebuild the same prefix twice.
+		std::atomic<usz> next{};
+		const u32 count = game_start && keys.size() >= 128 ? std::max(1u, std::min(4u, worker_count)) : 1u;
+		const auto finish_prefixes = [&]()
+		{
+			jit_write_guard guard;
+			for (usz i = next.fetch_add(1); i < keys.size() && !fail_flag && !Emu.IsStopped(); i = next.fetch_add(1))
+			{
+				if (!g_fxo->get<spu_runtime>().rebuild_ubertrampoline(keys[i]))
+				{
+					fail_flag |= 1;
+					break;
+				}
+			}
+		};
+		named_thread_group finalizers("SPU Dispatch ", count - 1, finish_prefixes);
+		finish_prefixes();
+		finalizers.join();
+	}
+	const auto dispatch_end = std::chrono::steady_clock::now();
+	if (game_start)
 	{
-		fail_flag |= 1;
+		const auto seconds = [](auto duration) { return std::chrono::duration<double>(duration).count(); };
+		spu_log.always()("UWP SPU phases: setup/read %.3fs, dedup/order %.3fs, prepare/compile %.3fs, dispatch %.3fs (%u prefixes)",
+			seconds(read_end - init_start), seconds(order_end - read_end), seconds(compile_end - order_end),
+			seconds(dispatch_end - compile_end), ::size32(keys));
 	}
 #endif
 	spu_log.notice("SPU Runtime: Workers built %u programs.", built_total);

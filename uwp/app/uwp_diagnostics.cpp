@@ -23,6 +23,7 @@ namespace uwp_diagnostics
 		std::mutex queue_mutex;
 		std::mutex session_mutex; // boot/stop and durable heartbeat
 		std::string token, notice, trace_notice;
+		std::string latest_incident, acknowledged_incident, incident_notice;
 		std::atomic<bool> enabled{}, wake{}, active{}, started{};
 		counter generation{};
 		number cursor{}, perf_cursor{};
@@ -77,6 +78,19 @@ namespace uwp_diagnostics
 			return folder + "pending-trace-" + std::to_string(index) + ".txt";
 		}
 
+		// The last server acknowledgement is independent of routine gameplay
+		// traffic. It is restored after an app restart; no token is displayed.
+		void refresh_incident_notice_locked()
+		{
+			incident_notice.clear();
+			const auto version = incident_version(latest_incident);
+			if (version.empty()) return;
+			if (latest_incident == acknowledged_incident)
+				incident_notice = "Latest incident acknowledged by private inbox (v" + std::string(version) + ").";
+			else
+				incident_notice = "Latest incident saved locally (v" + std::string(version) + "); delivery not yet confirmed.";
+		}
+
 		// Do not let routine gameplay samples evict failures during an outage.
 		// Only consoles already paired to the owner's inbox collect these.
 		void discard_gameplay_locked()
@@ -85,6 +99,9 @@ namespace uwp_diagnostics
 			for (number i = 0; i < trace_slots; ++i)
 				if (fs::is_file(trace_slot(i))) fs::remove_file(trace_slot(i));
 			trace_notice.clear();
+			acknowledged_incident.clear();
+			fs::remove_file(folder + "last-incident-ack.txt");
+			refresh_incident_notice_locked();
 			fs::remove_file(folder + "active-gameplay.txt");
 			for (number i = slots; i < slots + performance_slots; ++i)
 				if (fs::is_file(slot(i))) fs::remove_file(slot(i));
@@ -159,6 +176,12 @@ namespace uwp_diagnostics
 			}
 			cursor = (cursor + 1) % slots;
 			save(folder + "last.txt", body);
+			if (!incident_version(body).empty())
+			{
+				latest_incident = body;
+				save(folder + "last-incident.txt", body);
+				refresh_incident_notice_locked();
+			}
 			notice = enabled ? "Report queued." : "Report saved on this Xbox.";
 			wake = true;
 			return true;
@@ -324,6 +347,12 @@ namespace uwp_diagnostics
 					if (http == 200 && response == "saved")
 					{
 						if (tail(slot(i), 4096) == body) fs::remove_file(slot(i));
+						if (!incident_version(body).empty())
+						{
+							acknowledged_incident = body;
+							save(folder + "last-incident-ack.txt", body);
+							refresh_incident_notice_locked();
+						}
 						notice = "Last report delivered.";
 						continue;
 					}
@@ -436,6 +465,9 @@ namespace uwp_diagnostics
 		folder = local + "diagnostics/";
 		if (!fs::create_path(folder) && !fs::is_dir(folder)) return;
 		read_work = probe;
+		latest_incident = tail(folder + "last-incident.txt", 4096);
+		acknowledged_incident = tail(folder + "last-incident-ack.txt", 4096);
+		refresh_incident_notice_locked();
 		token = tail(folder + "pairing", 64);
 		enabled = hex_string(token, 64);
 		if (!enabled)
@@ -585,6 +617,7 @@ namespace uwp_diagnostics
 		std::lock_guard lock(queue_mutex);
 		if (!started) return "Local storage unavailable.";
 		return std::string(enabled ? "Crash and gameplay reports on. " : "Local reports only. ") + notice +
+			(incident_notice.empty() ? std::string{} : "\n" + incident_notice) +
 			(trace_notice.empty() ? std::string{} : " " + trace_notice);
 	}
 }

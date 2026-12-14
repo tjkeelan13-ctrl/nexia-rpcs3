@@ -105,6 +105,20 @@ namespace uwp_spu
 			return true;
 		}
 
+		// Snapshot each occupied prefix once after all compilers have joined.
+		// Independent prefixes can then be finalized on separate workers.
+		std::vector<std::uint32_t> keys() const
+		{
+			std::vector<std::uint32_t> result;
+			for (unsigned i = 0; i < dirty.size(); ++i)
+			{
+				auto bits = dirty[i].load(std::memory_order_relaxed);
+				for (; bits; bits &= bits - 1)
+					result.push_back((i * 64 + std::countr_zero(bits)) << 12);
+			}
+			return result;
+		}
+
 		// Called after join, with all function pointers installed.
 		template <typename Build>
 		bool flush(Build build)

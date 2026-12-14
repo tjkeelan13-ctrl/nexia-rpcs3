@@ -61,6 +61,19 @@ namespace rsx::assembler
 		u32* data = static_cast<u32*>(prog.get_data());
 
 		// Output
+		const auto invalid = [](const char* reason)
+		{
+			rsx_log.error("Invalid fragment program: %s", reason);
+#ifdef RPCS3_UWP
+			uwp_diagnostics::flags.fetch_or(uwp_diagnostics::graphics);
+#endif
+			FlowGraph rejected{};
+			rejected.valid = false;
+			return rejected;
+		};
+		if (!data || !prog.ucode_length || (prog.ucode_length & 15u))
+			return invalid("missing or misaligned microcode");
+		const u32 slots = prog.ucode_length / 16;
 		FlowGraph graph{};
 		BasicBlock* bb = graph.push();
 
@@ -106,6 +119,7 @@ namespace rsx::assembler
 
 		while (!end)
 		{
+			if (pc >= slots) return invalid("missing end instruction");
 			BasicBlock** found = end_blocks.find_if(FN(x->id == pc));
 
 			if (!found)
@@ -165,11 +179,14 @@ namespace rsx::assembler
 
 			end = !!dst.end;
 			const u32 opcode = dst.opcode | (src1.opcode_hi << 6);
+			if (!FP::is_instruction_valid(static_cast<FP_opcode>(opcode)))
+				return invalid(FP::get_opcode_name(static_cast<FP_opcode>(opcode)));
 
 			if (opcode == RSX_FP_OPCODE_NOP)
 			{
 				if (includes_literal_constant())
 				{
+					if (pc + 1 >= slots) return invalid("truncated NOP literal");
 					// Verified behavior on real hardware
 					// If any input on a non-flow-control instruction is of literal type the next instruction is assumed to be data
 					// You can actually use this behavior to mask off instructions completely
@@ -213,6 +230,8 @@ namespace rsx::assembler
 				// Inserts if and else and end blocks
 				const u32 end_addr = src2.end_offset >> 2u;
 				const u32 else_addr = src1.else_offset >> 2u;
+				if (end_addr <= pc || end_addr > slots || else_addr <= pc || else_addr > slots)
+					return invalid("IF target outside microcode");
 				if (end_addr == pc + 1u)
 				{
 					// NOP. Empty IF block
@@ -248,6 +267,7 @@ namespace rsx::assembler
 			{
 				// Inserts for and end blocks
 				const u32 end_addr = src2.end_offset >> 2u;
+				if (end_addr <= pc || end_addr > slots) return invalid("loop target outside microcode");
 				if (end_addr == pc + 1u)
 				{
 					// NOP. Empty LOOP block
@@ -263,7 +283,8 @@ namespace rsx::assembler
 			default:
 				if (includes_literal_constant())
 				{
-					const v128 constant_literal = v128::loadu(data, pc);
+					if (pc + 1 >= slots) return invalid("truncated literal");
+					const v128 constant_literal = v128::loadu(data, pc + 1);
 					v128 decoded_literal = decode_instruction(constant_literal);
 
 					std::memcpy(ir_inst.bytecode + 4, &decoded_literal._u32[0], 16);

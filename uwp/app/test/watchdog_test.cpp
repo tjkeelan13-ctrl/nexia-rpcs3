@@ -105,4 +105,7 @@ int main()
 	assert(with_faults(old, fatal).find("|0.1.35.24|1|0|") != std::string::npos);
 	assert(with_faults("4|bad", 1) == "4|bad");
 	assert(with_faults(body, 1) == body);
+	assert(incident_version(v25) == "0.1.35.25");
+	assert(incident_version("bad").empty());
+	assert(incident_version(encode(event::test, id, "0.1.35.62", 0, 0, detector{})).empty());
 }
