@@ -63,6 +63,19 @@ jobs:
               output = gh("api", f"repos/{repo}/{path}", missing_ok=missing_ok)
               return None if output is None else json.loads(output)
 
+          def draft_for(tag):
+              # The by-tag endpoint only returns published releases.
+              pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
+              matches = [r for page in pages for r in page if r["tag_name"] == tag and r["draft"]]
+              if len(matches) > 1:
+                  raise RuntimeError(f"Multiple drafts for {tag}; refusing to publish")
+              return matches[0] if matches else None
+
+          def asset_bytes(asset):
+              result = subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream",
+                                       f"repos/{repo}/releases/assets/{asset['id']}"], capture_output=True, check=True)
+              return result.stdout
+
           def source(sha, path):
               return base64.b64decode(api(f"contents/{path}?ref={sha}")["content"])
 
@@ -98,8 +111,11 @@ jobs:
                       raise RuntimeError(f"Existing release {tag} points to a different commit")
                   print(f"{tag} is already public; leaving it untouched")
                   continue
-              if existing:
-                  raise RuntimeError(f"Existing draft {tag} requires review; refusing to overwrite")
+              draft = draft_for(tag)
+              if draft and (draft["target_commitish"] != sha or not draft["prerelease"]
+                            or f"Built from commit `{sha}`" not in draft["body"]
+                            or f"/actions/runs/{run_id}" not in draft["body"]):
+                  raise RuntimeError(f"Existing draft {tag} does not match this build")
               ref = api(f"git/ref/tags/{tag}", missing_ok=True)
               if ref and api(f"commits/{tag}")["sha"] != sha:
                   raise RuntimeError(f"Tag {tag} points to a different commit")
@@ -146,15 +162,32 @@ jobs:
                   notes.write_text(intro + changes, encoding="utf-8")
                   assets = [bundle] + [dist / n for n in sorted(allowed - {"commit.txt"})]
                   # Upload into a draft; only make it public after all five assets exist.
-                  gh("release", "create", tag, "--repo", repo, "--target", sha,
-                     "--draft", "--prerelease", "--title", f"Nexia RPCS3 Xbox Beta {version}",
-                     "--notes-file", str(notes), *map(str, assets))
-                  draft = api(f"releases/tags/{tag}")
-                  actual = {a["name"]: a["size"] for a in draft["assets"]}
-                  expected = {p.name: p.stat().st_size for p in assets}
-                  if not draft["draft"] or actual != expected:
+                  if not draft:
+                      gh("release", "create", tag, "--repo", repo, "--target", sha,
+                         "--draft", "--prerelease", "--title", f"Nexia RPCS3 Xbox Beta {version}",
+                         "--notes-file", str(notes), *map(str, assets))
+                      draft = draft_for(tag)
+                  if not draft or draft["target_commitish"] != sha:
+                      raise RuntimeError(f"Cannot locate verified draft for {tag}")
+                  actual = {a["name"]: a for a in draft["assets"]}
+                  if set(actual) != {p.name for p in assets} or any(a["state"] != "uploaded" for a in actual.values()):
                       raise RuntimeError(f"Incomplete draft {tag}; not publishing")
-                  gh("release", "edit", tag, "--repo", repo, "--draft=false", "--prerelease")
+                  for p in assets:
+                      a = actual[p.name]
+                      local = p.read_bytes()
+                      if a.get("digest") == "sha256:" + hashlib.sha256(local).hexdigest():
+                          continue
+                      # A resumed draft can have different ZIP timestamps.
+                      # Validate its exact contents against the build artifact.
+                      remote = asset_bytes(a)
+                      if p == bundle:
+                          import io
+                          with zipfile.ZipFile(io.BytesIO(remote)) as z:
+                              if len(z.namelist()) != len(allowed) or set(z.namelist()) != allowed or any(z.read(n) != (dist / n).read_bytes() for n in allowed):
+                                  raise RuntimeError("Draft ZIP differs from the signed build")
+                      elif remote != local:
+                          raise RuntimeError(f"Draft asset mismatch: {p.name}")
+                  gh("api", "--method", "PATCH", f"repos/{repo}/releases/{draft['id']}", "-F", "draft=false")
                   public = api(f"releases/tags/{tag}")
                   if public["draft"] or not public["prerelease"] or api(f"commits/{tag}")["sha"] != sha:
                       raise RuntimeError(f"Release verification failed for {tag}")
