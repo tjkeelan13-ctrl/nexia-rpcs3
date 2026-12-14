@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "sys_event.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_guest_trace.h"
+#endif
 
 #include "Emu/IdManager.h"
 #include "Emu/IPC.h"
@@ -526,6 +529,9 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 		return CELL_OK;
 	}
 
+#ifdef RPCS3_UWP
+	uwp_guest_trace::span trace_wait(uwp_guest_trace::ppu_event, [] { return get_system_time(); });
+#endif
 	// If cancelled, gpr[3] will be non-zero. Other registers must contain event data.
 	while (auto state = +ppu.state)
 	{
