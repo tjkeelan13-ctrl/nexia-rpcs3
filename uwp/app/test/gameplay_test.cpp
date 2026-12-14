@@ -18,6 +18,12 @@ int main()
 		record(ppu_event, generation, 2000);
 		record(ppu_park, generation, 999);
 		record(registration_full, generation, 0);
+		const auto ticket = make_ticket(generation, 0xfffffff0ull);
+		finish_ticket(event_delivery, ticket, 0x100000820ull);
+		gate_observer gate;
+		gate.observe(generation, 1000, true);
+		gate.observe(generation, 2000, true);
+		gate.observe(generation, 9000, false);
 		trace.cpu.interval = 100'000;
 		trace.cpu.ppu_valid = 1;
 		trace.add(frame{});
