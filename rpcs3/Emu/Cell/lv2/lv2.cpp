@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_pacing.h"
+#include "uwp/app/uwp_guest_trace.h"
 #include "util/asm.hpp"
 #endif
 #include "Emu/System.h"
@@ -2168,6 +2169,9 @@ bool g_uwp_um_wait = false;
 
 bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep)
 {
+#ifdef RPCS3_UWP
+	const auto trace_epoch = uwp_guest_trace::current();
+#endif
 	static_assert(u64{umax} / max_timeout >= 100, "max timeout is not valid for scaling");
 
 	const u64 start_time = get_system_time();
@@ -2310,6 +2314,8 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 		passed = get_system_time() - start_time;
 	}
 #ifdef RPCS3_UWP
+	if (cpu && is_usleep && passed > usec)
+		uwp_guest_trace::record(uwp_guest_trace::timer_late, trace_epoch, passed - usec);
 	if (cpu && is_usleep && usec <= 1'000 && passed > usec + 1'000 && uwp_pacing::active.load(std::memory_order_relaxed))
 	{
 		uwp_pacing::late_timers.fetch_add(1, std::memory_order_relaxed);
