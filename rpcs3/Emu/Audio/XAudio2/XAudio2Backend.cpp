@@ -10,6 +10,7 @@
 #include "XAudio2Backend.h"
 #include <Windows.h>
 #include <system_error>
+#include <chrono>
 
 #ifndef XAUDIO2_USE_DEFAULT_PROCESSOR
 #define XAUDIO2_USE_DEFAULT_PROCESSOR XAUDIO2_DEFAULT_PROCESSOR
@@ -120,7 +121,28 @@ bool XAudio2Backend::Initialized()
 
 bool XAudio2Backend::Operational()
 {
-	return m_source_voice != nullptr && !m_reset_req.observe();
+	const bool ready = m_source_voice != nullptr && !m_reset_req.observe();
+#ifdef RPCS3_UWP
+	// The mixer thread, not the XAudio processing callback, samples the
+	// engine-wide dropout count at a low rate. A full PCM queue alone
+	// cannot establish whether the host output actually glitched.
+	if (ready && m_xaudio2_instance)
+	{
+		const auto now = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count());
+		auto next = m_next_perf_query.load(std::memory_order_relaxed);
+		if (now >= next && m_next_perf_query.compare_exchange_strong(next, now + 2000, std::memory_order_relaxed))
+		{
+			XAUDIO2_PERFORMANCE_DATA data{};
+			m_xaudio2_instance->GetPerformanceData(&data);
+			const u32 previous = m_last_engine_glitches.exchange(data.GlitchesSinceEngineStarted, std::memory_order_relaxed);
+			const u32 count = data.GlitchesSinceEngineStarted >= previous ? data.GlitchesSinceEngineStarted - previous : data.GlitchesSinceEngineStarted;
+			uwp_audio::totals.engine_glitches.fetch_add(count, std::memory_order_relaxed);
+			uwp_audio::totals.engine_queries.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+#endif
+	return ready;
 }
 
 bool XAudio2Backend::DefaultDeviceChanged()
@@ -412,7 +434,19 @@ f64 XAudio2Backend::GetCallbackFrameLen()
 void XAudio2Backend::OnVoiceProcessingPassStart(UINT32 BytesRequired) noexcept
 {
 	std::unique_lock lock(m_cb_mutex, std::defer_lock);
+#ifdef RPCS3_UWP
+	if (!BytesRequired || m_reset_req.observe()) return;
+	if (!lock.try_lock_for(std::chrono::microseconds{50}))
+	{
+		// This may be a control transition rather than a dropout. Report
+		// it separately; do not claim that the device consumed silence.
+		++uwp_audio::totals.callback_lock_misses;
+		return;
+	}
+	if (m_write_callback && m_playing)
+#else
 	if (BytesRequired && !m_reset_req.observe() && lock.try_lock_for(std::chrono::microseconds{50}) && m_write_callback && m_playing)
+#endif
 	{
 #ifdef RPCS3_UWP
 		const auto capacity = m_data_buf.size() / uwp_audio::slot_pool::count;
