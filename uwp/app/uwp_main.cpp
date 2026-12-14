@@ -1160,10 +1160,6 @@ namespace
 			uwp_couch::classic_sticks = fs::is_file(g_local_dir + "classic_sticks");
 			uwp_pacing::standard = fs::is_file(g_local_dir + "lbp_standard_pacing");
 			{
-				fs::file setting{g_local_dir + "lbp_assist"};
-				uwp_pacing::selected_assist = uwp_pacing::parse_assist(setting && setting.size() <= 32 ? setting.to_string() : "");
-			}
-			{
 				fs::file setting{g_local_dir + "audio_recovery"};
 				uwp_recovery::selected = uwp_recovery::parse(setting && setting.size() <= 16 ? setting.to_string() : "");
 			}
@@ -2365,7 +2361,7 @@ std::string uwp_timing::test_summary()
 			gap.port, gap.length * 256. / 48., gap.missing_blocks * 256. / 48.);
 	}
 	if (w.media)
-		fmt::append(detail, "\n%s | Hold %.1f ms | Audio gaps in %u/%u slow frames", uwp_pacing::assist_label(uwp_pacing::session_assist.load()), w.writer_hold_max / 1000., w.audio_stutters, w.slow);
+		fmt::append(detail, "\n%s | Hold %.1f ms | Audio gaps in %u/%u slow frames", "Auto", w.writer_hold_max / 1000., w.audio_stutters, w.slow);
 	if (w.label_observed)
 		fmt::append(detail, "\nLabel first write max %.1f ms / after %.1f ms (%u)", w.label_before_max / 1000., w.label_after_max / 1000., w.label_observed);
 	else
