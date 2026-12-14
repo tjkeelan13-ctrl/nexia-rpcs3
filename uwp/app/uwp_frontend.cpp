@@ -3906,11 +3906,13 @@ namespace uwp_frontend
 
 	void on_emulation_started()
 	{
+		uwp_input_menu_capture(false);
 		g_in_game = true;
 	}
 
 	void on_emulation_stopped()
 	{
+		uwp_input_menu_capture(false);
 		g_paused_by_menu = false;
 		g_paused_by_suspend = false;
 		const bool was_playing = g_in_game.exchange(false);
@@ -5075,6 +5077,9 @@ namespace uwp_frontend
 
 	void set_paused(bool paused)
 	{
+		// Capture synchronously, before the asynchronous core pause. XAML
+		// still reads raw WGI; the guest receives connected neutral pads.
+		if (paused) uwp_input_menu_capture(true);
 		g_host.run_on_main([paused]()
 		{
 			if (paused)
@@ -5082,9 +5087,13 @@ namespace uwp_frontend
 				if (Emu.IsRunning() && Emu.Pause(false, false))
 					g_paused_by_menu = true;
 			}
-			else if (g_paused_by_menu.exchange(false))
+			else
 			{
-				Emu.Resume();
+				if (g_paused_by_menu.exchange(false))
+					Emu.Resume();
+				// Keep all menu presses masked until each physical pad
+				// has supplied a neutral sample, including the Resume A.
+				uwp_input_menu_capture(false);
 			}
 		});
 	}
