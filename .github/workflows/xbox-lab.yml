@@ -7,11 +7,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: xbox-lab-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   checks:
-    concurrency:
-      group: xbox-lab-${{ github.ref }}
-      cancel-in-progress: true
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
