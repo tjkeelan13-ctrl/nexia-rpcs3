@@ -108,6 +108,26 @@ namespace rsx
 			}
 		}
 
+#ifdef RPCS3_UWP
+		bool FIFO_control::try_uwp_put_monitor(u64 idle_since, u32 sleep_us) const
+		{
+			// A jump-to-self watches the command, not PUT. Preserve its
+			// normal backoff. On a partial packet, PUT is the next word.
+			if (m_memwatch_addr || !m_ctrl || sleep_us != 200 ||
+				!uwp_pacing::active.load(std::memory_order_relaxed) || !utils::has_um_wait()) return false;
+			const auto now = get_system_time();
+			if (now < idle_since || now - idle_since < 1000) return false;
+			const auto observed = m_ctrl->put.load();
+			const auto expected = m_fifo_pos + (m_remaining_commands ? 4u : 0u);
+			const bool waiting = (static_cast<u32>(observed) & ~3u) == expected;
+			if (!uwp_pacing::fifo_probe.take(now, true, true, sleep_us, waiting)) return false;
+			// The monitor rechecks the value after arming. Return to the
+			// ordinary FIFO read after a write, spurious wake or timeout.
+			utils::spin_on_cacheline_once(m_ctrl->put, observed, uwp_pacing::fifo_probe_budget::probe);
+			return true;
+		}
+#endif
+
 		std::pair<bool, u32> FIFO_control::fetch_u32(u32 addr)
 		{
 			if (addr - m_cache_addr >= m_cache_size)
@@ -866,6 +886,9 @@ namespace rsx
 				}
 				else
 				{
+#ifdef RPCS3_UWP
+					if (!fifo_ctrl->try_uwp_put_monitor(performance_counters.FIFO_idle_timestamp, g_uwp_rsx_idle_sleep_us))
+#endif
 					uwp_idle_backoff(performance_counters.FIFO_idle_timestamp);
 				}
 
