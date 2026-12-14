@@ -1134,7 +1134,9 @@ void cell_audio_thread::operator()()
 		if (sound & previous_missing) uwp_pacing::record(uwp_pacing::late_releases);
 		previous_missing = missing;
 		uwp_continuity::local_ports.push(m_uwp_started_mask, missing, sound, std::exchange(restarted, 0u));
-		// Use the actual commit time for the host hold measurement. The guest\n\t\t// block timestamp remains unchanged.\n\t\twriters.finish(get_system_time(), m_uwp_open_mask, missing, sound, uwp_continuity::totals);
+		// Use the actual commit time for host recovery bookkeeping.
+		// The guest block timestamp remains unchanged.
+		writers.finish(get_system_time(), m_uwp_open_mask, missing, sound, uwp_continuity::totals);
 	};
 	atomic_t<u32, 128> idle_line{0};
 	const bool timed_idle = utils::has_um_wait();
