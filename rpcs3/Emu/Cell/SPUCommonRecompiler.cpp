@@ -3,6 +3,7 @@
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_spu_cache.h"
 #include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_pacing.h"
 #endif
 
 #include "Emu/System.h"
@@ -9171,6 +9172,14 @@ struct spu_llvm_worker
 
 	void operator()()
 	{
+#ifdef RPCS3_UWP
+		// This is the asynchronous optimization tier, not the foreground
+		// boot compiler. Keep ready guest workers ahead of LLVM when the
+		// Xbox is running a supported title in low-latency mode.
+		std::optional<thread_ctrl::scoped_priority> guest_first;
+		if (uwp_pacing::active.load(std::memory_order_relaxed))
+			guest_first.emplace(-1);
+#endif
 		// SPU LLVM Recompiler instance
 		std::unique_ptr<spu_recompiler_base> compiler;
 
