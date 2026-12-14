@@ -23,6 +23,20 @@ int main()
 		assert(!timer.allow(250'002, 400, 500, true, true));
 	}
 	using namespace uwp_pacing;
+	for (auto mode : {assist_mode::balanced, assist_mode::legacy, assist_mode::bulk, assist_mode::legacy_bulk})
+	{
+		assert(parse_assist(assist_label(mode)) == mode);
+		assert(audio_needed(mode, 3, 2, false));
+		assert(!audio_needed(mode, 0, 0, false));
+		assert(audio_needed(mode, 3, 0, false) == !demand_driven(mode));
+		assert(audio_needed(mode, 0, 0, true) == demand_driven(mode));
+		selected_assist = mode;
+		begin("BCUS98148", "LittleBigPlanet");
+		assert(session_assist == mode);
+		assert(bulk_enabled(mode) == (mode == assist_mode::bulk || mode == assist_mode::legacy_bulk));
+	}
+	assert(parse_assist("invalid") == assist_mode::balanced);
+	selected_assist = assist_mode::balanced;
 	begin("BCUS98148", "LittleBigPlanet");
 	assert(active);
 	need_audio(100);
