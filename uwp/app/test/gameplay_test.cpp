@@ -1,4 +1,5 @@
 #include "uwp_watchdog.h"
+#include "uwp_guest_trace.h"
 #include "uwp_frame_timing.h"
 #include "uwp_output.h"
 #include <cassert>
@@ -6,6 +7,42 @@
 
 int main()
 {
+	{
+		using namespace uwp_guest_trace;
+		recorder trace;
+		trace.begin();
+		start();
+		const auto generation = current();
+		us now = 100;
+		{ span wait(spu_reservation, [&] { return now; }); now += 32'000; }
+		record(ppu_event, generation, 2000);
+		record(ppu_park, generation, 999);
+		record(registration_full, generation, 0);
+		trace.cpu.interval = 100'000;
+		trace.cpu.ppu_valid = 1;
+		trace.add(frame{});
+		assert(trace.rows.size() == 1);
+		assert(trace.totals[spu_reservation].peak == 32'000 && trace.totals[spu_reservation].severe == 1);
+		assert(trace.totals[ppu_event].total == 2000 && !trace.totals[ppu_park].count);
+		assert(trace.totals[registration_full].count == 1);
+		assert(trace.rows[0].cpu.ppu_valid == 1);
+		stop();
+		record(ppu_event, generation, 3000);
+		start();
+		record(ppu_event, generation, 3000);
+		trace.add(frame{});
+		assert(trace.totals[ppu_event].total == 2000);
+		const auto table = csv(trace.rows, false);
+		const auto first = table.find('\n');
+		const auto second = table.find('\n', first + 1);
+		assert(first != std::string::npos && second != std::string::npos);
+		assert(std::count(table.begin(), table.begin() + first, ',') == 29 + stages * 4);
+		assert(std::count(table.begin() + first, table.begin() + second, ',') == 29 + stages * 4);
+		for (unsigned i = 0; i < recorder::capacity; ++i) trace.add(frame{});
+		assert(trace.truncated && trace.rows.size() == recorder::capacity);
+		stop();
+	}
+
 	{
 		using namespace uwp_continuity;
 		port_history stream;
