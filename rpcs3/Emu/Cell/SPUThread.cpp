@@ -6149,9 +6149,17 @@ s64 spu_thread::get_ch_value(u32 ch)
 
 							if (thread_count && seed % thread_count < work_count - true_free)
 							{
-								// Make the SPU wait longer for other threads to do the work
-								thread_ctrl::wait_for(200);
-								continue;
+								// Make the SPU wait longer for other threads to do the work.
+								// A live graphics or audio dependency takes precedence
+								// over background LLVM optimization. Fall through to
+								// the normal reservation validation and wait instead.
+#ifdef RPCS3_UWP
+								if (!uwp_pacing::producer_pending(get_system_time()))
+#endif
+								{
+									thread_ctrl::wait_for(200);
+									continue;
+								}
 							}
 						}
 					}
