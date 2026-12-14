@@ -192,6 +192,11 @@ CellError lv2_event_queue::send(lv2_event event, bool* notified_thread, lv2_even
 			ppu.event_wakeup_time = get_system_time() + delay;
 		}
 
+#ifdef RPCS3_UWP
+		const auto epoch = uwp_guest_trace::current();
+		if (epoch & 1u)
+			ppu.uwp_event_delivery_ticket = uwp_guest_trace::make_ticket(epoch, get_system_time());
+#endif
 		awake(&ppu);
 
 		if (port && ppu.prio.load().prio < ensure(cpu_thread::get_current<ppu_thread>())->prio.load().prio)
@@ -476,6 +481,9 @@ error_code sys_event_queue_tryreceive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sy
 error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_event_t> dummy_event, u64 timeout)
 {
 	ppu.state += cpu_flag::wait;
+#ifdef RPCS3_UWP
+	ppu.uwp_event_delivery_ticket = 0;
+#endif
 
 	sys_event.trace("sys_event_queue_receive(equeue_id=0x%x, *0x%x, timeout=0x%llx)", equeue_id, dummy_event, timeout);
 
@@ -602,6 +610,10 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 		}
 	}
 
+#ifdef RPCS3_UWP
+	if (const auto ticket = ppu.uwp_event_delivery_ticket.exchange(0))
+		uwp_guest_trace::finish_ticket(uwp_guest_trace::event_delivery, ticket, get_system_time());
+#endif
 	if (const u64 wakeup_time = std::exchange(ppu.event_wakeup_time, 0))
 	{
 		if (const u64 current = get_system_time(); current < wakeup_time)
