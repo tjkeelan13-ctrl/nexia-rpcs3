@@ -90,8 +90,8 @@ int main()
 			assert(!resumed.check(90'000 + delay, 180'000 - delay, 3, 0, 0, false, false, after_stats));
 			resumed.finish(90'000 + delay, 3, 0, 3, after_stats);
 			assert(before_stats.read()[returned_sound] == 0 && after_stats.read()[returned_sound] == 1);
-			assert(before_stats.read()[ports + stride + uwp_continuity::missing] == 1);
-			assert(after_stats.read()[ports + stride + uwp_continuity::missing] == 0);
+			assert(before_stats.read()[unsigned(ports) + unsigned(stride) + unsigned(uwp_continuity::missing)] == 1);
+			assert(after_stats.read()[unsigned(ports) + unsigned(stride) + unsigned(uwp_continuity::missing)] == 0);
 		}
 		std::puts("Writer restart: recovered all 256 modeled late blocks; silent/interrupted lanes retain backoff");
 	}
