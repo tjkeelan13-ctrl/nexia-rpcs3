@@ -31,6 +31,8 @@ int main()
 		assert(trace.totals[spu_reservation].peak == 32'000 && trace.totals[spu_reservation].severe == 1);
 		assert(trace.totals[ppu_event].total == 2000 && !trace.totals[ppu_park].count);
 		assert(trace.totals[registration_full].count == 1);
+		assert(trace.totals[event_delivery].count == 1 && trace.totals[event_delivery].total == 2096);
+		assert(trace.totals[scheduler_barrier].count == 1 && trace.totals[scheduler_barrier].total == 8000);
 		assert(trace.rows[0].cpu.ppu_valid == 1);
 		stop();
 		record(ppu_event, generation, 3000);
