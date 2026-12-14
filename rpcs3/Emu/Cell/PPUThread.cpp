@@ -2,6 +2,7 @@
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_pacing.h"
+#include "uwp/app/uwp_guest_trace.h"
 #include "uwp/app/uwp_xmb.h"
 #endif
 #include "Utilities/ppu_patch.h"
@@ -2784,6 +2785,9 @@ void ppu_thread::cpu_wait(bs_t<cpu_flag> old)
 	}
 
 	hw_sleep_time = 0;
+#ifdef RPCS3_UWP
+	uwp_guest_trace::span trace_wait(uwp_guest_trace::ppu_park, [] { return get_system_time(); });
+#endif
 	state.wait(old);
 }
 
