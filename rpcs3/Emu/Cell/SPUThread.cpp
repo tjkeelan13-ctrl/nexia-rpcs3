@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #ifdef RPCS3_UWP
 #include "Emu/RSX/uwp_rsx_wake.h"
+#include "uwp/app/uwp_guest_trace.h"
 #endif
 #include "Utilities/JIT.h"
 #include "Utilities/date_time.h"
@@ -4696,6 +4697,9 @@ bool spu_thread::process_mfc_cmd()
 							else if (!uwp_before_park(addr, rtime, signal, flag_val, [&] { return !cmp_rdata(rdata, data); }))
 #endif
 							{
+#ifdef RPCS3_UWP
+								uwp_guest_trace::span trace_wait(uwp_guest_trace::spu_getllar, [] { return get_system_time(); });
+#endif
 								signal.wait(flag_val, atomic_wait_timeout{100'000});
 #ifdef RPCS3_UWP
 								uwp_worker_woke(addr, rtime, signal, flag_val);
@@ -5532,6 +5536,9 @@ usz spu_thread::register_cache_line_waiter(u32 addr)
 		}
 	}
 
+#ifdef RPCS3_UWP
+	uwp_guest_trace::record(uwp_guest_trace::registration_full, uwp_guest_trace::current(), 0);
+#endif
 	return umax;
 }
 
@@ -6218,6 +6225,9 @@ s64 spu_thread::get_ch_value(u32 ch)
 									[&] { return !cmp_rdata(rdata, *resrv_mem); }))
 #endif
 								{
+#ifdef RPCS3_UWP
+									uwp_guest_trace::span trace_wait(uwp_guest_trace::spu_reservation, [] { return get_system_time(); });
+#endif
 									signal.wait(flag_val, atomic_wait_timeout{200'000});
 								}
 #ifdef RPCS3_UWP
@@ -6340,6 +6350,9 @@ s64 spu_thread::get_ch_value(u32 ch)
 								[&] { return !cmp_rdata(rdata, *resrv_mem); }))
 #endif
 							{
+#ifdef RPCS3_UWP
+								uwp_guest_trace::span trace_wait(uwp_guest_trace::spu_reservation, [] { return get_system_time(); });
+#endif
 								atomic_wait_engine::set_one_time_use_wait_callback(wait_cb);
 								signal.wait(flag_val, atomic_wait_timeout{100'000});
 #ifdef RPCS3_UWP
