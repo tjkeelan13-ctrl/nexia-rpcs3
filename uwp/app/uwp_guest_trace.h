@@ -101,13 +101,13 @@ namespace uwp_guest_trace
 
 	struct cpu_sample
 	{
-		us interval{}, ppu_time{}, spu_time{};
-		word ppu_ready{}, ppu_wait{}, spu_ready{}, spu_wait{};
+		us sampled_at{}, interval{}, ppu_time{}, spu_time{};
+		word ppu_ready{}, ppu_wait{}, spu_ready{}, spu_wait{}, ppu_valid{}, spu_valid{};
 	};
 	struct frame
 	{
 		us at{}, duration{}, sync{}, label_before{}, label_after{}, fence{}, copy{};
-		us empty{}, partial{}, mixed{}, pcm_empty{}, pcm_errors{}, ring_lost{}, host_missing{}, queue_us{};
+		us empty{}, partial{}, mixed{}, pcm_empty{}, pcm_errors{}, ring_lost{}, host_missing{}, queue_us{}, queue_samples{};
 		word compilers{}, new_spu{}, new_pipelines{};
 		cpu_sample cpu{};
 		std::array<measurement, stages> waits{};
@@ -156,7 +156,7 @@ namespace uwp_guest_trace
 	{
 		std::string out;
 		out.reserve(frames.size() * 300);
-		out = "active_time_us,frame_us,sync_us,label_before_us,label_after_us,fence_us,copy_us,empty,partial,mixed,pcm_empty,pcm_errors,ring_lost,host_missing_us,queue_mean_us,compilers,new_spu,new_pipelines,cpu_sample_us,ppu_cpu_us,spu_cpu_us,ppu_ready,ppu_wait,spu_ready,spu_wait,truncated";
+		out = "active_time_us,frame_us,sync_us,label_before_us,label_after_us,fence_us,copy_us,empty,partial,mixed,pcm_empty,pcm_errors,ring_lost,host_missing_us,queue_mean_us,queue_observations,compilers,new_spu,new_pipelines,cpu_sample_at_us,cpu_sample_us,ppu_cpu_us,spu_cpu_us,ppu_ready,ppu_wait,spu_ready,spu_wait,ppu_cpu_valid,spu_cpu_valid,truncated";
 		for (const char* name : names)
 		{
 			for (const char* suffix : {"_count", "_total_us", "_max_us", "_over30ms"})
@@ -173,9 +173,9 @@ namespace uwp_guest_trace
 			auto field = [&](us value) { out += ','; out += std::to_string(value); };
 			for (us v : {f.duration, f.sync, f.label_before, f.label_after, f.fence, f.copy,
 				f.empty, f.partial, f.mixed, f.pcm_empty, f.pcm_errors, f.ring_lost, f.host_missing,
-				f.queue_us, us{f.compilers}, us{f.new_spu}, us{f.new_pipelines}, f.cpu.interval,
+				f.queue_us, f.queue_samples, us{f.compilers}, us{f.new_spu}, us{f.new_pipelines}, f.cpu.sampled_at, f.cpu.interval,
 				f.cpu.ppu_time, f.cpu.spu_time, us{f.cpu.ppu_ready}, us{f.cpu.ppu_wait},
-				us{f.cpu.spu_ready}, us{f.cpu.spu_wait}, us{truncated}})
+				us{f.cpu.spu_ready}, us{f.cpu.spu_wait}, us{f.cpu.ppu_valid}, us{f.cpu.spu_valid}, us{truncated}})
 				field(v);
 			for (const auto& m : f.waits)
 			{
