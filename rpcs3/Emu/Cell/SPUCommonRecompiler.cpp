@@ -9176,9 +9176,9 @@ struct spu_llvm_worker
 		// This is the asynchronous optimization tier, not the foreground
 		// boot compiler. Keep ready guest workers ahead of LLVM when the
 		// Xbox is running a supported title in low-latency mode.
-		std::optional<thread_ctrl::scoped_priority> guest_first;
-		if (uwp_pacing::active.load(std::memory_order_relaxed))
-			guest_first.emplace(-1);
+		// Worker creation may precede on_run. Do not depend on a title
+		// flag that can still be false when the thread is created.
+		thread_ctrl::scoped_priority guest_first(-1);
 #endif
 		// SPU LLVM Recompiler instance
 		std::unique_ptr<spu_recompiler_base> compiler;
