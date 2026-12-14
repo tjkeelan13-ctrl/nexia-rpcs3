@@ -178,6 +178,26 @@ namespace uwp_continuity
 		}
 	};
 
+	// A guest waiting on a graphics dependency may need the next MIX event
+	// before its audio producer can finish. Bound the *combined* partial and
+	// absent-writer holds in that case, not each hold separately. An
+	// index-driven stream without a MIX subscriber keeps its prior policy.
+	struct mix_dependency_budget
+	{
+		us until{};
+		us observe(us now, us last_mix, us period, bool event_driven, bool frame_pending)
+		{
+			if (!until && event_driven && frame_pending && period)
+			{
+				const us age = now >= last_mix ? now - last_mix : 0;
+				const us normal = std::min<us>(24'000, 4 * period);
+				const us remaining = age < normal ? normal - age : 0;
+				until = now + std::min<us>(24'000, std::max(std::min(period, us{6'000}), remaining));
+			}
+			return until;
+		}
+	};
+
 	// A single decision for each guest block, rechecked without holding the
 	// port mutex. The original due-time verdict is kept for comparison
 	// with the result at MIX. Never wait on an intentionally written zero.
@@ -230,7 +250,7 @@ namespace uwp_continuity
 		}
 
 		bool check(us now, us queued, word active, word holes, word ahead, bool pressure_now,
-			bool pending, counters& stats, bool index_driven = false)
+			bool pending, counters& stats, bool index_driven = false, us dependency_deadline = 0)
 		{
 			// Keep two complete 10 ms device callbacks and a guest block.
 			// Recheck actual consumption instead of assuming the next
@@ -289,6 +309,10 @@ namespace uwp_continuity
 				opened = now;
 				until = now + std::min(limit, queued - 20'000);
 			}
+			// Once armed, a graphics/MIX dependency can only shorten this
+			// deadline. Clearing the label or changing queue depth cannot
+			// reopen a spent hold.
+			if (dependency_deadline && until) until = std::min(until, dependency_deadline);
 			if (active != first_active || pressure_now || queued <= floor || now >= until)
 			{
 				protect = 0;
