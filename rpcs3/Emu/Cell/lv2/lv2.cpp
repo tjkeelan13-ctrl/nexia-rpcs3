@@ -2384,11 +2384,10 @@ void lv2_obj::notify_all() noexcept
 
 	// Bound data hashing to four occupied lines per call.
 #ifdef RPCS3_UWP
-	// Audio can depend on the same reservation handoffs even between
-	// graphics waits. Rotate the existing four-line check budget then too.
-	const bool urgent = uwp_pacing::signal_pending() ||
-		(uwp_pacing::audio_deadline.load(std::memory_order_relaxed) && uwp_pacing::audio_pending(get_system_time()));
-	const usz first = uwp_pacing::reservation_scan.first(cpu->id, total_waiters, urgent);
+	// With multiple sleeping SPU groups, a fixed start can starve later
+	// registrations indefinitely. Rotate the same four-check budget even
+	// when there is no graphics or audio deadline.
+	const usz first = uwp_pacing::reservation_scan.first(cpu->id, total_waiters, true);
 #else
 	const usz first = cpu->id;
 #endif
@@ -2406,7 +2405,7 @@ void lv2_obj::notify_all() noexcept
 		const u64 value = waiter.load();
 		u32 raddr = static_cast<u32>(value) & -128;
 #ifdef RPCS3_UWP
-		if (!value) continue;
+		if (!raddr || !(value & 127)) continue;
 #endif
 
 		if (vm::check_addr(raddr))
