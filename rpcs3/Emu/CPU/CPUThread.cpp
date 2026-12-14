@@ -711,6 +711,12 @@ void cpu_thread::operator()()
 	{
 	case thread_class::ppu:
 	{
+#ifdef RPCS3_UWP
+		// A scheduled PPU can be the producer for both the RSX and SPURS.
+		// Use one native priority step, not realtime priority or a change
+		// to guest LV2 priorities. Blocked PPU threads still relinquish CPU.
+		thread_ctrl::set_native_priority(+1);
+#endif
 		if (g_cfg.core.ppu_prof)
 		{
 			g_fxo->get<cpu_profiler>().registered.push(id);
