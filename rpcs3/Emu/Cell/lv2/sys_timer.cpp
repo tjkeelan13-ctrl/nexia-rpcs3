@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "sys_timer.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_pacing.h"
+#endif
 
 #include "Emu/IdManager.h"
 #include "Emu/Cell/ErrorCodes.h"
@@ -116,6 +119,10 @@ lv2_timer_thread::lv2_timer_thread()
 
 void lv2_timer_thread::operator()()
 {
+#ifdef RPCS3_UWP
+	// The timer worker only does brief event dispatch, then sleeps.
+	thread_ctrl::scoped_priority timer_priority(+1);
+#endif
 	u64 sleep_time = 0;
 
 	while (true)
@@ -467,7 +474,14 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
 			sleep_time = std::max<u64>(1, utils::sub_saturate<u64>(sleep_time, -add_time));
 		}
 
-		lv2_obj::sleep(ppu, g_cfg.core.sleep_timers_accuracy < sleep_timers_accuracy_level::_usleep ? sleep_time : 0);
+		const bool accurate = g_cfg.core.sleep_timers_accuracy >= sleep_timers_accuracy_level::_usleep;
+#ifdef RPCS3_UWP
+		const bool register_deadline = !accurate || uwp_pacing::share_timer_deadline(
+			sleep_time, accurate, g_cfg.core.clocks_scale.get());
+#else
+		const bool register_deadline = !accurate;
+#endif
+		lv2_obj::sleep(ppu, register_deadline ? sleep_time : 0);
 
 		if (!lv2_obj::wait_timeout(sleep_time, &ppu, true, true))
 		{
