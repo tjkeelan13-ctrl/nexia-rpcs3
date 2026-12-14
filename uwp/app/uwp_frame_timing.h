@@ -15,7 +15,8 @@ namespace uwp_timing
 		std::uint32_t count{}, slow{}, severe{}, spu_jobs{}, pipelines{};
 		std::uint64_t missing_us{}, source_us{}, idle_us{}, wait_us{};
 		std::uint64_t sync_max{}, single_max{};
-		std::uint32_t sync_misses{};
+		std::uint64_t writer_hold_max{}, label_before_max{}, label_after_max{};
+		std::uint32_t sync_misses{}, label_observed{};
 		std::uint64_t empty{}, partial{}, rescued_sound{}, quiet_us{}, media{};
 		std::uint64_t max_fence{};
 		std::uint32_t fence_late{}, direct{}, batches{};
@@ -89,6 +90,7 @@ namespace uwp_timing
 					trial.empty += uwp_gameplay::delta(audio->empty, last_empty);
 					trial.partial += uwp_gameplay::delta(audio->partial, last_partial);
 					trial.rescued_sound += uwp_gameplay::delta(returned, last_rescued);
+					trial.writer_hold_max = std::max<std::uint64_t>(trial.writer_hold_max, audio->sound[uwp_continuity::peak_us]);
 					trial.quiet_us += uwp_gameplay::delta(quiet, last_quiet);
 					trial.media += uwp_gameplay::delta(audio->media_ticks, last_media);
 				}
@@ -109,6 +111,10 @@ namespace uwp_timing
 				trial.sync_max = std::max(trial.sync_max, sync);
 				trial.single_max = std::max(trial.single_max, source.detail.waits.longest);
 				trial.sync_misses += sync > uwp_pacing::sync_target;
+				const auto& waits = source.detail.waits;
+				trial.label_observed += waits.observed;
+				trial.label_before_max = std::max(trial.label_before_max, waits.before_max);
+				trial.label_after_max = std::max(trial.label_after_max, waits.after_max);
 			}
 			current.spu_jobs += added;
 			current.pipelines += created;
