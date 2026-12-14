@@ -10,7 +10,15 @@ struct disk
 	bool directory(const std::string& path) const { return fs::is_directory(path); }
 	bool file(const std::string& path) const { return fs::is_regular_file(path); }
 	bool absent(const std::string& path) const { return !fs::exists(path); }
-	bool mkdir(const std::string& path) const { return fs::create_directory(path); }
+	std::string fail_mkdir;
+	bool mkdir(const std::string& path) const { return path != fail_mkdir && fs::create_directory(path); }
+	bool rename_dir(const std::string& from, const std::string& to) const
+	{
+		if (!absent(to)) return false;
+		std::error_code ec;
+		fs::rename(from, to, ec);
+		return !ec;
+	}
 	std::vector<std::string> subdirs(const std::string& path) const
 	{
 		std::vector<std::string> names;
@@ -132,6 +140,28 @@ int main()
 	assert(users.disk.read(game + "PROGRESS.DAT", 64) == "player-one-level");
 	assert(users.disk.read(users.path(3) + "savedata/GAME/COSTUME.DAT", 64) == "maya-costume");
 	assert(users.disk.read(users.path(3) + "savedata/GAME/PROGRESS.DAT", 64) == "maya-level");
+	// A reset keeps the user ID, name, bindings, trophies and licenses.
+	// Other profiles and the archived costume/progress must remain untouched.
+	std::ofstream(users.path(3) + "trophy/keep") << "trophy";
+	std::ofstream(users.path(3) + "exdata/keep") << "license";
+	const auto before_reset = users.scan();
+	assert(!users.reset_savedata(before_reset, 0).success && !users.reset_savedata(before_reset, 2).success);
+	auto failing = users;
+	failing.disk.fail_mkdir = users.path(3) + "savedata";
+	assert(!failing.reset_savedata(before_reset, 3).success);
+	assert(users.disk.read(users.path(3) + "savedata/GAME/PROGRESS.DAT", 64) == "maya-level");
+	assert(users.disk.absent(users.path(3) + "savedata.nexia-backup-1"));
+	const auto reset = users.reset_savedata(before_reset, 3);
+	assert(reset.success && reset.backup == "savedata.nexia-backup-1");
+	assert(users.load() == slots && users.scan().name(3) == "MAYA" && users.scan().users.at(3).saves == 0);
+	assert(users.disk.read(users.path(3) + reset.backup + "/GAME/COSTUME.DAT", 64) == "maya-costume");
+	assert(users.disk.read(users.path(3) + reset.backup + "/GAME/PROGRESS.DAT", 64) == "maya-level");
+	assert(users.disk.read(game + "PROGRESS.DAT", 64) == "player-one-level");
+	assert(users.disk.read(users.path(3) + "trophy/keep", 64) == "trophy");
+	assert(users.disk.read(users.path(3) + "exdata/keep", 64) == "license");
+	const auto again = users.reset_savedata(users.scan(), 3);
+	assert(again.success && again.backup == "savedata.nexia-backup-2");
+	assert(users.disk.read(users.path(3) + reset.backup + "/GAME/PROGRESS.DAT", 64) == "maya-level");
 	const auto before_removal = users.scan();
 	fs::remove(users.path(3) + "localusername");
 	assert(!users.rename(before_removal, 3, "Gone"));

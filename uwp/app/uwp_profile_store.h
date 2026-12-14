@@ -116,6 +116,37 @@ namespace uwp_profiles
 			return user;
 		}
 
+		// Reset only native savedata. Move it out of the guest-visible directory
+		// rather than recursively deleting user files. Account, trophies, licenses,
+		// other users and caches are deliberately not touched.
+		struct reset_result
+		{
+			bool success{};
+			std::string backup;
+		};
+
+		reset_result reset_savedata(const catalog& known, id user) const
+		{
+			if (!known.valid || !user || user > max_id || !known.users.contains(user))
+				return {};
+			const auto dir = path(user);
+			const auto source = dir + "savedata";
+			if (!disk.read(dir + "localusername", 64) || !disk.directory(source))
+				return {};
+			for (unsigned n = 1; n <= 1000; ++n)
+			{
+				const auto name = "savedata.nexia-backup-" + std::to_string(n);
+				const auto backup = dir + name;
+				if (!disk.absent(backup)) continue;
+				if (!disk.rename_dir(source, backup)) return {};
+				if (disk.mkdir(source)) return {true, name};
+				// Never delete the archive, even if recreating the directory fails.
+				if (disk.rename_dir(backup, source)) return {};
+				return {false, name};
+			}
+			return {};
+		}
+
 		bool save(const bindings& slots) const
 		{
 			if (decode(encode(slots)) != slots) return false;

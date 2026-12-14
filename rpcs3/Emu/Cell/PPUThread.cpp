@@ -5327,6 +5327,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		ppu_module<lv2_obj> part;
 #ifdef RPCS3_UWP
 		bool game_link = false;
+		u64 compile_cost = 0;
 #endif
 	};
 	std::vector<link_entry> link_workload;
@@ -5986,7 +5987,14 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		if (entry.is_compiled)
 		{
 #ifdef RPCS3_UWP
-			entry.game_link = uwp_xmb::game_startup && !check_only && is_being_used_in_emulation && !g_ppu_compile_background;
+			// The existing per-launch readback cap also covers on-demand game modules.
+			// Do not retain extra objects for optional directory compilation or PS3 Home.
+			entry.game_link = !Emu.IsVsh() && !check_only && is_being_used_in_emulation && !g_ppu_compile_background;
+			for (const auto& func : entry.part.get_funcs())
+			{
+				// Guest code size plus per-function IR setup is a cheap estimate.
+				if (func.size) entry.compile_cost += u64{func.size} + 64;
+			}
 #endif
 			workload.push_back(&entry);
 		}
@@ -5994,7 +6002,12 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 
 	// Compile the parts containing a symbol resolver first (only those have jit_bounds).
 	// They take by far the longest, so starting them last would leave a long single-threaded tail.
+#ifdef RPCS3_UWP
+	uwp_xmb::order_ppu_jobs(workload, [](const auto* job) { return !!job->part.jit_bounds; },
+		[](const auto* job) { return job->compile_cost; });
+#else
 	std::stable_partition(workload.begin(), workload.end(), FN(!!x->part.jit_bounds));
+#endif
 
 #ifdef RPCS3_UWP
 	if (home_startup)
@@ -6014,6 +6027,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	// Create worker threads for compilation
 	if (!workload.empty())
 	{
+#ifdef RPCS3_UWP
+		const u64 compile_start = get_system_time();
+#endif
 		// Sync variable to acquire workloads
 		atomic_t<u64> work_cv = 0;
 		atomic_t<u64> work_done = 0;
@@ -6195,6 +6211,8 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		threads.join();
 
 #ifdef RPCS3_UWP
+		ppu_log.notice("UWP: PPU compile queue %u parts, %u candidate workers, %.2f s elapsed",
+			::size32(workload), thread_count + 1, (get_system_time() - compile_start) / 1'000'000.);
 		if (const auto [peak, waited] = rpcs3::utils::uwp_compile_gate::take_stats(); peak)
 		{
 			ppu_log.notice("UWP: compiled %u PPU modules, app memory peak %.2f GB, waited %.1f s for memory", workload.size(), peak / 1073741824., waited / 1'000'000.);

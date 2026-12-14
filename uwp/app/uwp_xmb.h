@@ -51,6 +51,18 @@ namespace uwp_xmb
 		return std::min(jobs, limit);
 	}
 
+	// Schedule the expensive work first within each resolver priority group.
+	// Only the queue of pointers changes: original object and link order stay intact.
+	template <typename Jobs, typename Resolver, typename Cost>
+	void order_ppu_jobs(Jobs& jobs, Resolver resolver, Cost cost)
+	{
+		std::stable_sort(jobs.begin(), jobs.end(), [&](const auto& a, const auto& b)
+		{
+			const bool ar = resolver(a), br = resolver(b);
+			return ar != br ? ar : cost(a) > cost(b);
+		});
+	}
+
 	inline std::atomic<std::uint32_t> peak_workers{};
 	inline void record_workers(std::uint32_t count)
 	{

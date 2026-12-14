@@ -1222,6 +1222,7 @@ namespace uwp_frontend
 			bool file(const std::string& p) const { return fs::is_file(p); }
 			bool absent(const std::string& p) const { return !fs::exists(p) && fs::g_tls_error == fs::error::noent; }
 			bool mkdir(const std::string& p) const { return fs::create_dir(p); }
+			bool rename_dir(const std::string& from, const std::string& to) const { return fs::rename(from, to, false); }
 
 			std::vector<std::string> subdirs(const std::string& p) const
 			{
@@ -2181,6 +2182,71 @@ namespace uwp_frontend
 				});
 		}
 
+		bool can_reset_profile()
+		{
+			return !g_in_game && !g_installing && g_host.no_storage.empty() && Emu.IsStopped(true);
+		}
+
+		void confirm_reset_profile(u32 user, std::string name)
+		{
+			if (!can_reset_profile())
+			{
+				show_modal("Reset profile saves", "Quit the game to Games and finish any installation before resetting a profile.");
+				return;
+			}
+			show_modal("Reset " + name + "?", "Start fresh in every game for this local profile. Existing native saves (including progress and costumes stored there) will be moved to a backup. Other profiles, trophies, licenses and compiled caches stay unchanged. Emulator save states are not reset. This cannot be done while a game is running.",
+				"Reset all game saves", [user, name]
+				{
+					if (!can_reset_profile())
+					{
+						show_modal("Reset profile saves", "The emulator or an installation is active. Nothing was changed.");
+						return;
+					}
+					const auto disk = profiles();
+					const auto known = disk.scan();
+					if (!known.users.contains(user) || known.name(user) != name)
+					{
+						show_modal("Reset profile saves", "The selected profile has changed. Reopen Profiles and select it again.");
+						return;
+					}
+					const auto result = disk.reset_savedata(known, user);
+					if (!result.success)
+					{
+						show_modal("Reset unavailable", result.backup.empty() ?
+							"Could not reset saves. Check the game drive and try again." :
+							"Your old saves are still in " + disk.path(user) + result.backup + ". The fresh save folder could not be created. Check the drive before launching.");
+						return;
+					}
+					show_profiles();
+					show_modal("Profile saves reset", name + " is ready for a fresh start. Previous native saves are backed up in " + disk.path(user) + result.backup + ".");
+				});
+		}
+
+		void show_reset_profiles()
+		{
+			if (!can_reset_profile())
+			{
+				show_modal("Reset profile saves", "Quit to Games first. A paused game can still hold or write profile data.");
+				return;
+			}
+			const auto data = std::make_shared<uwp_profiles::catalog>(profiles().scan());
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Reset profile saves";
+			menu->header = [] { return std::string("Choose a local profile. Reset affects all native game saves for that profile only; a backup is kept."); };
+			menu->back = [] { show_profiles(); };
+			menu->build = [data]
+			{
+				std::vector<menu_item> items;
+				for (const auto& [user, info] : data->users)
+					items.push_back({info.name, fmt::format("User %s    %u save folders", uwp_profiles::folder(user), info.saves),
+						[user, name = info.name] { confirm_reset_profile(user, name); }});
+				items.push_back({"Cancel", "Leave all saves unchanged.", [] { show_profiles(); }});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
 		void show_profiles(unsigned edit, bool renaming)
 		{
 			if (!g_host.no_storage.empty() || g_installing || !fs::is_dir(profiles().home))
@@ -2258,6 +2324,8 @@ namespace uwp_frontend
 					if (!data->users.empty())
 						items.push_back({"Rename profile", "Choose any local PS3 user, including one without a controller.",
 							[] { show_profiles(uwp_couch::ports, true); }});
+					if (!data->users.empty())
+						items.push_back({"Reset profile saves", "Start fresh with one profile. Quit the game first. Old saves are backed up.", show_reset_profiles});
 					items.push_back({"Controllers", "Identify pads, choose the first pad or enable unused slots.", open_controllers});
 					return items;
 				}
@@ -2265,6 +2333,9 @@ namespace uwp_frontend
 				if (current)
 					items.push_back({"Rename " + data->name(current), "Keep the same PS3 user number, saves and trophies.",
 						[data, current, edit] { name_user(edit, current, data->name(current)); }});
+				if (current)
+					items.push_back({"Reset " + data->name(current) + " saves", "Reset native game progress for this profile only. A backup is kept.",
+						[data, current] { confirm_reset_profile(current, data->name(current)); }});
 				items.push_back({"Swap controllers", "Wrong characters? Exchange two controllers now. Keep all profiles in place.",
 					[edit] { switch_pads(edit); }});
 				if (!edit || data->valid)

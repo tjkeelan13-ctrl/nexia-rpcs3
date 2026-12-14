@@ -266,6 +266,16 @@ static void test_sticks()
 
 int main()
 {
+	// Resolver priority remains intact; heavier independent fragments start sooner.
+	struct ppu_job { unsigned id; bool resolver; unsigned cost; };
+	const std::vector<ppu_job> input{{0,false,1},{1,true,2},{2,false,9},{3,true,8},{4,false,9}};
+	auto jobs = input;
+	uwp_xmb::order_ppu_jobs(jobs, [](const auto& j) { return j.resolver; }, [](const auto& j) { return j.cost; });
+	assert(jobs[0].id == 3 && jobs[1].id == 1 && jobs[2].id == 2 && jobs[3].id == 4 && jobs[4].id == 0);
+	assert(input[0].id == 0 && input[1].id == 1);
+	jobs.clear();
+	uwp_xmb::order_ppu_jobs(jobs, [](const auto& j) { return j.resolver; }, [](const auto& j) { return j.cost; });
+	assert(jobs.empty());
 	// In-flight and private batches are counted until the callback returns.
 	uwp_work::pipeline_load worker;
 	worker.reserve();
