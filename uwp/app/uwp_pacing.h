@@ -452,7 +452,9 @@ namespace uwp_pacing
 		reservation_wakes = 0;
 		ppu_prompts = 0;
 		spurs_prompts = handoffs = 0;
-		session_assist = selected_assist.load(std::memory_order_relaxed);
+		// Use the conservative pre-.55 behavior automatically. The
+		// previous experiment is not a requirement for playing a game.
+		session_assist = assist_mode::legacy;
 		active = !standard.load() && uwp_lbp::supported(id, title);
 	}
 
