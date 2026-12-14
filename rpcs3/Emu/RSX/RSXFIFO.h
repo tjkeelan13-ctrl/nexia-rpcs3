@@ -193,6 +193,9 @@ namespace rsx
 			template <bool = true>
 			u32 read_put() const;
 
+#ifdef RPCS3_UWP
+			bool try_uwp_put_monitor(u64 idle_since, u32 sleep_us) const;
+#endif
 			void read(register_pair& data);
 			inline bool read_unsafe(register_pair& data);
 			bool skip_methods(u32 count);
