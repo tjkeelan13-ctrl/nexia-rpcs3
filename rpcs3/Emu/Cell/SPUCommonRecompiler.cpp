@@ -923,12 +923,16 @@ void spu_cache::initialize(bool build_existing_cache)
 	// Read cache
 	auto func_list = cache.get();
 
+#ifdef RPCS3_UWP
+	uwp_spu::order_cached_programs(func_list);
+#else
 	// Remove duplicates (the runtime treats equal programs as the same function anyway)
 	std::sort(func_list.begin(), func_list.end());
 	func_list.erase(std::unique(func_list.begin(), func_list.end()), func_list.end());
 
 	// Build the biggest programs first, so that they don't end up running alone at the end
 	std::stable_sort(func_list.begin(), func_list.end(), FN(x.data.size() > y.data.size()));
+#endif
 
 	atomic_t<usz> fnext{};
 	atomic_t<u8> fail_flag{0};
@@ -1027,6 +1031,7 @@ void spu_cache::initialize(bool build_existing_cache)
 	}
 
 #ifdef RPCS3_UWP
+	const uwp_spu::section_index<spu_cache::precompile_data_t> sections(data_list);
 	uwp_spu::startup_batch dispatch(worker_count ? startup_mode : uwp_spu::mode::standard);
 	// A soft time budget for cold starts only. Never interrupt LLVM mid-job.
 	const auto warm_until = std::chrono::steady_clock::now() + std::chrono::seconds(6);
@@ -1185,20 +1190,35 @@ void spu_cache::initialize(bool build_existing_cache)
 			}
 		}
 
+#ifdef RPCS3_UWP
+		const spu_cache::precompile_data_t* last_sec = nullptr;
+#else
 		u32 last_sec_idx = umax;
+#endif
 
 		for (func_i = data_indexer++;; func_i = data_indexer++, (showing_progress ? g_progr_pdone : pending_progress) += build_existing_cache ? 1 : 0)
 		{
 #ifdef RPCS3_UWP
 			if (warm_expired() && func_i < total_precompile) continue;
 #endif
-			usz passed_count = 0;
 			u32 func_addr = 0;
 			u32 next_func = 0;
 			u32 sec_addr = umax;
-			u32 sec_idx = 0;
 			std::span<const u32> inst_data;
 
+#ifdef RPCS3_UWP
+			const auto location = sections.find(func_i);
+			if (location.section)
+			{
+				const auto& sec = *location.section;
+				sec_addr = sec.vaddr;
+				func_addr = sec.funcs[location.index];
+				inst_data = { sec.inst_data.data(), sec.inst_data.size() };
+				next_func = uwp_spu::function_end(sec.funcs, location.index, ::narrow<u32>(sec_addr + inst_data.size() * 4));
+			}
+#else
+			usz passed_count = 0;
+			u32 sec_idx = 0;
 			// Try to get the data this index points to
 			for (auto& sec : data_list)
 			{
@@ -1208,19 +1228,14 @@ void spu_cache::initialize(bool build_existing_cache)
 					sec_addr = sec.vaddr;
 					func_addr = ::at32(sec.funcs, func_idx);
 					inst_data = { sec.inst_data.data(), sec.inst_data.size() };
-#ifdef RPCS3_UWP
-					// The old condition always selected the end of the section. That walked
-					// every subsequent function again for each known entry point.
-					next_func = uwp_spu::function_end(sec.funcs, func_idx, ::narrow<u32>(sec_addr + inst_data.size() * 4));
-#else
 					next_func = sec.funcs.size() >= func_idx ? ::narrow<u32>(sec_addr + inst_data.size() * 4) : sec.funcs[func_idx];
-#endif
 					break;
 				}
 
 				passed_count += sec.funcs.size();
 				sec_idx++;
 			}
+#endif
 
 			if (sec_addr == umax)
 			{
@@ -1233,6 +1248,14 @@ void spu_cache::initialize(bool build_existing_cache)
 				continue;
 			}
 
+#ifdef RPCS3_UWP
+			if (last_sec != location.section)
+			{
+				if (last_sec)
+				{
+					std::memset(ls.data() + last_sec->vaddr / 4, 0, last_sec->inst_data.size() * 4);
+				}
+#else
 			if (last_sec_idx != sec_idx)
 			{
 				if (last_sec_idx != umax)
@@ -1241,6 +1264,7 @@ void spu_cache::initialize(bool build_existing_cache)
 					auto& sec = data_list[last_sec_idx];
 					std::memset(ls.data() + sec.vaddr / 4, 0, sec.inst_data.size() * 4);
 				}
+#endif
 
 				// Initialize LS with the entire section data
 				for (u32 i = 0, pos = sec_addr; i < inst_data.size(); i++, pos += 4)
@@ -1248,7 +1272,11 @@ void spu_cache::initialize(bool build_existing_cache)
 					ls[pos / 4] =  std::bit_cast<be_t<u32>>(inst_data[i]);
 				}
 
+#ifdef RPCS3_UWP
+				last_sec = location.section;
+#else
 				last_sec_idx = sec_idx;
+#endif
 			}
 
 			u32 block_addr = func_addr;
