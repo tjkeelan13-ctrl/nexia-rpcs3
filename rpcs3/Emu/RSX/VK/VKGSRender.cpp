@@ -1171,7 +1171,7 @@ void VKGSRender::on_semaphore_acquire_wait()
 #ifdef RPCS3_UWP
 	else if (uwp_pacing::active.load(std::memory_order_relaxed) &&
 		uwp_pacing::clock.waiting && uwp_pacing::clock.servicing && !uwp_pacing::clock.flip &&
-		m_uwp_graphics.pending >= 32 && !m_ctx->in_begin_end && !m_occlusion_query_active &&
+		m_uwp_graphics.pending && !m_ctx->in_begin_end && !m_occlusion_query_active &&
 		!vk::is_uninterruptible() && !(m_queue_status & flush_queue_state::flushing) &&
 		!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
 			vk::command_buffer::cb_has_conditional_render)) &&
