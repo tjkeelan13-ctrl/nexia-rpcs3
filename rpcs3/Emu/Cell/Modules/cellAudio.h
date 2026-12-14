@@ -369,6 +369,12 @@ public:
 
 	u64 get_enqueued_samples() const;
 	u64 get_enqueued_playtime() const;
+#ifdef RPCS3_UWP
+	bool has_block_space() const
+	{
+		return cb_ringbuf.get_free_size() >= u64{AUDIO_BUFFER_SAMPLES} * cfg.backend_ch_cnt * cfg.audio_sample_size;
+	}
+#endif
 
 	bool is_playing() const
 	{
