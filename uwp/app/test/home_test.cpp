@@ -370,6 +370,32 @@ int main()
 	assert(!hold.poll(pads, false, 2900));
 	assert(!hold.poll(pads, true, 3000));
 	assert(!hold.poll(pads, true, 4500));
+	{
+		uwp_couch::input_gate gate;
+		constexpr unsigned start = 1, select = 2, cross = 4, combo = start | select;
+		assert(gate.filter(0, start, combo, true, true).buttons == start);
+		assert(!gate.filter(0, combo, combo, true, true).buttons);
+		assert(!gate.filter(0, select, combo, true, true).buttons);
+		assert(gate.filter(1, start, combo, true, true).buttons == start);
+		gate.filter(0, 0, combo, true, true);
+		assert(gate.filter(0, select, combo, true, true).buttons == select);
+		// An unlocked guest's game shortcut is untouched when only P1 owns pause.
+		assert(gate.filter(2, combo, combo, true, false).buttons == combo);
+		gate.set_menu(true);
+		for (unsigned i = 0; i < 4; ++i)
+			assert(gate.filter(i, cross, combo, false, true).neutral);
+		gate.set_menu(false);
+		assert(gate.filter(0, cross, combo, true, true).neutral);
+		assert(gate.filter(0, 0, combo, false, true).neutral);
+		assert(gate.filter(0, 0, combo, true, true).neutral);
+		assert(gate.filter(0, cross, combo, true, true).buttons == cross);
+		assert(gate.filter(1, cross, combo, true, true).neutral);
+		assert(gate.filter(1, 0, combo, true, true).neutral);
+		assert(gate.filter(1, start, combo, true, true).buttons == start);
+		gate.require_release(0);
+		assert(gate.filter(0, cross, combo, true, true).neutral);
+		assert(gate.filter(4, cross, combo, true, true).neutral);
+	}
 	std::array<unsigned, 4> slots{10, 20, 0, 40}, packets{1,2,3,4}, times{5,6,7,8};
 	assert(!uwp_couch::swap_slots(slots, packets, times, 0, 2));
 	assert(!uwp_couch::swap_slots(slots, packets, times, 0, 4));
