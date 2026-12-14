@@ -452,7 +452,7 @@ namespace uwp_pacing
 		label_watch& operator=(const label_watch&) = delete;
 	};
 
-	inline void begin(std::string_view id, std::string_view title)
+	inline void begin(std::string_view id, std::string_view /*title*/)
 	{
 		audio_deadline = 0;
 		read_peak = 0;
@@ -464,7 +464,9 @@ namespace uwp_pacing
 		// Use the conservative pre-.55 behavior automatically. The
 		// previous experiment is not a requirement for playing a game.
 		session_assist = assist_mode::legacy;
-		active = !standard.load() && uwp_lbp::supported(id, title);
+		// Use the same dependency-checked, bounded wake paths for every game.
+		// Titleless firmware sessions retain standard scheduling.
+		active = !standard.load() && !id.empty();
 	}
 
 	// The renderer can complete the flip (and clear the label) synchronously.

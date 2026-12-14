@@ -36,7 +36,11 @@ int main()
 		assert(!clock.dormant(2, 1, 1));
 	}
 	using namespace uwp_recovery;
-	static_assert(parse("bad") == mode::lbp && parse("Off") == mode::off && parse(label(mode::all)) == mode::all);
+	static_assert(parse("") == mode::all && parse("bad") == mode::all && parse("LittleBigPlanet") == mode::all);
+	static_assert(parse("Off") == mode::off && parse(label(mode::all)) == mode::all && parse(label(mode::lbp)) == mode::lbp);
+	assert(enabled(mode::all, "BCUS98119", "inFamous", true, false, 100'000));
+	assert(!enabled(mode::all, "BCUS98119", "inFamous", true, true, 100'000));
+	assert(!enabled(mode::off, "BCUS98119", "inFamous", true, false, 100'000));
 	for (const char* title : {"LittleBigPlanet™", "LittleBigPlanet 2", "LittleBigPlanet™3", "LittleBigPlanet Game of the Year Edition"})
 		assert(enabled(mode::lbp, "BCUS98148", title, true, false, 100'000));
 	assert(!enabled(mode::lbp, "BCUS98148", "LittleBigPlanet Karting", true, false, 100'000));

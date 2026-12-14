@@ -104,7 +104,13 @@ int main()
 	assert(!audio_pending(201));
 	standard = false;
 	begin("BCUS98148", "LittleBigPlanet Karting");
+	assert(active);
+	begin("BCUS98119", "inFamous");
+	assert(active);
+	standard = true;
+	begin("BCUS98119", "inFamous");
 	assert(!active);
+	standard = false;
 	begin("", "LittleBigPlanet");
 	assert(!active);
 

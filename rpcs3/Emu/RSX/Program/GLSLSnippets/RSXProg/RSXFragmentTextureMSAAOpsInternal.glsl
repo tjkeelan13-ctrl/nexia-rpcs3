@@ -28,7 +28,9 @@ vec4 sampleTexture2DMS(in _MSAA_SAMPLER_TYPE_ tex, const in vec2 coords, const i
 
 	// Bilinear scaling, with upto 2x2 downscaling with simple weights
 	const vec2 uv_step = 1.0 / vec2(image_size);
-	const vec2 actual_step = vec2(dFdx(normalized_coords.x), dFdy(normalized_coords.y));
+	// Measure the unsigned footprint before wrapping. Reflections may reverse
+	// coordinates, and wrapping can introduce artificial discontinuities.
+	const vec2 actual_step = abs(vec2(dFdx(scaled_coords.x), dFdy(scaled_coords.y)));
 
 	const bvec2 no_filter = lessThan(abs(uv_step - actual_step), vec2(0.000001));
 	if (no_filter.x && no_filter.y)

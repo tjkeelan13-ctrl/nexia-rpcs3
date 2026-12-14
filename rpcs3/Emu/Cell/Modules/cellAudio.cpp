@@ -129,7 +129,8 @@ void cell_audio_config::reset(bool backend_changed)
 #ifdef RPCS3_UWP
 	uwp_recovery_enabled = uwp_recovery::enabled(uwp_recovery::selected.load(), Emu.GetTitleID(), Emu.GetTitle(),
 		buffering_enabled, raw.enable_time_stretching, desired_buffer_duration);
-	uwp_lbp_media = uwp_recovery_enabled && uwp_lbp::supported(Emu.GetTitleID(), Emu.GetTitle());
+	// The guarded mixer recovery path applies to every eligible game.
+	uwp_lbp_media = uwp_recovery_enabled;
 	// Send PCM straight to the device ring. Even SoundTouch at 1.0
 	// batches samples and withholds the tail until a future input block.
 	if (uwp_recovery::fixed_rate(uwp_recovery_enabled, Emu.GetTitleID(), Emu.GetTitle()))

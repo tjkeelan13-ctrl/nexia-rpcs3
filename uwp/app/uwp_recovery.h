@@ -8,14 +8,16 @@
 namespace uwp_recovery
 {
 	enum class mode { lbp, all, off };
-	inline std::atomic<mode> selected{mode::lbp};
+	inline std::atomic<mode> selected{mode::all};
 	inline constexpr const char* label(mode value)
 	{
-		return value == mode::all ? "All games" : value == mode::off ? "Off" : "LittleBigPlanet";
+		return value == mode::all ? "All games" : value == mode::off ? "Off" : "LBP only";
 	}
 	inline constexpr mode parse(std::string_view text)
 	{
-		return text == label(mode::off) ? mode::off : text == label(mode::all) ? mode::all : mode::lbp;
+		// Migrate the previous default (including its saved label) to all games.
+		// Keep a separately named compatibility fallback and honor explicit Off.
+		return text == label(mode::off) ? mode::off : text == label(mode::lbp) ? mode::lbp : mode::all;
 	}
 	inline bool enabled(mode value, std::string_view id, std::string_view title,
 		bool buffered, bool manual_stretch, std::uint64_t base_us)

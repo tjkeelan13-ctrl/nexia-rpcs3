@@ -2372,18 +2372,18 @@ namespace uwp_frontend
 			auto menu = std::make_unique<list_menu>();
 			menu->title = "Audio recovery";
 			menu->header = [] {
-				return std::string("Applies on launch. Requires at least 75 ms of buffering. LittleBigPlanet always plays at 100% tempo. Recovery refills from ready blocks and adapts up to a 180 ms target.");
+				return std::string("Applies on launch. All games is the default. Requires at least 75 ms of buffering. Recovery plays at 100% tempo, refills from ready blocks and adapts up to a 180 ms target. Manual time stretching in other games keeps the standard path.");
 			};
 			menu->build = []()
 			{
 				using uwp_recovery::mode;
 				std::vector<menu_item> items;
-				for (mode value : {mode::lbp, mode::all, mode::off})
+				for (mode value : {mode::all, mode::lbp, mode::off})
 				{
 					std::string label = uwp_recovery::label(value);
 					if (value == uwp_recovery::selected.load()) label += "   (selected)";
-					items.push_back({label, value == mode::lbp ? "LittleBigPlanet 1, 2 and 3." :
-						value == mode::all ? "Try recovery with other games." : "Keep the standard mixer and buffer settings.",
+					items.push_back({label, value == mode::lbp ? "Legacy compatibility fallback for LittleBigPlanet 1, 2 and 3." :
+						value == mode::all ? "Use the full guarded recovery path in every eligible game." : "Keep the standard mixer and buffer settings.",
 						[value]()
 						{
 							if (write_config_file(g_host.local_dir + "audio_recovery", uwp_recovery::label(value)))
@@ -2479,7 +2479,7 @@ namespace uwp_frontend
 		{
 			return {
 				{"Profiles", nullptr, {}, "Create, rename or switch local PS3 profiles and swap controllers.", [] { show_profiles(); }, [] { return std::string("Players 1 to 4"); }},
-				{"LBP frame pacing", nullptr, {}, "Low latency helps SPUs wake the renderer, runs graphics work during waits and overlaps frame copies in LittleBigPlanet 1-3. Standard turns these off. Applies on launch.",
+				{"Game frame pacing", nullptr, {}, "Low latency helps SPUs wake the renderer, runs graphics work during waits and overlaps frame copies in all identified games. Standard turns these off. Applies on launch.",
 					[] { set_local_option(uwp_pacing::standard, "lbp_standard_pacing", !uwp_pacing::standard.load()); },
 					[] { return std::string(uwp_pacing::standard.load() ? "Standard" : "Low latency"); }},
 				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,
@@ -4203,7 +4203,7 @@ namespace uwp_frontend
 			add("Audio", "Volume", &g_cfg.audio.volume, {"0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100", "125", "150", "175", "200"}, {}, "%");
 			add("Audio", "Audio buffering", &g_cfg.audio.enable_buffering, on_off, "Smooths out crackling when the game runs below full speed.");
 			add("Audio", "Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "Longer is smoother, with more delay.", " ms");
-			add("Audio", "Time stretching", &g_cfg.audio.enable_time_stretching, on_off, "Requires buffering. Ignored in LittleBigPlanet 1–3, which always use 100% tempo.");
+			add("Audio", "Time stretching", &g_cfg.audio.enable_time_stretching, on_off, "Requires buffering. Manual time stretching opts other games out of fixed-rate recovery. LittleBigPlanet 1–3 retain their 100% tempo behavior.");
 			add("Audio", "Time stretching threshold", &g_cfg.audio.time_stretching_threshold, range(0, 100, 5), "Buffer fill below which stretching starts.", "%");
 
 			add("Stats overlay", "Stats overlay", &g_cfg.video.perf_overlay.enabled, on_off, "FPS, CPU and GPU load while a game runs.");
