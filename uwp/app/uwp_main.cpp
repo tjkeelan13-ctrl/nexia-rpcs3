@@ -2360,6 +2360,12 @@ std::string uwp_timing::test_summary()
 		fmt::append(detail, "\nPort %u quiet for %.0f ms while others played (%.0f ms missing)",
 			gap.port, gap.length * 256. / 48., gap.missing_blocks * 256. / 48.);
 	}
+	if (w.media)
+		fmt::append(detail, "\nWriter hold max %.1f ms", w.writer_hold_max / 1000.);
+	if (w.label_observed)
+		fmt::append(detail, "\nLabel first write max %.1f ms / after %.1f ms (%u)", w.label_before_max / 1000., w.label_after_max / 1000., w.label_observed);
+	else
+		fmt::append(detail, "\nNo label write observed");
 	return fmt::format("%.1f FPS    Max %.3f ms    %s\n%u gaps >50 ms    %u >100 ms    Audio short %.1f ms\n"
 		"Sync max %.3f ms    %u >30 ms    Single %.3f ms\n%s",
 		w.fps(), w.longest / 1000., w.slow ? "Over target" : "50 ms target met",
