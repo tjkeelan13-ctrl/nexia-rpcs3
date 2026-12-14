@@ -5914,7 +5914,9 @@ s64 spu_thread::get_ch_value(u32 ch)
 			}
 		}
 
+#ifndef RPCS3_UWP
 		const usz seed = (utils::get_tsc() >> 8) % 100;
+#endif
 
 		usz cache_line_waiter_index = umax;
 
