@@ -1116,6 +1116,7 @@ void cell_audio_thread::operator()()
 	uwp_recovery::media_clock media;
 	uwp_continuity::writer_guard writers;
 	uwp_audio::partial_write_guard partial_write;
+	uwp_continuity::mix_dependency_budget mix_dependency;
 	bool limited = false;
 	u32 previous_missing = 0;
 	u32 restarted = 0;
@@ -1142,6 +1143,7 @@ void cell_audio_thread::operator()()
 	const auto finish_grace = [&](u32 written, u64 now)
 	{
 		partial_write = {};
+		mix_dependency = {};
 		const u64 depth = ringbuffer->get_enqueued_playtime();
 		if (depth < 30'000) ++uwp_audio::totals.shallow;
 		if (cfg.uwp_recovery_enabled)
@@ -1286,6 +1288,7 @@ void cell_audio_thread::operator()()
 					media = {};
 					writers = {};
 					partial_write = {};
+					mix_dependency = {};
 					previous_missing = 0;
 					restarted = 0;
 					uwp_pacing::update_audio(0, false);
@@ -1528,6 +1531,7 @@ void cell_audio_thread::operator()()
 				mixer_clock = {};
 				writers = {};
 				partial_write = {};
+				mix_dependency = {};
 				previous_missing = 0;
 				uwp_pacing::update_audio(0, false);
 				empty_run = quiet_run = partial_run = {};
@@ -1580,8 +1584,13 @@ void cell_audio_thread::operator()()
 			// writer has had to finish. Re-read the clock and device depth
 			// after scanning the tags; both may have changed during a stall.
 			const bool bounded_partial = media.active && !g_cfg.audio.disable_sampling_skip;
+			const auto recovery_now = get_system_time();
+			const bool frame_pending = uwp_pacing::signal_pending();
+			const auto dependency_deadline = bounded_partial ? mix_dependency.observe(recovery_now,
+				m_last_period_end, cfg.audio_block_period, !m_uwp_polling, frame_pending) : 0;
 			if (bounded_partial && in_progress &&
-				partial_write.wait(get_system_time(), m_last_period_end, cfg.audio_block_period,
+				(!dependency_deadline || recovery_now < dependency_deadline) &&
+				partial_write.wait(recovery_now, m_last_period_end, cfg.audio_block_period,
 					ringbuffer->get_enqueued_playtime(), m_uwp_queue_pressure || m_uwp_near_wrap))
 			{
 				uwp_pacing::update_audio(get_system_time(), true);
@@ -1592,9 +1601,9 @@ void cell_audio_thread::operator()()
 			// the same guest slot and index during retries, with no port
 			// lock held and no duplicate notification to the writer.
 			if (bounded_partial && !in_progress &&
-				writers.check(get_system_time(), ringbuffer->get_enqueued_playtime(), m_uwp_open_mask, m_uwp_missing_mask,
+				writers.check(recovery_now, ringbuffer->get_enqueued_playtime(), m_uwp_open_mask, m_uwp_missing_mask,
 					m_uwp_ahead, m_uwp_queue_pressure || m_uwp_near_wrap,
-					uwp_pacing::signal_pending(), uwp_continuity::totals, m_uwp_polling))
+					frame_pending, uwp_continuity::totals, m_uwp_polling, dependency_deadline))
 			{
 				grace.waiting |= writers.protect;
 				grace.guarded |= writers.protect;
