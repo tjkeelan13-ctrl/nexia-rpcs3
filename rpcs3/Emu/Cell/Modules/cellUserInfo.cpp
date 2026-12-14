@@ -9,6 +9,9 @@
 #include "Emu/RSX/Overlays/overlay_user_list_dialog.h"
 
 #include "cellUserInfo.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_profiles.h"
+#endif
 
 #include "Utilities/StrUtil.h"
 #include "cellSysutil.h"
@@ -197,6 +200,9 @@ error_code cellUserInfoSelectUser_ListType(vm::ptr<CellUserInfoTypeSet> listType
 				{
 					selectUser->id = selected_user_id;
 					strcpy_trunc(selectUser->name, selected_username);
+#ifdef RPCS3_UWP
+					uwp_profiles::record_selection(selected_user_id);
+#endif
 				}
 				funcSelect(ppu, callback_result, selectUser, userdata);
 				return CELL_OK;
@@ -306,6 +312,9 @@ error_code cellUserInfoSelectUser_SetList(vm::ptr<CellUserInfoListSet> setList, 
 				{
 					selectUser->id = selected_user_id;
 					strcpy_trunc(selectUser->name, selected_username);
+#ifdef RPCS3_UWP
+					uwp_profiles::record_selection(selected_user_id);
+#endif
 				}
 				funcSelect(ppu, callback_result, selectUser, userdata);
 				return CELL_OK;
