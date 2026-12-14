@@ -21,6 +21,7 @@
 #include "uwp_compile_work.h"
 #include "uwp_couch.h"
 #include "uwp_frame_timing.h"
+#include "uwp_guest_trace.h"
 #include "Emu/RSX/uwp_rsx_sampler.h"
 #include "uwp_output.h"
 #include "uwp_audio.h"
@@ -129,6 +130,8 @@ namespace
 	// Latest frame from the Vulkan renderer, picked up by the UI thread.
 	std::mutex g_frame_mutex;
 	uwp_timing::meter g_frame_timing; // protected by g_frame_mutex
+	uwp_guest_trace::recorder g_guest_trace; // same mutex; no file I/O while held
+	u64 g_trace_generation = 0;
 	std::condition_variable g_frame_ready;
 	// First fatal log line since the last boot, shown on the error screen (guarded by g_frame_mutex).
 	std::string g_fatal_text;
@@ -779,6 +782,10 @@ namespace
 				std::lock_guard lock(g_frame_mutex);
 				g_fatal_text.clear();
 				g_frame_timing = {};
+				uwp_guest_trace::stop();
+				g_guest_trace.capturing = false;
+				g_guest_trace.rows.clear();
+				++g_trace_generation;
 			}
 			g_state = shell_state::running;
 			uwp_diagnostics::running();
@@ -788,17 +795,24 @@ namespace
 		{
 			std::lock_guard lock(g_frame_mutex);
 			uwp_diagnostics::paused = true;
+			uwp_guest_trace::stop();
 			uwp_gameplay::reports.boundary(false);
 		};
 		g_emu_callbacks.on_resume = []()
 		{
 			std::lock_guard lock(g_frame_mutex);
 			g_frame_timing.gap();
+			if (g_guest_trace.capturing) uwp_guest_trace::start();
 			uwp_diagnostics::paused = false;
 		};
 		g_emu_callbacks.on_stop = []()
 		{
 			uwp_pacing::active = false;
+			{
+				std::lock_guard lock(g_frame_mutex);
+				uwp_guest_trace::stop();
+				g_guest_trace.capturing = false;
+			}
 			uwp_diagnostics::stop();
 			if (g_state != shell_state::failed)
 				g_state = shell_state::finished;
@@ -2332,6 +2346,9 @@ void uwp_timing::start_test()
 {
 	std::lock_guard lock(g_frame_mutex);
 	g_frame_timing.start_test();
+	++g_trace_generation;
+	g_guest_trace.begin();
+	uwp_guest_trace::start();
 	if (uwp_diagnostics::paired()) uwp_gameplay::reports.start_test();
 }
 
@@ -2339,11 +2356,38 @@ std::string uwp_timing::test_summary()
 {
 	window w;
 	uwp_continuity::port_gaps streams;
+	std::vector<uwp_guest_trace::frame> trace_rows;
+	std::array<uwp_guest_trace::measurement, uwp_guest_trace::stages> trace_totals{};
+	bool trace_truncated = false;
+	bool trace_saved = false;
+	u64 trace_generation = 0;
 	{
 		std::lock_guard lock(g_frame_mutex);
 		if (!g_frame_timing.testing) return "Start here, play for 30 seconds, then pause to see results.";
 		w = g_frame_timing.trial;
 		streams = g_frame_timing.streams;
+		trace_totals = g_guest_trace.totals;
+		trace_saved = g_guest_trace.saved;
+		if (w.time >= 30'000'000 && !g_guest_trace.saved && !g_guest_trace.failed && !g_guest_trace.rows.empty())
+		{
+			trace_rows = g_guest_trace.rows;
+			trace_truncated = g_guest_trace.truncated;
+			trace_generation = g_trace_generation;
+			g_guest_trace.failed = true; // claim this export; do not write on every UI refresh
+		}
+	}
+	if (!trace_rows.empty())
+	{
+		const auto folder = get_local_state_dir() + "diagnostics/";
+		fs::create_path(folder);
+		const auto csv = uwp_guest_trace::csv(trace_rows, trace_truncated);
+		trace_saved = fs::write_file(folder + "guest-trace.csv", fs::rewrite, csv);
+		std::lock_guard lock(g_frame_mutex);
+		if (trace_generation == g_trace_generation)
+		{
+			g_guest_trace.saved = trace_saved;
+			g_guest_trace.failed = !trace_saved;
+		}
 	}
 	if (w.time < 30'000'000)
 		return fmt::format("%.1f / 30 s    Resume to continue. Select to start over.", w.time / 1'000'000.);
@@ -2361,13 +2405,19 @@ std::string uwp_timing::test_summary()
 			gap.port, gap.length * 256. / 48., gap.missing_blocks * 256. / 48.);
 	}
 	if (w.media)
-		fmt::append(detail, "\n%s | Hold %.1f ms | Audio gaps in %u/%u slow frames", "Auto", w.writer_hold_max / 1000., w.audio_stutters, w.slow);
+		fmt::append(detail, "\nFull guest blocks %.2f%% | Hold %.1f ms | Audio gaps in %u/%u slow frames", w.complete_percent(), w.writer_hold_max / 1000., w.audio_stutters, w.slow);
 	if (w.label_observed)
 		fmt::append(detail, "\nLabel first write max %.1f ms / after %.1f ms (%u)", w.label_before_max / 1000., w.label_after_max / 1000., w.label_observed);
 	else
 		fmt::append(detail, "\nNo label write observed");
 	fmt::append(detail, "\nPCM empty/error %u/%u | Ring lost/held %u/%u", w.pcm_empty, w.pcm_errors, w.ring_rejected, w.ring_holds);
 	fmt::append(detail, "\nDevice glitches %u (%u polls) | Lock/reject %u/%u", w.engine_glitches, w.engine_queries, w.callback_lock_misses, w.device_rejected);
+	using namespace uwp_guest_trace;
+	fmt::append(detail, "\nWait peaks SPU %.1f / GETLLAR %.1f / PPU event %.1f / timer late %.1f ms",
+		trace_totals[spu_reservation].peak / 1000., trace_totals[spu_getllar].peak / 1000.,
+		trace_totals[ppu_event].peak / 1000., trace_totals[timer_late].peak / 1000.);
+	fmt::append(detail, "\nRegistry misses %u | Trace %s", trace_totals[registration_full].count,
+		trace_saved ? "saved: diagnostics/guest-trace.csv" : "not exported");
 	return fmt::format("%.1f FPS    Max %.3f ms    %s\n%u gaps >50 ms    %u >100 ms    Audio short %.1f ms\n"
 		"Sync max %.3f ms    %u >30 ms    Single %.3f ms\n%s",
 		w.fps(), w.longest / 1000., w.slow ? "Over target" : "50 ms target met",
@@ -2424,7 +2474,40 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 			const u64 now = get_system_time();
 			const auto counts = uwp_gameplay::read(source, uwp_work::pipeline_builds.load(), uwp_diagnostics::spu_queued.load());
 			const auto last = g_frame_timing.previous;
+			const bool tracing = g_guest_trace.capturing;
+			if (tracing && last && now > last)
+			{
+				const auto& m = g_frame_timing;
+				uwp_guest_trace::frame sample{};
+				sample.at = m.trial.time + now - last;
+				sample.duration = now - last;
+				sample.sync = uwp_gameplay::delta(source.detail.semaphore, m.prior.detail.semaphore);
+				sample.label_before = source.detail.waits.before_max;
+				sample.label_after = source.detail.waits.after_max;
+				sample.fence = fence_us;
+				sample.copy = now - start;
+				sample.empty = uwp_gameplay::delta(counts.empty, m.last_empty);
+				sample.partial = uwp_gameplay::delta(counts.partial, m.last_partial);
+				sample.mixed = uwp_gameplay::delta(counts.mixed, m.last_mixed);
+				sample.pcm_empty = uwp_gameplay::delta(counts.pcm_empty, m.last_pcm_empty);
+				sample.pcm_errors = uwp_gameplay::delta(counts.pcm_errors, m.last_pcm_errors);
+				sample.ring_lost = uwp_gameplay::delta(counts.ring_rejected, m.last_ring_rejected);
+				sample.host_missing = uwp_gameplay::delta(counts.missing, m.last_missing);
+				sample.compilers = spu_thread::g_spu_work_count.load();
+				sample.new_spu = counts.spu >= m.last_spu ? counts.spu - m.last_spu : 0;
+				sample.new_pipelines = counts.pipelines >= m.last_pipelines ? counts.pipelines - m.last_pipelines : 0;
+				g_guest_trace.add(sample);
+			}
+			else if (tracing)
+			{
+				uwp_guest_trace::drain(); // first frame after a boundary is not an interval
+			}
 			g_frame_timing.frame(now, counts.spu, counts.pipelines, fence_us, now - start, source, counts.missing, &counts);
+			if (tracing && g_frame_timing.trial.time >= 30'000'000)
+			{
+				uwp_guest_trace::stop();
+				g_guest_trace.capturing = false;
+			}
 			if (uwp_diagnostics::paired())
 				uwp_gameplay::reports.frame(last && now > last ? now - last : 0, fence_us, now - start, counts, height);
 		}
