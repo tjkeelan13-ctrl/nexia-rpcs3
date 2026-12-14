@@ -1439,7 +1439,8 @@ void cell_audio_thread::operator()()
 				{
 					// Do not abandon a missing writer after its first block.
 					// Workers share the same bounded handoff budget with RSX.
-					uwp_pacing::update_audio(timestamp, at_risk != 0);
+					uwp_pacing::update_audio(get_system_time(), uwp_pacing::audio_needed(
+						uwp_pacing::session_assist.load(std::memory_order_relaxed), at_risk, m_uwp_missing_mask, in_progress != 0));
 					const bool complete = m_uwp_started_mask && (!untouched || dormant) && !in_progress &&
 						!incomplete && !m_uwp_queue_pressure && !m_uwp_near_wrap;
 					const bool ahead = (m_uwp_ahead & m_uwp_started_mask) == m_uwp_started_mask;
