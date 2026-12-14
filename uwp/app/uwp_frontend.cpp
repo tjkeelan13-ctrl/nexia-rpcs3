@@ -2286,6 +2286,39 @@ namespace uwp_frontend
 			g_ui->dirty = true;
 		}
 
+		void open_assist_profile()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "LBP comparison profile";
+			menu->header = [] {
+				return std::string("Applies on game launch. Keep Low latency frame pacing, audio recovery and all other settings unchanged. Repeat the same 30-second scene for each profile; no reinstall needed.");
+			};
+			menu->build = []()
+			{
+				using namespace uwp_pacing;
+				std::vector<menu_item> items;
+				for (auto value : {assist_mode::balanced, assist_mode::legacy, assist_mode::bulk, assist_mode::legacy_bulk})
+				{
+					std::string name = assist_label(value);
+					if (value == selected_assist.load()) name += "   (selected)";
+					items.push_back({name, demand_driven(value) ?
+						(bulk_enabled(value) ? "Late-slot audio hints; bulk DMA notifications on." : "Recommended: late-slot audio hints; bulk DMA notifications off.") :
+						(bulk_enabled(value) ? "Prior broad audio hints; bulk DMA notifications on (.55-like)." : "Prior broad audio hints; bulk DMA notifications off (.54-like)."),
+						[value]()
+						{
+							if (write_config_file(g_host.local_dir + "lbp_assist", assist_label(value)))
+								selected_assist = value;
+							else
+								show_modal("LBP comparison profile", "Could not save this setting.");
+							g_ui->dirty = true;
+						}});
+				}
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
 		void open_recovery()
 		{
 			auto menu = std::make_unique<list_menu>();
@@ -2401,6 +2434,8 @@ namespace uwp_frontend
 				{"LBP frame pacing", nullptr, {}, "Low latency helps SPUs wake the renderer, runs graphics work during waits and overlaps frame copies in LittleBigPlanet 1-3. Standard turns these off. Applies on launch.",
 					[] { set_local_option(uwp_pacing::standard, "lbp_standard_pacing", !uwp_pacing::standard.load()); },
 					[] { return std::string(uwp_pacing::standard.load() ? "Standard" : "Low latency"); }},
+				{"LBP comparison profile", nullptr, {}, "Compare guest scheduling and audio assistance without reinstalling. Applies on launch.", open_assist_profile,
+					[] { return std::string(uwp_pacing::assist_label(uwp_pacing::selected_assist.load())); }},
 				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,
 					[] { return std::string(uwp_recovery::label(uwp_recovery::selected.load())); }},
 				{"Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "100 ms absorbs short delays in speech and music. Try 150 ms for persistent cuts or 34 ms for lower latency."},
