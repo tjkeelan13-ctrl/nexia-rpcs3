@@ -18,11 +18,13 @@ namespace uwp_guest_trace
 	enum stage : unsigned
 	{
 		spu_reservation, spu_getllar, ppu_event, ppu_park, timer_late,
-		audio_writer, audio_partial, audio_ring, registration_full, stages
+		audio_writer, audio_partial, audio_ring, registration_full,
+		event_delivery, scheduler_barrier, timer_request, timer_dispatch, stages
 	};
 	inline constexpr std::array<const char*, stages> names{
 		"spu_reservation", "spu_getllar", "ppu_event", "ppu_park", "timer_late",
-		"audio_writer", "audio_partial", "audio_ring", "registration_full"
+		"audio_writer", "audio_partial", "audio_ring", "registration_full",
+		"event_delivery", "scheduler_barrier", "timer_request", "timer_dispatch"
 	};
 
 	struct measurement
@@ -76,6 +78,43 @@ namespace uwp_guest_trace
 		if (elapsed < 1000 && which != registration_full) return;
 		buckets[which].add(elapsed);
 	}
+	// Ticket contains only a trace generation and a modulo-2^32 host
+	// timestamp. It is consumed once after actual guest event delivery.
+	inline us make_ticket(word generation, us now)
+	{
+		return (generation & 1u) ? (us{generation} << 32) | static_cast<word>(now) : 0;
+	}
+	inline void finish_ticket(stage which, us ticket, us now)
+	{
+		if (!ticket) return;
+		const auto age = static_cast<word>(now) - static_cast<word>(ticket);
+		// Ignore a stale ticket rather than treating timestamp wrap as a stall.
+		if (age <= 60'000'000) record(which, static_cast<word>(ticket >> 32), age);
+	}
+
+	// Caller serializes access with the existing LV2 scheduler mutex.
+	struct gate_observer
+	{
+		word generation{};
+		us since{};
+		bool blocked{};
+		void observe(word next, us now, bool waiting)
+		{
+			if (!(next & 1u) || generation != next)
+			{
+				generation = next;
+				blocked = false;
+			}
+			if (!(next & 1u)) return;
+			if (waiting && !blocked) { since = now; blocked = true; }
+			else if (!waiting && blocked)
+			{
+				if (now >= since) record(scheduler_barrier, next, now - since);
+				blocked = false;
+			}
+		}
+	};
+
 	template<class Clock>
 	struct span
 	{
