@@ -1119,7 +1119,7 @@ void cell_audio_thread::operator()()
 	bool limited = false;
 	u32 previous_missing = 0;
 	u32 restarted = 0;
-	const auto finish_media = [&](u64 now, u32 sound)
+	const auto finish_media = [&](u32 sound)
 	{
 		if (!cfg.uwp_lbp_media) return;
 		const u32 missing = m_uwp_missing_mask & m_uwp_open_mask;
@@ -1604,7 +1604,7 @@ void cell_audio_thread::operator()()
 			if (cfg.uwp_recovery_enabled && untouched == active_ports && !g_cfg.audio.disable_sampling_skip)
 			{
 				if (cfg.uwp_lbp_media && !consume_empty_ports(timestamp)) continue;
-				finish_media(timestamp, 0);
+				finish_media(0);
 				finish_grace(0, timestamp);
 				++uwp_audio::totals.empty_blocks;
 				// Keep the movie on its original timeline. A hole in
@@ -1644,7 +1644,7 @@ void cell_audio_thread::operator()()
 					{
 						// There's no audio in any buffer, simply advance time and hope the game recovers
 #ifdef RPCS3_UWP
-						finish_media(timestamp, 0);
+						finish_media(0);
 						finish_grace(0, timestamp);
 						++uwp_audio::totals.empty_blocks;
 #endif
@@ -1674,7 +1674,7 @@ void cell_audio_thread::operator()()
 			{
 				// There's no audio in the buffers, simply advance time
 #ifdef RPCS3_UWP
-				finish_media(timestamp, 0);
+				finish_media(0);
 				finish_grace(0, timestamp);
 				++uwp_audio::totals.empty_blocks;
 #endif
@@ -1784,7 +1784,7 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 		if (cfg.buffering_enabled)
 		{
-			finish_media(timestamp, m_uwp_sound_mask);
+			finish_media(m_uwp_sound_mask);
 			const bool quiet = uwp_audio::quiet_mix(buf, cfg.audio_buffer_length);
 			if (quiet && m_uwp_missing_mask) ++uwp_audio::totals.partial_quiet;
 			quiet_run.record(quiet, uwp_audio::totals.quiet_peak);
