@@ -2,6 +2,7 @@
 #include "uwp_watchdog.h"
 #include "uwp_storage.h"
 #include "uwp_tls.h"
+#include "uwp_trace_upload.h"
 
 #include <bcrypt.h>
 #include <curl/curl.h>
@@ -16,11 +17,11 @@ namespace uwp_diagnostics
 	{
 		using namespace std::chrono_literals;
 		using clock_type = std::chrono::steady_clock;
-		constexpr number slots = 8, performance_slots = 4;
+		constexpr number slots = 8, performance_slots = 4, trace_slots = 3;
 		constexpr char endpoint[] = "https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/api/";
 		std::string folder;
 		std::mutex queue_mutex;
-		std::string token, notice;
+		std::string token, notice, trace_notice;
 		std::atomic<bool> enabled{}, wake{}, active{}, started{};
 		counter generation{};
 		number cursor{}, perf_cursor{};
@@ -70,11 +71,19 @@ namespace uwp_diagnostics
 			return folder + "pending-" + std::to_string(index) + ".txt";
 		}
 
+		std::string trace_slot(number index)
+		{
+			return folder + "pending-trace-" + std::to_string(index) + ".txt";
+		}
+
 		// Do not let routine gameplay samples evict failures during an outage.
 		// Only consoles already paired to the owner's inbox collect these.
 		void discard_gameplay_locked()
 		{
 			uwp_gameplay::reports.clear();
+			for (number i = 0; i < trace_slots; ++i)
+				if (fs::is_file(trace_slot(i))) fs::remove_file(trace_slot(i));
+			trace_notice.clear();
 			for (number i = slots; i < slots + performance_slots; ++i)
 				if (fs::is_file(slot(i))) fs::remove_file(slot(i));
 		}
@@ -193,11 +202,67 @@ namespace uwp_diagnostics
 			return http;
 		}
 
+		// Only upload to the same private paired origin. An old server must
+		// explicitly acknowledge the capability probe before receiving a trace.
+		void upload_trace(clock_type::time_point& next)
+		{
+			if (uwp_guest_trace::active() || clock_type::now() < next) return;
+			std::string key, body, path;
+			{
+				std::lock_guard lock(queue_mutex);
+				if (!enabled || suspended) return;
+				for (number i = 0; i < trace_slots; ++i)
+				{
+					const auto candidate = trace_slot(i);
+					if (!fs::is_file(candidate)) continue;
+					body = tail(candidate, uwp_trace_upload::max_bytes);
+					if (!uwp_trace_upload::valid(body))
+					{
+						trace_notice = "An invalid queued trace is retained locally.";
+						continue;
+					}
+					path = candidate;
+					break;
+				}
+				if (path.empty()) return;
+				key = token;
+			}
+			std::string response;
+			const long capability = post("trace", std::string(uwp_trace_upload::probe), key, response);
+			if (capability != 200 || response != "ready")
+			{
+				std::lock_guard lock(queue_mutex);
+				if (token == key) trace_notice = "Trace saved locally; private server has not enabled trace uploads.";
+				next = clock_type::now() + 10min;
+				return;
+			}
+			{
+				std::lock_guard lock(queue_mutex);
+				if (!enabled || suspended || token != key) return;
+			}
+			response.clear();
+			const long http = post("trace", body, key, response);
+			std::lock_guard lock(queue_mutex);
+			if (token != key) return;
+			if (http == 200 && response == "saved")
+			{
+				if (tail(path, uwp_trace_upload::max_bytes) == body) fs::remove_file(path);
+				trace_notice = "Detailed trace delivered.";
+				next = clock_type::now() + 1s;
+			}
+			else
+			{
+				trace_notice = "Detailed trace queued; delivery not acknowledged.";
+				next = clock_type::now() + 1min;
+			}
+		}
+
 		// Network timeouts never block a checkpoint or the emulator. Check that the file still
 		// holds the acknowledged event before removing it, since the ring may have wrapped.
 		[[noreturn]] void uploader()
 		{
 			auto next = clock_type::now();
+			auto next_trace = clock_type::now();
 			for (;;)
 			{
 				std::this_thread::sleep_for(1s);
@@ -234,6 +299,7 @@ namespace uwp_diagnostics
 					else notice = "Delivery pending. Retrying automatically.";
 					break;
 				}
+				upload_trace(next_trace);
 			}
 		}
 
@@ -318,7 +384,13 @@ namespace uwp_diagnostics
 		read_work = probe;
 		token = tail(folder + "pairing", 64);
 		enabled = hex_string(token, 64);
-		if (!enabled) token.clear();
+		if (!enabled)
+		{
+			token.clear();
+			// Never transfer reports from a previous pairing to a new owner.
+			for (number i = 0; i < trace_slots; ++i)
+				if (fs::is_file(trace_slot(i))) fs::remove_file(trace_slot(i));
+		}
 		recover(local, config, rotated);
 		started = true;
 		std::thread(monitor).detach();
@@ -363,6 +435,31 @@ namespace uwp_diagnostics
 	}
 
 	bool paired() { return enabled; }
+
+	bool queue_guest_trace(const std::string& csv)
+	{
+		if (!enabled) return false;
+		const auto body = uwp_trace_upload::encode(random_id(), RPCS3_XBOX_VERSION, csv);
+		if (body.empty()) return false;
+		std::lock_guard lock(queue_mutex);
+		if (!enabled) return false;
+		for (number i = 0; i < trace_slots; ++i)
+		{
+			const auto path = trace_slot(i);
+			if (fs::is_file(path)) continue;
+			if (!save(path, body))
+			{
+				trace_notice = "Trace remains local; could not queue the upload.";
+				return false;
+			}
+			trace_notice = "Detailed trace queued.";
+			wake = true;
+			return true;
+		}
+		trace_notice = "Trace queue full; latest CSV retained locally.";
+		return false;
+	}
+
 	void retry() { wake = true; }
 
 	std::string pair(std::string code)
@@ -401,6 +498,7 @@ namespace uwp_diagnostics
 	{
 		std::lock_guard lock(queue_mutex);
 		if (!started) return "Local storage unavailable.";
-		return std::string(enabled ? "Crash and gameplay reports on. " : "Local reports only. ") + notice;
+		return std::string(enabled ? "Crash and gameplay reports on. " : "Local reports only. ") + notice +
+			(trace_notice.empty() ? std::string{} : " " + trace_notice);
 	}
 }
