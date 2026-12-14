@@ -1,5 +1,6 @@
 #include "uwp_watchdog.h"
 #include "uwp_guest_trace.h"
+#include "uwp_trace_upload.h"
 #include "uwp_frame_timing.h"
 #include "uwp_output.h"
 #include <cassert>
@@ -41,6 +42,14 @@ int main()
 		trace.add(frame{});
 		assert(trace.totals[ppu_event].total == 2000);
 		const auto table = csv(trace.rows, false);
+		const std::string id(32, 'a');
+		const auto wire = uwp_trace_upload::encode(id, "0.1.35.58", table);
+		assert(!wire.empty() && uwp_trace_upload::valid(wire));
+		assert(uwp_trace_upload::encode("bad", "0.1.35.58", table).empty());
+		assert(uwp_trace_upload::encode(id, "0.1.35.58/path", table).empty());
+		assert(uwp_trace_upload::encode(id, "0.1.35.58", table + "user@example.com\n").empty());
+		assert(uwp_trace_upload::encode(id, "0.1.35.58", table.substr(0, table.size() - 1)).empty());
+		assert(uwp_trace_upload::encode(id, "0.1.35.58", csv({}, false)).empty());
 		const auto first = table.find('\n');
 		const auto second = table.find('\n', first + 1);
 		assert(first != std::string::npos && second != std::string::npos);
