@@ -27,6 +27,19 @@ int main()
 	assert(active);
 	need_audio(100);
 	assert(!audio_pending(99) && audio_pending(100) && audio_pending(6099) && !audio_pending(6100));
+	// Audio can be urgent with no graphics dependency, but an expired hint
+	// or disabled low-latency mode cannot authorize producer assistance.
+	assert(!signal_pending());
+	assert(producer_pending(100) && producer_pending(6099));
+	assert(!producer_pending(99) && !producer_pending(6100));
+	active = false;
+	assert(!producer_pending(100));
+	active = true;
+	watched_label = 0x2000;
+	assert(producer_pending(6100));
+	watched_label = (us{123} << 32) | 0x2000;
+	assert(!producer_pending(6100));
+	watched_label = 0;
 	// Keep an overdue writer eligible through a long hole without
 	// extending stale hints after pause or on a different title.
 	for (us now = 100; now <= 85'000; now += 500)
