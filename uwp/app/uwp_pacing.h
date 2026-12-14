@@ -314,6 +314,15 @@ namespace uwp_pacing
 	};
 	inline thread_local scan_order reservation_scan;
 
+	// Accurate guest usleep normally relies solely on its host thread's
+	// timeout. Also register moderate sleeps in LV2's existing deadline
+	// queue, so other guest scheduling operations can wake an overdue
+	// thread. Keep very short sleeps and non-unity clock scaling unchanged.
+	inline constexpr bool share_timer_deadline(us duration, bool accurate, unsigned scale)
+	{
+		return accurate && scale == 100 && duration >= 1'000 && duration <= 50'000;
+	}
+
 	// A very short OS sleep can cost a full timer tick on Xbox. Keep
 	// the normal limit unless short guest sleeps have actually been
 	// late on this same thread. Frame and audio waits share one budget.
