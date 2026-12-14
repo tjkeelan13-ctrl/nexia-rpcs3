@@ -137,6 +137,7 @@ namespace
 	std::string g_fatal_text;
 	void start_background_precompile(u32 ticks);
 	void report_stall(u32 ticks);
+	void flush_completed_trace();
 	bool start_autotest();
 	void run_autotest();
 	// Triple buffer: the emulator fills g_frame_spare without the lock and swaps it into
@@ -1312,6 +1313,7 @@ namespace
 				Sleep(10);
 				run_autotest();
 				start_background_precompile(ticks);
+				if (ticks % 20 == 0) flush_completed_trace();
 
 				if (g_state == shell_state::booting || g_state == shell_state::running)
 				{
@@ -1651,6 +1653,35 @@ namespace
 		{
 			sample.sampled_at = g_frame_timing.trial.time;
 			g_guest_trace.cpu = sample;
+		}
+	}
+
+	// The renderer only appends records. Export once on the main worker
+	// after the test completes, even if nobody opens its result card.
+	void flush_completed_trace()
+	{
+		std::vector<uwp_guest_trace::frame> rows;
+		bool truncated = false;
+		u64 generation = 0;
+		{
+			std::lock_guard lock(g_frame_mutex);
+			if (g_frame_timing.trial.time < 30'000'000 || g_guest_trace.saved ||
+				g_guest_trace.failed || g_guest_trace.rows.empty()) return;
+			rows = g_guest_trace.rows;
+			truncated = g_guest_trace.truncated;
+			generation = g_trace_generation;
+			g_guest_trace.failed = true; // one exporter owns this generation
+		}
+		const auto folder = get_local_state_dir() + "diagnostics/";
+		fs::create_path(folder);
+		const auto csv = uwp_guest_trace::csv(rows, truncated);
+		const bool saved = fs::write_file(folder + "guest-trace.csv", fs::rewrite, csv);
+		if (saved) uwp_diagnostics::queue_guest_trace(csv);
+		std::lock_guard lock(g_frame_mutex);
+		if (generation == g_trace_generation)
+		{
+			g_guest_trace.saved = saved;
+			g_guest_trace.failed = !saved;
 		}
 	}
 
@@ -2414,11 +2445,8 @@ std::string uwp_timing::test_summary()
 {
 	window w;
 	uwp_continuity::port_gaps streams;
-	std::vector<uwp_guest_trace::frame> trace_rows;
 	std::array<uwp_guest_trace::measurement, uwp_guest_trace::stages> trace_totals{};
-	bool trace_truncated = false;
 	bool trace_saved = false;
-	u64 trace_generation = 0;
 	{
 		std::lock_guard lock(g_frame_mutex);
 		if (!g_frame_timing.testing) return "Start here, play for 30 seconds, then pause to see results.";
@@ -2426,26 +2454,6 @@ std::string uwp_timing::test_summary()
 		streams = g_frame_timing.streams;
 		trace_totals = g_guest_trace.totals;
 		trace_saved = g_guest_trace.saved;
-		if (w.time >= 30'000'000 && !g_guest_trace.saved && !g_guest_trace.failed && !g_guest_trace.rows.empty())
-		{
-			trace_rows = g_guest_trace.rows;
-			trace_truncated = g_guest_trace.truncated;
-			trace_generation = g_trace_generation;
-			g_guest_trace.failed = true; // claim this export; do not write on every UI refresh
-		}
-	}
-	if (!trace_rows.empty())
-	{
-		const auto folder = get_local_state_dir() + "diagnostics/";
-		fs::create_path(folder);
-		const auto csv = uwp_guest_trace::csv(trace_rows, trace_truncated);
-		trace_saved = fs::write_file(folder + "guest-trace.csv", fs::rewrite, csv);
-		std::lock_guard lock(g_frame_mutex);
-		if (trace_generation == g_trace_generation)
-		{
-			g_guest_trace.saved = trace_saved;
-			g_guest_trace.failed = !trace_saved;
-		}
 	}
 	if (w.time < 30'000'000)
 		return fmt::format("%.1f / 30 s    Resume to continue. Select to start over.", w.time / 1'000'000.);
@@ -2474,8 +2482,11 @@ std::string uwp_timing::test_summary()
 	fmt::append(detail, "\nWait peaks SPU %.1f / GETLLAR %.1f / PPU event %.1f / timer late %.1f ms",
 		trace_totals[spu_reservation].peak / 1000., trace_totals[spu_getllar].peak / 1000.,
 		trace_totals[ppu_event].peak / 1000., trace_totals[timer_late].peak / 1000.);
+	fmt::append(detail, "\nEvent delivery %.1f / scheduler gate %.1f / timer dispatch %.1f ms",
+		trace_totals[event_delivery].peak / 1000., trace_totals[scheduler_barrier].peak / 1000.,
+		trace_totals[timer_dispatch].peak / 1000.);
 	fmt::append(detail, "\nRegistry misses %u | Trace %s", trace_totals[registration_full].count,
-		trace_saved ? "saved: diagnostics/guest-trace.csv" : "not exported");
+		trace_saved ? "saved: diagnostics/guest-trace.csv" : "export pending or unavailable");
 	return fmt::format("%.1f FPS    Max %.3f ms    %s\n%u gaps >50 ms    %u >100 ms    Audio short %.1f ms\n"
 		"Sync max %.3f ms    %u >30 ms    Single %.3f ms\n%s",
 		w.fps(), w.longest / 1000., w.slow ? "Over target" : "50 ms target met",
