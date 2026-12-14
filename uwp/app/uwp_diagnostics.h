@@ -46,6 +46,8 @@ namespace uwp_diagnostics
 	void stop();
 	void signal_fatal(std::string_view channel, std::string_view message);
 	bool paired();
+	// Call only after a completed test, outside the render/audio locks.
+	bool queue_guest_trace(const std::string& csv);
 	std::string pair(std::string code);
 	void disconnect();
 	void retry();
