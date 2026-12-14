@@ -2178,27 +2178,26 @@ static inline void uwp_worker_woke(u32 line, u64 stamp, const atomic_t<u32>& fla
 static inline void uwp_spu_dma_finished(u32 addr, u32 size)
 {
 	uwp_pacing::notify_label_write(addr, size);
-	if (size > 128 || addr >= 0xc000'0000) return;
+	if (!size || size > 0x4000 || addr >= 0xc000'0000) return;
 	const bool graphics = uwp_pacing::watched_label.load(std::memory_order_relaxed) != 0;
 	if (!graphics && !uwp_pacing::audio_deadline.load(std::memory_order_relaxed)) return;
 
 	// A plain DMA PUT can change data underneath a sleeping SPU without
 	// touching its reservation stamp. Prompt the existing waiter to check
 	// the line now. Never change the guest data, stamp or event flags here.
-	uwp_pacing::wake_reservations(addr, size, [](u32 line)
+	const auto pending = [](u32 line)
 	{
 		return vm::reservation_notifier_count(line, 0) || vm::reservation_notifier_count(line, 128);
-	}, [graphics](u32 line)
+	};
+	const auto registered = [graphics](u32 line)
 	{
-		// Only read the clock for a matching sleeping worker. Audio data
-		// can arrive between frame waits while the movie keeps playing.
 		return uwp_pacing::has_spu_waiter(line, spu_thread::g_spu_waiters_by_value) &&
 			(graphics || uwp_pacing::audio_pending(get_system_time()));
-	}, [](u32 line)
+	};
+	const auto wake = [](u32 line)
 	{
 		// The notifier indexes one bit of the timestamp. Cover both
-		// generations, as in lv2_obj::notify_all. A concurrent unregister
-		// or a collision is harmless because every wake revalidates.
+		// generations. The recipient still validates its reservation.
 		for (u64 stamp : {0ull, 128ull})
 		{
 			if (auto flag = vm::reservation_notifier_notify(line, stamp, true))
@@ -2207,7 +2206,17 @@ static inline void uwp_spu_dma_finished(u32 addr, u32 size)
 				uwp_pacing::reservation_wakes.fetch_add(1, std::memory_order_relaxed);
 			}
 		}
-	});
+	};
+
+	if (size <= 128)
+	{
+		uwp_pacing::wake_reservations(addr, size, pending, registered, wake);
+	}
+	else if (uwp_pacing::producer_pending(get_system_time()))
+	{
+		uwp_pacing::wake_bulk_reservations(addr, size, spu_thread::g_spu_waiters_by_value,
+			[&](u32 line) { return pending(line) && registered(line); }, wake);
+	}
 }
 #endif
 
