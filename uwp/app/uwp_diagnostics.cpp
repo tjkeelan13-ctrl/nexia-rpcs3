@@ -438,11 +438,16 @@ namespace uwp_diagnostics
 
 	bool queue_guest_trace(const std::string& csv)
 	{
-		if (!enabled) return false;
+		std::string key;
+		{
+			std::lock_guard lock(queue_mutex);
+			if (!enabled) return false;
+			key = token;
+		}
 		const auto body = uwp_trace_upload::encode(random_id(), RPCS3_XBOX_VERSION, csv);
 		if (body.empty()) return false;
 		std::lock_guard lock(queue_mutex);
-		if (!enabled) return false;
+		if (!enabled || token != key) return false;
 		for (number i = 0; i < trace_slots; ++i)
 		{
 			const auto path = trace_slot(i);
