@@ -99,7 +99,11 @@ namespace uwp_graphics
 		// is waiting for a producer. Share the target-change submit budget.
 		bool at_label_wait(us age)
 		{
-			if (current.overlapped || current.batches >= 2 || pending < 32 || age < 1'000) return false;
+			// A short wait still needs a useful batch to amortize submission.
+			// On a prolonged dependency, even a small completed batch may
+			// contain work that the guest needs before writing its label.
+			if (current.overlapped || current.batches >= 2 || !pending ||
+				age < 1'000 || (pending < 32 && age < 15'000)) return false;
 			current.overlapped = true;
 			++current.batches;
 			submitted();
