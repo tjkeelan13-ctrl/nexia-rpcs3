@@ -4,6 +4,7 @@
 #include <cassert>
 #include <utility>
 #include <mutex>
+#include <thread>
 #include <tuple>
 #include <functional>
 #include "device.h"
@@ -381,6 +382,44 @@ static void test_phrases(experiment& t, u32 prime, u32 delayed)
 
 int main()
 {
+#if defined(TEST_PORT_HANDOFF) && !defined(TEST_PREVIOUS)
+	// Run the production ring commit against a deliberately full device.
+	// A successful admission preserves sample identity and order; a failed
+	// commit must not masquerade as successfully delivered guest PCM.
+	{
+		audio_ringbuffer ring;
+		ring.cfg.audio_channels = ring.cfg.backend_ch_cnt = ring.cfg.backend_channel_layout = 2;
+		ring.playing = true;
+		std::array<float, 512> first{}, second{}, received{};
+		first.fill(.125f);
+		second.fill(.375f);
+		ring.cb_ringbuf.set_buf_size(sizeof(first));
+		const auto rejected = uwp_audio::totals.ring_rejected.load();
+		ring.commit_data(first.data(), 256);
+		assert(ring.get_enqueued_samples() == 256);
+		uwp_audio::output_admission gate;
+		assert(gate.wait(1000, ring.cb_ringbuf.get_free_size() >= sizeof(second), true));
+		assert(ring.get_enqueued_samples() == 256);
+		assert(ring.backend_write_callback(sizeof(received), received.data()) == sizeof(received));
+		assert(received == first);
+		assert(!gate.wait(2000, ring.cb_ringbuf.get_free_size() >= sizeof(second), true));
+		ring.commit_data(second.data(), 256);
+		assert(uwp_audio::totals.ring_rejected == rejected);
+		ring.commit_data(first.data(), 256);
+		assert(uwp_audio::totals.ring_rejected == rejected + 1);
+		assert(ring.backend_write_callback(sizeof(received), received.data()) == sizeof(received));
+		assert(received == second);
+	}
+	{
+		XAudio2Backend fake(2, 4);
+		const auto misses = uwp_audio::totals.callback_lock_misses.load();
+		std::lock_guard lock(fake.m_cb_mutex);
+		std::thread callback([&] { fake.OnVoiceProcessingPassStart(256 * 8); });
+		callback.join();
+		assert(uwp_audio::totals.callback_lock_misses == misses + 1);
+		assert(fake.voice.q.empty());
+	}
+#endif
 	experiment t;
 	auto &a = t.a;
 	auto &p = a.ports[2];
