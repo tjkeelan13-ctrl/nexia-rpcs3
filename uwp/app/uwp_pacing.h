@@ -109,6 +109,14 @@ namespace uwp_pacing
 		return label && !(label >> 32);
 	}
 
+	// A confirmed producer handoff can be urgent even when the renderer
+	// has no outstanding semaphore. Use the same short-lived credit and
+	// per-worker cap for both kinds of dependency.
+	inline bool producer_pending(us now)
+	{
+		return active.load(std::memory_order_relaxed) && (signal_pending() || audio_pending(now));
+	}
+
 	// A recent writer or a woken worker may monitor its next reservation.
 	// Productive handoffs earn another check, up to 720 us / 33 ms.
 	struct producer_budget
