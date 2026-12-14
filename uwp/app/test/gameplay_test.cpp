@@ -285,6 +285,33 @@ int main()
 	meter.frame(99'000'000);
 	meter.frame(99'200'000);
 	assert(meter.trial.time == 30'000'000);
+	// Local-only timing exposes independent maxima, not a fabricated
+	// decomposition of the single worst stall. Ignore paused intervals.
+	{
+		uwp_timing::meter local;
+		uwp_gameplay::counters observation{};
+		local.start_test();
+		observation.sound[uwp_continuity::peak_us] = 120'000;
+		local.frame(1, 0, 0, 0, 0, observation.rsx, 0, &observation);
+		observation.sound[uwp_continuity::peak_us] = 12'000;
+		observation.rsx.detail.waits.observed = 2;
+		observation.rsx.detail.waits.before_max = 30'000;
+		observation.rsx.detail.waits.after_max = 1000;
+		local.frame(33'334, 0, 0, 0, 0, observation.rsx, 0, &observation);
+		observation.sound[uwp_continuity::peak_us] = 6000;
+		observation.rsx.detail.waits.observed = 1;
+		observation.rsx.detail.waits.before_max = 1000;
+		observation.rsx.detail.waits.after_max = 20'000;
+		local.frame(66'667, 0, 0, 0, 0, observation.rsx, 0, &observation);
+		assert(local.trial.writer_hold_max == 12'000);
+		assert(local.trial.label_observed == 3 && local.trial.label_before_max == 30'000 && local.trial.label_after_max == 20'000);
+		local.gap();
+		observation.sound[uwp_continuity::peak_us] = 100'000;
+		local.frame(9'000'000, 0, 0, 0, 0, observation.rsx, 0, &observation);
+		assert(local.trial.writer_hold_max == 12'000 && local.trial.label_observed == 3);
+		local.start_test();
+		assert(!local.trial.writer_hold_max && !local.trial.label_observed);
+	}
 	// The largest semaphore delay need not be in the longest frame.
 	// Sum by frame, count only values over 30 ms, and ignore paused time.
 	meter.start_test();
