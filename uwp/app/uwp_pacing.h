@@ -11,6 +11,39 @@ namespace uwp_pacing
 	using us = std::uint64_t;
 	using word = std::uint32_t;
 	inline std::atomic<bool> standard{}, active{};
+	// Orthogonal launch-time A/B controls. Balanced is deliberately
+	// conservative: avoid the .55 bulk notification path and request
+	// audio assistance only for an actually late current slot.
+	enum class assist_mode : unsigned { balanced, legacy, bulk, legacy_bulk };
+	inline std::atomic<assist_mode> selected_assist{assist_mode::balanced}, session_assist{assist_mode::balanced};
+	inline constexpr const char* assist_label(assist_mode mode)
+	{
+		switch (mode)
+		{
+		case assist_mode::legacy: return "Legacy";
+		case assist_mode::bulk: return "Balanced + bulk";
+		case assist_mode::legacy_bulk: return "Legacy + bulk";
+		default: return "Balanced";
+		}
+	}
+	inline constexpr assist_mode parse_assist(std::string_view value)
+	{
+		for (auto mode : {assist_mode::legacy, assist_mode::bulk, assist_mode::legacy_bulk})
+			if (value == assist_label(mode)) return mode;
+		return assist_mode::balanced;
+	}
+	inline constexpr bool bulk_enabled(assist_mode mode)
+	{
+		return mode == assist_mode::bulk || mode == assist_mode::legacy_bulk;
+	}
+	inline constexpr bool demand_driven(assist_mode mode)
+	{
+		return mode == assist_mode::balanced || mode == assist_mode::bulk;
+	}
+	inline constexpr bool audio_needed(assist_mode mode, word risk, word holes, bool writing)
+	{
+		return demand_driven(mode) ? (risk & holes) != 0 || writing : risk != 0;
+	}
 	inline std::atomic<word> read_peak{};
 	// Cumulative counters. Sample differences on submission as with audio.
 	inline std::atomic<word> stamp_exits{}, short_monitors{}, late_timers{};
@@ -419,6 +452,7 @@ namespace uwp_pacing
 		reservation_wakes = 0;
 		ppu_prompts = 0;
 		spurs_prompts = handoffs = 0;
+		session_assist = selected_assist.load(std::memory_order_relaxed);
 		active = !standard.load() && uwp_lbp::supported(id, title);
 	}
 
