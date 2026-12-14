@@ -23,6 +23,14 @@ int main()
 		assert(!timer.allow(250'002, 400, 500, true, true));
 	}
 	using namespace uwp_pacing;
+	static_assert(!share_timer_deadline(999, true, 100));
+	static_assert(share_timer_deadline(1000, true, 100));
+	static_assert(share_timer_deadline(16'667, true, 100));
+	static_assert(share_timer_deadline(50'000, true, 100));
+	static_assert(!share_timer_deadline(50'001, true, 100));
+	static_assert(!share_timer_deadline(10'000, false, 100));
+	static_assert(!share_timer_deadline(10'000, true, 99));
+	static_assert(!share_timer_deadline(10'000, true, 101));
 	for (auto mode : {assist_mode::balanced, assist_mode::legacy, assist_mode::bulk, assist_mode::legacy_bulk})
 	{
 		assert(parse_assist(assist_label(mode)) == mode);
