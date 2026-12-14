@@ -312,6 +312,38 @@ int main()
 		local.start_test();
 		assert(!local.trial.writer_hold_max && !local.trial.label_observed);
 	}
+	// Distinguish raw block loss overlapping slow frames from device
+	// rejection and decode failure; ignore counts before the trial or
+	// across pause/resume. The existing cloud row stays unchanged.
+	{
+		uwp_timing::meter local;
+		uwp_gameplay::counters observed{};
+		local.start_test();
+		observed.empty = 10;
+		observed.ring_rejected = 9;
+		local.frame(1, 0, 0, 0, 0, observed.rsx, 0, &observed);
+		observed.empty += 3;
+		observed.partial += 2;
+		observed.ring_rejected += 1;
+		observed.pcm_empty += 2;
+		observed.engine_queries += 1;
+		local.frame(80'001, 0, 0, 0, 0, observed.rsx, 0, &observed);
+		observed.partial += 1;
+		observed.engine_glitches += 2;
+		observed.callback_lock_misses += 1;
+		observed.rejected += 2;
+		local.frame(113'334, 0, 0, 0, 0, observed.rsx, 0, &observed);
+		assert(local.trial.empty == 3 && local.trial.partial == 3);
+		assert(local.trial.audio_stutters == 1 && local.trial.audio_regular == 1);
+		assert(local.trial.ring_rejected == 1 && local.trial.pcm_empty == 2);
+		assert(local.trial.engine_queries == 1 && local.trial.engine_glitches == 2);
+		assert(local.trial.callback_lock_misses == 1 && local.trial.device_rejected == 2);
+		local.gap();
+		observed.empty += 100;
+		observed.engine_glitches += 100;
+		local.frame(10'000'000, 0, 0, 0, 0, observed.rsx, 0, &observed);
+		assert(local.trial.empty == 3 && local.trial.engine_glitches == 2);
+	}
 	// The largest semaphore delay need not be in the longest frame.
 	// Sum by frame, count only values over 30 ms, and ignore paused time.
 	meter.start_test();
