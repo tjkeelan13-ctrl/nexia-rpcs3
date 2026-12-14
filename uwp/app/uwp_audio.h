@@ -121,6 +121,31 @@ namespace uwp_audio
 		}
 	};
 
+	// The host ring is single-producer. When a complete guest block cannot
+	// fit, briefly wait for the device to free space before mixing/advancing.
+	// Do not keep a stalled or disconnected device from progressing forever.
+	struct output_admission
+	{
+		static constexpr u64_t max_hold = 20'000;
+		bool blocked{};
+		u64_t until{};
+		bool wait(u64_t now, bool room, bool operational)
+		{
+			if (room || !operational)
+			{
+				blocked = false;
+				until = 0;
+				return false;
+			}
+			if (!blocked)
+			{
+				blocked = true;
+				until = now + max_hold;
+			}
+			return now < until;
+		}
+	};
+
 	// Observe only the count of very quiet PS3 mixes. A full host queue
 	// can still contain silence. No samples are stored or sent.
 	inline bool quiet_mix(const float* samples, u32_t count)
@@ -194,6 +219,8 @@ namespace uwp_audio
 	{
 		std::atomic<u64_t> requested_us{}, missing_us{};
 		std::atomic<u32_t> short_callbacks{}, empty_blocks{}, partial_blocks{}, mixed_blocks{}, rejected{};
+		// Local stage diagnostics: rejected PCM is not a successful mix.
+		std::atomic<u32_t> ring_rejected{}, ring_holds{}, callback_lock_misses{}, engine_glitches{}, engine_queries{};
 		std::atomic<u32_t> grace_blocks{}, recovered_blocks{}, quiet_blocks{};
 		std::atomic<u32_t> bridged{}, fades{}, front_mix{}, delayed_periods{};
 		std::atomic<u32_t> shallow{}, interrupted{}, catchup{};
