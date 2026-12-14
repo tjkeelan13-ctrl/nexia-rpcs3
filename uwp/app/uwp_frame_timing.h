@@ -18,6 +18,9 @@ namespace uwp_timing
 		std::uint64_t writer_hold_max{}, label_before_max{}, label_after_max{};
 		std::uint32_t sync_misses{}, label_observed{};
 		std::uint64_t empty{}, partial{}, rescued_sound{}, quiet_us{}, media{};
+		std::uint64_t ring_rejected{}, ring_holds{}, callback_lock_misses{}, engine_glitches{}, engine_queries{};
+		std::uint64_t device_rejected{}, pcm_empty{}, pcm_errors{};
+		std::uint32_t audio_stutters{}, audio_regular{};
 		std::uint64_t max_fence{};
 		std::uint32_t fence_late{}, direct{}, batches{};
 
@@ -45,6 +48,8 @@ namespace uwp_timing
 	{
 		std::uint64_t previous{}, last_missing{};
 		std::uint32_t last_empty{}, last_partial{}, last_rescued{}, last_quiet{}, last_media{};
+		std::uint32_t last_ring_rejected{}, last_ring_holds{}, last_lock_misses{}, last_glitches{}, last_queries{};
+		std::uint32_t last_device_rejected{}, last_pcm_empty{}, last_pcm_errors{};
 		uwp_gameplay::submission prior{};
 		window first, current, recent, trial;
 		uwp_continuity::port_gaps streams;
@@ -85,10 +90,25 @@ namespace uwp_timing
 			{
 				const auto returned = audio->sound[uwp_continuity::returned_sound];
 				const auto quiet = audio->sound[uwp_continuity::device_quiet_us];
+				const auto empty = uwp_gameplay::delta(audio->empty, last_empty);
+				const auto partial = uwp_gameplay::delta(audio->partial, last_partial);
 				if (testing && last && now > last && trial.time < 30'000'000)
 				{
-					trial.empty += uwp_gameplay::delta(audio->empty, last_empty);
-					trial.partial += uwp_gameplay::delta(audio->partial, last_partial);
+					trial.empty += empty;
+					trial.partial += partial;
+					if (empty || partial)
+					{
+						if (now - last > 50'000) ++trial.audio_stutters;
+						else ++trial.audio_regular;
+					}
+					trial.ring_rejected += uwp_gameplay::delta(audio->ring_rejected, last_ring_rejected);
+					trial.ring_holds += uwp_gameplay::delta(audio->ring_holds, last_ring_holds);
+					trial.callback_lock_misses += uwp_gameplay::delta(audio->callback_lock_misses, last_lock_misses);
+					trial.engine_glitches += uwp_gameplay::delta(audio->engine_glitches, last_glitches);
+					trial.engine_queries += uwp_gameplay::delta(audio->engine_queries, last_queries);
+					trial.device_rejected += uwp_gameplay::delta(audio->rejected, last_device_rejected);
+					trial.pcm_empty += uwp_gameplay::delta(audio->pcm_empty, last_pcm_empty);
+					trial.pcm_errors += uwp_gameplay::delta(audio->pcm_errors, last_pcm_errors);
 					trial.rescued_sound += uwp_gameplay::delta(returned, last_rescued);
 					trial.writer_hold_max = std::max<std::uint64_t>(trial.writer_hold_max, audio->sound[uwp_continuity::peak_us]);
 					trial.quiet_us += uwp_gameplay::delta(quiet, last_quiet);
@@ -99,6 +119,14 @@ namespace uwp_timing
 				last_rescued = returned;
 				last_quiet = quiet;
 				last_media = audio->media_ticks;
+				last_ring_rejected = audio->ring_rejected;
+				last_ring_holds = audio->ring_holds;
+				last_lock_misses = audio->callback_lock_misses;
+				last_glitches = audio->engine_glitches;
+				last_queries = audio->engine_queries;
+				last_device_rejected = audio->rejected;
+				last_pcm_empty = audio->pcm_empty;
+				last_pcm_errors = audio->pcm_errors;
 			}
 			if (!last || now <= last) return;
 			if (testing && trial.time < 30'000'000)
