@@ -212,6 +212,63 @@ int main()
 	transfer(0x2000, 128);
 	transfer(0x207f, 2);
 	assert(hits == 3);
+	{
+		// Large PUTs can contain a control update in the middle or at
+		// either edge. Deduplicate registrations and never wake a line
+		// outside the write, even with a stale/hash-colliding entry.
+		std::atomic<us> live[6]{};
+		live[0] = 0x2001;
+		live[1] = 0x2082;
+		live[2] = 0x2081;
+		live[3] = 0x2100; // no waiter count
+		live[4] = 0x4001;
+		live[5] = 0x2181;
+		unsigned checks = 0;
+		std::array<word, 6> woke{};
+		unsigned count = 0;
+		auto bulk = [&](word addr, word size)
+		{
+			count = checks = 0;
+			wake_bulk_reservations(addr, size, live, [&](word line)
+			{
+				++checks;
+				return line != 0x2180;
+			}, [&](word line) { woke[count++] = line; });
+		};
+		bulk(0x207f, 0x102);
+		assert(checks == 3 && count == 2 && woke[0] == 0x2000 && woke[1] == 0x2080);
+		bulk(0x2080, 0x100);
+		assert(checks == 1 && count == 1 && woke[0] == 0x2080);
+		bulk(0x2000, 0x4000);
+		assert(checks == 4 && count == 3 && woke[2] == 0x4000);
+		for (word size : {0u, 128u, 0x4001u})
+		{
+			bulk(0x2000, size);
+			assert(!checks && !count);
+		}
+		bulk(0xbfffff80u, 256);
+		assert(!checks && !count);
+		bulk(UINT32_MAX - 1u, 256);
+		assert(!checks && !count);
+		// Exercise changing registration sets, partial overlaps and the
+		// entire legal transfer range against a byte-range oracle.
+		for (unsigned i = 0; i < 1024; ++i)
+		{
+			const word addr = 0x1000 + (i * 97u % 0x2000u);
+			const word size = 129 + (i * 131u % (0x4000u - 128u));
+			for (unsigned j = 0; j < 6; ++j)
+				live[j] = (0x1000 + ((i * 13u + j * 17u) % 96u) * 128u) | ((i + j) % 3u);
+			bulk(addr, size);
+			for (unsigned j = 0; j < 6; ++j)
+			{
+				const word entry = static_cast<word>(live[j].load());
+				const word line = entry & ~127u;
+				const bool expected = (entry & 127u) && line < addr + size && line + 128 > addr && line != 0x2180;
+				assert((std::find(woke.begin(), woke.begin() + count, line) != woke.begin() + count) == expected);
+			}
+			assert(checks <= 6 && count <= checks);
+		}
+	}
 	label_history recent;
 	for (unsigned i = 0; i < 12; ++i) recent.remember(0x2000 + i * 16, 1, true);
 	assert(!recent.known(0x2000, 2) && recent.known(0x2040, 2));
