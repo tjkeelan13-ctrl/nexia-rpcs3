@@ -733,6 +733,16 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 		m_config.supports_hw_a2one = m_device->get_alpha_to_one_support();
 	}
 
+#ifdef RPCS3_UWP
+	// LBP's Pod glass relies on the RSX multisample/deferred lighting path.
+	// Record the actual configuration once; do not enable costly strict
+	// resolve or change sampling automatically without console evidence.
+	rsx_log.notice("UWP transparency diagnostics: MSAA mode=%u alpha-to-one=%u hardware MSAA resolve=%u color writeback=%u resolution scale=%u",
+		static_cast<u32>(g_cfg.video.antialiasing_level.get()), static_cast<u32>(m_device->get_alpha_to_one_support()),
+		static_cast<u32>(!!g_cfg.video.force_hw_MSAA_resolve), static_cast<u32>(!!g_cfg.video.write_color_buffers),
+		static_cast<u32>(g_cfg.video.resolution_scale_percent.get()));
+#endif
+
 	// Framebufferless rendering. Zero-attachment subpasses can only rasterize at the sample counts reported for them.
 	const VkSampleCountFlags required_sample_counts = (g_cfg.video.antialiasing_level == msaa_level::_auto)
 		? VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT
