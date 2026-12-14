@@ -59,6 +59,44 @@ namespace
 int main()
 {
 	{
+		using namespace uwp_continuity;
+		// A recovered independent producer can sustain a new late block
+		// within the former retry window. Vary its arrival deterministically.
+		for (unsigned j = 0; j < 256; ++j)
+		{
+			counters before_stats, after_stats, silence_stats;
+			writer_guard original;
+			for (unsigned i = 1; i <= 10; ++i)
+				original.finish(i * 5333, 3, 0, 3, before_stats);
+			original.lanes[1].retry = 500'000;
+			original.lanes[1].misses = 2;
+			auto resumed = original, silent = original, interrupted = original;
+			for (unsigned i = 0; i < 4; ++i)
+			{
+				const auto t = 60'000 + i * 5333;
+				original.finish(t, 3, 0, 3, before_stats);
+				resumed.finish(t, 3, 0, 3, after_stats, 2);
+				silent.finish(t, 3, 0, 1, silence_stats, 2);
+				interrupted.finish(t, 3, i == 2 ? 2 : 0, i == 2 ? 1 : 3, silence_stats, 2);
+				if (i < 3) assert(resumed.lanes[1].retry == 500'000);
+			}
+			assert(original.lanes[1].retry == 500'000);
+			assert(silent.lanes[1].retry == 500'000 && interrupted.lanes[1].retry == 500'000);
+			assert(!resumed.lanes[1].retry && !resumed.lanes[1].misses);
+			const us delay = 1000 + (j * 997u) % 20'000u;
+			assert(!original.check(90'000, 180'000, 3, 2, 0, false, false, before_stats));
+			original.finish(90'000, 3, 2, 1, before_stats);
+			assert(resumed.check(90'000, 180'000, 3, 2, 0, false, false, after_stats));
+			assert(!resumed.check(90'000 + delay, 180'000 - delay, 3, 0, 0, false, false, after_stats));
+			resumed.finish(90'000 + delay, 3, 0, 3, after_stats);
+			assert(before_stats.read()[returned_sound] == 0 && after_stats.read()[returned_sound] == 1);
+			assert(before_stats.read()[ports + stride + missing] == 1);
+			assert(after_stats.read()[ports + stride + missing] == 0);
+		}
+		std::puts("Writer restart: recovered all 256 modeled late blocks; silent/interrupted lanes retain backoff");
+	}
+
+	{
 		uwp_audio::output_admission gate;
 		assert(!gate.wait(100, true, true));
 		assert(gate.wait(200, false, true));
