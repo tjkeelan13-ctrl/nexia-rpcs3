@@ -106,6 +106,54 @@ static void test_shader_io()
 	assert(next_game.fragment.read(0, open).size() == 32 && opened == 196);
 }
 
+static void test_spu_order_and_sections()
+{
+	struct program
+	{
+		unsigned address;
+		std::vector<unsigned> data;
+		bool operator<(const program& rhs) const { return data < rhs.data; }
+		bool operator==(const program& rhs) const { return data == rhs.data; }
+	};
+	std::vector<program> old_order;
+	for (unsigned i = 0; i < 2048; ++i)
+	{
+		std::vector<unsigned> data(1 + (i * 17) % 31, (i * 37) % 13);
+		data.back() = i % 7;
+		old_order.push_back({i * 4, std::move(data)});
+	}
+	auto new_order = old_order;
+	std::sort(old_order.begin(), old_order.end());
+	old_order.erase(std::unique(old_order.begin(), old_order.end()), old_order.end());
+	std::stable_sort(old_order.begin(), old_order.end(),
+		[](const auto& a, const auto& b) { return a.data.size() > b.data.size(); });
+	uwp_spu::order_cached_programs(new_order);
+	assert(new_order == old_order); // equal code is relocatable, not equal addresses
+	std::vector<program> empty;
+	uwp_spu::order_cached_programs(empty);
+	assert(empty.empty());
+
+	struct section { std::vector<unsigned> funcs; };
+	std::vector<section> sections(1024);
+	std::size_t total = 0;
+	for (std::size_t i = 0; i < sections.size(); ++i)
+	{
+		sections[i].funcs.resize(i % 11);
+		total += sections[i].funcs.size();
+	}
+	const uwp_spu::section_index<section> index(sections);
+	std::size_t offset = 0;
+	for (const auto& sec : sections)
+		for (std::size_t j = 0; j < sec.funcs.size(); ++j)
+		{
+			const auto hit = index.find(offset++);
+			assert(hit.section == &sec && hit.index == j);
+		}
+	assert(offset == total && !index.find(total).section && !index.find(total + 1).section);
+	const uwp_spu::section_index<section> no_sections(std::vector<section>{});
+	assert(!no_sections.find(0).section);
+}
+
 static void test_spu_startup()
 {
 	using batch = uwp_spu::startup_batch;
@@ -245,6 +293,7 @@ int main()
 
 	test_pipeline_expiry();
 	test_shader_io();
+	test_spu_order_and_sections();
 	test_spu_startup();
 	test_sticks();
 	using namespace uwp_xmb;
