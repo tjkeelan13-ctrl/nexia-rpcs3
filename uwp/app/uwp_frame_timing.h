@@ -17,7 +17,12 @@ namespace uwp_timing
 		std::uint64_t sync_max{}, single_max{};
 		std::uint64_t writer_hold_max{}, label_before_max{}, label_after_max{};
 		std::uint32_t sync_misses{}, label_observed{};
-		std::uint64_t empty{}, partial{}, rescued_sound{}, quiet_us{}, media{};
+		std::uint64_t empty{}, partial{}, mixed{}, rescued_sound{}, quiet_us{}, media{};
+		double complete_percent() const
+		{
+			const auto blocks = mixed + empty;
+			return blocks ? 100.0 * (mixed - std::min(partial, mixed)) / blocks : 0.0;
+		}
 		std::uint64_t ring_rejected{}, ring_holds{}, callback_lock_misses{}, engine_glitches{}, engine_queries{};
 		std::uint64_t device_rejected{}, pcm_empty{}, pcm_errors{};
 		std::uint32_t audio_stutters{}, audio_regular{};
@@ -47,7 +52,7 @@ namespace uwp_timing
 	struct meter
 	{
 		std::uint64_t previous{}, last_missing{};
-		std::uint32_t last_empty{}, last_partial{}, last_rescued{}, last_quiet{}, last_media{};
+		std::uint32_t last_empty{}, last_partial{}, last_mixed{}, last_rescued{}, last_quiet{}, last_media{};
 		std::uint32_t last_ring_rejected{}, last_ring_holds{}, last_lock_misses{}, last_glitches{}, last_queries{};
 		std::uint32_t last_device_rejected{}, last_pcm_empty{}, last_pcm_errors{};
 		uwp_gameplay::submission prior{};
@@ -96,6 +101,7 @@ namespace uwp_timing
 				{
 					trial.empty += empty;
 					trial.partial += partial;
+					trial.mixed += uwp_gameplay::delta(audio->mixed, last_mixed);
 					if (empty || partial)
 					{
 						if (now - last > 50'000) ++trial.audio_stutters;
@@ -116,6 +122,7 @@ namespace uwp_timing
 				}
 				last_empty = audio->empty;
 				last_partial = audio->partial;
+				last_mixed = audio->mixed;
 				last_rescued = returned;
 				last_quiet = quiet;
 				last_media = audio->media_ticks;
