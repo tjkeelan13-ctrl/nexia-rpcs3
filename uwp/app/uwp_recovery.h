@@ -185,9 +185,12 @@ namespace uwp_recovery
 		// A continuously dormant port must not leave the active port
 		// behind forever after a scheduling interruption. Use the slow
 		// catch-up rate for event-driven writers without a successor.
-		bool dormant(unsigned absent, unsigned supplied, unsigned ahead) const
+		bool dormant(unsigned absent, unsigned supplied, unsigned ahead, unsigned protected_writers = 0) const
 		{
-			return missing == absent && supplied && repeats >= ((ahead & supplied) == supplied ? 8u : 16u);
+			// Do not accelerate through a hole in a recently audible
+			// producer that still has a chance to deliver its current block.
+			return !(absent & protected_writers) && missing == absent && supplied &&
+				repeats >= ((ahead & supplied) == supplied ? 8u : 16u);
 		}
 
 		us period(us last, us samples, us rate, us queued, us ceiling, bool complete, bool ahead)
