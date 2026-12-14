@@ -802,7 +802,7 @@ namespace
 		{
 			std::lock_guard lock(g_frame_mutex);
 			g_frame_timing.gap();
-			if (g_guest_trace.capturing) uwp_guest_trace::start();
+			if (g_guest_trace.capturing) { g_guest_trace.cpu = {}; uwp_guest_trace::start(); }
 			uwp_diagnostics::paused = false;
 		};
 		g_emu_callbacks.on_stop = []()
@@ -1597,6 +1597,63 @@ namespace
 		});
 	}
 
+	// Sample host CPU time independently of guest readiness, only during the manual trial.
+	void sample_guest_cpu()
+	{
+		static std::unordered_map<u32, u64> prior, next;
+		static u32 old_epoch = 0;
+		static u64 last = 0;
+		const auto epoch = uwp_guest_trace::current();
+		if (!(epoch & 1u)) return;
+		const u64 now = get_system_time();
+		if (epoch != old_epoch)
+		{
+			old_epoch = epoch;
+			last = 0;
+			prior.clear();
+		}
+		if (last && now - last < 100'000) return;
+		uwp_guest_trace::cpu_sample sample{};
+		sample.interval = last ? now - last : 0;
+		next.clear();
+		const auto observe = [&](u32 id, auto& thread, bool spu)
+		{
+			const auto flags = +thread.state;
+			if (!is_stopped(flags))
+			{
+				const bool blocked = !!(flags & (cpu_flag::wait + cpu_flag::pause + cpu_flag::suspend));
+				if (spu) (blocked ? sample.spu_wait : sample.spu_ready)++;
+				else (blocked ? sample.ppu_wait : sample.ppu_ready)++;
+			}
+			const auto time = thread_ctrl::get_cpu_time_us(thread);
+			if (time)
+			{
+				next[id] = time;
+				if (const auto it = prior.find(id); it != prior.end() && time >= it->second)
+				{
+					if (spu) { sample.spu_time += time - it->second; ++sample.spu_valid; }
+					else { sample.ppu_time += time - it->second; ++sample.ppu_valid; }
+				}
+			}
+		};
+		idm::select<named_thread<ppu_thread>>([&](u32 id, ppu_thread& ppu)
+		{
+			observe(id, static_cast<named_thread<ppu_thread>&>(ppu), false);
+		});
+		idm::select<named_thread<spu_thread>>([&](u32 id, spu_thread& spu)
+		{
+			observe(id, static_cast<named_thread<spu_thread>&>(spu), true);
+		});
+		prior.swap(next);
+		last = now;
+		std::lock_guard lock(g_frame_mutex);
+		if (g_guest_trace.capturing && epoch == uwp_guest_trace::current())
+		{
+			sample.sampled_at = g_frame_timing.trial.time;
+			g_guest_trace.cpu = sample;
+		}
+	}
+
 	// Startup stall diagnosis: while emulation runs and no new frame arrived for a second, log
 	// once a second (up to 20 times per stall) where each PPU thread is.
 	void report_stall(u32 ticks)
@@ -1612,6 +1669,7 @@ namespace
 			return;
 		}
 
+		sample_guest_cpu();
 		u64 serial;
 		{
 			std::lock_guard lock(g_frame_mutex);
@@ -2493,6 +2551,9 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 				sample.pcm_errors = uwp_gameplay::delta(counts.pcm_errors, m.last_pcm_errors);
 				sample.ring_lost = uwp_gameplay::delta(counts.ring_rejected, m.last_ring_rejected);
 				sample.host_missing = uwp_gameplay::delta(counts.missing, m.last_missing);
+				sample.queue_samples = uwp_gameplay::delta(counts.queue_samples, m.last_queue_samples);
+				if (sample.queue_samples)
+					sample.queue_us = uwp_gameplay::delta(counts.queue_us, m.last_queue_us) / sample.queue_samples;
 				sample.compilers = spu_thread::g_spu_work_count.load();
 				sample.new_spu = counts.spu >= m.last_spu ? counts.spu - m.last_spu : 0;
 				sample.new_pipelines = counts.pipelines >= m.last_pipelines ? counts.pipelines - m.last_pipelines : 0;
