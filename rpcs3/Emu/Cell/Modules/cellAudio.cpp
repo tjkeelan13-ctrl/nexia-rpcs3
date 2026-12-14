@@ -1427,16 +1427,17 @@ void cell_audio_thread::operator()()
 					const bool ahead = (m_uwp_ahead & m_uwp_started_mask) == m_uwp_started_mask;
 					m_dynamic_period = mixer_clock.ready_period(cfg.audio_block_period, enqueued_playtime, recovery.target, ahead);
 				}
+				const u32 at_risk = cfg.uwp_lbp_media ?
+					writers.at_risk(m_uwp_missing_mask) & m_uwp_started_mask & ~m_uwp_ahead : 0;
 				const bool dormant = cfg.uwp_lbp_media && media.dormant(m_uwp_missing_mask,
-					m_uwp_started_mask & ~m_uwp_missing_mask, m_uwp_ahead);
+					m_uwp_started_mask & ~m_uwp_missing_mask, m_uwp_ahead, at_risk);
 				if (cfg.uwp_lbp_media && media.select(timestamp, active_ports,
 					uwp_diagnostics::video_decoded.load(std::memory_order_relaxed),
 					uwp_audio::totals.pcm_ready.load(std::memory_order_relaxed)))
 				{
 					// Do not abandon a missing writer after its first block.
 					// Workers share the same bounded handoff budget with RSX.
-					uwp_pacing::update_audio(timestamp,
-						(writers.at_risk(m_uwp_missing_mask) & m_uwp_started_mask & ~m_uwp_ahead) != 0);
+					uwp_pacing::update_audio(timestamp, at_risk != 0);
 					const bool complete = m_uwp_started_mask && (!untouched || dormant) && !in_progress &&
 						!incomplete && !m_uwp_queue_pressure && !m_uwp_near_wrap;
 					const bool ahead = (m_uwp_ahead & m_uwp_started_mask) == m_uwp_started_mask;
