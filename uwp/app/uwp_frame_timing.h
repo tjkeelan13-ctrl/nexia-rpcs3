@@ -51,7 +51,8 @@ namespace uwp_timing
 
 	struct meter
 	{
-		std::uint64_t previous{}, last_missing{};
+		std::uint64_t previous{}, last_missing{}, last_queue_us{};
+		std::uint32_t last_queue_samples{};
 		std::uint32_t last_empty{}, last_partial{}, last_mixed{}, last_rescued{}, last_quiet{}, last_media{};
 		std::uint32_t last_ring_rejected{}, last_ring_holds{}, last_lock_misses{}, last_glitches{}, last_queries{};
 		std::uint32_t last_device_rejected{}, last_pcm_empty{}, last_pcm_errors{};
@@ -126,6 +127,8 @@ namespace uwp_timing
 				last_rescued = returned;
 				last_quiet = quiet;
 				last_media = audio->media_ticks;
+				last_queue_us = audio->queue_us;
+				last_queue_samples = audio->queue_samples;
 				last_ring_rejected = audio->ring_rejected;
 				last_ring_holds = audio->ring_holds;
 				last_lock_misses = audio->callback_lock_misses;
