@@ -1446,7 +1446,8 @@ void spu_cache::initialize(bool build_existing_cache)
 				}
 			}
 		};
-		named_thread_group finalizers("SPU Dispatch ", count - 1, finish_prefixes);
+		// Pass an owned callable to named_thread_group, whose constructor takes an rvalue.
+		named_thread_group finalizers("SPU Dispatch ", count - 1, [&finish_prefixes]() { finish_prefixes(); });
 		finish_prefixes();
 		finalizers.join();
 	}
