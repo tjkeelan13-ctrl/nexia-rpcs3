@@ -91,6 +91,36 @@ namespace uwp_audio
 		return queued_us <= 10'000 ? period : period + period / 2;
 	}
 
+	// A moving tag means a producer may still be filling this exact block.
+	// Keep the old four-period grace where possible, but after a scheduling
+	// stall give a newly observed write up to two fresh periods. Never
+	// restart the deadline or spend the device's last two callbacks.
+	struct partial_write_guard
+	{
+		static constexpr u64_t floor = 26'000;
+		bool checked{};
+		u64_t until{};
+
+		bool wait(u64_t now, u64_t last, u64_t period, u64_t queued, bool pressure)
+		{
+			if (pressure || queued <= floor + 500)
+			{
+				checked = true;
+				until = 0;
+				return false;
+			}
+			if (!checked)
+			{
+				checked = true;
+				const u64_t elapsed = now >= last ? now - last : 0;
+				const u64_t remaining = elapsed < 4 * period ? 4 * period - elapsed : 0;
+				const u64_t limit = std::min<u64_t>(24'000, std::max(remaining, 2 * period));
+				until = now + std::min(limit, queued - floor);
+			}
+			return now < until;
+		}
+	};
+
 	// Observe only the count of very quiet PS3 mixes. A full host queue
 	// can still contain silence. No samples are stored or sent.
 	inline bool quiet_mix(const float* samples, u32_t count)
