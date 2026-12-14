@@ -21,6 +21,7 @@
 #include "Emu/Cell/SPUThread.h"
 #include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_pacing.h"
+#include "uwp/app/uwp_guest_trace.h"
 #include "uwp/app/uwp_recovery.h"
 #endif
 #include "util/video_provider.h"
@@ -1537,6 +1538,7 @@ void cell_audio_thread::operator()()
 					operational && ringbuffer->is_playing()))
 				{
 					if (!was_blocked) ++uwp_audio::totals.ring_holds;
+					uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_ring, [] { return get_system_time(); });
 					thread_ctrl::wait_for(1000);
 					continue;
 				}
@@ -1610,6 +1612,7 @@ void cell_audio_thread::operator()()
 					ringbuffer->get_enqueued_playtime(), m_uwp_queue_pressure || m_uwp_near_wrap))
 			{
 				uwp_pacing::update_audio(get_system_time(), true);
+				uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_partial, [] { return get_system_time(); });
 				thread_ctrl::wait_for(500);
 				continue;
 			}
@@ -1625,6 +1628,7 @@ void cell_audio_thread::operator()()
 				grace.guarded |= writers.protect;
 				if (uwp_pacing::demand_driven(uwp_pacing::session_assist.load(std::memory_order_relaxed)))
 					uwp_pacing::update_audio(get_system_time(), true);
+				uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_writer, [] { return get_system_time(); });
 				thread_ctrl::wait_for(500);
 				continue;
 			}
