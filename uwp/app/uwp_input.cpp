@@ -224,6 +224,7 @@ namespace
 					slots[s]->Release();
 					slots[s] = nullptr;
 					join_down[s] = false;
+					uwp_profiles::clear_join(s);
 				}
 			}
 
@@ -454,7 +455,7 @@ void uwp_input_menu_capture(bool open)
 	pads.gate.set_menu(open);
 	for (auto& packet : pads.packet) ++packet;
 	pads.join_down.fill(false);
-	uwp_profiles::last_join = 0;
+	uwp_profiles::clear_joins();
 }
 
 DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
@@ -639,7 +640,7 @@ bool uwp_couch::swap_controllers(unsigned a, unsigned b)
 	state.gate.require_release(a);
 	state.gate.require_release(b);
 	state.join_down[a] = state.join_down[b] = false;
-	uwp_profiles::last_join = 0;
+	uwp_profiles::clear_joins();
 	return true;
 }
 
