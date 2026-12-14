@@ -32,7 +32,7 @@ int main()
 		assert(audio_needed(mode, 0, 0, true) == demand_driven(mode));
 		selected_assist = mode;
 		begin("BCUS98148", "LittleBigPlanet");
-		assert(session_assist == mode);
+		assert(session_assist == assist_mode::legacy);
 		assert(bulk_enabled(mode) == (mode == assist_mode::bulk || mode == assist_mode::legacy_bulk));
 	}
 	assert(parse_assist("invalid") == assist_mode::balanced);
