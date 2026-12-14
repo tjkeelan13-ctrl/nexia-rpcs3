@@ -48,6 +48,8 @@ int main()
 	const auto game = users.path(1) + "savedata/GAME/";
 	fs::create_directories(game);
 	std::ofstream(game + "PARAM.SFO") << "original";
+	std::ofstream(game + "COSTUME.DAT") << "player-one-costume";
+	std::ofstream(game + "PROGRESS.DAT") << "player-one-level";
 	std::ofstream(users.path(1) + "localusername") << "User";
 	assert(users.load() == original);
 	assert(users.scan().users.at(1).saves == 1);
@@ -107,6 +109,8 @@ int main()
 	assert(state_root("states/", 1) == "states/" && state_root("states/", 3) == "states/profiles/00000003/");
 	fs::create_directories(users.path(3) + "savedata/GAME");
 	std::ofstream(users.path(3) + "savedata/GAME/PARAM.SFO") << "other";
+	std::ofstream(users.path(3) + "savedata/GAME/COSTUME.DAT") << "maya-costume";
+	std::ofstream(users.path(3) + "savedata/GAME/PROGRESS.DAT") << "maya-level";
 	assert(users.rename(users.scan(), 1, "PlayerOne"));
 	assert(users.scan().name(1) == "PlayerOne" && users.disk.read(game + "PARAM.SFO", 16) == "original");
 	assert(!users.save({1,3,3,0}) && !users.save({1,4,0,0}) && users.load() == slots);
@@ -124,6 +128,10 @@ int main()
 	assert(assign(slots, 2, 0) && !slots[2] && assign(slots, 0, 3) && users.save(slots));
 	assert(users.disk.read(users.path(3) + "savedata/GAME/PARAM.SFO", 16) == "other");
 	assert(users.disk.read(game + "PARAM.SFO", 16) == "original");
+	assert(users.disk.read(game + "COSTUME.DAT", 64) == "player-one-costume");
+	assert(users.disk.read(game + "PROGRESS.DAT", 64) == "player-one-level");
+	assert(users.disk.read(users.path(3) + "savedata/GAME/COSTUME.DAT", 64) == "maya-costume");
+	assert(users.disk.read(users.path(3) + "savedata/GAME/PROGRESS.DAT", 64) == "maya-level");
 	const auto before_removal = users.scan();
 	fs::remove(users.path(3) + "localusername");
 	assert(!users.rename(before_removal, 3, "Gone"));
