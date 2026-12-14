@@ -1901,6 +1901,17 @@ void lv2_obj::cleanup()
 void lv2_obj::schedule_all(u64 current_time)
 {
 	auto it = std::find(g_to_notify, std::end(g_to_notify), std::add_pointer_t<const void>{});
+#ifdef RPCS3_UWP
+	// schedule_all is serialized by g_mutex. Track time waiting for
+	// suspend acknowledgments separately from a guest's event wait.
+	static uwp_guest_trace::gate_observer gate;
+	const auto trace_epoch = uwp_guest_trace::current();
+	if (trace_epoch & 1u)
+		gate.observe(trace_epoch, get_system_time(), g_pending != 0 && g_scheduler_ready && g_ppu);
+	// The caller can have sampled guest time before waiting on g_mutex.
+	// Do not postpone an already-due deadline using that stale timestamp.
+	if (!g_waiting.empty()) current_time = get_guest_system_time();
+#endif
 
 	if (!g_pending && g_scheduler_ready)
 	{
@@ -1949,6 +1960,10 @@ void lv2_obj::schedule_all(u64 current_time)
 		if (pair->first <= current_time)
 		{
 			const auto target = pair->second;
+#ifdef RPCS3_UWP
+			if (trace_epoch & 1u)
+				uwp_guest_trace::record(uwp_guest_trace::timer_dispatch, trace_epoch, current_time - pair->first);
+#endif
 			g_waiting.pop_front();
 
 			if (target != cpu_thread::get_current())
@@ -2184,6 +2199,10 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 
 			if (end_time <= guest_start)
 			{
+#ifdef RPCS3_UWP
+				if (is_usleep && g_cfg.core.clocks_scale == 100)
+					uwp_guest_trace::record(uwp_guest_trace::timer_late, trace_epoch, guest_start - end_time);
+#endif
 				return true;
 			}
 
@@ -2200,6 +2219,10 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 
 	// Clamp
 	usec = std::min<u64>(usec, max_timeout);
+#ifdef RPCS3_UWP
+	if (cpu && is_usleep)
+		uwp_guest_trace::record(uwp_guest_trace::timer_request, trace_epoch, usec);
+#endif
 
 	u64 passed = 0;
 
@@ -2314,8 +2337,14 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 		passed = get_system_time() - start_time;
 	}
 #ifdef RPCS3_UWP
-	if (cpu && is_usleep && passed > usec)
-		uwp_guest_trace::record(uwp_guest_trace::timer_late, trace_epoch, passed - usec);
+	if (cpu && is_usleep)
+	{
+		// A timeout can be observed via notify rather than an OS timeout.
+		// Sample the actual return time for either delivery path.
+		passed = get_system_time() - start_time;
+		if (passed > usec)
+			uwp_guest_trace::record(uwp_guest_trace::timer_late, trace_epoch, passed - usec);
+	}
 	if (cpu && is_usleep && usec <= 1'000 && passed > usec + 1'000 && uwp_pacing::active.load(std::memory_order_relaxed))
 	{
 		uwp_pacing::late_timers.fetch_add(1, std::memory_order_relaxed);
