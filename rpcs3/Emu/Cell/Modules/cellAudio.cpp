@@ -353,7 +353,10 @@ void audio_ringbuffer::commit_data(f32* buf, u32 sample_cnt)
 		// The 20 ms headroom normally keeps the producer away from a
 		// full ring. Count real commits only, never priming silence.
 		const auto bytes = sample_cnt_out * cfg.audio_sample_size;
-		if (cb_ringbuf.push(buf, bytes) == bytes && playing)
+		const auto accepted = cb_ringbuf.push(buf, bytes);
+		if (accepted != bytes)
+			uwp_audio::totals.ring_rejected.fetch_add(1, std::memory_order_relaxed);
+		else if (playing)
 			uwp_audio::totals.direct_blocks.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
@@ -1116,6 +1119,7 @@ void cell_audio_thread::operator()()
 	uwp_recovery::media_clock media;
 	uwp_continuity::writer_guard writers;
 	uwp_audio::partial_write_guard partial_write;
+	uwp_audio::output_admission output_gate;
 	bool limited = false;
 	u32 previous_missing = 0;
 	u32 restarted = 0;
@@ -1133,6 +1137,8 @@ void cell_audio_thread::operator()()
 		if (!missing && !sound) uwp_pacing::record(uwp_pacing::quiet_writes);
 		if (sound & previous_missing) uwp_pacing::record(uwp_pacing::late_releases);
 		previous_missing = missing;
+		if (!missing && uwp_pacing::demand_driven(uwp_pacing::session_assist.load(std::memory_order_relaxed)))
+			uwp_pacing::update_audio(0, false);
 		uwp_continuity::local_ports.push(m_uwp_started_mask, missing, sound, std::exchange(restarted, 0u));
 		// Use the actual commit time for host recovery bookkeeping.
 		// The guest block timestamp remains unchanged.
@@ -1288,6 +1294,7 @@ void cell_audio_thread::operator()()
 					media = {};
 					writers = {};
 					partial_write = {};
+					output_gate = {};
 					previous_missing = 0;
 					restarted = 0;
 					uwp_pacing::update_audio(0, false);
@@ -1520,6 +1527,21 @@ void cell_audio_thread::operator()()
 				continue;
 			}
 
+#ifdef RPCS3_UWP
+			if (cfg.uwp_lbp_media)
+			{
+				// Do not clear the guest slot if the complete PCM block
+				// cannot be committed. Only the device drains this ring.
+				const bool was_blocked = output_gate.blocked;
+				if (output_gate.wait(get_system_time(), ringbuffer->has_block_space(),
+					operational && ringbuffer->is_playing()))
+				{
+					if (!was_blocked) ++uwp_audio::totals.ring_holds;
+					thread_ctrl::wait_for(1000);
+					continue;
+				}
+			}
+#endif
 			// Fast path for 0 ports active
 			if (active_ports == 0)
 			{
@@ -1601,6 +1623,8 @@ void cell_audio_thread::operator()()
 			{
 				grace.waiting |= writers.protect;
 				grace.guarded |= writers.protect;
+				if (uwp_pacing::demand_driven(uwp_pacing::session_assist.load(std::memory_order_relaxed)))
+					uwp_pacing::update_audio(get_system_time(), true);
 				thread_ctrl::wait_for(500);
 				continue;
 			}
