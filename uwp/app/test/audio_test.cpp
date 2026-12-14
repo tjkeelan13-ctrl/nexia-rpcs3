@@ -59,6 +59,19 @@ namespace
 int main()
 {
 	{
+		uwp_audio::output_admission gate;
+		assert(!gate.wait(100, true, true));
+		assert(gate.wait(200, false, true));
+		assert(gate.wait(20'199, false, true));
+		assert(!gate.wait(20'200, false, true));
+		assert(!gate.wait(200'000, false, true)); // no unbounded rearm
+		assert(!gate.wait(201'000, true, true));
+		assert(gate.wait(202'000, false, true));
+		assert(!gate.wait(203'000, false, false));
+		assert(!gate.blocked);
+		assert(gate.wait(204'000, false, true));
+	}
+	{
 		using namespace uwp_continuity;
 		constexpr us period = 5333;
 		mix_dependency_budget budget;
