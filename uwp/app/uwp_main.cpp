@@ -2365,11 +2365,13 @@ std::string uwp_timing::test_summary()
 			gap.port, gap.length * 256. / 48., gap.missing_blocks * 256. / 48.);
 	}
 	if (w.media)
-		fmt::append(detail, "\nWriter hold max %.1f ms", w.writer_hold_max / 1000.);
+		fmt::append(detail, "\n%s | Hold %.1f ms | Audio gaps in %u/%u slow frames", uwp_pacing::assist_label(uwp_pacing::session_assist.load()), w.writer_hold_max / 1000., w.audio_stutters, w.slow);
 	if (w.label_observed)
 		fmt::append(detail, "\nLabel first write max %.1f ms / after %.1f ms (%u)", w.label_before_max / 1000., w.label_after_max / 1000., w.label_observed);
 	else
 		fmt::append(detail, "\nNo label write observed");
+	fmt::append(detail, "\nPCM empty/error %u/%u | Ring lost/held %u/%u", w.pcm_empty, w.pcm_errors, w.ring_rejected, w.ring_holds);
+	fmt::append(detail, "\nDevice glitches %u (%u polls) | Lock/reject %u/%u", w.engine_glitches, w.engine_queries, w.callback_lock_misses, w.device_rejected);
 	return fmt::format("%.1f FPS    Max %.3f ms    %s\n%u gaps >50 ms    %u >100 ms    Audio short %.1f ms\n"
 		"Sync max %.3f ms    %u >30 ms    Single %.3f ms\n%s",
 		w.fps(), w.longest / 1000., w.slow ? "Over target" : "50 ms target met",
