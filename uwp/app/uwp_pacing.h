@@ -117,6 +117,31 @@ namespace uwp_pacing
 		return active.load(std::memory_order_relaxed) && (signal_pending() || audio_pending(now));
 	}
 
+	// An idle FIFO can wait for PUT directly instead of parking for an
+	// entire host scheduler tick. Bound the extra monitor time across
+	// repeated empty reads, and keep the ordinary backoff on exhaustion.
+	struct fifo_probe_budget
+	{
+		static constexpr us interval = 33'333;
+		static constexpr us max_residency = 2'000;
+		static constexpr us probe = 100;
+		us refill_at{}, remaining{};
+
+		bool take(us now, bool enabled, bool hardware, word sleep_us, bool waiting_for_put)
+		{
+			if (!enabled || !hardware || sleep_us != 200 || !waiting_for_put) return false;
+			if (now >= refill_at)
+			{
+				refill_at = now + interval;
+				remaining = max_residency;
+			}
+			if (remaining < probe) return false;
+			remaining -= probe;
+			return true;
+		}
+	};
+	inline thread_local fifo_probe_budget fifo_probe;
+
 	// A recent writer or a woken worker may monitor its next reservation.
 	// Productive handoffs earn another check, up to 720 us / 33 ms.
 	struct producer_budget
