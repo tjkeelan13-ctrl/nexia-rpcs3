@@ -15,6 +15,7 @@
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
 #include "uwp_couch.h"
+#include "uwp_input.h"
 #include "uwp_profile_store.h"
 #include "uwp_recovery.h"
 #include "uwp_pacing.h"
