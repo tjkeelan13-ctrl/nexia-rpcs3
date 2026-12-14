@@ -5480,6 +5480,22 @@ usz spu_thread::register_cache_line_waiter(u32 addr)
 
 		for (usz i = 0; i < std::size(g_spu_waiters_by_value); i++)
 		{
+#ifdef RPCS3_UWP
+			// Read unrelated cache lines without requesting exclusive ownership.
+			// A conflicting registration retries the same bounded outer loop.
+			auto& slot = g_spu_waiters_by_value[i];
+			const u64 old = slot.load();
+			if (!old)
+			{
+				if (empty_it == umax) empty_it = i;
+				continue;
+			}
+			if ((old & -128) == value && (old & 127) < 127 &&
+				slot.compare_and_swap_test(old, old + 1))
+			{
+				return i;
+			}
+#else
 			auto [old, ok] = g_spu_waiters_by_value[i].fetch_op([&](u64& x)
 			{
 				if (x == 0)
@@ -5501,6 +5517,7 @@ usz spu_thread::register_cache_line_waiter(u32 addr)
 			{
 				return i;
 			}
+#endif
 		}
 
 		if (empty_it == umax)
