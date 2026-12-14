@@ -1,0 +1,162 @@
+name: Publish successful Xbox beta
+
+on:
+  workflow_run:
+    workflows: ["Xbox beta package"]
+    branches: [xbox/first-run-and-cache]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Xbox beta workflow run ID to publish
+        required: true
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-xbox-beta.yml'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      EVENT: ${{ github.event_name }}
+      COMPLETED_RUN: ${{ github.event.workflow_run.id }}
+      REQUESTED_RUN: ${{ inputs.run_id }}
+    steps:
+      - name: Validate signed packages and publish public prereleases
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, hashlib, json, os, pathlib, re, subprocess, tempfile, zipfile
+          from xml.etree import ElementTree as ET
+
+          repo = os.environ["REPO"]
+          event = os.environ["EVENT"]
+          if event == "workflow_run":
+              ids = [os.environ["COMPLETED_RUN"]]
+          elif event == "workflow_dispatch":
+              ids = [os.environ["REQUESTED_RUN"]]
+          else:
+              # One-time backfill of already completed .54, .52 and .51.
+              # Cancelled .53 is intentionally excluded. Existing releases are untouched.
+              ids = ["49210500573", "49206683440", "49205466338"]
+
+          def gh(*args, missing_ok=False):
+              result = subprocess.run(["gh", *args], text=True, capture_output=True)
+              if result.returncode:
+                  if missing_ok and ("HTTP 404" in result.stderr or "release not found" in result.stderr.lower()):
+                      return None
+                  raise RuntimeError(f"GitHub command failed: {args[0]} {args[1:2]}: {result.stderr}")
+              return result.stdout
+
+          def api(path, missing_ok=False):
+              output = gh("api", f"repos/{repo}/{path}", missing_ok=missing_ok)
+              return None if output is None else json.loads(output)
+
+          def source(sha, path):
+              return base64.b64decode(api(f"contents/{path}?ref={sha}")["content"])
+
+          def identity(xml):
+              root = ET.fromstring(xml)
+              return root.find("{*}Identity").attrib
+
+          allowed = {"NexiaRPCS3-Xbox-Beta.appx", "Microsoft.UI.Xaml.2.8.appx",
+                     "NexiaRPCS3-Dev.cer", "NexiaGameShare.py", "commit.txt"}
+
+          for run_id in ids:
+              if not re.fullmatch(r"[0-9]+", run_id):
+                  raise RuntimeError("Invalid build run ID")
+              run = api(f"actions/runs/{run_id}")
+              if (run["workflow_id"] != 449643632 or run["head_branch"] != "xbox/first-run-and-cache"
+                  or run["head_repository"]["full_name"] != repo or run["event"] not in ("push", "workflow_dispatch")
+                  or run["status"] != "completed" or run["conclusion"] != "success"):
+                  raise RuntimeError(f"Run {run_id} is not a successful trusted Xbox beta build")
+              sha = run["head_sha"]
+              if not re.fullmatch(r"[a-f0-9]{40}", sha):
+                  raise RuntimeError("Invalid build commit")
+              ident = identity(source(sha, "uwp/package/AppxManifest.xml"))
+              version = ident["Version"]
+              if (not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", version)
+                  or ident["Name"] != "NexiaRPCS3.Dev" or ident["Publisher"] != "CN=NexiaRPCS3Dev"
+                  or ident["ProcessorArchitecture"] != "x64"):
+                  raise RuntimeError("Unexpected Xbox package identity")
+              tag = "v" + version
+              existing = api(f"releases/tags/{tag}", missing_ok=True)
+              if existing and not existing["draft"]:
+                  tagged = api(f"commits/{tag}")
+                  if tagged["sha"] != sha:
+                      raise RuntimeError(f"Existing release {tag} points to a different commit")
+                  print(f"{tag} is already public; leaving it untouched")
+                  continue
+              if existing:
+                  raise RuntimeError(f"Existing draft {tag} requires review; refusing to overwrite")
+              ref = api(f"git/ref/tags/{tag}", missing_ok=True)
+              if ref and api(f"commits/{tag}")["sha"] != sha:
+                  raise RuntimeError(f"Tag {tag} points to a different commit")
+              artifacts = api(f"actions/runs/{run_id}/artifacts?per_page=100")["artifacts"]
+              matching = [a for a in artifacts if a["name"] == "NexiaRPCS3-Xbox-Beta" and not a["expired"]]
+              if len(matching) != 1:
+                  raise RuntimeError(f"Expected exactly one live signed package for {tag}")
+
+              with tempfile.TemporaryDirectory() as temp:
+                  root = pathlib.Path(temp)
+                  dist = root / "dist"
+                  dist.mkdir()
+                  gh("run", "download", run_id, "--repo", repo, "--name", "NexiaRPCS3-Xbox-Beta", "--dir", str(dist))
+                  if {p.name for p in dist.iterdir()} != allowed or any(not p.is_file() or p.is_symlink() or p.stat().st_size == 0 for p in dist.iterdir()):
+                      raise RuntimeError("Unexpected artifact files; no release published")
+                  if (dist / "commit.txt").read_text(encoding="utf-8-sig").strip() != sha:
+                      raise RuntimeError("Artifact source commit mismatch")
+                  dep = dist / "Microsoft.UI.Xaml.2.8.appx"
+                  if hashlib.sha256(dep.read_bytes()).hexdigest() != "1421dba0b7f1da87e6ad52e17c25d38bcd2159bd7f91c85034cfa837238abaaa":
+                      raise RuntimeError("Unexpected WinUI dependency checksum")
+                  with zipfile.ZipFile(dist / "NexiaRPCS3-Xbox-Beta.appx") as app:
+                      if "AppxSignature.p7x" not in app.namelist() or any(n.lower().endswith((".pup", ".pfx", ".p12")) for n in app.namelist()):
+                          raise RuntimeError("Missing signature or unexpected private material/firmware")
+                      package_ident = identity(app.read("AppxManifest.xml"))
+                      if any(package_ident.get(k) != ident[k] for k in ("Name", "Publisher", "Version", "ProcessorArchitecture")):
+                          raise RuntimeError("Packaged manifest does not match source")
+                  bundle = root / f"NexiaRPCS3-Xbox-Beta-{version}.zip"
+                  with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as out:
+                      for name in sorted(allowed):
+                          out.write(dist / name, name)
+                  notes = root / "notes.md"
+                  download = f"https://github.com/{repo}/releases/download/{tag}/{bundle.name}"
+                  intro = f"""**[Download the complete Xbox bundle {tag}]({download})**
+
+          Experimental Xbox Series X|S Developer Mode prerelease. Extract the ZIP, install NexiaRPCS3-Xbox-Beta.appx via Xbox Device Portal, and add Microsoft.UI.Xaml.2.8.appx on first install. Update in place to preserve existing app data. Set app type to Game in Dev Home.
+
+          Built from commit `{sha}` after successful automated checks: [build run](https://github.com/{repo}/actions/runs/{run_id}). Console gameplay validation is separate.
+
+          """
+                  readme = source(sha, "uwp/README.md").decode("utf-8")
+                  # Extract the matching public release section without executing repository code.
+                  sections = re.split(r"(?m)(?=^## )", readme)
+                  changes = next((s for s in sections if re.fullmatch(r"## Xbox (?:test package|beta|beta package) " + re.escape(version), s.splitlines()[0] if s.splitlines() else "")), "")
+                  notes.write_text(intro + changes, encoding="utf-8")
+                  assets = [bundle] + [dist / n for n in sorted(allowed - {"commit.txt"})]
+                  # Upload into a draft; only make it public after all five assets exist.
+                  gh("release", "create", tag, "--repo", repo, "--target", sha,
+                     "--draft", "--prerelease", "--title", f"Nexia RPCS3 Xbox Beta {version}",
+                     "--notes-file", str(notes), *map(str, assets))
+                  draft = api(f"releases/tags/{tag}")
+                  actual = {a["name"]: a["size"] for a in draft["assets"]}
+                  expected = {p.name: p.stat().st_size for p in assets}
+                  if not draft["draft"] or actual != expected:
+                      raise RuntimeError(f"Incomplete draft {tag}; not publishing")
+                  gh("release", "edit", tag, "--repo", repo, "--draft=false", "--prerelease")
+                  public = api(f"releases/tags/{tag}")
+                  if public["draft"] or not public["prerelease"] or api(f"commits/{tag}")["sha"] != sha:
+                      raise RuntimeError(f"Release verification failed for {tag}")
+                  print(f"Published {public['html_url']}")
+          PY
