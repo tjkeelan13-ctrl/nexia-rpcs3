@@ -340,6 +340,27 @@ namespace uwp_pacing
 		}
 	}
 
+	// A bulk PUT can contain a control word in the same transfer as data.
+	// Instead of walking up to 129 reservation lines, examine only the
+	// six live registrations. Keep notifications unique and in range.
+	template<typename Slot, std::size_t N, typename Pending, typename Wake>
+	inline void wake_bulk_reservations(word address, word size, const Slot (&slots)[N], Pending pending, Wake wake)
+	{
+		const us end = us{address} + size;
+		if (size <= 128 || size > 0x4000 || address >= 0xc000'0000 || end > 0xc000'0000) return;
+		std::array<word, N> seen{};
+		std::size_t count = 0;
+		for (const auto& slot : slots)
+		{
+			const word entry = static_cast<word>(slot.load());
+			const word line = entry & ~127u;
+			if (!(entry & 127u) || !line || us{line} >= end || us{line} + 128 <= address) continue;
+			if (std::find(seen.begin(), seen.begin() + count, line) != seen.begin() + count) continue;
+			seen[count++] = line;
+			if (pending(line)) wake(line);
+		}
+	}
+
 	// Some games rotate several command buffers. A single previous label
 	// misses every handoff in an alternating pair. Only learn from observed
 	// writes, expire quickly and forget a label on its first missed write.
