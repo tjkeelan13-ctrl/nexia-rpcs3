@@ -87,4 +87,15 @@ int main()
 	assert(s.at_label_wait(1500));
 	draw(96, 2);
 	assert(s.at_target_change(4002) && s.current.batches == 2);
+
+	// A small batch is eligible only after a prolonged non-flip wait;
+	// never submit an empty batch or exceed the existing per-frame cap.
+	s.next_frame(true, false);
+	assert(!s.at_label_wait(90'000));
+	draw(1, 0);
+	assert(!s.at_label_wait(14'999));
+	assert(s.at_label_wait(15'000));
+	assert(s.current.overlapped && s.current.batches == 1 && !s.pending);
+	draw(1, 0);
+	assert(!s.at_label_wait(120'000));
 }
