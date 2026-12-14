@@ -42,9 +42,14 @@ namespace vk
 		VkResult copy_frame(uwp_present::frame job)
 		{
 			const u64 start = get_system_time();
+			unsigned waits = 0;
 			const VkResult status = uwp_present::readback([&]
 			{
-				return vkWaitForFences(dev, 1, &m_fences[job.image], VK_TRUE, 1'000'000'000ull);
+				return uwp_present::wait_for_readback([&]
+				{
+					++waits;
+					return vkWaitForFences(dev, 1, &m_fences[job.image], VK_TRUE, 1'000'000'000ull);
+				}, VK_TIMEOUT);
 			}, [&]
 			{
 				const u64 ready = get_system_time();
@@ -59,7 +64,9 @@ namespace vk
 				m_copier_us += end - ready;
 			});
 			if (status != VK_SUCCESS)
-				uwp_present_log.error("Readback fence failed for image %u (%d)", job.image, static_cast<s32>(status));
+				uwp_present_log.error("Readback fence failed for image %u (%d) after %u wait(s)", job.image, static_cast<s32>(status), waits);
+			else if (waits > 1)
+				uwp_present_log.notice("Readback fence recovered for image %u after %u wait(s)", job.image, waits);
 			return status;
 		}
 

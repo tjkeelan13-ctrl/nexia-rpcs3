@@ -77,6 +77,46 @@ int main()
 		assert(!worker.finish() && delivered_count == (overlap ? 3u : 2u));
 	}
 
+	// A transient timeout must keep the image quarantined until its fence
+	// signals; do not poison the worker or reorder later frames.
+	{
+		unsigned calls = 0, copied = 0;
+		uwp_present::worker<int> worker([&](uwp_present::frame job)
+		{
+			assert(job.image == copied);
+			return uwp_present::readback([&]
+			{
+				return uwp_present::wait_for_readback([&]
+				{
+					assert(copied == job.image);
+					++calls;
+					return job.image == 0 && calls < 3 ? 2 : 0;
+				}, 2);
+			}, [&] { ++copied; });
+		});
+		assert(!worker.submit({0, 1280, 720}, true, ignore, now));
+		assert(!worker.submit({1, 1280, 720}, true, ignore, now));
+		assert(worker.finish() == 0 && calls == 4 && copied == 2);
+	}
+	// A genuinely stuck fence has a finite budget and a device error is
+	// propagated immediately; neither case may expose unfinished pixels.
+	for (const int failure : {2, -4})
+	{
+		unsigned calls = 0;
+		const auto status = uwp_present::readback([&]
+		{
+			return uwp_present::wait_for_readback([&] { ++calls; return failure; }, 2);
+		}, [] { assert(false); });
+		assert(status == failure);
+		assert(calls == (failure == 2 ? uwp_present::readback_wait_attempts : 1u));
+	}
+	// A device error after an initial timeout must not be retried.
+	{
+		unsigned calls = 0;
+		assert(uwp_present::wait_for_readback([&] { return ++calls == 1 ? 2 : -4; }, 2) == -4);
+		assert(calls == 2);
+	}
+
 	// Failure in the first job must stop the second from publishing,
 	// wake blocked producers and keep both images quarantined.
 	for (int failure : {2, -4})

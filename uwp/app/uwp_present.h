@@ -100,6 +100,21 @@ namespace uwp_present
 		}
 	};
 
+	// A readback queued behind heavy GPU work can take longer than one fence wait.
+	// Retry only a timeout (not device loss or another error), without releasing
+	// the image or copying pixels. Keep the total wait bounded to five slices.
+	inline constexpr unsigned readback_wait_attempts = 5;
+	template <typename Wait, typename Result>
+	auto wait_for_readback(Wait wait, Result timeout)
+	{
+		for (unsigned attempt = 1; ; ++attempt)
+		{
+			const auto status = wait();
+			if (status != timeout || attempt == readback_wait_attempts)
+				return status;
+		}
+	}
+
 	// A timeout or device failure must never expose partially written pixels.
 	template <typename Wait, typename Copy>
 	auto readback(Wait wait, Copy copy)
