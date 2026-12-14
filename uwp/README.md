@@ -728,3 +728,13 @@ This package targets missing speech at the beginning and end of clips on the Lit
 The host regression check uses synthetic samples and a simulated audio device. Run `bash uwp/app/test/audio_ports/run.sh` to check the working tree. Use `--baseline` with .48 in the local Git history to reproduce the original losses. These checks cannot establish which words the game supplies on a Series X.
 
 Update .48 in place and keep the same settings and cache. Start **View + Menu → 30-second test** just before the customization TV speaks. Listen for the first and last words of each line, especially as the picture changes. The report contains counts only. Output remains at 100% tempo.
+
+## Xbox test package 0.1.35.50
+
+This prerelease targets missing words when the LittleBigPlanet tutorial TV speaks over background sound. If a stream previously carried sound and then supplied quiet blocks, the mixer can give its next missing block one extra chance to arrive. The wait depends on queued audio and ends on ring pressure. The existing recovery window for active streams is preserved. Playback stays at 100% tempo and graphics settings are unchanged.
+
+Update .49 in place with the same drive connected. Keep **Audio recovery → LittleBigPlanet**, buffering enabled and **LBP frame pacing → Low latency**. Start **View + Menu → 30-second test** just before the customization TV speaks. Listen for complete sentences and check whether different words disappear on repeat plays.
+
+When one previously audible port falls quiet while another plays, the test can now show the longest such interval and how much of it had no input. A quiet port can also reflect an intentional pause. This detail stays on the console and does not identify a particular voice.
+
+Run `bash uwp/app/test/audio_ports/run.sh` to check the mixer and simulated output device with delayed samples. Run it with `--previous` and the .49 commit in local Git history to compare. The test exercises packet delays from 0.5 to 60 ms at the start, middle and end of a synthetic phrase. Gameplay results still need Xbox testing.
