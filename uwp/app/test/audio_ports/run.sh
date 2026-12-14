@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Linux x86-64 host test. Run with no arguments to check the source tree.
-# With --baseline, require .48 to exhibit the original losses as a negative control.
+# --baseline checks .48's lifecycle losses. --previous checks .49's late starts.
 # Only the console services, guest storage and audio device are simulated.
 set -euo pipefail
 
@@ -21,7 +21,11 @@ case "${1:-}" in
 		baseline=5409ba8ec30fcea5960cb6aaee06bd8d227b3755
 		git -C "$repo" archive "$baseline" uwp/app rpcs3 Utilities | tar xf -
 		;;
-	*) echo "Usage: $0 [--baseline]" >&2; exit 2 ;;
+	--previous)
+		git -C "$repo" archive a79c81849c6f3deae402fb94fa27e1c4f223b11d uwp/app rpcs3 Utilities | tar xf -
+		flags+=(-DTEST_PORT_HANDOFF -DTEST_PREVIOUS)
+		;;
+	*) echo "Usage: $0 [--baseline | --previous]" >&2; exit 2 ;;
 esac
 
 # Compile the production definitions against host doubles. The rest of

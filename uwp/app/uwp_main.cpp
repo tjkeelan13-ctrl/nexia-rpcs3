@@ -2338,17 +2338,28 @@ void uwp_timing::start_test()
 std::string uwp_timing::test_summary()
 {
 	window w;
+	uwp_continuity::port_gaps streams;
 	{
 		std::lock_guard lock(g_frame_mutex);
 		if (!g_frame_timing.testing) return "Start here, play for 30 seconds, then pause to see results.";
 		w = g_frame_timing.trial;
+		streams = g_frame_timing.streams;
 	}
 	if (w.time < 30'000'000)
 		return fmt::format("%.1f / 30 s    Resume to continue. Select to start over.", w.time / 1'000'000.);
-	const auto detail = w.media ?
+	auto detail = w.media ?
 		fmt::format("Empty %u   Partial %u   Recovered %u   Quiet %.0f ms",
 			w.empty, w.partial, w.rescued_sound, w.quiet_us / 1000.) :
 		fmt::format("Fence %.1f ms    %u late    Direct %u    Early %u", w.max_fence / 1000., w.fence_late, w.direct, w.batches);
+	if (w.media && streams.incomplete)
+		fmt::append(detail, "\nPort timing incomplete");
+	else if (w.media && streams.longest.length)
+	{
+		// A pause in a layer can be intentional. Do not label it as speech.
+		const auto& gap = streams.longest;
+		fmt::append(detail, "\nPort %u quiet for %.0f ms while others played (%.0f ms missing)",
+			gap.port, gap.length * 256. / 48., gap.missing_blocks * 256. / 48.);
+	}
 	return fmt::format("%.1f FPS    Max %.3f ms    %s\n%u gaps >50 ms    %u >100 ms    Audio short %.1f ms\n"
 		"Sync max %.3f ms    %u >30 ms    Single %.3f ms\n%s",
 		w.fps(), w.longest / 1000., w.slow ? "Over target" : "50 ms target met",

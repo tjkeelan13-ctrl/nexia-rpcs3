@@ -234,11 +234,11 @@ struct experiment
 		a.count_port_buffer_tags();
 	}
 	bool consumed = false;
-	void mix()
+	void mix(u64 timestamp = 0)
 	{
 #ifdef TEST_PORT_HANDOFF
-		consumed = a.mix<AudioChannelCnt::STEREO, AudioChannelCnt::SURROUND_7_1>(ring.buffer[ring.cur_pos].get(),
-																				 50'000'000 + a.m_counter * 5333);
+		consumed = a.mix<AudioChannelCnt::STEREO, AudioChannelCnt::SURROUND_7_1>(
+			ring.buffer[ring.cur_pos].get(), timestamp ? timestamp : 50'000'000 + a.m_counter * 5333);
 #else
 		a.mix<AudioChannelCnt::STEREO, AudioChannelCnt::SURROUND_7_1>(ring.buffer[ring.cur_pos].get());
 #endif
@@ -279,6 +279,106 @@ struct experiment
 		receive(pos);
 	}
 };
+#ifdef TEST_PORT_HANDOFF
+// An index-polling guest, a steady background on the left, a silent port,
+// and bursts of unique right-channel samples separated by *written* zeros.
+// A late packet supplies several consecutive slots together. Once the read
+// index passes a slot the guest cannot supply its samples retroactively.
+// The simulated device drains 480 frames every 10 ms even during a retry.
+static void test_phrases(experiment& t, u32 prime, u32 delayed)
+{
+	auto& a = t.a;
+	uwp_continuity::writer_guard guard;
+	uwp_continuity::counters stats;
+	uwp_recovery::media_clock clock;
+	constexpr u32 period = 240, length = 110, rounds = 121;
+	constexpr u32 blocks = rounds * period;
+	const u64 start = a.m_last_period_end;
+	u64 now = start, next = now + 5'000;
+	u32 played = 0, wrong = 0, lost = 0, bad_starts = 0;
+	auto due = [&](u32 j) { return start + u64(j + 1) * 256'000'000 / 48'000; };
+	auto read = [&](u32 frames)
+	{
+		assert(t.ring.get_enqueued_samples() >= frames);
+		t.host.OnVoiceProcessingPassStart(frames * 8);
+		assert(t.host.voice.q.size() == 1);
+		const auto& bytes = t.host.voice.q.front().snapshot;
+		assert(bytes.size() == frames * 8);
+		for (u32 i = 0; i < frames; ++i, ++played)
+		{
+			float lr[2];
+			std::memcpy(lr, bytes.data() + i * 8, 8);
+			if (played < prime * 256)
+			{
+				assert(!lr[0] && !lr[1]);
+				continue;
+			}
+			const u32 n = played - prime * 256;
+			assert(lr[0] == .25f); // No interruption or change to the background.
+			const bool sound = n / 256 % period < length;
+			if (sound && !lr[1])
+			{
+				++lost;
+				if (n % (256 * period) == 256 * delayed) ++bad_starts;
+			}
+			else if (lr[1] != (sound ? t.value(n) : 0.f)) ++wrong;
+		}
+		t.host.voice.end();
+	};
+	a.open(1, 2, 16);
+	a.open(2, 8, 16);
+	assert(!cellAudioPortStart(1) && !cellAudioPortStart(2));
+	t.ring.enqueue_silence(prime, true);
+	for (u32 j = 0; j < blocks; ++j)
+	{
+		const u32 k = j % period;
+		const u32 delay = ((j / period) * 37 % rounds) * 500; // 0 to 60 ms in permuted order.
+		const u64 available = k < delayed ? 0 : due(j - k + delayed) + delay;
+		auto clear = [&](unsigned id)
+		{
+			auto& port = a.ports[id];
+			std::fill_n(a.get_buffer(port), port.block_size(), 0.f);
+		};
+		clear(1);
+		if (k >= length) clear(2);
+		assert(clock.select(now, 3, 0, 0));
+		const u64 last = now;
+		now += clock.period(last, 256, 48000, t.ring.get_enqueued_playtime(), 180'000,
+			last + 5333 >= available, false);
+		for (;;)
+		{
+			while (next <= now) { read(480); next += 10'000; }
+			if (k < length && now >= available) t.fill(0, j * 256);
+			t.inspect();
+			assert(a.m_uwp_polling && a.m_uwp_open_mask == 7);
+			if (!guard.check(now, t.ring.get_enqueued_playtime(), 7, a.m_uwp_missing_mask,
+				a.m_uwp_ahead, a.m_uwp_near_wrap, false, stats, a.m_uwp_polling)) break;
+			now += 500;
+			assert(now <= last + 130'000);
+		}
+		t.mix(now);
+		guard.finish(now, 7, a.m_uwp_missing_mask, a.m_uwp_sound_mask, stats);
+		clock.finish(a.m_uwp_missing_mask, true);
+		t.advance(now);
+	}
+	while (const auto queued = t.ring.get_enqueued_samples())
+		read(static_cast<u32>(std::min<u64>(queued, 480)));
+	assert(played == (prime + blocks) * 256 && !wrong);
+	assert(now == due(blocks - 1));
+	std::printf("Reserve %u blocks, late at block %u. Missed %u of %u, missing %u of %u signal samples. Background intact.\n",
+		prime, delayed, bad_starts, rounds - 1, lost, rounds * length * 256);
+	std::fflush(stdout);
+#ifdef TEST_PREVIOUS
+	assert(delayed ? (!bad_starts && !lost) : (bad_starts == rounds - 1 && lost > 0));
+#else
+	assert(!lost && !bad_starts);
+#endif
+	assert(!cellAudioPortStop(t.ppu, 2) && !cellAudioPortStop(t.ppu, 1));
+	a.ports[1].state = audio_port_state::closed;
+	a.ports[2].state = audio_port_state::closed;
+}
+#endif
+
 int main()
 {
 	experiment t;
@@ -483,6 +583,27 @@ int main()
 				start_loss, restart_loss, control_loss, stale, bad_time, crossed, t.failed, t.played);
 #ifdef TEST_PORT_HANDOFF
 	assert(!t.failed && !stale && !bad_time && !crossed && t.played == 6631680);
+	a.cfg.uwp_lbp_media = true;
+#ifndef TEST_PREVIOUS
+	for (u32 channels : {2u, 8u})
+	{
+		a.open(2, channels, 8);
+		assert(!cellAudioPortStart(2));
+		a.count_port_buffer_tags();
+		assert(!(a.m_uwp_ahead & 4) && !a.m_uwp_near_wrap);
+		// A full write of positive zero is distinct from the untouched
+		// tags, even before the first lap through the guest ring.
+		std::fill_n(a.get_buffer(p, 1), p.block_size(), 0.f);
+		a.count_port_buffer_tags();
+		assert((a.m_uwp_ahead & 4) && !a.m_uwp_near_wrap);
+		std::fill_n(a.get_buffer(p, 7), p.block_size(), 0.f);
+		a.count_port_buffer_tags();
+		assert(a.m_uwp_near_wrap && !p.active_counter);
+		assert(!cellAudioPortStop(t.ppu, 2));
+	}
+#endif
+	for (u32 prime : {30u, 19u})
+		for (u32 delayed : {0u, 55u, 109u}) test_phrases(t, prime, delayed);
 #else
 	assert(start_loss == 29184 && restart_loss == 29184 && !control_loss && stale == 10 && bad_time == 10 &&
 		   crossed == 10 && t.failed == 63488);

@@ -646,9 +646,12 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 			// Read-only lookahead under the same mutex as the tag reader.
 			// A writer filling the most recently cleared slot is about to
 			// wrap around. Let it progress instead of holding any port.
+			// prepare_lbp_port tags the entire ring before the first write.
+			// A decoder can therefore have supplied a silent successor or
+			// filled the ring before its very first index change.
 			if (uwp_audio::slot_written(get_buffer(port, 1), port.block_size(), port.num_channels,
-				port.active_counter >= port.num_blocks)) m_uwp_ahead |= 1u << port_index;
-			if (port.active_counter && uwp_audio::slot_written(get_buffer(port, port.num_blocks - 1),
+				cfg.uwp_lbp_media || port.active_counter >= port.num_blocks)) m_uwp_ahead |= 1u << port_index;
+			if ((cfg.uwp_lbp_media || port.active_counter) && uwp_audio::slot_written(get_buffer(port, port.num_blocks - 1),
 				port.block_size(), port.num_channels, true)) m_uwp_near_wrap = true;
 		}
 #endif
@@ -1114,7 +1117,7 @@ void cell_audio_thread::operator()()
 	uwp_continuity::writer_guard writers;
 	bool limited = false;
 	u32 previous_missing = 0;
-	bool risk_signaled = false;
+	u32 restarted = 0;
 	const auto finish_media = [&](u64 now, u32 sound)
 	{
 		if (!cfg.uwp_lbp_media) return;
@@ -1129,7 +1132,7 @@ void cell_audio_thread::operator()()
 		if (!missing && !sound) uwp_pacing::record(uwp_pacing::quiet_writes);
 		if (sound & previous_missing) uwp_pacing::record(uwp_pacing::late_releases);
 		previous_missing = missing;
-		risk_signaled = false;
+		uwp_continuity::local_ports.push(m_uwp_started_mask, missing, sound, std::exchange(restarted, 0u));
 		writers.finish(now, m_uwp_open_mask, missing, sound, uwp_continuity::totals);
 	};
 	atomic_t<u32, 128> idle_line{0};
@@ -1222,6 +1225,7 @@ void cell_audio_thread::operator()()
 		// mixed for the paused scene, including the end of the last line.
 		if (emu_paused && cfg.uwp_lbp_media && !m_backend_failed && ringbuffer->get_operational_status())
 		{
+			uwp_pacing::update_audio(0, false);
 			ringbuffer->suspend_playback();
 			m_audio_should_restart = true;
 			thread_ctrl::wait_for(10000);
@@ -1280,7 +1284,8 @@ void cell_audio_thread::operator()()
 					media = {};
 					writers = {};
 					previous_missing = 0;
-					risk_signaled = false;
+					restarted = 0;
+					uwp_pacing::update_audio(0, false);
 					media.pictures = uwp_diagnostics::video_decoded.load(std::memory_order_relaxed);
 					media.audio = uwp_audio::totals.pcm_ready.load(std::memory_order_relaxed);
 					limited = false;
@@ -1370,11 +1375,11 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 			if (m_uwp_starts_seen)
 			{
+				restarted |= m_uwp_starts_seen;
 				writers.restart_ports(m_uwp_starts_seen);
 				previous_missing &= ~m_uwp_starts_seen;
 				media.missing &= ~m_uwp_starts_seen;
 				media.repeats = 0;
-				risk_signaled = false;
 			}
 			if (tags_start) uwp_audio::record_delay(uwp_audio::totals.tag_peak, get_system_time() - tags_start);
 #endif
@@ -1425,14 +1430,10 @@ void cell_audio_thread::operator()()
 					uwp_diagnostics::video_decoded.load(std::memory_order_relaxed),
 					uwp_audio::totals.pcm_ready.load(std::memory_order_relaxed)))
 				{
-					// A previously audible port is down to its last prepared
-					// slot. Give the producer an opportunity before the next
-					// deadline, even when no RSX label is waiting yet.
-					if (!risk_signaled && (writers.last_sound() & m_uwp_started_mask & ~m_uwp_ahead))
-					{
-						uwp_pacing::need_audio(timestamp);
-						risk_signaled = true;
-					}
+					// Do not abandon a missing writer after its first block.
+					// Workers share the same bounded handoff budget with RSX.
+					uwp_pacing::update_audio(timestamp,
+						(writers.at_risk(m_uwp_missing_mask) & m_uwp_started_mask & ~m_uwp_ahead) != 0);
 					const bool complete = m_uwp_started_mask && (!untouched || dormant) && !in_progress &&
 						!incomplete && !m_uwp_queue_pressure && !m_uwp_near_wrap;
 					const bool ahead = (m_uwp_ahead & m_uwp_started_mask) == m_uwp_started_mask;
@@ -1441,6 +1442,7 @@ void cell_audio_thread::operator()()
 					limited = m_dynamic_period < period;
 					m_dynamic_period = period;
 				}
+				else if (cfg.uwp_lbp_media) uwp_pacing::update_audio(0, false);
 				// Do not advance a new hole or an in-progress write early.
 				if (m_dynamic_period < cfg.audio_block_period &&
 					(m_uwp_queue_pressure || (untouched && !dormant) || in_progress || incomplete))
@@ -1522,7 +1524,7 @@ void cell_audio_thread::operator()()
 				mixer_clock = {};
 				writers = {};
 				previous_missing = 0;
-				risk_signaled = false;
+				uwp_pacing::update_audio(0, false);
 				empty_run = quiet_run = partial_run = {};
 #endif
 				ringbuffer->enqueue_silence();

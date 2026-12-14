@@ -2258,7 +2258,8 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 			// loop, including on interrupts and spurious monitor wakes.
 			// Charge the original duration once. If a monitor wakes early
 			// recheck the CPU flags and only wait out the original deadline.
-			if (cpu && is_usleep && monitors < 4 && uwp_pacing::signal_pending() &&
+			if (cpu && is_usleep && monitors < 4 &&
+				(uwp_pacing::signal_pending() || uwp_pacing::audio_pending(start_time + passed)) &&
 				(monitors || (!passed && uwp_pacing::short_sleep.allow(start_time, remaining, host_min_quantum, utils::has_um_wait(), true))))
 			{
 				if (!monitors++) uwp_pacing::short_monitors.fetch_add(1, std::memory_order_relaxed);

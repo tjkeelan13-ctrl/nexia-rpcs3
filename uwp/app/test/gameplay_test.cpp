@@ -7,6 +7,39 @@
 int main()
 {
 	{
+		using namespace uwp_continuity;
+		port_history stream;
+		port_gaps gaps;
+		stream.push(7, 0, 5, 0);
+		gaps.resume(stream);
+		// No sound on the third port inside the test yet. Never
+		// count a quiet companion just because another port plays.
+		for (int i = 0; i < 10; ++i) stream.push(7, 0, 1, 0);
+		gaps.collect(stream);
+		assert(!gaps.longest.length);
+		stream.push(7, 0, 5, 0);
+		for (int i = 0; i < 500; ++i)
+		{
+			if (i % 23 == 0) gaps.collect(stream);
+			stream.push(7, i < 15 ? 4 : 0, 1, 0);
+		}
+		gaps.collect(stream);
+		assert(gaps.longest.length == 500 && gaps.longest.port == 2);
+		assert(gaps.longest.missing_blocks == 15 && !gaps.incomplete);
+		stream.push(7, 4, 1, 4);
+		stream.push(7, 0, 1, 0);
+		gaps.collect(stream);
+		assert(!gaps.live[2].length && gaps.longest.length == 500);
+		stream.push(7, 0, 5, 0);
+		stream.push(7, 4, 1, 0);
+		stream.push(7, 7, 0, 0);
+		gaps.collect(stream);
+		assert(!gaps.live[2].length);
+		for (unsigned i = 0; i <= stream.capacity; ++i) stream.push(7, 0, 5, 0);
+		gaps.collect(stream);
+		assert(gaps.incomplete);
+	}
+	{
 		uwp_gameplay::window w;
 		uwp_timing::meter m;
 		uwp_gameplay::counters a{};

@@ -27,6 +27,17 @@ int main()
 	assert(active);
 	need_audio(100);
 	assert(!audio_pending(99) && audio_pending(100) && audio_pending(6099) && !audio_pending(6100));
+	// Keep an overdue writer eligible through a long hole without
+	// extending stale hints after pause or on a different title.
+	for (us now = 100; now <= 85'000; now += 500)
+	{
+		update_audio(now, true);
+		assert(audio_pending(now + 500));
+	}
+	assert(!audio_pending(91'001));
+	update_audio(92'000, true);
+	update_audio(92'010, false);
+	assert(!audio_pending(92'011) && !audio_deadline.load());
 	{
 		dispatch_budget b;
 		assert(!b.take(1, 0, true) && !b.take(1, 128, false));

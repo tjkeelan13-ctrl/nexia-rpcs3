@@ -52,6 +52,80 @@ namespace uwp_continuity
 	};
 	inline counters totals;
 
+	// Local manual-test display only. One mixer writer, one game-frame
+	// reader. A frame can span many 256-sample periods. Keep the masks in
+	// order so two unrelated partial periods cannot look like one dropout.
+	// No PCM, channel contents, or addresses enter the history.
+	struct port_history
+	{
+		static constexpr word capacity = 512;
+		std::array<std::atomic<us>, capacity> states{};
+		std::atomic<word> end{};
+
+		void push(word active, word missing_mask, word sound, word starts)
+		{
+			const word n = end.load(std::memory_order_relaxed);
+			states[n % capacity].store((us{n} << 32) | (starts << 24) | (sound << 16) |
+				(missing_mask << 8) | active, std::memory_order_relaxed);
+			end.store(n + 1, std::memory_order_release);
+		}
+	};
+	inline port_history local_ports;
+
+	struct port_gaps
+	{
+		struct run { word length{}, missing_blocks{}, port{}; };
+		std::array<run, port_count> live{};
+		run longest{};
+		word cursor{}, heard{};
+		bool incomplete{};
+
+		void resume(const port_history& source)
+		{
+			cursor = source.end.load(std::memory_order_acquire);
+			live = {};
+			heard = 0;
+		}
+		void collect(const port_history& source)
+		{
+			const word end = source.end.load(std::memory_order_acquire);
+			if (end - cursor > source.capacity)
+			{
+				incomplete = true;
+				cursor = end - source.capacity;
+				heard = 0;
+				live = {};
+			}
+			for (; cursor != end; ++cursor)
+			{
+				const us value = source.states[cursor % source.capacity].load(std::memory_order_relaxed);
+				if ((value >> 32) != cursor)
+				{
+					incomplete = true;
+					resume(source);
+					break;
+				}
+				const word active = value & 255;
+				const word holes = (value >> 8) & 255;
+				const word sound = (value >> 16) & 255;
+				const word starts = (value >> 24) & 255;
+				heard = (heard & active & ~starts) | sound;
+				for (word i = 0; i < port_count; ++i)
+				{
+					auto& r = live[i];
+					const word bit = 1u << i;
+					// Do not count an always-silent companion, a closed
+					// port or a period with no other audible source.
+					if (!sound || !(heard & bit) || (sound & bit)) { r = {}; continue; }
+					++r.length;
+					r.port = i;
+					r.missing_blocks += (holes & bit) != 0;
+					if (r.length > longest.length) longest = r;
+				}
+			}
+		}
+	};
+
 	// Process only the bytes actually accepted by the device. Quiet is
 	// measured in approximately 1 ms slices, independent of buffer size.
 	// A silent slice may be intentional. This is not a speech detector.
@@ -112,14 +186,27 @@ namespace uwp_continuity
 		struct history
 		{
 			word recent{}, complete{}, absent{}, misses{};
-			bool was_audible{};
+			bool was_audible{}, onset_armed{};
 			us retry{};
 		};
 		std::array<history, port_count> lanes{};
-		word first_active{}, first_missing{}, protect{};
+		word first_active{}, first_missing{}, protect{}, watched{};
 		// The game can poll the shared read index instead of subscribing
 		// to MIX events. A missed writer may be waiting for that index.
 		bool short_probe{};
+		// Port buffers carry 256 frames at 48 kHz. A returning stream can
+		// have written zeros for seconds before its next nonzero block.
+		word at_risk(word holes) const
+		{
+			word mask = holes & protect;
+			for (unsigned i = 0; i < port_count; ++i)
+			{
+				const auto& h = lanes[i];
+				if ((h.was_audible && h.absent < 16) || ((holes & (1u << i)) && h.onset_armed && h.complete >= 8))
+					mask |= 1u << i;
+			}
+			return mask;
+		}
 		word last_sound() const
 		{
 			word sound = 0;
@@ -139,6 +226,7 @@ namespace uwp_continuity
 			first_active &= ~started;
 			first_missing &= ~started;
 			protect &= ~started;
+			watched &= ~started;
 		}
 
 		bool check(us now, us queued, word active, word holes, word ahead, bool pressure_now,
@@ -160,31 +248,44 @@ namespace uwp_continuity
 				if (queued <= floor + 2'000) { stats.add(low); return false; }
 				if (pressure_now) { stats.add(pressure); return false; }
 				bool established = false, proven = false;
+				word possible_start = 0;
 				const word previous = active & last_sound();
 				for (unsigned i = 0; i < port_count; ++i)
 				{
 					const word bit = 1u << i;
 					const auto& h = lanes[i];
 					if (!(first_missing & bit) || (ahead & bit) || h.absent || now < h.retry) continue;
-					// A stream of written zeros is not evidence of a voice
-					// worth stalling every other writer for.
-					if (!h.recent) continue;
+					// A subsequent phrase can arrive just after its deadline.
+					// Only probe an actual hole following a steady writer that
+					// has carried sound. Never wait for written silence itself.
+					if (!h.recent)
+					{
+						if (index_driven && h.onset_armed && h.complete >= 8 && previous && !(holes & previous))
+							possible_start |= bit;
+						continue;
+					}
 					established |= h.was_audible && h.complete >= 8;
 					proven |= h.was_audible && !h.misses;
 					protect |= bit;
 				}
+				const bool onset_only = !protect && possible_start;
+				// An optional check must neither prolong an existing
+				// hold nor put a later audible phrase into backoff.
+				watched = protect;
+				if (onset_only) protect = possible_start;
 				if (!protect) { stats.add(backoff); return false; }
-				// If the only previously audible stream vanished, advancing
-				// the index can be a prerequisite for the next write. A
-				// silent companion must not turn this into a long hold.
-				// Keep the normal reserve for simultaneous audible streams,
-				// including after a one-off producer timeout.
+				// A previously silent track gets one opportunity at a phrase
+				// boundary. More zeros cannot rearm it. Spend only queued
+				// time above the callback floor and stop on wrap pressure.
+				if (onset_only)
+				{
+					for (unsigned i = 0; i < port_count; ++i)
+						if (possible_start & (1u << i)) lanes[i].onset_armed = false;
+				}
 				const bool alone = (previous & (previous - 1)) == 0;
-				// Give a previously reliable writer the full first chance.
-				// Re-arm after a successful rescue or a clean second.
-				short_probe = index_driven && alone && !proven;
-				const us limit = short_probe ? 1'500 :
-					(pending || whole || established) ? 120'000 : 32'000;
+				short_probe = index_driven && !onset_only && alone && !proven;
+				us limit = short_probe ? 1'500 : (pending || whole || established) ? 120'000 : 32'000;
+				if (onset_only) limit = std::min<us>(queued - floor, 60'000);
 				opened = now;
 				until = now + std::min(limit, queued - 20'000);
 			}
@@ -226,7 +327,7 @@ namespace uwp_continuity
 					masked |= h.was_audible && sound != 0;
 					h.complete = 0;
 					if (h.absent != UINT32_MAX) ++h.absent;
-					if (same && held && (first_missing & bit))
+					if (same && held && (watched & bit))
 					{
 						// An event-driven producer may require the next MIX.
 						// One missed probe backs off that port alone.
@@ -238,6 +339,7 @@ namespace uwp_continuity
 				{
 					if (sound & bit)
 					{
+						h.onset_armed = true;
 						stats.add(base + audible);
 						if (returned & bit) stats.add(base + recovered);
 						if (h.was_audible && h.absent)
@@ -255,7 +357,7 @@ namespace uwp_continuity
 				else if (h.recent) --h.recent;
 			}
 			if (masked) stats.add(lost_over_music);
-			first_active = first_missing = protect = 0;
+			first_active = first_missing = protect = watched = 0;
 			opened = until = 0;
 			probed = held = short_probe = false;
 		}

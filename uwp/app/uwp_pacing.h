@@ -59,6 +59,21 @@ namespace uwp_pacing
 		return now < deadline && deadline - now <= 6'000 && active.load(std::memory_order_relaxed);
 	}
 
+	// One mixer thread owns the hint. Keep it alive while rechecking
+	// an overdue slot. Expiry still covers a preempted or stopped mixer.
+	inline void update_audio(us now, bool needed)
+	{
+		const auto deadline = audio_deadline.load(std::memory_order_relaxed);
+		if (!needed)
+		{
+			if (deadline) audio_deadline.store(0, std::memory_order_relaxed);
+		}
+		else if (deadline <= now + 1'000 || deadline > now + 6'000)
+		{
+			need_audio(now);
+		}
+	}
+
 	// The first probe remains shared with the .47 handoff path. Give
 	// short, productive lines a chance to complete after registration
 	// before Windows rounds a 100 us park to a full timer tick. Limit
@@ -235,7 +250,7 @@ namespace uwp_pacing
 
 	// A very short OS sleep can cost a full timer tick on Xbox. Keep
 	// the normal limit unless short guest sleeps have actually been
-	// late on this same thread. Use only during a pending frame wait.
+	// late on this same thread. Frame and audio waits share one budget.
 	struct sleep_budget
 	{
 		us refill{}, remaining{}, late_until{};

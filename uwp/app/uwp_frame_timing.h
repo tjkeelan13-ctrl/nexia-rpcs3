@@ -46,11 +46,13 @@ namespace uwp_timing
 		std::uint32_t last_empty{}, last_partial{}, last_rescued{}, last_quiet{}, last_media{};
 		uwp_gameplay::submission prior{};
 		window first, current, recent, trial;
+		uwp_continuity::port_gaps streams;
 		bool testing{};
 
 		void start_test()
 		{
 			trial = {};
+			streams = {};
 			testing = true;
 			gap();
 		}
@@ -73,6 +75,11 @@ namespace uwp_timing
 			last_spu = queued;
 			last_pipelines = made;
 			previous = now;
+			if (testing && trial.time < 30'000'000)
+			{
+				if (!last || now <= last) streams.resume(uwp_continuity::local_ports);
+				else streams.collect(uwp_continuity::local_ports);
+			}
 			if (audio)
 			{
 				const auto returned = audio->sound[uwp_continuity::returned_sound];

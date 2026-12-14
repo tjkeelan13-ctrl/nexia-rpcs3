@@ -60,6 +60,66 @@ int main()
 {
 	{
 		using namespace uwp_continuity;
+		counters stats;
+		writer_guard guard;
+		guard.finish(1, 7, 0, 5, stats);
+		for (unsigned n = 1; n <= 20; ++n) guard.finish(n * 5333, 7, 0, 1, stats);
+		assert(guard.at_risk(0) == 1 && guard.at_risk(6) == 5);
+		// Never hold music for a permanently silent lane, a queued
+		// successor, a full ring, or a device that needs a refill now.
+		for (unsigned mode = 0; mode < 5; ++mode)
+		{
+			auto copy = guard;
+			assert(!copy.check(120000, mode == 0 ? 28000 : 100000, 7,
+				mode == 1 ? 2 : 4, mode == 2 ? 4 : 0, mode == 3, false, stats, mode != 4));
+		}
+		auto muted = guard;
+		auto missed = guard;
+		assert(missed.check(120000, 100000, 7, 4, 0, false, false, stats, true));
+		assert(!missed.check(180000, 40000, 7, 4, 0, false, false, stats, true));
+		missed.finish(180000, 7, 4, 1, stats);
+		missed.finish(185333, 7, 0, 5, stats);
+		assert(missed.check(190666, 40000, 7, 4, 0, false, false, stats, true));
+		assert(muted.check(120000, 100000, 7, 4, 0, false, false, stats, true));
+		assert(!muted.check(122000, 98000, 7, 0, 0, false, false, stats, true));
+		muted.finish(122000, 7, 0, 1, stats);
+		for (unsigned n = 1; n <= 200; ++n) muted.finish(122000 + n * 5333, 7, 0, 1, stats);
+		assert(!muted.check(1200000, 180000, 7, 4, 0, false, true, stats, true));
+		assert(!stats.read()[returned_sound]); // fresh zeros cannot rearm the probe
+		for (unsigned mode = 0; mode < 4; ++mode)
+		{
+			auto copy = guard;
+			assert(copy.check(120000, 100000, 7, 4, 0, false, false, stats, true));
+			if (mode == 3) copy.restart_ports(4);
+			assert(!copy.check(125000, mode == 0 ? 26000 : 95000, 7, 4,
+				mode == 1 ? 4 : 0, mode == 2, false, stats, true));
+		}
+		// One writer may sometimes need an index change and at other
+		// times be genuinely late. A past miss must not keep shortening
+		// later recovery windows after a clean second.
+		writer_guard polled;
+		polled.finish(10, 7, 0, 1, stats);
+		assert(polled.check(6000, 100000, 7, 1, 0, false, true, stats, true));
+		assert(!polled.check(81000, 25000, 7, 1, 0, false, true, stats, true));
+		polled.finish(81000, 7, 1, 0, stats);
+		assert(polled.at_risk(1) == 1);
+		for (unsigned n = 1; n <= 210; ++n) polled.finish(81000 + n * 5333, 7, 0, 1, stats);
+		auto pair = polled;
+		assert(polled.check(1210000, 180000, 7, 1, 0, false, true, stats, true));
+		assert(!polled.short_probe && polled.until == 1330000);
+		assert(polled.check(1294999, 95001, 7, 1, 0, false, true, stats, true));
+		assert(!polled.check(1295000, 95000, 7, 0, 0, false, true, stats, true));
+		polled.finish(1295000, 7, 0, 1, stats);
+		assert(stats.read()[returned_sound] == 1);
+		auto different = pair;
+		assert(different.check(1210000, 180000, 7, 7, 0, false, true, stats, true));
+		assert(different.until == 1330000); // different set of missing writers
+		pair.finish(1210000, 7, 0, 5, stats);
+		assert(pair.check(1215500, 100000, 7, 1, 0, false, true, stats, true));
+		assert(!pair.short_probe && pair.until == 1295500);
+	}
+	{
+		using namespace uwp_continuity;
 		writer_guard guard;
 		counters stats;
 		// One audible writer, two quiet writers, no MIX subscriber.
