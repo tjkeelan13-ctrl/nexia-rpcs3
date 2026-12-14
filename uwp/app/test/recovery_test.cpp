@@ -28,6 +28,8 @@ int main()
 		assert(!clock.due && !clock.fraction);
 		for (unsigned i = 0; i < 9; ++i) clock.finish(2, true);
 		assert(clock.dormant(2, 1, 1) && !clock.dormant(2, 1, 2) && !clock.dormant(1, 2, 2));
+		assert(!clock.dormant(2, 1, 1, 2)); // still a protected late writer
+		assert(clock.dormant(2, 1, 1, 1));  // protection on supplied port only
 		for (unsigned i = 0; i < 8; ++i) clock.finish(2, true);
 		assert(clock.dormant(2, 1, 0) && !clock.dormant(2, 0, 0) && !clock.dormant(1, 2, 0));
 		clock.finish(0, true);
