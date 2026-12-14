@@ -2199,7 +2199,7 @@ namespace uwp_frontend
 			{
 				if (renaming) return std::string("Pick any local profile, including unassigned users. Its saves, trophies and player slot stay the same.");
 				if (choosing) return std::string(edit ?
-					"Press Start to join after switching. Only games with a PS3 user picker can load another player's saves." :
+					"Press Start to join after switching. Confirm the matching name in the game's user picker. The game controls its saves." :
 					"Player 1 owns normal game saves and trophies. Changes apply the next time you launch from Games.");
 				if (!data->valid) return std::string("Saved assignments unavailable. Choose a valid Player 1 to continue.");
 				std::string line;
@@ -2211,6 +2211,10 @@ namespace uwp_frontend
 						fmt::append(line, "    Saves this run  %u    Last  %s", count, data->name(uwp_profiles::last_write.load()));
 					else
 						line += "    Waiting for a game save";
+					if (const auto count = uwp_profiles::reads.load())
+						fmt::append(line, "\nLoads this run %u    Last %s", count, data->name(uwp_profiles::last_read.load()));
+					if (const auto count = uwp_profiles::selections.load())
+						fmt::append(line, "\nNative user selections %u    Last %s", count, data->name(uwp_profiles::last_selected.load()));
 					if (active != data->slots[0])
 						line += "\nQuit to Games and relaunch to change Player 1. Restart keeps this user.";
 				}
@@ -2239,8 +2243,13 @@ namespace uwp_frontend
 					{
 						const auto user = data->slots[i];
 						const auto it = data->users.find(user);
-						const auto detail = it == data->users.end() ? std::string("Choose or create a profile") :
+						auto detail = it == data->users.end() ? std::string("Choose or create a profile") :
 							fmt::format("%s    %u save folders    A to switch or rename", uwp_profiles::folder(user), it->second.saves);
+						if (g_in_game && user)
+						{
+							const auto activity = uwp_profiles::activity_for(user);
+							fmt::append(detail, "\nThis run: %u selected / %u loaded / %u saved", activity.selections, activity.reads, activity.writes);
+						}
 						const bool pending = data->valid && g_in_game && (i ? user == uwp_profiles::active : user != uwp_profiles::active);
 						items.push_back({fmt::format("Player %u%s    %s", i + 1, pending ? " next launch" : "",
 							data->valid ? data->name(user) : "Choose profile"), detail, [i] { show_profiles(i); }});
