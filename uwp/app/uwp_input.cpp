@@ -13,6 +13,7 @@
 #include "Input/xinput_pad_handler.h"
 #include "Emu/system_utils.hpp"
 #include "Emu/System.h"
+#include "Emu/system_config.h"
 #include "Utilities/File.h"
 #include "util/logs.hpp"
 
@@ -149,6 +150,7 @@ namespace
 		std::array<IGamepad*, XUSER_MAX_COUNT> slots{};
 		std::array<DWORD, XUSER_MAX_COUNT> packet{};
 		std::array<bool, XUSER_MAX_COUNT> join_down{};
+		uwp_couch::input_gate gate;
 		std::array<UINT64, XUSER_MAX_COUNT> last_timestamp{};
 		u64 last_refresh = 0;
 
@@ -444,12 +446,34 @@ void uwp_input_load_script(const std::string& path)
 	uwp_input_log.notice("autopress: %u scripted presses on controller 1 (%s)", s_script.presses.size(), path);
 }
 
+void uwp_input_menu_capture(bool open)
+{
+	auto& pads = get_gamepads();
+	std::lock_guard lock(pads.mutex);
+	if (pads.gate.menu == open) return;
+	pads.gate.set_menu(open);
+	for (auto& packet : pads.packet) ++packet;
+	pads.join_down.fill(false);
+	uwp_profiles::last_join = 0;
+}
+
 DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
 {
 	gamepads& pads = get_gamepads();
 	std::lock_guard lock(pads.mutex);
 
 	IGamepad* pad = pads.get(user_index);
+	const auto filter = [&](XINPUT_GAMEPAD& g)
+	{
+		const bool analog_neutral = g.bLeftTrigger <= 30 && g.bRightTrigger <= 30 &&
+			std::abs(int(g.sThumbLX)) <= 9000 && std::abs(int(g.sThumbLY)) <= 9000 &&
+			std::abs(int(g.sThumbRX)) <= 9000 && std::abs(int(g.sThumbRY)) <= 9000;
+		const auto result = pads.gate.filter(user_index, g.wButtons,
+			XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK, analog_neutral,
+			!g_cfg.io.lock_overlay_input_to_player_one.get() || user_index == 0);
+		if (result.neutral) g = {};
+		else g.wButtons = static_cast<WORD>(result.buttons);
+	};
 	if (user_index == 0 && state && !s_script.presses.empty())
 	{
 		// Scripted presses on controller 1, merged with the real controller if one is there.
@@ -480,6 +504,7 @@ DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
 			state->Gamepad.sThumbRX = to_thumb(r.right_x);
 			state->Gamepad.sThumbRY = to_thumb(r.right_y);
 		}
+		filter(state->Gamepad);
 		state->dwPacketNumber = pads.packet[0] + s_script.packet;
 		return ERROR_SUCCESS;
 	}
@@ -490,13 +515,6 @@ DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
 	gamepad_reading r{};
 	if (FAILED(pad->GetCurrentReading(&r)))
 		return ERROR_DEVICE_NOT_CONNECTED;
-
-	// Only a fresh press of Start can suggest a guest in the next PS3
-	// user picker. The View + Menu pause shortcut must never count as Join.
-	const bool menu = (r.buttons & gp_menu) != 0;
-	if (menu && !pads.join_down[user_index] && !(r.buttons & gp_view))
-		uwp_profiles::start_pressed(user_index, uwp_profiles::now_ms());
-	pads.join_down[user_index] = menu;
 
 	if (r.timestamp != pads.last_timestamp[user_index])
 	{
@@ -528,6 +546,13 @@ DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
 	g.sThumbLY = to_thumb(r.left_y);
 	g.sThumbRX = to_thumb(r.right_x);
 	g.sThumbRY = to_thumb(r.right_y);
+	filter(g);
+	// Only a Start that actually reaches the game can suggest a local
+	// user. Shell navigation and held resume buttons must not do so.
+	const bool menu = (g.wButtons & XINPUT_GAMEPAD_START) != 0;
+	if (menu && !pads.join_down[user_index] && !(g.wButtons & XINPUT_GAMEPAD_BACK))
+		uwp_profiles::start_pressed(user_index, uwp_profiles::now_ms());
+	pads.join_down[user_index] = menu;
 	state->dwPacketNumber = pads.packet[user_index];
 	return ERROR_SUCCESS;
 }
@@ -610,8 +635,10 @@ bool uwp_couch::swap_controllers(unsigned a, unsigned b)
 	std::lock_guard lock(state.mutex);
 	state.refresh();
 	if (!swap_slots(state.slots, state.packet, state.last_timestamp, a, b)) return false;
-	// Held Start must follow the physical pad without generating a new join.
-	std::swap(state.join_down[a], state.join_down[b]);
+	// Require a neutral reading before either swapped pad sends input.
+	state.gate.require_release(a);
+	state.gate.require_release(b);
+	state.join_down[a] = state.join_down[b] = false;
 	uwp_profiles::last_join = 0;
 	return true;
 }
