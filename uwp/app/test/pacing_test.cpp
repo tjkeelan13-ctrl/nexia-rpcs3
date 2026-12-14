@@ -250,6 +250,21 @@ int main()
 		assert(results.waits.observed == 5 && results.waits.known == 4 && results.waits.confirmed == 3);
 	}
 
+	{
+		// Direct PUT monitoring is optional, respects custom backoff, and
+		// cannot monopolize the renderer's host thread across a frame.
+		fifo_probe_budget fifo;
+		assert(!fifo.take(100, false, true, 200, true));
+		assert(!fifo.take(100, true, false, 200, true));
+		assert(!fifo.take(100, true, true, 0, true));
+		assert(!fifo.take(100, true, true, 500, true));
+		assert(!fifo.take(100, true, true, 200, false));
+		for (unsigned i = 0; i < 20; ++i)
+			assert(fifo.take(100 + i * 100, true, true, 200, true));
+		assert(!fifo.take(33'432, true, true, 200, true));
+		assert(fifo.take(33'433, true, true, 200, true));
+		assert(fifo.remaining == 1900);
+	}
 	// A pending interrupt only asks the renderer to check again. It cannot
 	// release an unsatisfied semaphore, even after a long wait.
 	wait_policy p;
