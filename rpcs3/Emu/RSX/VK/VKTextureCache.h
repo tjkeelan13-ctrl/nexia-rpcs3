@@ -42,6 +42,8 @@ namespace vk
 		std::unique_ptr<vk::event> dma_fence;
 #ifdef RPCS3_UWP
 		bool wait_for_dma_readback();
+		u32 m_tile_dma_start = 0;
+		u32 m_tile_dma_length = 0;
 #endif
 		vk::render_device* m_device = nullptr;
 		vk::viewable_image* vram_texture = nullptr;
@@ -322,7 +324,13 @@ namespace vk
 				flush_length = std::min(max_content_size, available_tile_size);
 			}
 
-			vk::flush_dma(range.start, flush_length);
+#ifdef RPCS3_UWP
+			// Use the actual preloaded range, including both partial banks.
+			if (m_tile_dma_length)
+				vk::flush_dma(m_tile_dma_start, m_tile_dma_length);
+			else
+#endif
+				vk::flush_dma(range.start, flush_length);
 
 #if DEBUG_DMA_TILING
 			// Are we a tiled region?

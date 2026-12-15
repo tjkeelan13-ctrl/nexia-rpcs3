@@ -105,6 +105,13 @@ int main()
 		}
 	}
 
+	using uwp_rsx::tile_banks;
+	static_assert(tile_banks(131072, 0, 512 * 64).length == 65536);
+	static_assert(tile_banks(131072, 32768, 65536).offset == 0);
+	static_assert(tile_banks(131072, 32768, 65536).length == 131072);
+	static_assert(tile_banks(131072, 98304, 65536).length == 65536);
+	static_assert(tile_banks(131072, 131072, 64).length == 0);
+	static_assert(tile_banks(1u << 26, 0, 768 * 5120).length == 768 * 5120);
 	using uwp_rsx::tile_window;
 	assert(tile_window(64u << 20, 0, 4u << 20, true) == (4u << 20));
 	assert(tile_window(1u << 20, 65536, 983040, true) == 983040);
@@ -112,6 +119,27 @@ int main()
 	assert(!tile_window(1u << 20, 0xffff0000u, 131072, true));
 	assert(!tile_window(1u << 20, 0, 65536, false));
 	assert(!tile_window(1u << 20, 0, 0, true));
+
+	uwp_rsx::upload_plan texture;
+	constexpr auto base = 16u << 20;
+	constexpr auto fallback = 4 * base + 256;
+	texture.add(0, 0, base, base);
+	assert(texture.bytes(fallback) == 2 * base);
+	texture.add(0, 1, base / 4, base / 4);
+	assert(texture.bytes(fallback) == 40u << 20);
+	texture.add(0, 2, 129, 128);
+	assert(texture.bytes(fallback) == (40u << 20) + 384);
+	assert(texture.bytes(1024) == 1024);
+	texture.add(1, 0, base, base);
+	assert(texture.bytes(fallback) == fallback);
+	texture = {};
+	texture.add(0, 0, 32768, 1024);
+	assert(texture.bytes(fallback) == 65536);
+	texture.add(0, 2, 123, 123);
+	assert(texture.bytes(fallback) == fallback);
+	texture = {};
+	texture.add(0, 0, 512, 1024);
+	assert(texture.bytes(fallback) == fallback);
 
 	uwp_rsx::blit_batch uploads;
 	uploads.begin("BCUS98372");

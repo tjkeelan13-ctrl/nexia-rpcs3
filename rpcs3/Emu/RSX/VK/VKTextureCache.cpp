@@ -102,6 +102,9 @@ namespace vk
 		const bool require_tiling = !!tiled_region;
 		const bool require_gpu_transform = require_format_conversion || pack_unpack_swap_bytes || require_tiling;
 
+#ifdef RPCS3_UWP
+		m_tile_dma_length = 0;
+#endif
 		auto dma_sync_region = valid_range;
 		dma_mapping_handle dma_mapping = { 0, nullptr };
 
@@ -138,11 +141,15 @@ namespace vk
 				const u32 tile_bytes = tiled_region.tile->size;
 #if defined(RPCS3_UWP) && !VISUALIZE_GPU_TILING
 				const u32 tile_offset = dma_sync_region.start - tiled_region.base_address;
-				if (tile_offset < tile_bytes && pitch == tiled_region.tile->pitch &&
-					dma_sync_region.length() > tile_bytes - tile_offset &&
-					valid_range.end - tiled_region.base_address < tile_bytes)
+				if (pitch == tiled_region.tile->pitch && valid_range.end - tiled_region.base_address < tile_bytes)
 				{
-					dma_sync_region = utils::address_range32::start_length(dma_sync_region.start, tile_bytes - tile_offset);
+					const auto banks = uwp_rsx::tile_banks(tile_bytes, tile_offset, dma_sync_region.length());
+					if (banks.length)
+					{
+						m_tile_dma_start = tiled_region.base_address + banks.offset;
+						m_tile_dma_length = banks.length;
+						dma_sync_region = utils::address_range32::start_length(m_tile_dma_start, banks.length);
+					}
 				}
 				// Reserve only the bytes actually loaded and copied back. Keep the
 				// original allocation for scatter copies or unusual tile geometry.
@@ -272,7 +279,7 @@ namespace vk
 					.tile_rw_offset = dma_sync_region.start - tiled_region.base_address,
 					.tile_size = tiled_region.tile->size,
 #ifdef RPCS3_UWP
-					.encode_window = encode_window,
+					.tile_window_bytes = encode_window,
 #endif
 					.tile_pitch = tiled_region.tile->pitch,
 					.bank = tiled_region.tile->bank,

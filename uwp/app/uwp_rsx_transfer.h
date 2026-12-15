@@ -83,6 +83,23 @@ namespace uwp_rsx
 		}
 	};
 
+	// The four 16 KiB banks in a group can be permuted by the tile
+	// addressing shader. A 64-row boundary alone can split such a group.
+	struct bank_span
+	{
+		std::uint32_t offset{};
+		std::uint32_t length{};
+	};
+
+	inline constexpr bank_span tile_banks(std::uint32_t tile_bytes, std::uint32_t offset, std::uint32_t span)
+	{
+		if (offset >= tile_bytes || !span) return {};
+		constexpr std::uint64_t mask = 65535;
+		const auto end = (std::uint64_t(offset) + span + mask) & ~mask;
+		const std::uint32_t first = offset & ~65535u;
+		return {first, static_cast<std::uint32_t>(end < tile_bytes ? end : tile_bytes) - first};
+	}
+
 	// Encode writes into the aligned DMA window following the linear image.
 	// A partial first row may put the end past align(height,64)*pitch.
 	// Keep conservative padding for the non-linear scatter fallback.
@@ -92,6 +109,38 @@ namespace uwp_rsx
 		if (!contiguous || first >= tile_bytes || !span || span > tile_bytes - first) return 0;
 		return span;
 	}
+
+	// One layer, one sequential mip chain. The input starts at zero,
+	// followed by one 128-byte-aligned output packet. Include both
+	// packed output and the upload loop's spare-level requirement.
+	struct upload_plan
+	{
+		std::uint64_t input{}, output{}, reserve{};
+		unsigned levels{};
+		bool valid = true;
+
+		void add(unsigned layer, unsigned level, std::uint64_t linear, std::uint64_t packed)
+		{
+			if (!valid || layer || level != levels || !packed || linear < packed ||
+				linear > (1ull << 30) || input > (1ull << 30) - linear)
+			{
+				valid = false;
+				return;
+			}
+			++levels;
+			input += linear;
+			output += packed;
+			if (input + linear > reserve) reserve = input + linear;
+		}
+
+		std::uint64_t bytes(std::uint64_t fallback) const
+		{
+			if (!valid || !levels) return fallback;
+			const auto total = ((input + 127) & ~127ull) + ((output + 3) & ~3ull);
+			const auto needed = total > reserve ? total : reserve;
+			return needed < fallback ? needed : fallback;
+		}
+	};
 
 	// Keep large scene uploads in separate command lists. This counts bytes
 	// since the last actual queue submission, independent of frame boundaries.

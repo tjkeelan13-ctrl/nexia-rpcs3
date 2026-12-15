@@ -511,7 +511,7 @@ namespace vk
 		u32 tile_rw_offset;
 		u32 tile_size;
 #ifdef RPCS3_UWP
-		u32 encode_window = 0;
+		u32 tile_window_bytes = 0;
 #endif
 		u32 tile_pitch;
 		u32 bank;
@@ -614,6 +614,9 @@ namespace vk
 			if constexpr (Op == RSX_detiler_op::decode)
 			{
 				this->in_block_length = tile_aligned_height * config.tile_pitch;
+#ifdef RPCS3_UWP
+				if (config.tile_window_bytes) this->in_block_length = config.tile_window_bytes;
+#endif
 				this->out_block_length = config.image_height * config.image_pitch;
 			}
 			else
@@ -621,7 +624,7 @@ namespace vk
 				this->in_block_length = config.image_height * config.image_pitch;
 				this->out_block_length = tile_aligned_height * config.tile_pitch;
 #ifdef RPCS3_UWP
-				if (config.encode_window) this->out_block_length = config.encode_window;
+				if (config.tile_window_bytes) this->out_block_length = config.tile_window_bytes;
 #endif
 			}
 
@@ -670,7 +673,8 @@ namespace vk
 			params.tile_bank = config.bank;
 			params.image_width = config.image_width;
 #ifdef RPCS3_UWP
-			params.image_height = config.image_height;
+			params.image_height = (Op == RSX_detiler_op::decode)
+				? std::min<u32>(config.image_height, tile_aligned_height) : config.image_height;
 #else
 			params.image_height = (Op == RSX_detiler_op::decode) ? tile_aligned_height : config.image_height;
 #endif

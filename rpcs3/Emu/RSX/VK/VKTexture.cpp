@@ -1,6 +1,9 @@
 #include "stdafx.h"
 #include "VKAsyncScheduler.h"
 #include "VKCompute.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_transfer.h"
+#endif
 #include "VKDMA.h"
 #include "VKHelpers.h"
 #include "VKFormats.h"
@@ -1292,6 +1295,35 @@ namespace vk
 						scratch_buf_size += (image_linear_size * 5) / 4;
 					}
 
+#ifdef RPCS3_UWP
+					// Large color uploads can otherwise round to 65 MiB for
+					// a 16 MiB base level, twice over on alternating buffers.
+					if (opt.require_deswizzle && !requires_depth_processing && layer_count == 1 &&
+						image_linear_size >= (4u << 20) && !rsx::is_compressed_host_format(caps, format) &&
+						!(image_setup_flags & source_is_gpu_resident) && opt.element_size > 0 && opt.block_length > 0)
+					{
+						uwp_rsx::upload_plan plan;
+						for (const auto& part : subresource_layout)
+						{
+							if (part.level >= dst_image->mipmaps()) continue;
+							const auto stride = calculate_upload_pitch(format, heap_align, dst_image, part, caps).first;
+							const u64 rows = static_cast<u64>(part.depth) * part.height_in_texel;
+							plan.add(part.layer, part.level, rows * stride,
+								rows * part.width_in_texel * opt.element_size * opt.block_length);
+						}
+
+						const auto needed = plan.bytes(scratch_buf_size);
+						if (needed < scratch_buf_size)
+						{
+							static std::atomic<unsigned> reports{};
+							if (reports.load(std::memory_order_relaxed) < 6 && reports.fetch_add(1, std::memory_order_relaxed) < 6)
+								rsx_log.notice("UWP upload: %ux%u, %u levels, scratch %llu -> %llu KiB",
+									layout.width_in_texel, layout.height_in_texel, plan.levels, scratch_buf_size >> 10,
+									static_cast<u64>(needed >> 10));
+							scratch_buf_size = needed;
+						}
+					}
+#endif
 					scratch_buf = vk::get_scratch_buffer(cmd2, scratch_buf_size, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 					buffer_copies.reserve(subresource_layout.size());
 				}
@@ -1432,20 +1464,38 @@ namespace vk
 		const utils::address_range32& range, u16 width, u16 height, u8 bpp)
 	{
 		// Calculate the true length of the usable memory section
+#ifdef RPCS3_UWP
+		// Keep the actual image origin separate from the permuted banks.
+		const u32 pitch = tiled_region.tile->pitch;
+		const u32 origin = range.start - tiled_region.base_address;
+		const u32 block = pitch * 64;
+		const u32 first = origin - (origin % block);
+		const u32 rows = (origin - first) / pitch + height;
+		const auto banks = uwp_rsx::tile_banks(tiled_region.tile->size, first, pitch * utils::align(rows, 64u));
+		const u32 section_length = banks.length;
+		const u32 dma_start = tiled_region.base_address + banks.offset;
+#else
 		const auto available_tile_size = tiled_region.tile->size - (range.start - tiled_region.base_address);
 		const auto max_content_size = tiled_region.tile->pitch * utils::align<u32>(height, 64);
 		const auto section_length = std::min(max_content_size, available_tile_size);
 
+		const u32 dma_start = range.start;
+#endif
 		// Sync the DMA layer
-		const auto dma_mapping = vk::map_dma(range.start, section_length);
-		vk::load_dma(range.start, section_length);
+		const auto dma_mapping = vk::map_dma(dma_start, section_length);
+		vk::load_dma(dma_start, section_length);
 
 		// Allocate scratch and prepare for the GPU job
-		const auto scratch_buf = vk::get_scratch_buffer(cmd, section_length * 3,       // 0 = linear data, 1 = padding (deswz), 2 = tiled data
+#ifdef RPCS3_UWP
+		const u32 output_space = std::max(section_length, utils::align(static_cast<u32>(width) * height * bpp, 256u));
+		const auto tiled_data_scratch_offset = output_space * 2;
+#else
+		const auto tiled_data_scratch_offset = section_length * 2;
+#endif
+		const auto scratch_buf = vk::get_scratch_buffer(cmd, tiled_data_scratch_offset + section_length,
 			VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
-		const auto tiled_data_scratch_offset = section_length * 2;
 		const auto linear_data_scratch_offset = 0u;
 
 		// Schedule the job
@@ -1453,15 +1503,18 @@ namespace vk
 		{
 			.tile_base_address = tiled_region.base_address,
 			.tile_base_offset = range.start - tiled_region.base_address,
-			.tile_rw_offset = range.start - tiled_region.base_address,   // TODO
+			.tile_rw_offset = dma_start - tiled_region.base_address,
 			.tile_size = tiled_region.tile->size,
+#ifdef RPCS3_UWP
+			.tile_window_bytes = section_length,
+#endif
 			.tile_pitch = tiled_region.tile->pitch,
 			.bank = tiled_region.tile->bank,
 
 			.dst = scratch_buf,
 			.dst_offset = linear_data_scratch_offset,
 			.src = scratch_buf,
-			.src_offset = section_length * 2,
+			.src_offset = tiled_data_scratch_offset,
 
 			.image_width = width,
 			.image_height = height,
