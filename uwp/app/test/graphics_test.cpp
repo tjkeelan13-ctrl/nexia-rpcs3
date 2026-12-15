@@ -45,8 +45,54 @@ static void test_color_rebind()
 	assert(!uwp_rsx::color_alias_units(slots, 100));
 }
 
+static void test_sample_pairs()
+{
+	using pair = uwp_rsx::sample_pair;
+	uwp_rsx::reflection_sampling r{};
+	r.begin("BCUS98148", true, 100);
+	auto& p = r.pair;
+	p.bind(r.enabled, true, 1280, 720);
+	assert(p.candidate && !p.wide && !p.draw(1, true));
+	assert(p.masks[1] == 1 && p.alpha_coverage == 1);
+	p.requested = true;
+	p.bind(r.enabled, false, 1280, 720);
+	assert(!p.wide && !p.draw(2, false));
+	p.bind(r.enabled, true, 640, 360);
+	assert(!p.wide);
+	p.bind(r.enabled, true, 1280, 720);
+	assert(p.wide && !r.direct_grid(false, 1, 0, 0, 2560, 720, 2560, 720));
+	assert(r.copy_color(true, 1, 1, 4, 0, 0, 2560, 720));
+	assert(!r.copy_color(false, 1, 1, 4, 0, 0, 2560, 720));
+
+	// Execute both one-lane passes, a zero mask and an unmasked draw.
+	std::array<unsigned, 2560> row{};
+	for (unsigned mask : {0xffffu, 0x5555u, 0xaaaau, 0u})
+	{
+		const auto ctrl = p.draw(mask, false);
+		assert((ctrl & pair::active) && !(ctrl & ~pair::bits));
+		const unsigned lanes = pair::lanes(ctrl);
+		assert(lanes == (mask & 3u));
+		for (unsigned x = 0; x < row.size(); ++x)
+		{
+			const float frag = x + 0.5f;
+			const float guest_x = frag - 0.5f * frag;
+			assert(guest_x == (x / 2) + ((x & 1) ? 0.75f : 0.25f));
+			if (lanes == 3 || (lanes && (x & 1u) == lanes - 1u))
+				row[x] = mask;
+		}
+		if (lanes == 3) assert(row.front() == mask && row.back() == mask);
+	}
+	for (unsigned x = 0; x < row.size(); ++x)
+		assert(row[x] == ((x & 1) ? 0xaaaau : 0x5555u));
+	p.bind(r.enabled, false, 1280, 720);
+	assert(!p.wide && !p.draw(1, true));
+	r.begin("BCUS98245", true, 100);
+	assert(!r.enabled && !p.requested && !p.targets);
+}
+
 int main()
 {
+	test_sample_pairs();
 	test_color_rebind();
 	using namespace uwp_graphics;
 

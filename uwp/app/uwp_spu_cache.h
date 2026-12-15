@@ -70,6 +70,28 @@ namespace uwp_spu
 	inline std::atomic<bool> building{false}, measured{false};
 	inline std::atomic<std::uint32_t> built{}, cached{}, elapsed_ms{}, peak{}, active{};
 
+	// Nexia has historically saved Automatic as six (the XMB/PPU ceiling).
+	// A newly selected manual limit is distinguishable via this preference.
+	inline std::atomic<bool> use_llvm_limit{false};
+
+	// Called only while rebuilding a game's saved SPU programs. Leave small
+	// batches, cold starts, manual caps and Standard on the original path.
+	inline constexpr std::uint32_t startup_workers(mode policy, bool limited, std::size_t saved,
+		std::uint32_t normal, std::uint32_t hardware, std::uint64_t usage, std::uint64_t limit,
+		std::uint32_t headroom_mb, std::uint32_t job_mb)
+	{
+		constexpr unsigned target = 8;
+		if (limited || policy == mode::standard || saved < 256 || normal != 6 || hardware < target)
+			return normal;
+
+		// Require a working probe and budget for all eight jobs plus another
+		// 512 MiB of growth (compiler contexts and retained JIT code). Don't
+		// weaken the default safety margin if the user has tuned it down.
+		const std::uint64_t reserve_mb = std::max<std::uint64_t>(1280, headroom_mb)
+			+ target * std::max<std::uint64_t>(128, job_mb) + 512;
+		return usage && usage < limit && (limit - usage) >= (reserve_mb << 20) ? target : normal;
+	}
+
 	// The game cannot dispatch SPU code until the startup workers have joined.
 	// Build a single final dispatcher per occupied prefix instead of throwing
 	// away a partial decision tree every time a worker adds another block.

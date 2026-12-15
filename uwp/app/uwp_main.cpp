@@ -133,6 +133,7 @@ namespace
 	uwp_timing::meter g_frame_timing; // protected by g_frame_mutex
 	uwp_guest_trace::recorder g_guest_trace; // same mutex; no file I/O while held
 	u64 g_trace_generation = 0;
+	uwp_pacing::assist_sample g_assist_start{}, g_assist_delta{}; // same mutex
 	std::condition_variable g_frame_ready;
 	// First fatal log line since the last boot, shown on the error screen (guarded by g_frame_mutex).
 	std::string g_fatal_text;
@@ -765,7 +766,11 @@ namespace
 		g_emu_callbacks.get_audio_enumerator = [](u64) -> std::shared_ptr<audio_device_enumerator> { return std::make_shared<null_enumerator>(); };
 
 		// The RSX thread picks the backend (Vulkan or Null) from g_cfg.video.renderer itself.
-		g_emu_callbacks.init_gs_render = [](utils::serial* ar) { rsx::create_render_thread(ar); };
+		g_emu_callbacks.init_gs_render = [](utils::serial* ar)
+		{
+			uwp_rsx::lbp1_glass = uwp_output::try_lbp1_glass.load() && Emu.GetTitleID() == "BCUS98148";
+			rsx::create_render_thread(ar);
+		};
 		g_emu_callbacks.close_gs_frame = []() {};
 		g_emu_callbacks.get_gs_frame = []() -> std::unique_ptr<GSFrameBase> { return std::make_unique<uwp_gs_frame>(); };
 		g_emu_callbacks.replace_gs_frame = []() -> std::unique_ptr<GSFrameBase> { return std::make_unique<uwp_gs_frame>(); };
@@ -1193,12 +1198,15 @@ namespace
 			g_cfg.core.llvm_precompilation.set(fs::is_file(g_local_dir + "precompile"));
 			uwp_couch::classic_sticks = fs::is_file(g_local_dir + "classic_sticks");
 			uwp_pacing::standard = fs::is_file(g_local_dir + "lbp_standard_pacing");
+			uwp_pacing::classic_lbp2 = fs::is_file(g_local_dir + "lbp2_classic");
+			uwp_output::try_lbp1_glass = fs::is_file(g_local_dir + "lbp1_glass");
 			{
 				fs::file setting{g_local_dir + "audio_recovery"};
 				uwp_recovery::selected = uwp_recovery::parse(setting && setting.size() <= 16 ? setting.to_string() : "");
 			}
 			{
 				fs::file setting{g_local_dir + "spu_mode"};
+				uwp_spu::use_llvm_limit = fs::is_file(g_local_dir + "spu_use_llvm_limit");
 				uwp_spu::selected = uwp_spu::saved_mode(setting && setting.size() <= 16 ? setting.to_string() : "",
 					fs::is_file(g_local_dir + "spu_standard"));
 			}
@@ -1676,6 +1684,7 @@ namespace
 		std::vector<uwp_guest_trace::frame> rows;
 		bool truncated = false;
 		u64 generation = 0;
+		uwp_pacing::assist_sample stats{};
 		{
 			std::lock_guard lock(g_frame_mutex);
 			if (g_frame_timing.trial.time < 30'000'000 || g_guest_trace.saved ||
@@ -1683,10 +1692,17 @@ namespace
 			rows = g_guest_trace.rows;
 			truncated = g_guest_trace.truncated;
 			generation = g_trace_generation;
+			stats = g_assist_delta;
 			g_guest_trace.failed = true; // one exporter owns this generation
 		}
 		const auto folder = get_local_state_dir() + "diagnostics/";
 		fs::create_path(folder);
+		if (uwp_pacing::assist_lbp2.load())
+		{
+			sys_log.always()("UWP SPU assist (30 s): %u checks, %u changes, %u scans, %u us elapsed, %u stamp wakes",
+				stats[uwp_pacing::attempts], stats[uwp_pacing::ready], stats[uwp_pacing::scans],
+				stats[uwp_pacing::elapsed_us], stats[uwp_pacing::stamp_wakes]);
+		}
 		const auto csv = uwp_guest_trace::csv(rows, truncated);
 		const bool saved = fs::write_file(folder + "guest-trace.csv", fs::rewrite, csv);
 		if (saved) uwp_diagnostics::queue_guest_trace(csv);
@@ -2496,6 +2512,7 @@ void uwp_timing::start_test()
 	g_frame_timing.start_test();
 	++g_trace_generation;
 	g_guest_trace.begin();
+	g_assist_start = uwp_pacing::assist_snapshot();
 	uwp_guest_trace::start();
 	if (uwp_diagnostics::paired()) uwp_gameplay::reports.start_test();
 }
@@ -2638,6 +2655,8 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 			{
 				uwp_guest_trace::stop();
 				g_guest_trace.capturing = false;
+				g_assist_delta = uwp_pacing::assist_snapshot();
+				for (usz i = 0; i < g_assist_delta.size(); ++i) g_assist_delta[i] -= g_assist_start[i];
 			}
 			if (uwp_diagnostics::paired())
 				uwp_gameplay::reports.frame(last && now > last ? now - last : 0, fence_us, now - start, counts, height);

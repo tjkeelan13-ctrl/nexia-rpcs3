@@ -1021,6 +1021,24 @@ void spu_cache::initialize(bool build_existing_cache)
 		}
 
 		worker_count = std::min<u32>(rpcs3::utils::get_max_threads(), ::narrow<u32>(add_count));
+#ifdef RPCS3_UWP
+		if (game_start && startup_mode != uwp_spu::mode::standard && !func_list.empty() && !Emu.IsStopped())
+		{
+			using gate = rpcs3::utils::uwp_compile_gate;
+			u64 limit = 0;
+			const auto probe = rpcs3::utils::g_uwp_app_memory;
+			const u64 usage = probe ? probe(&limit) : 0;
+			const bool limited = uwp_spu::use_llvm_limit.load();
+			// Automatic can still be zero when selected since the last app
+			// restart. Apply the same baseline as uwp_main in that case.
+			const u32 normal = g_cfg.core.llvm_threads == 0 ? std::min(6u, worker_count) : worker_count;
+			worker_count = uwp_spu::startup_workers(startup_mode, limited, func_list.size(), normal,
+				::utils::get_thread_count(), usage, limit, gate::headroom_mb, gate::job_mb);
+			spu_log.always()("UWP SPU startup: %s, %s, %u -> %u workers, memory %u/%u MiB",
+				uwp_spu::name(startup_mode), limited ? "LLVM limit" : "adaptive", normal, worker_count,
+				static_cast<u32>(usage >> 20), static_cast<u32>(limit >> 20));
+		}
+#endif
 	}
 
 	atomic_t<u32> pending_progress = 0;

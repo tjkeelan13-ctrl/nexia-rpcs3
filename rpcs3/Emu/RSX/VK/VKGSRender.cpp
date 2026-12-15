@@ -1455,6 +1455,10 @@ void VKGSRender::set_viewport()
 	m_viewport.y = 0;
 	m_viewport.width = clip_width;
 	m_viewport.height = clip_height;
+#ifdef RPCS3_UWP
+	if (res()->texture_cache.uwp_reflections.pair.wide)
+		m_viewport.width *= 2;
+#endif
 
 	if (m_device->get_unrestricted_depth_range_support())
 	{
@@ -1487,6 +1491,14 @@ void VKGSRender::set_scissor()
 	m_scissor.extent.width = scissor.width();
 	m_scissor.offset.x = scissor.x1;
 	m_scissor.offset.y = scissor.y1;
+#ifdef RPCS3_UWP
+	if (res()->texture_cache.uwp_reflections.pair.wide)
+	{
+		// Both draws and attachment clears consume this rectangle.
+		m_scissor.offset.x *= 2;
+		m_scissor.extent.width *= 2;
+	}
+#endif
 
 	m_current_command_buffer->flags |= vk::command_buffer::cb_reload_dynamic_state;
 }
@@ -1576,8 +1588,16 @@ std::unique_ptr<rsx::context_resources> VKGSRender::create_context_resources(rsx
 #ifdef RPCS3_UWP
 	resources->texture_cache.uwp_reflections.begin(Emu.GetTitleID(),
 		g_cfg.video.antialiasing_level == msaa_level::none, g_cfg.video.resolution_scale_percent.get());
-	if (resources->texture_cache.uwp_reflections.enabled)
-		rsx_log.notice("UWP glass: single-sample color snapshots and cube direction correction enabled");
+	if (auto& r = resources->texture_cache.uwp_reflections; r.enabled)
+	{
+		r.pair.requested = uwp_rsx::lbp1_glass &&
+			!g_cfg.video.write_color_buffers && !g_cfg.video.read_color_buffers &&
+			!g_cfg.video.write_depth_buffer && !g_cfg.video.read_depth_buffer &&
+			g_cfg.video.shadermode != shader_mode::interpreter_only &&
+			g_cfg.video.shadermode != shader_mode::async_with_interpreter;
+		rsx_log.notice("UWP glass: single-sample color snapshots and cube direction correction enabled, paired lighting=%u (requested=%u)",
+			static_cast<u32>(r.pair.requested), static_cast<u32>(uwp_rsx::lbp1_glass));
+	}
 #endif
 
 	return resources;
@@ -1617,8 +1637,13 @@ void VKGSRender::on_release_context_resources(rsx::context* ctx)
 	const auto resources = res(ctx);
 #ifdef RPCS3_UWP
 	if (const auto& r = resources->texture_cache.uwp_reflections; r.enabled)
+	{
 		rsx_log.notice("UWP glass: feedback=%u expanded=%u cubes=%u unnormalized=%u direct=%u stale=%u alpha changes=%u",
 				r.feedback, r.expanded, r.cubes, r.unnormalized, r.direct, r.stale, r.color_aliases);
+		const auto& p = r.pair;
+		rsx_log.notice("UWP glass: paired lighting=%u 720p 2x targets=%u mask draws none=%u even=%u odd=%u both=%u alpha coverage=%u",
+			static_cast<u32>(p.requested), p.targets, p.masks[0], p.masks[1], p.masks[2], p.masks[3], p.alpha_coverage);
+	}
 	if (m_uwp_blits.enabled)
 		rsx_log.notice("UWP blit: %u large upload splits this session", m_uwp_blits.splits);
 #endif
@@ -2089,6 +2114,20 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 bool VKGSRender::load_program()
 {
 	const auto shadermode = g_cfg.video.shadermode.get();
+#ifdef RPCS3_UWP
+	// Use the guest mask: the host multisample state is disabled. Shader
+	// variants use ctrl, part of both the resident and disk pipeline keys.
+	auto& pair = res()->texture_cache.uwp_reflections.pair;
+	auto& fp = m_ctx->program.fragment_program;
+	const u32 pair_ctrl = pair.candidate
+		? pair.draw(REGS(m_ctx)->msaa_sample_mask(), REGS(m_ctx)->msaa_alpha_to_coverage_enabled()) : 0;
+	if ((fp.ctrl & uwp_rsx::sample_pair::bits) != pair_ctrl)
+	{
+		fp.ctrl = (fp.ctrl & ~uwp_rsx::sample_pair::bits) | pair_ctrl;
+		m_ctx->program.cache_hint.invalidate_fragment_program(fp);
+		m_ctx->draw_state.dirty.set(rsx::draw_state_t::group::fragment_program);
+	}
+#endif
 
 	// TODO: EXT_dynamic_state should get rid of this sillyness soon (kd)
 	const auto vertex_state = vk::decode_vertex_input_assembly_state(m_ctx);
@@ -2799,10 +2838,29 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 		flush_command_queue();
 	}
 #endif
+	auto host_width = m_ctx->fb.layout.width;
+	auto host_aa = m_ctx->fb.layout.aa_mode;
+#ifdef RPCS3_UWP
+	auto& reflection = res()->texture_cache.uwp_reflections;
+	auto& pair = reflection.pair;
+	const bool was_wide = pair.wide;
+	pair.bind(reflection.enabled && !m_ctx->graphics_state.test(rsx::rtt_config_no_attachments),
+		host_aa == rsx::surface_antialiasing::diagonal_centered_2_samples, host_width, layout.height);
+	if (pair.wide != was_wide)
+		m_ctx->draw_state.dirty.set(rsx::draw_state_t::group::scissor);
+	if (pair.wide)
+	{
+		// Two adjacent raster positions per pixel, including depth/stencil.
+		// The row byte count and guest aliases stay identical. The surface
+		// cache now exposes the physical grid directly even to feedback reads.
+		host_width *= 2;
+		host_aa = rsx::surface_antialiasing::center_1_sample;
+	}
+#endif
 	res()->surface_cache.prepare_render_target(*m_current_command_buffer,
 		m_ctx->fb.layout.color_format, m_ctx->fb.layout.depth_format,
-		m_ctx->fb.layout.width, m_ctx->fb.layout.height,
-		m_ctx->fb.layout.target, m_ctx->fb.layout.aa_mode, m_ctx->fb.layout.raster_type,
+		host_width, m_ctx->fb.layout.height,
+		m_ctx->fb.layout.target, host_aa, m_ctx->fb.layout.raster_type,
 		m_ctx->fb.layout.color_addresses, m_ctx->fb.layout.zeta_address,
 		m_ctx->fb.layout.actual_color_pitch, m_ctx->fb.layout.actual_zeta_pitch,
 		RSX(m_ctx)->resolution_scaling_config);
@@ -3001,7 +3059,7 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 	m_cached_renderpass = vk::get_renderpass(*m_device, m_current_renderpass_key);
 
 	// Search old framebuffers for this same configuration
-	const auto [fbo_width, fbo_height] = rsx::apply_resolution_scale<true>(RSX(m_ctx)->resolution_scaling_config, m_ctx->fb.layout.width, m_ctx->fb.layout.height);
+	const auto [fbo_width, fbo_height] = rsx::apply_resolution_scale<true>(RSX(m_ctx)->resolution_scaling_config, host_width, m_ctx->fb.layout.height);
 
 	if (m_draw_fbo)
 	{

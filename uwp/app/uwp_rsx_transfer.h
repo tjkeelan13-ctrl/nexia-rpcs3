@@ -44,10 +44,44 @@ namespace uwp_rsx
 		return mask;
 	}
 
+	// Set by the shell before boot. Each texture cache takes its own snapshot.
+	inline bool lbp1_glass = false;
+
+	// BCUS98148 stores two lighting samples in adjacent words. A nearest
+	// expansion after shading cannot recover a write to only one sample.
+	// Reserve unused fragment control bits 12..14 (gcm_enums.h) so ordinary
+	// shaders, including the default single-sample path, have no extra kills.
+	struct sample_pair
+	{
+		static constexpr unsigned active = 0x4000;
+		static constexpr unsigned bits = 0x7000;
+		static constexpr unsigned control(unsigned mask) { return active | ((mask & 3u) << 12); }
+		static constexpr unsigned lanes(unsigned ctrl) { return (ctrl >> 12) & 3u; }
+
+		bool requested{}, candidate{}, wide{};
+		unsigned masks[4]{}, alpha_coverage{}, targets{};
+
+		void bind(bool enabled, bool diagonal, unsigned width, unsigned height)
+		{
+			candidate = enabled && diagonal && width == 1280 && height == 720;
+			wide = candidate && requested;
+			targets += candidate;
+		}
+
+		unsigned draw(unsigned mask, bool a2c)
+		{
+			if (!candidate) return 0;
+			++masks[mask & 3u];
+			alpha_coverage += a2c;
+			return wide ? control(mask) : 0;
+		}
+	};
+
 	// Owned by one texture cache. Only opt in the verified title ID and the
 	// single-sample, native-resolution fallback. No changes to saved settings.
 	struct reflection_sampling
 	{
+		sample_pair pair{};
 		std::uint32_t color_aliases{};
 		bool enabled{};
 		std::uint32_t feedback{}, expanded{}, cubes{}, unnormalized{}, direct{}, stale{};

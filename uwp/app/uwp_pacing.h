@@ -51,7 +51,7 @@ namespace uwp_pacing
 	// Single RSX consumer. Low 32 bits hold the local label, high 32 the
 	// first overlapping SPU write's timestamp. Never export the address.
 	alignas(64) inline std::atomic<us> watched_label{};
-	inline std::atomic<word> label_signals{}, probes{}, probe_hits{};
+	alignas(64) inline std::atomic<word> label_signals{}, probes{}, probe_hits{};
 	inline std::atomic<word> reservation_wakes{}, ppu_prompts{};
 	inline std::atomic<word> spurs_prompts{}, handoffs{};
 
@@ -141,6 +141,104 @@ namespace uwp_pacing
 		const auto label = watched_label.load(std::memory_order_relaxed);
 		return label && !(label >> 32);
 	}
+
+	// On the tested LBP2 disc the RSX spends most of a frame waiting for
+	// the first producer. Never give all six SPUs a busy-wait loop. Let a
+	// single already waiting SPU recheck registered lines between short
+	// hardware waits. The original notification and LR checks remain final.
+	inline std::atomic<bool> classic_lbp2{}, assist_lbp2{};
+	enum assist_stat : unsigned { attempts, ready, scans, elapsed_us, stamp_wakes, stat_count };
+	using assist_sample = std::array<word, stat_count>;
+	inline std::array<std::atomic<word>, stat_count> assist_counts{};
+	inline assist_sample assist_snapshot()
+	{
+		assist_sample out{};
+		for (unsigned i = 0; i < stat_count; ++i) out[i] = assist_counts[i].load(std::memory_order_relaxed);
+		return out;
+	}
+
+	struct reservation_assist
+	{
+		static constexpr word slice = 50;
+		static constexpr word credits = 100; // at most 5 ms requested per 33.33 ms, shared
+		std::atomic_flag owned = ATOMIC_FLAG_INIT;
+		us refill{}, next{};
+		word remaining{}, misses{};
+		bool productive{};
+		std::atomic<us> next_prompt{};
+		std::atomic<word> generation{};
+		word observed{};
+
+		// The worker owning the flag resets its budget on the next use.
+		void reset()
+		{
+			generation.fetch_add(1, std::memory_order_relaxed);
+			next_prompt.store(0, std::memory_order_relaxed);
+		}
+
+		// Even an unchanged PUTLLC may advance the reservation generation.
+		// At most one extra notification per 125 us across all writers.
+		bool prompt(us now)
+		{
+			us due = next_prompt.load(std::memory_order_relaxed);
+			return now >= due && next_prompt.compare_exchange_strong(due, now + 125, std::memory_order_relaxed);
+		}
+
+		template<typename Clock, typename Pending, typename Changed, typename Monitor, typename Scan>
+		bool check(Clock clock, Pending pending, Changed changed, Monitor monitor, Scan scan)
+		{
+			if (!pending() || owned.test_and_set(std::memory_order_acquire)) return false;
+			struct release_guard
+			{
+				std::atomic_flag& flag;
+				~release_guard() { flag.clear(std::memory_order_release); }
+			} guard{owned};
+			const word epoch = generation.load(std::memory_order_relaxed);
+			if (epoch != observed)
+			{
+				observed = epoch;
+				refill = next = remaining = misses = 0;
+				productive = false;
+			}
+			const us start = clock();
+			if (start < next) return false;
+			if (start >= refill)
+			{
+				refill = start + 33'333;
+				remaining = credits;
+			}
+			// Charge the full requested slice even on a spurious early wake.
+			const word count = std::min(remaining, productive ? 8u : 4u);
+			if (!count) return false;
+			const us until = std::min(refill, start + count * slice);
+			word passes = 0;
+			bool hit = changed();
+			for (word i = 0; !hit && i < count && pending() && clock() < until; ++i)
+			{
+				--remaining;
+				monitor(slice);
+				hit = changed();
+				// Ordinary guest stores can change data without changing a
+				// counter. Reuse LV2's bounded scan of registered lines.
+				if (!hit && (i & 1) && pending() && clock() < until)
+				{
+					scan();
+					++passes;
+					hit = changed();
+				}
+			}
+			const us end = clock();
+			productive = hit;
+			misses = hit ? 0u : std::min(4u, misses + 1);
+			next = end + (hit ? 0u : 125u << misses);
+			assist_counts[attempts].fetch_add(1, std::memory_order_relaxed);
+			if (hit) assist_counts[ready].fetch_add(1, std::memory_order_relaxed);
+			assist_counts[scans].fetch_add(passes, std::memory_order_relaxed);
+			assist_counts[elapsed_us].fetch_add(static_cast<word>(end - start), std::memory_order_relaxed);
+			return hit;
+		}
+	};
+	alignas(64) inline reservation_assist helper;
 
 	// A confirmed producer handoff can be urgent even when the renderer
 	// has no outstanding semaphore. Use the same short-lived credit and
@@ -276,11 +374,11 @@ namespace uwp_pacing
 		}
 		if (!dispatch.take(now, line, pressure)) return false;
 		monitor();
-		const bool ready = changed();
-		dispatch.finish(now, line, ready);
+		const bool hit = changed();
+		dispatch.finish(now, line, hit);
 		record(worker_checks);
-		if (ready) record(worker_changes);
-		return ready;
+		if (hit) record(worker_changes);
+		return hit;
 	}
 
 	template<typename Slots>
@@ -457,6 +555,7 @@ namespace uwp_pacing
 	inline void end_session()
 	{
 		active = false;
+		assist_lbp2 = false;
 		watched_label = 0;
 		audio_deadline = 0;
 	}
@@ -475,7 +574,9 @@ namespace uwp_pacing
 		session_assist = assist_mode::legacy;
 		// Use the same dependency-checked, bounded wake paths for every game.
 		// Titleless firmware sessions retain standard scheduling.
+		helper.reset();
 		active = !standard.load() && !id.empty();
+		assist_lbp2 = active.load() && id == "BCUS98372" && !classic_lbp2.load();
 	}
 
 	// The renderer can complete the flip (and clear the label) synchronously.

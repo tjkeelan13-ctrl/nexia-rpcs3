@@ -2133,16 +2133,27 @@ void spu_thread::push_in_mbox(u32 value)
 // and registration cannot go unnoticed. An unchanged counter does not
 // imply unchanged bytes (ordinary PPU stores and DMA).
 template <typename Changed>
-static inline bool uwp_before_park(u32 addr, u64 stamp, atomic_t<u32>& signal, u32 expected, Changed data_changed)
+static inline bool uwp_before_park(u32 addr, u64 stamp, atomic_t<u32>& signal, u32 expected, Changed data_changed, const spu_thread* worker = nullptr)
 {
 	if (!uwp_pacing::active.load(std::memory_order_relaxed) || !utils::has_um_wait()) return false;
 	const auto now = get_system_time();
 	const bool audio = uwp_pacing::audio_pending(now);
-	return uwp_pacing::check_dispatch(now, addr, audio || uwp_pacing::signal_pending(), [&]
+	const auto changed = [&]
 	{
 		return signal.load() != expected || uwp_pacing::stamp_changed(stamp, vm::reservation_acquire(addr).load()) ||
 			data_changed();
-	}, [&] { utils::spin_on_cacheline_once(signal, expected, 50); });
+	};
+	const auto monitor = [&](u32 duration) { utils::spin_on_cacheline_once(signal, expected, duration); };
+	if (uwp_pacing::check_dispatch(now, addr, audio || uwp_pacing::signal_pending(), changed, [&] { monitor(50); }))
+		return true;
+	if (!worker || !addr || !uwp_pacing::assist_lbp2.load(std::memory_order_relaxed)) return false;
+
+	// Only a pure LR wait can help. Never defer a timed event, an audio-only
+	// request or a stop. No atomic_wait callbacks have been installed yet.
+	return uwp_pacing::helper.check([] { return get_system_time(); }, [&]
+	{
+		return uwp_pacing::signal_pending() && !worker->is_stopped() && !worker->is_paused();
+	}, changed, monitor, [] { lv2_obj::notify_all(); });
 }
 
 template <typename T, usz Align>
@@ -3601,6 +3612,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 {
 	perf_meter<"PUTLLC-"_u64> perf0;
 	perf_meter<"PUTLLC+"_u64> perf1 = perf0;
+#ifdef RPCS3_UWP
+	bool advanced_only = false;
+#endif
 
 	// Store conditionally
 	const u32 addr = args.eal & -128;
@@ -3643,7 +3657,10 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 			// For the comparison, load twice for atomicity
 			if (cmp_rdata(rdata, vm::_ref<spu_rdata_t>(addr)) && res == rtime && cmp_rdata(rdata, vm::_ref<spu_rdata_t>(addr)) && res.compare_and_swap_test(rtime, rtime + 128))
 			{
-				raddr = 0; // Disable notification
+#ifdef RPCS3_UWP
+				advanced_only = true;
+#endif
+				raddr = 0; // Disable normal data notification
 				return true;
 			}
 
@@ -3725,6 +3742,21 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 		return success;
 	}())
 	{
+#ifdef RPCS3_UWP
+		// The CAS succeeded and the RSX lock has been released. Wake a
+		// registered waiter on the old generation, never manufacture an
+		// LR event. The waiter still validates the line and generation.
+		if (advanced_only && uwp_pacing::assist_lbp2.load(std::memory_order_relaxed) &&
+			uwp_pacing::signal_pending() && vm::reservation_notifier_count(addr, rtime) &&
+			uwp_pacing::has_spu_waiter(addr, g_spu_waiters_by_value) && uwp_pacing::helper.prompt(get_system_time()))
+		{
+			if (auto flag = vm::reservation_notifier_notify(addr, rtime, true))
+			{
+				flag->notify_all();
+				uwp_pacing::assist_counts[uwp_pacing::stamp_wakes].fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+#endif
 		if (raddr)
 		{
 			if (raddr != spurs_addr || pc != 0x11e4)
@@ -6347,7 +6379,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 							auto& signal = *utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag);
 #if defined(RPCS3_UWP) && defined(ARCH_X64)
 							if (mask1 != SPU_EVENT_LR || !uwp_before_park(_raddr, rtime, signal, flag_val,
-								[&] { return !cmp_rdata(rdata, *resrv_mem); }))
+								[&] { return !cmp_rdata(rdata, *resrv_mem); }, this))
 #endif
 							{
 #ifdef RPCS3_UWP

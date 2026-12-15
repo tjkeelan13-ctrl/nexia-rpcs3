@@ -2435,6 +2435,11 @@ namespace uwp_frontend
 				add(mode::gameplay, "Full optimization with shared compiler setup. May take longer to start than Quick.");
 				add(mode::quick, "Faster startup with lighter optimization. Some games may run slower.");
 				add(mode::standard, "Full optimization with the original startup path. Try this if a game has trouble starting.");
+				const bool limited = uwp_spu::use_llvm_limit.load();
+				items.push_back({limited ? "Enable adaptive workers" : "Use LLVM thread limit",
+					limited ? "Currently limited. Allow up to eight workers for large saved caches if memory permits. Limits below six still apply." :
+						"Adaptive workers are on for Gameplay and Quick. Switch to the LLVM limit to use less memory during startup.",
+					[limited]() { set_local_option(uwp_spu::use_llvm_limit, "spu_use_llvm_limit", !limited); }});
 				return items;
 			};
 			g_ui->menu = std::move(menu);
@@ -2482,6 +2487,12 @@ namespace uwp_frontend
 				{"Game frame pacing", nullptr, {}, "Low latency helps SPUs wake the renderer, runs graphics work during waits and overlaps frame copies in all identified games. Standard turns these off. Applies on launch.",
 					[] { set_local_option(uwp_pacing::standard, "lbp_standard_pacing", !uwp_pacing::standard.load()); },
 					[] { return std::string(uwp_pacing::standard.load() ? "Standard" : "Low latency"); }},
+				{"LBP2 SPU wakeups", nullptr, {}, "On the US Special Edition disc, help waiting workers during graphics stalls in Low latency. Classic restores .67 scheduling. Applies next launch.",
+					[] { set_local_option(uwp_pacing::classic_lbp2, "lbp2_classic", !uwp_pacing::classic_lbp2.load()); },
+					[] { return std::string(uwp_pacing::classic_lbp2.load() ? "Classic" : "Adaptive"); }},
+				{"LBP1 glass", nullptr, {}, "Experimental lighting for US disc BCUS98148 at 100% scale. May reduce performance. Classic restores .67 rendering. Applies next launch.",
+					[] { set_local_option(uwp_output::try_lbp1_glass, "lbp1_glass", !uwp_output::try_lbp1_glass.load()); },
+					[] { return std::string(uwp_output::try_lbp1_glass.load() ? "Experimental" : "Classic"); }},
 				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,
 					[] { return std::string(uwp_recovery::label(uwp_recovery::selected.load())); }},
 				{"Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "100 ms absorbs short delays in speech and music. Try 150 ms for persistent cuts or 34 ms for lower latency."},
@@ -2508,7 +2519,12 @@ namespace uwp_frontend
 				{
 					return std::string(uwp_xmb::standard.load() ? "Standard" : "Quick");
 				}},
-				{"LLVM compile threads", &g_cfg.core.llvm_threads, {"0", "1", "2", "3", "4", "6"}, "0 = automatic. Fewer threads use less memory while compiling."},
+				{"LLVM compile threads", &g_cfg.core.llvm_threads, {"0", "1", "2", "3", "4", "6"},
+					"0 uses six by default and up to eight for saved game SPU code. Choosing a fixed limit disables adaptive startup.", {}, {}, []()
+					{
+						save_setting(&g_cfg.core.llvm_threads);
+						set_local_option(uwp_spu::use_llvm_limit, "spu_use_llvm_limit", g_cfg.core.llvm_threads != 0);
+					}},
 #endif
 				{"Preferred SPU threads", &g_cfg.core.preferred_spu_threads, {"0", "1", "2", "3", "4", "5", "6"}, "0 = automatic."},
 				{"Network", &g_cfg.net.net_active, {"Connected", "Disconnected"}, "Internet access for the XMB and games (browser, updates, online modes)."},

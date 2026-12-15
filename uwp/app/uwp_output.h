@@ -8,6 +8,8 @@ namespace uwp_output
 	// Set once before starting either shell. Changing the saved preference
 	// must never resize the Vulkan and XAML swapchains independently.
 	inline std::atomic<bool> prefer_1080p{};
+	// Sampled before the render thread starts, never mid-frame.
+	inline std::atomic<bool> try_lbp1_glass{};
 	struct dimensions
 	{
 		std::uint32_t width, height;

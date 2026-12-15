@@ -2,8 +2,72 @@
 #include <cassert>
 #include <thread>
 
+static void check_lbp2_assist()
+{
+	using namespace uwp_pacing;
+	standard = true;
+	begin("BCUS98372", "");
+	assert(!assist_lbp2);
+	standard = false;
+	classic_lbp2 = true;
+	begin("BCUS98372", "");
+	assert(active && !assist_lbp2);
+	classic_lbp2 = false;
+	begin("BCUS98148", "");
+	assert(active && !assist_lbp2);
+	begin("BCUS98372", "");
+	assert(active && assist_lbp2 && !signal_pending());
+
+	reservation_assist a;
+	us now = 100;
+	unsigned monitors = 0, checked = 0;
+	bool hit = false;
+	auto clock = [&] { return now; };
+	auto pending = [] { return signal_pending(); };
+	auto changed = [&] { return hit; };
+	auto wait = [&](word duration) { now += duration; ++monitors; };
+	auto scan = [&] { ++checked; };
+	auto run = [&] { return a.check(clock, pending, changed, wait, scan); };
+	need_audio(now);
+	assert(!run() && !monitors); // audio alone never uses the new budget
+	watched_label = 128;
+	assert(!run() && monitors == 4 && checked == 1);
+	assert(!run() && monitors == 4); // back off on a miss
+	now += 250;
+	assert(a.check(clock, pending, changed, wait, [&] { hit = true; }));
+	assert(monitors == 6 && a.productive && a.remaining == a.credits - 6);
+	hit = false;
+	assert(!run() && monitors == 14);
+	now = 50'000;
+	assert(!a.check(clock, pending, changed, [&](word)
+	{
+		// A second SPU cannot queue behind the helper.
+		std::thread contender([&] { assert(!run()); });
+		contender.join();
+		watched_label = (us{1} << 32) | 128;
+	}, scan));
+	assert(monitors == 14 && a.remaining == a.credits - 1);
+	watched_label = 128;
+	now = 100'000;
+	assert(!a.check(clock, pending, changed, [&](word) { now += 5'000; }, scan));
+	assert(a.remaining == a.credits - 1); // preemption does not extend a check
+	a.reset();
+	for (unsigned i = 0; i < a.credits; ++i)
+	{
+		hit = false;
+		assert(a.check(clock, pending, changed, [&](word) { hit = true; }, scan));
+	}
+	assert(!run() && !a.remaining); // early wakes are charged in full
+	assert(a.prompt(now) && !a.prompt(now) && !a.prompt(now + 124) && a.prompt(now + 125));
+	a.reset();
+	assert(a.prompt(now) && run());
+	end_session();
+	assert(!assist_lbp2 && !signal_pending() && !active);
+}
+
 int main()
 {
+	check_lbp2_assist();
 	{
 		using namespace uwp_pacing;
 		begin("GAME_A", "");
