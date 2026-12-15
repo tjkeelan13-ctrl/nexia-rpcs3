@@ -1817,16 +1817,26 @@ public:
 
 		std::string function_log;
 
+#ifdef RPCS3_UWP
+		const bool replay = uwp_spu::startup_batch::batched();
+#else
+		constexpr bool replay = false;
+#endif
 		bool to_log_func = false;
 
-		for (u32 data : func.data)
+		// Saved blocks can contain many copies of the same timer read. Keep
+		// debug and verification dumps, skip the routine disassembly on replay.
+		if (!replay)
 		{
-			const spu_opcode_t op{std::bit_cast<be_t<u32>>(data)};
-
-			if (op.ra == SPU_RdDec && g_spu_itype.decode(op.opcode) == spu_itype::RDCH)
+			for (u32 data : func.data)
 			{
-				to_log_func = true;
-				break;
+				const spu_opcode_t op{std::bit_cast<be_t<u32>>(data)};
+
+				if (op.ra == SPU_RdDec && g_spu_itype.decode(op.opcode) == spu_itype::RDCH)
+				{
+					to_log_func = true;
+					break;
+				}
 			}
 		}
 
@@ -3654,6 +3664,9 @@ public:
 			// Work on register stores.
 			// 1. Remove stores which are overwritten later.
 			// 2. Sink stores to post-dominating blocks.
+			// Neither optimization can use the source block itself.
+			if (replay && m_blocks.size() < 2) continue;
+
 			llvm::PostDominatorTree pdt(*m_function);
 			llvm::DominatorTree dt(*m_function);
 
@@ -3680,6 +3693,10 @@ public:
 				has_gpr_memory_barriers |= b.has_gpr_memory_barriers;
 			}
 
+#ifdef RPCS3_UWP
+			std::optional<uwp_spu::store_writers<block_info, s_reg_127 + 1>> writers;
+			if (replay && block_q.size() >= 16) writers.emplace();
+#endif
 			for (usz bi = 0; bi < block_q.size(); bi++)
 			{
 				auto bqbi = block_q[bi].second;
@@ -3690,26 +3707,34 @@ public:
 					// Check if the store is beyond the last barrier
 					if (auto& bs = bqbi->store[i]; bs && !bqbi->does_gpr_barrier_proceed_last_store(i))
 					{
-						for (auto& [a, b] : m_blocks)
+						// Both searches must stop at the same first match as a full scan.
+						const auto scan_writers = [&](const auto& visit)
 						{
-							if (has_gpr_memory_barriers)
+#ifdef RPCS3_UWP
+							if (writers)
 							{
-								// Dive deeper and inspect GPR store barriers
-								break;
+								for (const auto* block : writers->get(i, block_q))
+									if (!visit(*block)) break;
+								return;
 							}
+#endif
+							for (const auto& entry : m_blocks)
+								if (!visit(entry.second)) break;
+						};
 
-							// Check if the store occurs before any barrier in the block
-							if (b.store[i] && b.store[i] != bs && b.store_context_first_id[i] == 1)
+						if (!has_gpr_memory_barriers)
+						{
+							scan_writers([&](const block_info& b)
 							{
-								if (pdt.dominates(b.store[i], bs))
-								{
-									spu_log.trace("Erased r%u store from block 0x%x (simple)", i, block_q[bi].first);
+								// Check if the store occurs before any barrier in the block.
+								if (!b.store[i] || b.store[i] == bs || b.store_context_first_id[i] != 1 ||
+									!pdt.dominates(b.store[i], bs)) return true;
 
-									bs->eraseFromParent();
-									bs = nullptr;
-									break;
-								}
-							}
+								spu_log.trace("Erased r%u store from block 0x%x (simple)", i, block_q[bi].first);
+								bs->eraseFromParent();
+								bs = nullptr;
+								return false;
+							});
 						}
 
 						if (!bs)
@@ -3718,7 +3743,7 @@ public:
 						// Set of store instructions which overwrite bs
 						std::vector<llvm::BasicBlock*> killers;
 
-						for (auto& [a, b] : m_blocks)
+						scan_writers([&](const block_info& b)
 						{
 							const auto si = b.store[i];
 
@@ -3732,10 +3757,11 @@ public:
 								{
 									// Reset: store is not the first in the set
 									killers.clear();
-									break;
+									return false;
 								}
 							}
-						}
+							return true;
+						});
 
 						if (killers.empty())
 							continue;
@@ -4056,7 +4082,7 @@ public:
 										}
 									}
 
-									spu_log.warning("Postponed r%u store from block 0x%x (single)", i, block_q[bi].first);
+									if (!replay) spu_log.warning("Postponed r%u store from block 0x%x (single)", i, block_q[bi].first);
 								}
 								else
 								{
@@ -4097,7 +4123,7 @@ public:
 										pdt.recalculate(*m_function);
 										dt.recalculate(*m_function);
 
-										spu_log.warning("Postponed r%u store from block 0x%x (multiple)", i, block_q[bi].first);
+										if (!replay) spu_log.warning("Postponed r%u store from block 0x%x (multiple)", i, block_q[bi].first);
 									}
 
 									ins = edge->getTerminator();
@@ -4113,8 +4139,14 @@ public:
 								bs->eraseFromParent();
 								bs = nullptr;
 
-								pdt.recalculate(*m_function);
-								dt.recalculate(*m_function);
+								// Inserting and erasing ordinary stores cannot change the
+								// control-flow graph. SplitEdge still refreshes both trees
+								// immediately above, before any dominance queries.
+								if (!replay)
+								{
+									pdt.recalculate(*m_function);
+									dt.recalculate(*m_function);
+								}
 								break;
 							}
 						}

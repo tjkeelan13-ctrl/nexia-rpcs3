@@ -1273,7 +1273,13 @@ namespace rsx
 					constexpr auto subpixel_bias = 0.01f;
 					m_ctx->program.fragment_program.texture_params[i].bias[0] += (subpixel_bias * m_ctx->program.fragment_program.texture_params[i].scale[0]);
 					m_ctx->program.fragment_program.texture_params[i].bias[1] += (subpixel_bias * m_ctx->program.fragment_program.texture_params[i].scale[1]);
-					m_ctx->program.fragment_program.texture_params[i].bias[2] += (subpixel_bias * m_ctx->program.fragment_program.texture_params[i].scale[2]);
+#ifdef RPCS3_UWP
+					// A negative Z scale encodes dimensions on a 2D grid view.
+					if (m_ctx->program.fragment_program.texture_params[i].scale[2] >= 0.f)
+#endif
+					{
+						m_ctx->program.fragment_program.texture_params[i].bias[2] += (subpixel_bias * m_ctx->program.fragment_program.texture_params[i].scale[2]);
+					}
 				}
 			}
 

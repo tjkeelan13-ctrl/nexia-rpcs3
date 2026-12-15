@@ -512,6 +512,9 @@ namespace glsl
 			program_common::define_glsl_switches(OS, enabled_options);
 			enabled_options.clear();
 
+#ifdef RPCS3_UWP
+			OS << "#define UWP_COLOR_GRID\n";
+#endif
 			OS <<
 				#include "GLSLSnippets/RSXProg/RSXFragmentTextureOps.glsl"
 			;

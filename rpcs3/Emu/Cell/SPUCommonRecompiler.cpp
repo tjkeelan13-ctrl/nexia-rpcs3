@@ -5896,9 +5896,13 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 				fmt::append(tracing, " of %d failures", fail_count);
 				spu_log.notice("%s\n%s", break_error, tracing);
 
+#ifdef RPCS3_UWP
+				// Keep analysis state and the cause above. Full disassembly remains
+				// available for debug, Standard, and live compilation.
+				if (uwp_spu::startup_batch::batched()) return;
+#endif
 				std::string block_dump;
 				this->dump(result, block_dump, previous.loop_pc, previous.loop_end + 1);
-	
 				spu_log.notice("SPU Block Dump:\n%s", block_dump);
 			}
 		};

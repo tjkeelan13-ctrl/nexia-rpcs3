@@ -17,17 +17,54 @@ namespace uwp_rsx
 		~activity() { counter.fetch_sub(1, std::memory_order_relaxed); }
 	};
 
+	// A8 and the X8 variants can share the same Vulkan allocation. A change of
+	// alpha source affects sampled views only. Keep the rendered pixels intact.
+	template<typename Surface, typename Format, typename Lookup>
+	bool rebind_color_alias(Surface& surface, Format format, Lookup lookup)
+	{
+		if (surface.samples() != 1 || surface.get_surface_color_format() == format)
+			return false;
+		const auto [storage, components] = lookup(format);
+		if (surface.info.format != storage || surface.native_component_map.a == components.a)
+			return false;
+		surface.set_format(format);
+		surface.set_native_component_layout(components);
+		return true;
+	}
+
+	// Include units unused by the current shader. Their cached view can still
+	// refer to the old layout when a later shader uses the same texture slot.
+	template<typename Slots>
+	std::uint32_t color_alias_units(const Slots& slots, std::uint32_t address)
+	{
+		std::uint32_t mask = 0;
+		for (std::uint32_t i = 0; i < slots.size(); ++i)
+			if (slots[i] && slots[i]->ref_address == address)
+				mask |= 1u << i;
+		return mask;
+	}
+
 	// Owned by one texture cache. Only opt in the verified title ID and the
 	// single-sample, native-resolution fallback. No changes to saved settings.
 	struct reflection_sampling
 	{
+		std::uint32_t color_aliases{};
 		bool enabled{};
-		std::uint32_t feedback{}, expanded{}, cubes{}, unnormalized{};
+		std::uint32_t feedback{}, expanded{}, cubes{}, unnormalized{}, direct{}, stale{};
 
 		void begin(std::string_view title, bool single_sample, unsigned scale)
 		{
 			*this = {};
 			enabled = title == "BCUS98148" && single_sample && scale == 100;
+		}
+
+		// Only replace the expanded copy for a complete, read-only color
+		// view. A write through an attachment would still need a snapshot.
+		bool direct_grid(bool bound, unsigned spp, unsigned x, unsigned y,
+			unsigned w, unsigned h, unsigned host_w, unsigned host_h) const
+		{
+			return enabled && !bound && !x && !y && (spp == 2 || spp == 4) &&
+				w == 2 * host_w && h == (spp == 4 ? 2 : 1) * host_h;
 		}
 
 		// A single-sample view cannot expose the RSX sample grid to a custom
@@ -45,6 +82,16 @@ namespace uwp_rsx
 			return ((x | w) & 1u) == 0 && (spp == 2 || ((y | h) & 1u) == 0);
 		}
 	};
+
+	// Encode writes into the aligned DMA window following the linear image.
+	// A partial first row may put the end past align(height,64)*pitch.
+	// Keep conservative padding for the non-linear scatter fallback.
+	inline constexpr std::uint32_t tile_window(std::uint32_t tile_bytes,
+		std::uint32_t first, std::uint32_t span, bool contiguous)
+	{
+		if (!contiguous || first >= tile_bytes || !span || span > tile_bytes - first) return 0;
+		return span;
+	}
 
 	// Keep large scene uploads in separate command lists. This counts bytes
 	// since the last actual queue submission, independent of frame boundaries.

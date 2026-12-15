@@ -1,10 +1,53 @@
 #include "uwp_graphics.h"
 #include "uwp_rsx_transfer.h"
+#include <array>
 #include <cassert>
+#include <cmath>
+#include <algorithm>
+#include <utility>
 #include <vector>
+
+static void test_color_rebind()
+{
+	enum class format { argb, xrgb_one, xrgb_zero, other };
+	struct mapping { unsigned a; };
+	struct target
+	{
+		struct { int format = 0; } info;
+		mapping native_component_map{2};
+		format guest = format::argb;
+		unsigned sample_count = 1, updates = 0, pixel = 0x46801234;
+		unsigned samples() const { return sample_count; }
+		format get_surface_color_format() const { return guest; }
+		void set_format(format next) { guest = next; }
+		void set_native_component_layout(mapping next) { native_component_map = next; ++updates; }
+	} image;
+	const auto layout = [](format f)
+	{
+		return std::pair{f == format::other ? 1 : 0,
+			mapping{f == format::argb ? 2u : f == format::xrgb_one ? 1u : 0u}};
+	};
+	const auto bind = [&](format next) { return uwp_rsx::rebind_color_alias(image, next, layout); };
+	assert(!bind(format::argb) && !bind(format::other));
+	assert(bind(format::xrgb_one) && image.native_component_map.a == 1);
+	assert(!bind(format::xrgb_one));
+	assert(bind(format::xrgb_zero) && !image.native_component_map.a);
+	assert(bind(format::argb) && image.native_component_map.a == 2);
+	image.sample_count = 4;
+	assert(!bind(format::xrgb_one));
+	assert(image.updates == 3 && image.guest == format::argb && image.pixel == 0x46801234);
+
+	struct descriptor { unsigned ref_address; } old_view{42}, other{52};
+	std::array<descriptor*, 16> slots{};
+	slots[1] = slots[15] = &old_view;
+	slots[2] = &other;
+	assert(uwp_rsx::color_alias_units(slots, 42) == 0x8002);
+	assert(!uwp_rsx::color_alias_units(slots, 100));
+}
 
 int main()
 {
+	test_color_rebind();
 	using namespace uwp_graphics;
 
 	// Half-sample offsets would be truncated by a blit. Leave those,
@@ -28,6 +71,47 @@ int main()
 	glass.begin("BCUS98372", true, 100);
 	assert(!glass.enabled && !glass.feedback);
 	assert(!glass.copy_color(true, 1, 1, 4, 0, 0, 1280, 720));
+
+	assert(!glass.direct_grid(false, 2, 0, 0, 2560, 720, 1280, 720));
+	glass.begin("BCUS98148", true, 100);
+	assert(glass.direct_grid(false, 2, 0, 0, 2560, 720, 1280, 720));
+	assert(glass.direct_grid(false, 4, 0, 0, 2560, 1440, 1280, 720));
+	assert(!glass.direct_grid(true, 4, 0, 0, 2560, 1440, 1280, 720));
+	assert(!glass.direct_grid(false, 4, 0, 2, 2560, 1440, 1280, 720));
+	assert(!glass.direct_grid(false, 2, 0, 0, 1280, 720, 1280, 720));
+
+	// Compare single-fetch coordinates against explicitly duplicated texels
+	// for both edge clamp and repeat, including negative coordinates.
+	for (bool repeat : {false, true})
+	{
+		auto sample = [&](double p, int copies)
+		{
+			auto pixel = [&](int i)
+			{
+				const int n = copies * 7;
+				const int k = (repeat ? (i % n + n) % n : std::clamp(i, 0, n - 1)) / copies;
+				return (k * k + 7 * k) % 11;
+			};
+			const double x = copies * p - 0.5;
+			const int i = static_cast<int>(std::floor(x));
+			return pixel(i) + (x - i) * (pixel(i + 1) - pixel(i));
+		};
+		for (int k = -2048; k <= 4096; ++k)
+		{
+			const double p = k / 256.;
+			const double f = 2 * (p - std::floor(p));
+			const double corrected = std::floor(p) + std::min(f, .5) + std::max(f - 1.5, 0.);
+			assert(std::abs(sample(corrected, 1) - sample(p, 2)) < 1.e-9);
+		}
+	}
+
+	using uwp_rsx::tile_window;
+	assert(tile_window(64u << 20, 0, 4u << 20, true) == (4u << 20));
+	assert(tile_window(1u << 20, 65536, 983040, true) == 983040);
+	assert(!tile_window(1u << 20, 65536, 983041, true));
+	assert(!tile_window(1u << 20, 0xffff0000u, 131072, true));
+	assert(!tile_window(1u << 20, 0, 65536, false));
+	assert(!tile_window(1u << 20, 0, 0, true));
 
 	uwp_rsx::blit_batch uploads;
 	uploads.begin("BCUS98372");

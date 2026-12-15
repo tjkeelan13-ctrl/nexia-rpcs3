@@ -1617,7 +1617,8 @@ void VKGSRender::on_release_context_resources(rsx::context* ctx)
 	const auto resources = res(ctx);
 #ifdef RPCS3_UWP
 	if (const auto& r = resources->texture_cache.uwp_reflections; r.enabled)
-		rsx_log.notice("UWP glass: feedback=%u expanded=%u cubes=%u unnormalized=%u", r.feedback, r.expanded, r.cubes, r.unnormalized);
+		rsx_log.notice("UWP glass: feedback=%u expanded=%u cubes=%u unnormalized=%u direct=%u stale=%u alpha changes=%u",
+				r.feedback, r.expanded, r.cubes, r.unnormalized, r.direct, r.stale, r.color_aliases);
 	if (m_uwp_blits.enabled)
 		rsx_log.notice("UWP blit: %u large upload splits this session", m_uwp_blits.splits);
 #endif
@@ -2854,6 +2855,19 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 	{
 		if (auto surface = std::get<1>(res()->surface_cache.m_bound_render_targets[index]))
 		{
+#ifdef RPCS3_UWP
+			// A matching pitch and Vulkan format preserve this allocation across
+			// an RSX format change. Refresh the alpha swizzle before sampling it.
+			if (auto& glass = res()->texture_cache.uwp_reflections;
+				glass.enabled && uwp_rsx::rebind_color_alias(*surface, layout.color_format, vk::get_compatible_surface_format))
+			{
+				m_ctx->textures.fragment_textures_dirty |= uwp_rsx::color_alias_units(m_fs_sampler_descriptors, surface->base_addr);
+				m_ctx->textures.vertex_textures_dirty |= uwp_rsx::color_alias_units(m_vs_sampler_descriptors, surface->base_addr);
+				if (++glass.color_aliases == 1)
+					rsx_log.notice("UWP glass: first alpha rebind %ux%u, RSX format=0x%x",
+						layout.width, layout.height, static_cast<u32>(layout.color_format));
+			}
+#endif
 			m_fbo_images.push_back(surface);
 
 			m_ctx->fb.surface_info[index].address = m_ctx->fb.layout.color_addresses[index];

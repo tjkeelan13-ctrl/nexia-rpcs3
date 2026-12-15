@@ -87,7 +87,7 @@
 #include <vector>
 #include <unordered_map>
 #include <d3d11_1.h>
-#include <dxgi1_2.h>
+#include <dxgi1_3.h>
 
 LOG_CHANNEL(vk_drv_log, "DZN");
 extern "C" void uwp_heap_guard_open_log(const wchar_t* path);
@@ -1777,13 +1777,16 @@ namespace
 		static u64 shown_serial = 0, generation = 0;
 		static ID3D11Texture2D* frame_tex = nullptr;
 		static std::vector<u8> shown_pixels;
-		bool have_frame = false, upload = false;
+		const bool presenting = st == shell_state::running || st == shell_state::booting;
+		bool have_frame = false, upload = false, trim = false;
 		u64 serial = 0;
 		{
 			std::lock_guard lock(g_frame_mutex);
 			if (generation != g_display_generation)
 			{
 				generation = g_display_generation;
+				// Skip the idle trim if the next game has submitted a frame already.
+				trim = !g_frame_serial;
 				shown_serial = 0;
 				std::vector<u8>().swap(shown_pixels);
 				if (frame_tex)
@@ -1792,10 +1795,8 @@ namespace
 					frame_tex = nullptr;
 				}
 			}
-			if (st != shell_state::running && st != shell_state::booting)
-				return {};
 			serial = g_frame_serial;
-			if (g_frame_serial && g_frame_width == uwp_output::active.width && g_frame_height == uwp_output::active.height)
+			if (presenting && serial && g_frame_width == uwp_output::active.width && g_frame_height == uwp_output::active.height)
 			{
 				if (!uwp_output::active.direct && !frame_tex)
 				{
@@ -1818,6 +1819,24 @@ namespace
 				have_frame = uwp_output::active.direct ? !shown_pixels.empty() : frame_tex != nullptr;
 			}
 		}
+		// The D3D11 shell outlives the game's Vulkan device. Retire driver staging
+		// once per idle transition on the context's thread, outside g_frame_mutex.
+		if (trim && dev && ctx)
+		{
+			ctx->Flush();
+			IDXGIDevice3* dxdev = nullptr;
+			const HRESULT hr = dev->QueryInterface(__uuidof(IDXGIDevice3), reinterpret_cast<void**>(&dxdev));
+			if (SUCCEEDED(hr))
+			{
+				dxdev->Trim();
+				dxdev->Release();
+				sys_log.notice("UWP: trimmed the shell D3D11 device after game stop");
+			}
+			else
+				sys_log.notice("UWP: shell D3D11 trim unavailable (0x%08x)", static_cast<u32>(hr));
+		}
+		if (!presenting)
+			return {};
 		if (upload && frame_tex)
 			ctx->UpdateSubresource(frame_tex, 0, nullptr, shown_pixels.data(), uwp_output::active.width * 4, 0);
 
@@ -2442,7 +2461,15 @@ namespace
 			CloseHandle(CreateThread(nullptr, 1024 * 1024, xaml_render_thread, nullptr, 0, nullptr));
 		};
 		h.poll_overlay = [](uwp_xaml::overlay_state& ov) { ++uwp_diagnostics::ui; fill_overlay_state(ov); };
-		h.suspending = []() { uwp_diagnostics::suspended = true; uwp_frontend::suspend_game(); };
+		h.suspending = []()
+		{
+			uwp_diagnostics::suspended = true;
+			// Capture the OS request even if the main thread cannot finish pausing.
+			sys_log.notice("UWP: suspend requested (frames %u, presents %u, DMA %u, submit %u, readback %u, shell copy %u, Present %u)",
+				uwp_diagnostics::frames.load(), uwp_diagnostics::presents.load(), uwp_rsx::dma_waits.load(),
+				uwp_rsx::queue_submits.load(), uwp_rsx::readback_waits.load(), uwp_rsx::shell_copies.load(), uwp_rsx::shell_presents.load());
+			uwp_frontend::suspend_game();
+		};
 		h.resuming = []()
 		{
 			uwp_frontend::resume_game();

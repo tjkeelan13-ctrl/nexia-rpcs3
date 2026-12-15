@@ -136,6 +136,28 @@ namespace uwp_spu
 		}
 	};
 
+	// The first LLVM store pass can erase stores but never adds any. Cache
+	// candidate blocks in the same order as the original scan. Always test
+	// the live store pointer because an earlier iteration may have erased it.
+	template <typename Block, std::size_t RegisterCount>
+	class store_writers
+	{
+		std::array<std::vector<Block*>, RegisterCount> writers;
+	public:
+		template <typename Blocks>
+		const std::vector<Block*>& get(std::size_t reg, const Blocks& blocks)
+		{
+			auto& list = writers[reg];
+			// Called only for a register that has at least one live writer.
+			if (list.empty())
+			{
+				for (const auto& entry : blocks)
+					if (entry.second->store[reg]) list.push_back(entry.second);
+			}
+			return list;
+		}
+	};
+
 	struct compile_job
 	{
 		compile_job()

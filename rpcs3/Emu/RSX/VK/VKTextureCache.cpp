@@ -6,6 +6,9 @@
 #include "vkutils/data_heap.h"
 
 #include "util/asm.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_transfer.h"
+#endif
 
 namespace vk
 {
@@ -123,13 +126,28 @@ namespace vk
 			auto working_buffer_length = calculate_working_buffer_size(task_length, src->aspect());
 
 #if !DEBUG_DMA_TILING
+#ifdef RPCS3_UWP
+			u32 encode_window = 0;
+#endif
 			if (require_tiling)
 			{
-				// Safety padding
-				working_buffer_length += tiled_region.tile->size;
-
-				// Calculate actual working section for the memory op
 				dma_sync_region = tiled_region.tile_align(dma_sync_region);
+				const u32 tile_bytes = tiled_region.tile->size;
+#if defined(RPCS3_UWP) && !VISUALIZE_GPU_TILING
+				// Reserve only the bytes actually loaded and copied back. Keep the
+				// original allocation for scatter copies or unusual tile geometry.
+				encode_window = uwp_rsx::tile_window(tile_bytes, dma_sync_region.start - tiled_region.base_address,
+					dma_sync_region.length(), pitch == tiled_region.tile->pitch);
+				working_buffer_length += encode_window ? encode_window : tile_bytes;
+				if (encode_window && tile_bytes - encode_window >= (16u << 20))
+				{
+					static std::atomic<unsigned> reports{};
+					if (reports.load(std::memory_order_relaxed) < 4 && reports.fetch_add(1, std::memory_order_relaxed) < 4)
+						rsx_log.notice("UWP DMA: using %u KiB window of %u KiB tile", encode_window >> 10, tile_bytes >> 10);
+				}
+#else
+				working_buffer_length += tile_bytes;
+#endif
 			}
 #endif
 			u32 result_offset = 0;
@@ -223,7 +241,7 @@ namespace vk
 					// Transfer -> Compute barrier
 					vk::insert_buffer_memory_barrier(cmd, working_buffer->value, dst_offset, dma_sync_region.length(),
 						VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-						VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+						VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 				}
 
 				// Prepare payload
@@ -233,6 +251,9 @@ namespace vk
 					.tile_base_offset = valid_range.start - tiled_region.base_address,
 					.tile_rw_offset = dma_sync_region.start - tiled_region.base_address,
 					.tile_size = tiled_region.tile->size,
+#ifdef RPCS3_UWP
+					.encode_window = encode_window,
+#endif
 					.tile_pitch = tiled_region.tile->pitch,
 					.bank = tiled_region.tile->bank,
 

@@ -405,6 +405,11 @@ namespace rsx
 			using deferred_subresource_type = deferred_subresource;
 
 			image_view_type image_handle = 0;
+#ifdef RPCS3_UWP
+			// Non-owning identity only. Lookup the live surface before
+			// consulting a view whose parent could have been evicted.
+			image_resource_type uwp_color_source = nullptr;
+#endif
 			deferred_subresource external_subresource_desc = {};
 			bool flag = false;
 
@@ -2584,6 +2589,11 @@ namespace rsx
 					auto result = helpers::process_framebuffer_resource_fast<sampled_image_descriptor>(
 						cmd, texptr, attr, {}, scale, extended_dimension, remap, true, force_convert);
 
+#ifdef RPCS3_UWP
+					if (uwp_reflections.enabled && !texptr->is_depth_surface() && texptr->samples() == 1 &&
+						extended_dimension == texture_dimension_extended::texture_dimension_2d && attr.mipmaps == 1)
+						result.uwp_color_source = texptr;
+#endif
 					if (!options.skip_texture_barriers && result.is_cyclic_reference)
 					{
 						// A texture barrier is only necessary when the rendertarget is going to be bound as a shader input.
@@ -2609,12 +2619,35 @@ namespace rsx
 					// Need to check for cyclic ref since we now allow offsets.
 					const bool surface_is_rop_target = m_rtts.address_is_bound(last.base_address);
 #ifdef RPCS3_UWP
-					force_convert = force_convert || snapshot_color(last.surface, surface_is_rop_target, last.src_area.x, last.src_area.y);
+					const bool grid_candidate = !force_convert && !surface_is_rop_target && !last.surface->is_depth_surface() &&
+						attr.bpp == last.surface->get_bpp() && !helpers::is_gcm_depth_format(attr.gcm_format) &&
+						(options.uwp_grid_point || options.uwp_grid_linear) &&
+						uwp_reflections.copy_color(false, last.surface->samples(), last.surface->get_spp(), attr.bpp,
+							last.src_area.x, last.src_area.y, attr.width, attr.height) &&
+						uwp_reflections.direct_grid(false, last.surface->get_spp(), last.src_area.x, last.src_area.y,
+							attr.width, attr.height, last.surface->width(), last.surface->height());
+					force_convert = force_convert || (!grid_candidate && snapshot_color(last.surface, surface_is_rop_target, last.src_area.x, last.src_area.y));
 #endif
 
 					auto result = helpers::process_framebuffer_resource_fast<sampled_image_descriptor>(
 						cmd, last.surface, attr, position2u(last.src_area.x, last.src_area.y), scale, extended_dimension, remap, surface_is_rop_target, force_convert);
 
+#ifdef RPCS3_UWP
+					if (uwp_reflections.enabled && !last.surface->is_depth_surface() && last.surface->samples() == 1 &&
+						extended_dimension == texture_dimension_extended::texture_dimension_2d && attr.mipmaps == 1)
+						result.uwp_color_source = last.surface;
+
+					if (grid_candidate && result.image_handle)
+					{
+						++uwp_reflections.direct;
+						if (options.uwp_grid_linear)
+						{
+							// The third scale/bias pair is unused on 2D fragment views.
+							result.texcoord_xform.scale[2] = -static_cast<float>(last.surface->width());
+							result.texcoord_xform.bias[2] = last.surface->get_spp() == 4 ? -static_cast<float>(last.surface->height()) : 0.f;
+						}
+					}
+#endif
 					if (!options.skip_texture_barriers && result.is_cyclic_reference)
 					{
 						ensure(surface_is_rop_target);
@@ -2928,6 +2961,15 @@ namespace rsx
 		template <typename surface_store_type, typename RsxTextureType>
 		bool test_if_descriptor_expired(commandbuffer_type& cmd, surface_store_type& surface_cache, sampled_image_descriptor* descriptor, const RsxTextureType& tex)
 		{
+#ifdef RPCS3_UWP
+			if (uwp_reflections.enabled && descriptor->uwp_color_source &&
+				surface_cache.cache_tag > descriptor->surface_cache_tag &&
+				surface_cache.get_surface_at(descriptor->ref_address) != descriptor->uwp_color_source)
+			{
+				++uwp_reflections.stale;
+				return true;
+			}
+#endif
 			auto result = descriptor->is_expired(surface_cache);
 			if (result.second && descriptor->is_cyclic_reference)
 			{
@@ -3145,6 +3187,26 @@ namespace rsx
 			auto extended_dimension = tex.get_extended_texture_dimension();
 
 			options.is_compressed_format = helpers::is_compressed_gcm_format(attributes.gcm_format);
+#ifdef RPCS3_UWP
+			if constexpr (requires { tex.max_aniso(); })
+			{
+				if (uwp_reflections.enabled && attributes.mipmaps == 1 &&
+					extended_dimension == texture_dimension_extended::texture_dimension_2d &&
+					tex.max_aniso() == texture_max_anisotropy::x1 && !g_cfg.video.strict_rendering_mode)
+				{
+					// The warp preserves point/linear results but not derivatives
+					// for mixed filters, anisotropic fetches or mip selection.
+					const auto mag = tex.mag_filter();
+					const auto minification = tex.min_filter();
+					options.uwp_grid_point = mag == texture_magnify_filter::nearest &&
+						(minification == texture_minify_filter::nearest || minification == texture_minify_filter::nearest_nearest ||
+							minification == texture_minify_filter::nearest_linear);
+					options.uwp_grid_linear = mag == texture_magnify_filter::linear &&
+						(minification == texture_minify_filter::linear || minification == texture_minify_filter::linear_nearest ||
+							minification == texture_minify_filter::linear_linear);
+				}
+			}
+#endif
 
 			u32 tex_size = 0, required_surface_height = 1;
 			u8 subsurface_count = 1;
