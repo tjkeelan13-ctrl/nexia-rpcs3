@@ -470,7 +470,7 @@ namespace uwp_xaml
 			com<IPanel> settings_panel, pause_settings_panel;
 			com<IUIElement> games_list_el, games_empty_el, details_el, install_list_el, install_empty_el, usb_hint_el, update_el, games_busy_el, install_busy_el;
 			com<ITextBlock> t_firmware, t_version, t_update, t_status, t_games_empty, t_install_empty;
-			com<ITextBlock> t_detail_title, t_detail_id, t_detail_kind, t_detail_version, t_detail_source, t_detail_placeholder;
+			com<ITextBlock> t_detail_title, t_detail_id, t_detail_kind, t_detail_version, t_detail_source, t_detail_placeholder, t_detail_actions;
 			com<IImage> detail_icon, job_code;
 			std::shared_ptr<const uwp_frontend::icon_data> shown_code;
 			com<ITextBlock> t_loading_title, t_loading_detail, t_job_title, t_job_detail, t_dialog_title, t_dialog_text, t_error;
@@ -575,6 +575,7 @@ namespace uwp_xaml
 				t_detail_kind = find_el<ITextBlock>(root, L"DetailKind");
 				t_detail_version = find_el<ITextBlock>(root, L"DetailVersion");
 				t_detail_source = find_el<ITextBlock>(root, L"DetailSource");
+				t_detail_actions = find_el<ITextBlock>(root, L"DetailActions");
 				t_detail_placeholder = find_el<ITextBlock>(root, L"DetailPlaceholder");
 				detail_icon = find_el<IImage>(root, L"DetailIcon");
 
@@ -714,6 +715,18 @@ namespace uwp_xaml
 							return;
 						if (key == VirtualKey::GamepadY || key == VirtualKey::F5)
 							uwp_frontend::request_rescan();
+						else if (key == VirtualKey::GamepadX || key == VirtualKey::Delete)
+						{
+							int32_t page = -1, idx = -1;
+							pivot->get_SelectedIndex(&page);
+							games_sel->get_SelectedIndex(&idx);
+							if (page == 0 && idx >= 0 && idx < static_cast<int32_t>(snap.games.size()))
+							{
+								e->put_Handled(true);
+								if (auto prompt = uwp_frontend::uninstall_prompt(snap.games[idx].path))
+									show_dialog(std::move(*prompt));
+							}
+						}
 						// Menu on the Games tab: the selected game's own settings (F2 on a keyboard).
 						else if (key == VirtualKey::GamepadMenu || key == VirtualKey::F2)
 						{
@@ -873,6 +886,7 @@ namespace uwp_xaml
 				set_text(t_detail_kind, g.kind);
 				set_text(t_detail_version, g.version);
 				set_text(t_detail_source, g.source);
+				set_text(t_detail_actions, g.can_uninstall ? "A  Start       X  Uninstall" : "A  Start");
 				const com<IImageSource> src = icon_source(g.icon);
 				if (detail_icon)
 					detail_icon->put_Source(src.get());
@@ -951,6 +965,7 @@ namespace uwp_xaml
 					sig += g.path;
 					sig += '\x1f';
 					sig += g.title;
+					sig += g.can_uninstall ? "+" : "-";
 					sig += '\x1e';
 				}
 
@@ -1019,6 +1034,22 @@ namespace uwp_xaml
 				}
 
 				const bool have = !snap.games.empty();
+				// An uninstall can clear the old selection during the first
+				// pass. The final USB pass may have exactly the same rows.
+				if (have && !snap.scanning)
+				{
+					int32_t idx = -1;
+					games_sel->get_SelectedIndex(&idx);
+					if (idx < 0)
+					{
+						games_sel->put_SelectedIndex(0);
+						initial_select_done = true;
+						on_game_selected();
+						int32_t page = -1;
+						pivot->get_SelectedIndex(&page);
+						if (page == 0 && menu_visible && !modal_open()) focus_menu();
+					}
+				}
 				set_visible(games_list_el, have);
 				set_visible(details_el, have);
 				// While the first scan runs, a spinning ring stands in for the empty list.
@@ -1252,7 +1283,7 @@ namespace uwp_xaml
 					accept_el->put_Visibility(confirm ? Visibility::Visible : Visibility::Collapsed);
 				set_visible(dialog_layer, true);
 				update_gating();
-				request_focus(confirm ? dialog_accept.as<IInspectable>() : dialog_cancel.as<IInspectable>());
+				request_focus(confirm && !dialog->cancel_first ? dialog_accept.as<IInspectable>() : dialog_cancel.as<IInspectable>());
 			}
 
 			void close_dialog(bool accepted)

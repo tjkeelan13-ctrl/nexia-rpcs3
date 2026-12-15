@@ -11,6 +11,17 @@ namespace uwp_diagnostics
 	using counter = std::atomic<std::uint32_t>;
 	inline counter frames{}, main_loop{}, ui{}, presents{}, linked{}, compiled{}, waiting{}, compiling{}, rsx_pending{};
 	inline counter flags{}, gpu_error{};
+	// Low nibble is the current phase (0 idle). Generation bits above
+	// the phase are local only and must never be included in a report.
+	inline std::atomic<unsigned> saver_phase{};
+	// The per-session rsx_queue_busy flag can outlast the actual retry.
+	inline counter event_retries{};
+	struct event_retry
+	{
+		event_retry() { event_retries.fetch_add(1, std::memory_order_relaxed); }
+		event_retry(const event_retry&) = delete;
+		~event_retry() { event_retries.fetch_sub(1, std::memory_order_relaxed); }
+	};
 	// For a local repair check only. Never included in a diagnostic report.
 	inline std::atomic<std::uint64_t> missing_roots{};
 	inline counter spu_cached{}, spu_built{}, spu_queued{}, spu_optimized{};

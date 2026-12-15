@@ -14,6 +14,7 @@
 
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_shader_cache.h"
+#include "uwp/app/uwp_pipeline_store.h"
 #endif
 
 #include <chrono>
@@ -79,6 +80,7 @@ namespace rsx
 		backend_storage& m_storage;
 #ifdef RPCS3_UWP
 		uwp_shader::recent_files vertex_files, fragment_files;
+		uwp_shader::recent_descriptors<pipeline_data> descriptor_files;
 #endif
 
 		static std::string get_message(u32 index, u32 processed, u32 entry_count)
@@ -142,6 +144,13 @@ namespace rsx
 						continue;
 					}
 
+#ifdef RPCS3_UWP
+					// Both raw programs were read successfully. Compare the on-disk
+					// descriptor form, without its temporary attachment pointer.
+					if constexpr (requires { pdata.pipeline_properties.state.cs.pAttachments = nullptr; })
+						pdata.pipeline_properties.state.cs.pAttachments = nullptr;
+					descriptor_files.remember(pdata);
+#endif
 					m_storage.preload_programs(nullptr, std::get<1>(entry), std::get<2>(entry));
 
 					unpacked[unpacked.push_begin()] = std::move(entry);
@@ -347,6 +356,10 @@ namespace rsx
 			pipeline_data data = pack(pipeline, vp, fp);
 
 #ifdef RPCS3_UWP
+			if constexpr (requires { data.pipeline_properties.state.cs.pAttachments = nullptr; })
+				data.pipeline_properties.state.cs.pAttachments = nullptr;
+			if (descriptor_files.matches(data))
+				return;
 			const auto persist = [&](uwp_shader::recent_files& files, u64 hash, const char* ext, const void* bytes, u64 size)
 			{
 				return files.check(hash, size, [&]
@@ -400,15 +413,19 @@ namespace rsx
 #ifdef RPCS3_UWP
 			// The live vertex program comparison also distinguishes jump targets.
 			const usz state_hash = rpcs3::hash64(rpcs3::hash_array(state_params), rpcs3::hash_array(data.vp_jump_table));
-			if constexpr (requires { data.pipeline_properties.state.cs.pAttachments = nullptr; })
-				data.pipeline_properties.state.cs.pAttachments = nullptr;
 #else
 			const usz state_hash = rpcs3::hash_array(state_params);
 #endif
 
 			const std::string pipeline_file_name = fmt::format("%llX+%llX+%llX+%llX.bin", data.vertex_program_hash, data.fragment_program_hash, data.pipeline_storage_hash, state_hash);
 			const std::string pipeline_path = root_path + "/pipelines/" + pipeline_class_name + "/" + version_prefix + "/" + pipeline_file_name;
+#ifdef RPCS3_UWP
+			fs::file output(pipeline_path, fs::rewrite);
+			if (output && output.write(&data, sizeof(data)) == sizeof(data))
+				descriptor_files.remember(data);
+#else
 			fs::write_file(pipeline_path, fs::rewrite, &data, sizeof(data));
+#endif
 		}
 
 		RSXVertexProgram load_vp_raw(u64 program_hash) const

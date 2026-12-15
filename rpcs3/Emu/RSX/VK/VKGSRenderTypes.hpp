@@ -125,6 +125,21 @@ namespace vk
 				return false;
 			}
 
+#ifdef RPCS3_UWP
+			if (m_submit_fence->uwp_submission != VK_SUCCESS)
+			{
+				lock.upgrade();
+				// No submission, and hence no completion watermark. The
+				// device gate prevents this buffer from being resubmitted.
+				if (is_pending)
+				{
+					m_submit_fence->flushed.release(false);
+					is_pending = false;
+					eid_tag = 0;
+				}
+				return true;
+			}
+#endif
 			const auto status = vkGetFenceStatus(pool->get_owner(), m_submit_fence->handle);
 			switch (status)
 			{
@@ -167,6 +182,19 @@ namespace vk
 			}
 
 			const auto ret = vk::wait_for_fence(m_submit_fence, timeout);
+#ifdef RPCS3_UWP
+			if (m_submit_fence->uwp_submission != VK_SUCCESS)
+			{
+				lock.upgrade();
+				if (is_pending)
+				{
+					m_submit_fence->flushed.release(false);
+					is_pending = false;
+					eid_tag = 0;
+				}
+				return ret;
+			}
+#endif
 			switch (ret)
 			{
 			case VK_SUCCESS:

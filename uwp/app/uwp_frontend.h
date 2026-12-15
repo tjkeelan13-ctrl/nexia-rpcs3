@@ -65,6 +65,7 @@ namespace uwp_frontend
 	{
 		std::string title, title_id, kind, version, source, path;
 		std::shared_ptr<const icon_data> icon; // empty when the game has none
+		bool can_uninstall = false;
 	};
 
 	struct install_view
@@ -117,6 +118,7 @@ namespace uwp_frontend
 		std::string cancel_label; // empty: "Cancel"
 		std::function<void()> on_cancel; // the cancel button or B
 		bool refresh_settings = false;   // the answer changes a setting: rebuild the Settings page
+		bool cancel_first = false;
 	};
 
 	struct setting_view
@@ -146,6 +148,7 @@ namespace uwp_frontend
 	void request_rescan();
 	// Boots a Games-tab entry (by path), remembering it as the last played game.
 	void start_game(const std::string& path);
+	std::optional<dialog_view> uninstall_prompt(const std::string& path);
 	// The confirmation dialog for an Install-tab entry (by path); licenses install at once and answer with a result.
 	std::optional<dialog_view> install_prompt(const std::string& path);
 

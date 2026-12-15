@@ -52,9 +52,17 @@ namespace uwp_rsx
 		}
 	}
 
-	// Counts are local to the stall log. Never acquire a driver or queue
-	// lock to find out which thread is blocked during a frame gap.
+	// The watchdog samples presence only. Never acquire a driver or queue
+	// lock to find out which thread is active during a frame gap.
 	inline std::atomic<unsigned> dma_waits{}, readback_waits{}, queue_submits{}, shell_copies{}, shell_presents{};
+	inline unsigned active_waits()
+	{
+		return (dma_waits.load(std::memory_order_relaxed) ? 1u : 0u) |
+			(queue_submits.load(std::memory_order_relaxed) ? 2u : 0u) |
+			(readback_waits.load(std::memory_order_relaxed) ? 4u : 0u) |
+			(shell_copies.load(std::memory_order_relaxed) ? 8u : 0u) |
+			(shell_presents.load(std::memory_order_relaxed) ? 16u : 0u);
+	}
 	struct activity
 	{
 		std::atomic<unsigned>& counter;
@@ -155,7 +163,9 @@ namespace uwp_rsx
 				return uwp_work::least_loaded(start, active, load);
 
 			const unsigned counts[4] = { load(0), load(1), load(2), load(3) };
-			const auto outstanding = counts[0] + counts[1] + counts[2] + counts[3];
+			// Workers 4 and 5 can each borrow one job. Include their active
+			// claims in diagnostics while keeping assignments on lanes 0–3.
+			const auto outstanding = counts[0] + counts[1] + counts[2] + counts[3] + load(4) + load(5);
 			if (outstanding > peak_outstanding) peak_outstanding = outstanding;
 
 			// A blocked LLVM worker can outlive an entire level. Keep its

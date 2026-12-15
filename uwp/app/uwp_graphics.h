@@ -66,17 +66,16 @@ namespace uwp_graphics
 		us handoff_us{};
 	};
 
-	// Several hundred preloaded pipelines can sit idle while SPUs start. Keep them
-	// through a long boot if the app has room, without growing the cache on
-	// small devices. A 256 MiB hysteresis avoids cycling at the boundary.
+	// Do not throw away a game's warm shaders while the intro is still
+	// running. The reserve is untouched. Use different admission and
+	// retention thresholds to avoid a mass purge on a transient peak.
 	struct pipeline_budget
 	{
 		us next_probe{}, evicted{};
-		word free_mib{};
-		bool expanded{};
+		word free_mib{}, capacity = 512;
 
 		template <typename Probe>
-		word normal(bool automatic, word limit, us now, word reserve_mib, Probe probe)
+		word normal(bool automatic, word limit, us now, word reserve_mib, Probe probe, bool pressure = false)
 		{
 			if (!automatic || limit != 512) return limit;
 			if (!next_probe || now >= next_probe)
@@ -85,11 +84,16 @@ namespace uwp_graphics
 				us cap = 0;
 				const us used = probe(cap);
 				free_mib = used && used < cap && cap >= (5ull << 30) ? static_cast<word>((cap - used) >> 20) : 0;
-				const us reserve = reserve_mib < 1280 ? 1280 : reserve_mib;
-				const us needed = (reserve + (expanded ? 256 : 512)) << 20;
-				expanded = used && cap >= (5ull << 30) && used < cap && cap - used >= needed;
+				const word reserve = reserve_mib < 1280 ? 1280 : reserve_mib;
+				const word extra = free_mib > reserve ? free_mib - reserve : 0;
+				if (extra >= (capacity >= 1152 ? 512u : 768u)) capacity = 1152;
+				else if (extra >= (capacity >= 1024 ? 96u : 384u)) capacity = 1024;
+				else if (extra >= (capacity >= 768 ? 64u : 192u)) capacity = 768;
+				else capacity = limit;
 			}
-			return expanded ? 768 : limit;
+			// Memory waiters and video heap pressure override cached probes.
+			if (pressure) capacity = limit;
+			return capacity;
 		}
 	};
 

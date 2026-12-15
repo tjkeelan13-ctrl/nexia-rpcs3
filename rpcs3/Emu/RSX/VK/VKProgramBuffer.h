@@ -5,6 +5,7 @@
 #include "../Program/ProgramStateCache.h"
 
 #ifdef RPCS3_UWP
+#include "uwp/app/uwp_pipeline_store.h"
 extern bool g_uwp_deferred_shader_compile; // VKProgramPipeline.cpp
 #endif
 
@@ -45,6 +46,11 @@ namespace vk
 		static
 			void validate_pipeline_properties(const VKVertexProgram&, const VKFragmentProgram& fp, vk::pipeline_props& properties)
 		{
+#ifdef RPCS3_UWP
+			static_assert(VK_IMAGE_LAYOUT_GENERAL == 1 && VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL == 2 &&
+				VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL == 3);
+			properties.renderpass_key = uwp_shader::compatible_pass(properties.renderpass_key, properties.state.cs.attachmentCount);
+#endif
 			//Explicitly disable writing to undefined registers
 			properties.state.att_state[0].colorWriteMask &= fp.output_color_masks[0];
 			properties.state.att_state[1].colorWriteMask &= fp.output_color_masks[1];

@@ -967,3 +967,16 @@ To compare versions, watch the same busy cutscene on first encounter and on repl
 - The renderer keeps recent requests visible to the next workers and rotates through the middle of long material queues. It still assigns every fourth claim to the oldest job. The previous graphics and pacing defaults are unchanged.
 - On a paired console the next launch can recover filtered numeric log counters from a matching interrupted session. The local session marker and the rotated log must agree. No raw log, account file or backup is uploaded.
 - Regression check on Xbox — play the LBP2 introduction through the Negativitron, then open Popit and try a new material. Check whether each model appears complete on first use. If the app exits, reopen it to deliver the interruption report. Follow with a return to LBP1 and verify the Pod and couch co-op.
+
+## Xbox beta 0.1.35.80
+
+Install over .79 to keep profiles, saves and existing shader caches. Graphics changes apply automatically to Xbox games.
+
+- Select a game in **Games** and press **X** on a controller or **Delete** on a keyboard. Check the title and Xbox local or USB path, then confirm **Uninstall**. This permanently deletes the selected image or folder, including any updates or DLC inside that folder. Separate copies, saves, profiles, trophies and keys stay in place. Keep the drive connected. An unverified, busy or read-only copy can block removal. A disconnected drive during removal may leave a partial folder.
+- The renderer can hold up to 1,152 ready pipelines when memory permits. With less room, it steps down to 1,024, 768 or 512. The existing manual limit takes priority. Normal retirement above 512 spreads across frames, while pressure can reclaim cold pipelines immediately.
+- Two additional preload workers can help with large bursts when memory and audio allow. Repeatedly missing draws get priority earlier. Compatible render passes can share a pipeline when only attachment layouts differ. The actual render pass, image transitions, resolution, blending and output masks are unchanged.
+- When there is enough memory, Nexia compares a driver snapshot with the previously loaded or saved bytes before replacing the cache. Background saves wait for frame progress and a break in compilation. Temporary files use 512 KiB writes. Incomplete writes leave the previous cache in place.
+- A failed Vulkan submission triggers error handling without waiting for an unsignaled fence. A long untimed GPU wait switches from polling to short blocking waits. A wait timeout alone never indicates successful completion.
+- Paired interruption reports can distinguish a live RSX event retry, busy GPU and display calls, driver cache phases and late monitoring polls. These are numeric observations. No raw logs, paths or game content are added.
+
+For a console comparison, play the LBP2 introduction through the wooden claw handoff into the next playable scene. Compare the first appearance of characters, Popit and materials on the first visit and on replay. Check the LBP1 Pod, reflections and couch co-op. If the app closes, reopen it for automatic reporting. The exact cause of the scene interruption and the effect on Xbox load times still need console verification.

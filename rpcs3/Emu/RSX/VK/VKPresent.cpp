@@ -494,7 +494,11 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		const bool automatic = !uwp_work::custom_pipeline_limit;
 		const bool adjustable = automatic && g_uwp_pipeline_limit == 512;
 		const bool adaptive = automatic && uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
-		const u32 waiting = adaptive ? uwp_work::memory_waiters.load(std::memory_order_relaxed) : 0;
+		const u32 blocked = adjustable ? uwp_work::memory_waiters.load(std::memory_order_relaxed) : 0;
+		const u32 waiting = adaptive ? blocked : 0;
+		const auto& usage_frame = m_uwp_graphics.current;
+		const bool pressure = blocked || (usage_frame.budget_mib &&
+			u64{usage_frame.used_mib} * 100 >= u64{usage_frame.budget_mib} * 85);
 		const u64 now = adjustable || waiting ? get_system_time() : 0;
 		const auto normal = budget.normal(adjustable, g_uwp_pipeline_limit, now, gate::headroom_mb, [](auto& cap)
 		{
@@ -503,7 +507,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			const u64 usage = probe ? probe(&limit) : 0;
 			cap = limit;
 			return usage;
-		});
+		}, pressure);
 		if (auto* resources = res())
 		{
 			resources->texture_cache.uwp_reflections.pipelines.free_mib = adjustable ? budget.free_mib : 0;
@@ -512,9 +516,12 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			adaptive ? uwp_diagnostics::spu_optimized.load(std::memory_order_relaxed) : 0, now);
 		// Preserve active, previous and pending pipelines. Limit the two extra
 		// attempts to 48 idle objects each, without forcing a GPU fence.
+		// Spread normal retirement across flips. A memory-pressure pass
+		// keeps the original immediate reclamation behavior.
+		const u32 batch = target ? 48 : (adjustable && normal > 512 ? 24 : 0);
 		const auto retired = m_prog_buffer->evict_idle_pipelines(target ? target : normal,
 			target ? 30'000'000 : 10'000'000, m_program, m_prev_program,
-			[](std::unique_ptr<vk::glsl::program>& prog) { vk::get_gc()->dispose(prog); }, target ? 48 : 0);
+			[](std::unique_ptr<vk::glsl::program>& prog) { vk::get_gc()->dispose(prog); }, batch);
 		budget.evicted += retired;
 		if (target)
 			rsx_log.notice("UWP optimizer: %u waiting, no compiler running, target %u, retired %llu cold pipelines", waiting, target, static_cast<u64>(retired));

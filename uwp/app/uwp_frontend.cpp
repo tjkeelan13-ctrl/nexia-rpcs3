@@ -31,6 +31,7 @@
 #include "uwp_rpcn_record.h"
 #include "uwp_lbp_patchwork.h"
 #include "uwp_game_location.h"
+#include "uwp_game_uninstall_win.h"
 #include "uwp_textinput.h"
 
 #include "Emu/System.h"
@@ -499,6 +500,7 @@ namespace uwp_frontend
 			std::string version; // APP_VER
 			std::string kind;    // "Disc game", "HDD game", "ISO", "Program", ...
 			std::string source;  // where it was found
+			std::optional<uwp_game_uninstall::target> removal{};
 		};
 
 		// Something the Install tab can install.
@@ -577,6 +579,7 @@ namespace uwp_frontend
 			std::string cancel_label; // empty: "Cancel" (or "OK" when there is no accept button)
 			std::function<void()> on_cancel; // also B / Back
 			bool refresh_settings = false;   // the answer changes a setting shown in Settings
+			bool cancel_first = false;
 		};
 
 		// A text field (RPCN account details): typed on the system (Xbox) keyboard, or on the
@@ -657,6 +660,7 @@ namespace uwp_frontend
 		std::shared_ptr<uwp_game_download::progress> g_transfer;
 		std::string g_job_title; // set on the UI thread before the job starts
 		atomic_t<bool> g_installing{false};
+		atomic_t<bool> g_uninstalling{false};
 
 		// UI-thread-only state.
 		struct ui_state
@@ -736,6 +740,7 @@ namespace uwp_frontend
 			if (!is_iso_file(path))
 				return false;
 
+			const auto marker = uwp_game_uninstall::windows_disk::identify(path);
 			std::string title, title_id = "?", version;
 			std::shared_ptr<icon_image> icon;
 			iso_archive archive(path);
@@ -755,7 +760,8 @@ namespace uwp_frontend
 			if (title.empty())
 				title = name;
 			std::replace(title.begin(), title.end(), '\n', ' ');
-			out.push_back({title, fmt::format("%s  ·  ISO  ·  %s", title_id, source), path, std::move(icon), title_id, version, "Disc image (ISO)", std::string(source)});
+			out.push_back({title, fmt::format("%s  ·  ISO  ·  %s", title_id, source), path, std::move(icon), title_id, version, "Disc image (ISO)", std::string(source),
+				uwp_game_uninstall::select(uwp_game_uninstall::format::image, path, g_host.local_dir, {}, title_id, marker)});
 			return true;
 		}
 
@@ -803,6 +809,7 @@ namespace uwp_frontend
 			else
 				return false;
 
+			const auto marker = uwp_game_uninstall::windows_disk::identify(sfo_path);
 			const psf::registry sfo = psf::load_object(sfo_path);
 			const std::string category{psf::get_string(sfo, "CATEGORY")};
 			// Patches, game data and system content can't be booted on their own.
@@ -822,7 +829,9 @@ namespace uwp_frontend
 			const std::string title_id{psf::get_string(sfo, "TITLE_ID", "?")};
 			const bool disc = sfo_path.ends_with("/PS3_GAME/PARAM.SFO");
 			out.push_back({title, fmt::format("%s  ·  %s", title_id, source), dir, std::move(icon), title_id,
-				std::string(psf::get_string(sfo, "APP_VER")), disc ? "Disc game (folder)" : "HDD game", std::string(source)});
+				std::string(psf::get_string(sfo, "APP_VER")), disc ? "Disc game (folder)" : "HDD game", std::string(source),
+				uwp_game_uninstall::select(disc ? uwp_game_uninstall::format::disc : uwp_game_uninstall::format::hdd,
+					dir, g_host.local_dir, rpcs3::utils::get_hdd0_dir(), title_id, marker)});
 			return true;
 		}
 
@@ -966,6 +975,7 @@ namespace uwp_frontend
 		void rescan()
 		{
 			std::lock_guard lock(g_data_mutex);
+			if (g_uninstalling) return; // A fresh scan always follows an uninstall.
 			if (g_scanning.exchange(true))
 			{
 				g_scan_again = true;
@@ -2848,6 +2858,89 @@ namespace uwp_frontend
 			});
 		}
 
+		// The confirmation is bound to a scanned copy, never to a list index or a shared title ID.
+		void begin_uninstall(const game_entry& game)
+		{
+			if (!game.removal || g_in_game || g_rpcn_busy || !Emu.IsStopped(true))
+			{
+				show_modal("Uninstall unavailable", "Stop the game and finish any active operation first.");
+				return;
+			}
+			const auto target = *game.removal;
+			{
+				std::lock_guard lock(g_data_mutex);
+				if (g_scanning || g_installing || std::none_of(g_games.begin(), g_games.end(),
+					[&](const game_entry& item) { return item.removal == game.removal && item.title_id == game.title_id; }) ||
+					g_installing.exchange(true))
+				{
+					show_modal("Uninstall unavailable", "The list changed or the drive is busy. Select the game again after the scan finishes.");
+					return;
+				}
+				g_uninstalling = true;
+				g_data_serial++;
+			}
+
+			std::thread([target]()
+			{
+				using outcome = uwp_game_uninstall::result;
+				uwp_game_uninstall::windows_disk disk;
+				const auto result = uwp_game_uninstall::remove(target, disk);
+				post_ui([target, result]()
+				{
+					bool clear_last = false;
+					{
+						std::lock_guard lock(g_data_mutex);
+						if (result == outcome::removed)
+						{
+							std::erase_if(g_games, [&](const game_entry& item) { return item.path == target.path; });
+							if (g_select_path == target.path)
+							{
+								g_select_path.clear();
+								clear_last = true;
+							}
+						}
+						g_uninstalling = false;
+						g_installing = false;
+						g_data_serial++;
+					}
+					if (clear_last) fs::remove_file(last_game_file());
+					if (result == outcome::removed)
+						set_status("Game uninstalled. Saves and profiles kept.", col_ok);
+					else if (result == outcome::incomplete)
+						show_modal("Uninstall incomplete", "Some files were removed. Check the drive and the remaining files in\n" + target.path);
+					else
+						show_modal("Game kept", "Nexia could not verify or remove this copy. Check for a disconnected or read-only drive, links or mixed files, then refresh Games with Y.");
+					rescan();
+				});
+			}).detach();
+		}
+
+		std::unique_ptr<modal> make_uninstall_prompt(const game_entry& game)
+		{
+			auto dialog = std::make_unique<modal>();
+			dialog->title = "Uninstall unavailable";
+			if (g_scanning || g_in_game || g_installing || g_rpcn_busy || !Emu.IsStopped(true))
+				dialog->text = "Stop the game and wait for any scan or installation to finish.";
+			else if (!game.removal)
+				dialog->text = "Choose a game image or folder on a connected drive. System software, programs and unverified locations are protected.";
+			else
+			{
+				const auto& target = *game.removal;
+				const auto location = target.root == g_host.local_dir ?
+					"Xbox local  /  " + game.path.substr(target.root.size()) : "USB  " + game.path;
+				dialog->title = "Uninstall this copy?";
+				dialog->text = game.title + "  ·  " + game.title_id + "\n" + location + "\n\n";
+				dialog->text += target.kind == uwp_game_uninstall::format::image ?
+					"This permanently deletes the ISO from this drive. Separate updates, DLC and keys stay in place." :
+					"This permanently deletes the entire game folder, including any updates or DLC inside it.";
+				dialog->text += "\nProfiles, saved games, trophies and other copies stay in place.";
+				dialog->accept_label = "Uninstall";
+				dialog->cancel_first = true;
+				dialog->on_accept = [game]() { begin_uninstall(game); };
+			}
+			return dialog;
+		}
+
 		// ---- Install directly from a personal library or file link ----
 		namespace games_net = uwp_game_download;
 
@@ -3531,6 +3624,7 @@ namespace uwp_frontend
 				if (down(13) || down(32)) held |= act_accept;
 				if (down(27) || down(8)) held |= act_back;
 				if (down(116)) held |= act_refresh;
+				if (down(46)) held |= act_x;
 				if (down('Q')) held |= act_prev_tab;
 				if (down('E') || down(9)) held |= act_next_tab;
 				if (down(33)) held |= act_page_up;
@@ -3811,7 +3905,14 @@ namespace uwp_frontend
 				if (pressed & (act_right | act_accept)) change_setting(ui.settings[sel], 1);
 			}
 
-			if (!(pressed & act_accept) || !count)
+			if (ui.current == tab::games && (pressed & act_x) && sel >= 0 && sel < count)
+			{
+				const auto game = g_games[sel];
+				lock.unlock();
+				ui.dialog = make_uninstall_prompt(game);
+				return;
+			}
+			if (!(pressed & act_accept) || sel < 0 || sel >= count)
 				return;
 
 			if (ui.current == tab::games)
@@ -4126,7 +4227,9 @@ namespace uwp_frontend
 				{
 					draw_games(cv, top, bottom, sel, scroll);
 				}
-				draw_footer(cv, "A  Start      Y  Refresh      LB/RB  Tabs      In game: hold View + Menu to return here");
+				draw_footer(cv, !g_games.empty() && g_games[sel].removal ?
+					"A  Start      X  Uninstall      Y  Refresh      LB/RB  Tabs      Hold View + Menu in game to return" :
+					"A  Start      Y  Refresh      LB/RB  Tabs      Hold View + Menu in game to return");
 			}
 			else if (ui.current == tab::install)
 			{
@@ -4200,7 +4303,7 @@ namespace uwp_frontend
 				cv.paragraph(x + 440, y + 132, job.detail, 25, col_dim, 615);
 				cv.text(x + 440, y + 395, "B  Close", 27, col_accent);
 			}
-			else if (g_installing && (g_job || g_transfer))
+			else if (g_installing && (g_job || g_transfer || g_uninstalling))
 			{
 				cv.fill(0, 0, canvas_width, canvas_height, col_shade);
 				const int w = 1000, h = 260, x = (canvas_width - w) / 2, y = (canvas_height - h) / 2;
@@ -4497,7 +4600,7 @@ namespace uwp_frontend
 
 		handle_input(pressed);
 
-		if (g_installing && (g_job || g_transfer))
+		if (g_installing && (g_job || g_transfer || g_uninstalling))
 		{
 			const job_view job = get_job();
 			if (job.done != ui.last_job_done)
@@ -4534,7 +4637,7 @@ namespace uwp_frontend
 
 		dialog_view to_dialog_view(const modal& m)
 		{
-			return {m.title, m.text, m.accept_label, m.on_accept, m.cancel_label, m.on_cancel, m.refresh_settings};
+			return {m.title, m.text, m.accept_label, m.on_accept, m.cancel_label, m.on_cancel, m.refresh_settings, m.cancel_first};
 		}
 
 		// The settings list of the XAML pages; index-stable for the lifetime of the app.
@@ -4672,7 +4775,7 @@ namespace uwp_frontend
 		out.games.clear();
 		out.games.reserve(g_games.size());
 		for (const game_entry& g : g_games)
-			out.games.push_back({g.title, g.title_id, g.kind, g.version, g.source, g.path, g.icon});
+			out.games.push_back({g.title, g.title_id, g.kind, g.version, g.source, g.path, g.icon, g.removal.has_value()});
 		out.installs.clear();
 		for (const install_entry& i : g_installs)
 		{
@@ -4703,6 +4806,12 @@ namespace uwp_frontend
 			v.active = true;
 			v.server = true;
 			v.title = g_rpcn_busy_text;
+		}
+		else if (g_uninstalling)
+		{
+			v.active = true;
+			v.title = "Uninstalling game";
+			v.detail = "Keep the drive connected until this finishes.";
 		}
 		else if (g_installing && g_link_prompt)
 		{
@@ -4765,6 +4874,7 @@ namespace uwp_frontend
 
 	void cancel_download()
 	{
+		if (g_uninstalling) return;
 		if (g_installing && g_link_prompt && !g_link_prompt->guide_title.empty())
 		{
 			g_link_prompt.reset();
@@ -4815,6 +4925,18 @@ namespace uwp_frontend
 			game = *it;
 		}
 		start_game_entry(game);
+	}
+
+	std::optional<dialog_view> uninstall_prompt(const std::string& path)
+	{
+		game_entry game;
+		{
+			std::lock_guard lock(g_data_mutex);
+			const auto it = std::find_if(g_games.begin(), g_games.end(), [&](const game_entry& g) { return g.path == path; });
+			if (it == g_games.end()) return {};
+			game = *it;
+		}
+		return to_dialog_view(*make_uninstall_prompt(game));
 	}
 
 	std::optional<dialog_view> install_prompt(const std::string& path)

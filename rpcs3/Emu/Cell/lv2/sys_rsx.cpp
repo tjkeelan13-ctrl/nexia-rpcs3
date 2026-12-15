@@ -229,6 +229,9 @@ static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1
 
 	while (error + 0u == CELL_EBUSY)
 	{
+#ifdef RPCS3_UWP
+		uwp_diagnostics::event_retry retrying;
+#endif
 		auto cpu = get_current_cpu_thread();
 
 		if (cpu && cpu->get_class() == thread_class::ppu)

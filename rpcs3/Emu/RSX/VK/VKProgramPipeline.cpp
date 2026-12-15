@@ -144,8 +144,11 @@ namespace vk
 		VkShaderModule shader::compile_once()
 		{
 			// Programs are shared by many pipelines; whichever compiler thread gets there first compiles.
-			static std::mutex s_locks[16];
-			std::lock_guard lock(s_locks[(reinterpret_cast<uptr>(this) >> 6) % 16]);
+			// Fold allocator page bits into the index. Distinct programs
+			// at equal offsets on different pages need not serialize GLSL.
+			static std::mutex s_locks[256];
+			const uptr addr = reinterpret_cast<uptr>(this);
+			std::lock_guard lock(s_locks[((addr >> 6) ^ (addr >> 14)) % 256]);
 			return m_handle ? m_handle : compile();
 		}
 #endif

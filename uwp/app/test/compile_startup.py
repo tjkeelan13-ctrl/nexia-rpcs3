@@ -11,7 +11,7 @@ def main():
              "uwp_diagnostics.cpp", "uwp_link_inbox.cpp", "qrcodegen.c", "ISO.cpp", "uwp_game_download.cpp", "uwp_firmware.cpp", "uwp_frontend.cpp", "uwp_main.cpp", "uwp_xaml.cpp",
              "uwp_patches.cpp", "uwp_update.cpp", "uwp_input.cpp", "system_utils.cpp", "JITLLVM.cpp", "cellDmuxPamf.cpp",
              "uwp_heap_guard.cpp", "uwp_d3d12_watch.cpp",
-             "cellVpost.cpp", "RSXZCULL.cpp", "VKPipelineCompiler.cpp", "VKProgramPipeline.cpp", "PPUThread.cpp", "sys_rsx.cpp", "BufferUtils.cpp",
+             "cellVpost.cpp", "RSXZCULL.cpp", "VKCommandStream.cpp", "sync.cpp", "VKPipelineCompiler.cpp", "VKProgramPipeline.cpp", "PPUThread.cpp", "sys_rsx.cpp", "BufferUtils.cpp",
              "PadHandler.cpp", "pad_types.cpp", "cellPad.cpp", "RSXFIFO.cpp", "cellJpgDec.cpp", "cellSaveData.cpp",
              "RSXThread.cpp", "RSXDisplayEngine.cpp", "cellAudio.cpp", "XAudio2Backend.cpp", "lv2.cpp", "sys_fs.cpp", "nv406e.cpp",
              "overlay_user_list_dialog.cpp", "cellSysutil.cpp", "cellSsl.cpp", "np_handler.cpp", "sceNp.cpp", "audio_resampler.cpp",

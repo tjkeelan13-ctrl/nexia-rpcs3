@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <deque>
 #include <optional>
 
@@ -12,19 +13,87 @@ namespace uwp_diagnostics
 {
 	using number = std::uint32_t;
 	enum class event : number { none, stall, recovery, failure, interrupted, previous, test, gameplay };
+	// A long gap between observations can make a single heartbeat look
+	// healthy. Record the interval and its longest measured section. Any
+	// section can include scheduler delays. No timing runs on a game thread.
+	enum class poll_stage : number { none, sleep, log, session, gameplay, probe, marker, other };
+	struct poll_timer
+	{
+		using clock = std::chrono::steady_clock;
+		clock::time_point previous{}, cursor{};
+		clock::duration longest{};
+		poll_stage stage{};
+
+		void mark(poll_stage completed, clock::time_point now = clock::now())
+		{
+			if (now - cursor > longest)
+			{
+				longest = now - cursor;
+				stage = completed;
+			}
+			cursor = now;
+		}
+
+		void reset()
+		{
+			previous = cursor;
+			longest = {};
+			stage = {};
+		}
+	};
+
+	// Watchdog sample[12], Xbox .80+. Keep the 27-column transport and
+	// leave GPU HRESULT and error flags untouched. Low 11 bits count PPU
+	// workers. Bit 11 indicates a live RSX event send retry after CELL_EBUSY.
+	// Bits 12..16 indicate activity at the sample (DMA, submit,
+	// readback, shell copy, Present). Bits 17..20 hold the cache saver phase.
+	// Bits 21..27 count seconds between polls, capped at 127. Bits 28..30
+	// identify the longest section. Upper bits are zero on normal frames.
+	struct poll_context
+	{
+		number busy{}, waits{}, saver{}, seconds{};
+		poll_stage stage{};
+		bool retrying{};
+
+		constexpr number encode() const
+		{
+			return (std::min)(busy, 2047u) | (number(retrying) << 11) | ((waits & 31u) << 12) | ((saver & 15u) << 17) |
+				((std::min)(seconds, 127u) << 21) | ((number(stage) & 7u) << 28);
+		}
+
+		static constexpr poll_context decode(number value)
+		{
+			return {value & 2047u, value >> 12 & 31u, value >> 17 & 15u,
+				value >> 21 & 127u, poll_stage(value >> 28 & 7u), (value & 2048u) != 0};
+		}
+	};
+
 	struct observation
 	{
 		number frame{}, main{}, overlay{}, present{}, built{}, loaded{}, gated{}, busy{}, pending{};
 		progress work{};
 		number cached{}, prepared{}, queued{}, optimized{}, packets{}, decoded{}, output{}, errors{};
+		number waits{}, saver{};
+		bool retrying{};
+		number poll_seconds{};
+		poll_stage longest_stage{};
+
+		void finish_poll(poll_timer& timer, bool reset)
+		{
+			const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(timer.cursor - timer.previous).count();
+			poll_seconds = !reset && seconds >= 2 ? static_cast<number>(seconds) : 0u;
+			longest_stage = poll_seconds ? timer.stage : poll_stage::none;
+			timer.reset();
+		}
 	};
-	// One sample per ten seconds, plus the most recent instant. All clocks are relative to game start.
+	// One sample per ten seconds, faster under pressure and during gaps, plus
+	// the most recent instant. All clocks are relative to game start.
 	using sample = std::array<number, 27>;
 	struct detector
 	{
 		observation last{};
 		number frame_at{}, progress_at{}, main_at{}, overlay_at{}, present_at{}, sampled_at{};
-		bool stalled{}, failed{}, seen_present{};
+		bool stalled{}, failed{}, seen_present{}, seen_frame{};
 		std::deque<sample> history;
 		sample current{};
 
@@ -33,6 +102,7 @@ namespace uwp_diagnostics
 		event tick(number now, const observation& o, bool hold, bool crashed)
 		{
 			const bool frame = last.frame != o.frame;
+			seen_frame |= frame;
 			const bool advanced = last.built != o.built || last.loaded != o.loaded ||
 				last.work.pdone != o.work.pdone || last.work.ptotal != o.work.ptotal ||
 				last.work.fdone != o.work.fdone || last.work.ftotal != o.work.ftotal ||
@@ -44,8 +114,22 @@ namespace uwp_diagnostics
 			if (last.present != o.present) seen_present = true;
 			if (last.present != o.present || hold) present_at = now;
 			last = o;
+			const bool delayed = !hold && o.poll_seconds >= 2;
+			const bool late = !hold && ((seen_frame && now - frame_at >= 2) || (seen_present && now - present_at >= 2));
+			poll_context context{o.busy};
+			if (late || delayed)
+			{
+				context.waits = o.waits;
+				context.saver = o.saver;
+				context.retrying = o.retrying;
+			}
+			if (delayed)
+			{
+				context.seconds = o.poll_seconds;
+				context.stage = o.longest_stage;
+			}
 			current = {now, o.frame, now - frame_at, now - progress_at, now - main_at, now - overlay_at,
-				now - present_at, o.work.used_mib, o.work.limit_mib, o.built, o.loaded, o.gated, o.busy,
+				now - present_at, o.work.used_mib, o.work.limit_mib, o.built, o.loaded, o.gated, context.encode(),
 				o.work.pdone, o.work.ptotal, o.work.fdone, o.work.ftotal,
 				// The main loop samples PUT/GET only during a no-frame gap. Drop
 				// prior observations on progress, and retain the latest fresh
@@ -55,7 +139,8 @@ namespace uwp_diagnostics
 			const number previous_memory = history.empty() ? 0 : history.back()[7];
 			const number change = o.work.used_mib > previous_memory ? o.work.used_mib - previous_memory : previous_memory - o.work.used_mib;
 			const bool pressure = o.work.limit_mib && std::uint64_t{o.work.used_mib} * 100 >= std::uint64_t{o.work.limit_mib} * 85;
-			if (history.empty() || now - sampled_at >= 10 || (now - sampled_at >= 2 && (pressure || change >= 128)))
+			if (history.empty() || (delayed && now > sampled_at) || now - sampled_at >= 10 ||
+				(now - sampled_at >= 2 && (late || pressure || change >= 128)))
 			{
 				sampled_at = now;
 				history.push_back(current);

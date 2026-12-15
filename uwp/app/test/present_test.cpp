@@ -1,4 +1,5 @@
 #include "uwp_present.h"
+#include "uwp_gpu_submit.h"
 #include "uwp_frame_timing.h"
 
 #include <atomic>
@@ -8,6 +9,29 @@
 
 int main()
 {
+	// A failed graphics batch must not allow a following readback submit
+	// or a wait on the rejected batch's fence. Earlier submissions must
+	// remain independently waitable even after an error.
+	for (const int rejection : {-1, -2, -4, -13})
+	{
+		uwp_vk::submission_gate<int> gpu;
+		unsigned issued = 0, polled = 0, blocked = 0;
+		const int previous = gpu.issue([&] { ++issued; return 0; });
+		const int failed = gpu.issue([&] { ++issued; return rejection; });
+		assert(gpu.issue([&] { ++issued; return 0; }) == rejection && issued == 2);
+		auto poll = [&] { ++polled; return 1; };
+		auto wait = [&] { return ++blocked > 3 ? 0 : 2; };
+		assert(uwp_vk::wait_accepted(failed, 1, 2, poll, wait) == rejection);
+		assert(!polled && !blocked);
+		assert(!uwp_vk::wait_accepted(previous, 1, 2, poll, wait));
+		assert(blocked == 4 && polled == 128);
+		uwp_vk::submission_gate<int> replacement;
+		assert(!replacement.issue([&] { ++issued; return 0; }) && issued == 3);
+		assert(uwp_vk::wait_accepted(0, 1, 2, [] { return 0; }, wait) == 0);
+		assert(uwp_vk::wait_accepted(0, 1, 2, [=] { return rejection; }, wait) == rejection);
+		assert(blocked == 4);
+		assert(uwp_vk::wait_accepted(0, 1, 2, poll, [=] { return rejection; }) == rejection);
+	}
 	using namespace std::chrono_literals;
 	const auto now = [] { return std::uint64_t{123}; };
 	const auto ignore = [](unsigned) {};

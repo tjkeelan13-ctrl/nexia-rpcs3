@@ -584,6 +584,25 @@ namespace vk
 		uwp_fence_wait_timer uwp_timer;
 #endif
 		pFence->wait_flush();
+#ifdef RPCS3_UWP
+		if (pFence->uwp_submission != VK_SUCCESS)
+			return pFence->uwp_submission;
+
+		if (!timeout)
+		{
+			const auto result = uwp_vk::wait_accepted(pFence->uwp_submission, VK_NOT_READY, VK_TIMEOUT,
+				[&]
+				{
+					const VkResult status = vkGetFenceStatus(*g_render_device, pFence->handle);
+					if (status == VK_NOT_READY) utils::pause();
+					return status;
+				},
+				[&] { return vkWaitForFences(*g_render_device, 1, &pFence->handle, VK_FALSE, 10'000'000ull); });
+			if (result != VK_SUCCESS)
+				die_with_error(result);
+			return result;
+		}
+#endif
 
 		if (timeout)
 		{

@@ -43,6 +43,27 @@ namespace uwp_shader
 			return used <= max_total - staged && available >= reserve + staged;
 		}
 
+		// Never replace the previous blob with a partial write. Give the
+		// background writer cancellation points even on slow removable media.
+		static constexpr std::size_t chunk = 512u << 10;
+		template <typename Write, typename Cancel>
+		static bool write_snapshot(std::size_t size, Write write, Cancel cancelled)
+		{
+			if (!size || size > legacy_limit) return false;
+			for (std::size_t pos = 0; pos < size;)
+			{
+				const auto n = (std::min)(size - pos, chunk);
+				if (cancelled() || write(pos, n) != n) return false;
+				pos += n;
+			}
+			return !cancelled();
+		}
+
+		static constexpr bool keep_baseline(std::uint64_t capacity, std::uint64_t free, std::uint64_t reserve)
+		{
+			return capacity && capacity <= (32u << 20) && free >= (std::max)(reserve, std::uint64_t{1280}) + 128;
+		}
+
 		template <typename Load>
 		static bool restore(const std::string& local, const std::string& legacy, bool newer_legacy, Load load)
 		{

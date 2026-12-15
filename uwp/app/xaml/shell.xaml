@@ -98,7 +98,7 @@
                   <TextBlock Grid.Row="3" FontSize="12" Opacity="0.6" Margin="0,0,0,4">Location</TextBlock>
                   <TextBlock x:Name="DetailSource" Grid.Row="3" Grid.Column="1" FontSize="12" TextTrimming="CharacterEllipsis"/>
                 </Grid>
-                <TextBlock FontSize="15" Foreground="{ThemeResource SystemControlForegroundAccentBrush}" Margin="0,10,0,0">A  Start</TextBlock>
+                <TextBlock x:Name="DetailActions" FontSize="15" Foreground="{ThemeResource SystemControlForegroundAccentBrush}" Margin="0,10,0,0">A  Start</TextBlock>
                 <TextBlock FontSize="13" Opacity="0.7" Margin="0,4,0,0">Menu  Settings for this game</TextBlock>
               </StackPanel>
             </Border>

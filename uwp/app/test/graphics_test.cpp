@@ -1,5 +1,6 @@
 #include "uwp_spu_images.h"
 #include "uwp_graphics.h"
+#include "uwp_pipeline_store.h"
 #include "uwp_rsx_transfer.h"
 #include "uwp_rsx_protection.h"
 #include "uwp_rsx_inputs.h"
@@ -312,6 +313,71 @@ static void test_hud_streams()
 	assert(cache.find_vertex_range(0x1000, 128));
 }
 
+static void test_pipeline_store()
+{
+	using uwp_shader::compatible_pass;
+	constexpr auto color = 0x1002cull;
+	constexpr auto depth = 0x17e00ull;
+	// Every combination of general and optimal layouts must match. The
+	// number of targets and the depth format are always significant.
+	for (unsigned colors = 0; colors <= 4; ++colors)
+	for (unsigned ds = 0; ds < 2; ++ds)
+	{
+		auto key = (colors ? color : 0ull) | (ds ? depth : 0ull);
+		for (unsigned i = 0; i < colors + ds; ++i)
+			key |= (i == colors ? 3ull : 2ull) << (22 + 3 * i);
+
+		for (unsigned mask = 0; mask < (1u << (colors + ds)); ++mask)
+		{
+			auto other = key;
+			for (unsigned i = 0; i < colors + ds; ++i)
+				if (mask & (1u << i))
+					other -= (i == colors ? 2ull : 1ull) << (22 + 3 * i);
+			assert(compatible_pass(other, colors) == key);
+			for (const auto flag : { 1ull << 37, 1ull << 42, 1ull << 63 })
+				assert(compatible_pass(other | flag, colors) == (other | flag));
+			assert(compatible_pass(other, colors + 1) == other);
+			if (colors) assert(compatible_pass(other, colors - 1) == other);
+		}
+	}
+	constexpr auto feedback = color | (4ull << 22) | (1ull << 25);
+	static_assert(compatible_pass(feedback, 2) == feedback);
+	static_assert(compatible_pass(0, 256) == 0);
+	constexpr auto general = 1ull << 22;
+	for (unsigned samples : {1, 2, 4, 8})
+	for (unsigned format = 1; format <= 255; ++format)
+	{
+		const auto bits = (samples << 16) | format;
+		assert(compatible_pass(bits | general, 1) == (bits | (2ull << 22)));
+	}
+	static_assert(compatible_pass(0x10000ull | general, 1) == (0x10000ull | general));
+	static_assert(compatible_pass(0x3002cull | general, 1) == (0x3002cull | general));
+	struct record
+	{
+		std::uint64_t vertex_program_hash{}, fragment_program_hash{}, pipeline_storage_hash{}, extra{};
+	};
+	uwp_shader::recent_descriptors<record> files;
+	const record a{1, 2, 3, 4};
+	assert(!files.matches(a));
+	files.remember(a);
+	for (unsigned i = 0; i < 15; ++i) assert(files.matches(a));
+	assert(!files.matches(a));
+	files.remember(a);
+	assert(!files.matches(record{1, 2, 3, 5})); // same bucket and hashes, different data
+	assert(!files.matches(a));
+	std::array<std::thread, 6> writers;
+	for (unsigned i = 0; i < writers.size(); ++i)
+		writers[i] = std::thread([&, i]
+		{
+			for (unsigned j = 0; j < 100; ++j)
+			{
+				files.remember(record{1, 2, 3, i});
+				assert(!files.matches(record{1, 2, 3, 7}));
+			}
+		});
+	for (auto& worker : writers) worker.join();
+}
+
 static void test_scene_queue()
 {
 	static_assert(uwp_work::draw_hash(3, 4, 0, 0, 0, 0, 1) != uwp_work::draw_hash(4, 3, 0, 0, 0, 0, 1));
@@ -405,24 +471,35 @@ static void test_scene_queue()
 	static_assert(!uwp_work::assist(2, 959) && uwp_work::assist(2, 960));
 	static_assert(!uwp_work::assist(3, 1151) && uwp_work::assist(3, 1152));
 	static_assert(!uwp_work::assist(uwp_work::private_lane, 4000));
+	static_assert(!uwp_work::assist(4, 1279) && uwp_work::assist(4, 1280));
+	static_assert(!uwp_work::assist(5, 1407) && uwp_work::assist(5, 1408));
+	static_assert(!uwp_work::assist(4, 4096, true) && !uwp_work::assist(5, 4096, true));
+	for (unsigned i = 0; i < 12; ++i)
+		q.submit(0, 0, std::make_shared<std::atomic<unsigned>>(0), i);
+	assert(*q.take(5) == 0 && !q.take(5));
+	for (unsigned i = 1; i <= 6; ++i) assert(*q.take(4) == i);
+	assert(!q.take(4) && q.pending() == 5);
+	for (unsigned i = 7; i < 12; ++i) assert(*q.take(1) == i);
+	assert(!q.take());
+	q.clear();
 
 	uwp_work::draw_priority priority;
 	priority.select(1, 100, 100, 120'000, 500'000);
 	assert(!priority.normal);
-	priority.select(0, 15, 100, 120'000, 500'000);
+	priority.select(0, 2, 100, 120'000, 500'000);
 	assert(!priority.normal);
-	priority.select(0, 16, 3, 120'000, 500'000);
+	priority.select(0, 3, 1, 120'000, 500'000);
 	assert(!priority.normal);
-	priority.select(0, 16, 4, 99'999, 500'000);
+	priority.select(0, 3, 2, 33'332, 500'000);
 	assert(!priority.normal);
-	priority.select(0, 16, 4, 100'000, 500'000);
+	priority.select(0, 3, 2, 33'333, 500'000);
 	assert(priority.normal);
 	priority.finished(1'500'000);
 	priority.select(0, 16, 4, 200'000, 1'500'001);
 	assert(!priority.normal);
-	priority.select(0, 16, 4, 200'000, 2'499'999);
+	priority.select(0, 16, 4, 200'000, 1'849'999);
 	assert(!priority.normal);
-	priority.select(0, 16, 4, 200'000, 2'500'000);
+	priority.select(0, 16, 4, 200'000, 1'850'000);
 	assert(priority.normal);
 	priority.finished(3'000'000);
 	priority.select(0, 16, 4, 200'000, 6'000'000);
@@ -448,15 +525,16 @@ static void test_scene_queue()
 	std::array<std::atomic<unsigned>, 192> claimed{};
 	++claimed[191];
 	++claimed[100];
-	for (unsigned lane = 0; lane < consumers.size(); ++lane)
-		consumers[lane] = std::thread([&, lane]
+	std::array<std::thread, 6> lanes;
+	for (unsigned lane = 0; lane < lanes.size(); ++lane)
+		lanes[lane] = std::thread([&, lane]
 		{
 			while (auto job = shared.take(lane, 1000))
 				++claimed.at(*job);
 		});
-	for (auto& worker : consumers) worker.join();
+	for (auto& worker : lanes) worker.join();
 	for (const auto& count : claimed) assert(count == 1);
-	for (unsigned i = 0; i < consumers.size(); ++i) assert(!shared.assigned(i));
+	for (unsigned i = 0; i < lanes.size(); ++i) assert(!shared.assigned(i));
 	assert(!shared.pending());
 	const auto stats = shared.clear();
 	assert(stats.peak == 192 && stats.claimed == 192 && stats.deep == 2);
@@ -517,6 +595,10 @@ static void test_pipeline_burst()
 	queue[2] = 1;
 	assert(jobs.select(0, 2, 8, true, load) == 3);
 	assert(jobs.spare_jobs == 2 && jobs.peak_outstanding == 6);
+	queue[4] = queue[5] = 1;
+	jobs.select(0, 2, 8, true, load);
+	assert(jobs.peak_outstanding == 8);
+
 
 	// Model the 89-job first scene with no completions between submissions.
 	queue = {};
@@ -683,6 +765,7 @@ int main()
 	test_hud_streams();
 	test_texture_protection();
 	test_pipeline_burst();
+	test_pipeline_store();
 	test_scene_queue();
 	test_busy_scenes();
 	test_sample_pairs();

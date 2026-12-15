@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "uwp_watchdog.h"
+#include "uwp_rsx_transfer.h"
 #include "uwp_storage.h"
 #include "uwp_tls.h"
 #include "uwp_trace_upload.h"
@@ -217,8 +218,8 @@ namespace uwp_diagnostics
 			log_request job;
 			u64 epoch{};
 			{
-				std::lock_guard lock(queue_mutex);
-				if (!enabled || suspended || log_requests.empty() || clock_type::now() < log_requests.front().ready) return;
+				std::unique_lock lock(queue_mutex, std::try_to_lock);
+				if (!lock || !enabled || suspended || log_requests.empty() || clock_type::now() < log_requests.front().ready) return;
 				job = std::move(log_requests.front());
 				log_requests.pop_front();
 				epoch = pairing_epoch;
@@ -281,8 +282,10 @@ namespace uwp_diagnostics
 
 		void queue_gameplay(progress memory)
 		{
-			std::lock_guard guard(queue_mutex);
-			if (!enabled) return;
+			// Do not stall the heartbeat behind a slow detail upload file.
+			// Nothing is consumed until we can take the queue lock.
+			std::unique_lock guard(queue_mutex, std::try_to_lock);
+			if (!guard || !enabled) return;
 			number context = 0;
 			auto pending = uwp_gameplay::reports.take(&context);
 			if (!pending) return;
@@ -292,10 +295,12 @@ namespace uwp_diagnostics
 				fs::remove_file(folder + "active-gameplay.txt");
 		}
 
-		void checkpoint_gameplay(progress memory, bool failure)
+		bool checkpoint_gameplay(progress memory, bool failure)
 		{
-			std::lock_guard guard(queue_mutex);
-			if (!enabled) return;
+			std::unique_lock guard(queue_mutex, std::defer_lock);
+			if (failure) guard.lock();
+			else if (!guard.try_lock()) return false;
+			if (!enabled) return false;
 			const auto path = folder + "active-gameplay.txt";
 			number context = 0;
 			if (auto pending = uwp_gameplay::reports.checkpoint(&context))
@@ -306,6 +311,7 @@ namespace uwp_diagnostics
 				if (valid(body)) save(path, body);
 			}
 			if (failure && save_gameplay_locked(tail(path, 4096))) fs::remove_file(path);
+			return true;
 		}
 
 		bool enqueue(const std::string& body)
@@ -574,9 +580,13 @@ namespace uwp_diagnostics
 
 		observation observe(number frame_base, number compile_base, number link_base)
 		{
+			// The memory probe can enter WinRT. Sample all the live atomics
+			// afterwards so a delayed probe cannot mix old and new activity.
+			const auto memory = read_work();
 			return {frames - frame_base, main_loop, ui, presents, compiled - compile_base, linked - link_base,
-				waiting, compiling, rsx_pending.exchange(0), read_work(), spu_cached, spu_built, spu_queued, spu_optimized,
-				video_packets, video_decoded, video_output, video_errors};
+				waiting, compiling, rsx_pending.exchange(0), memory, spu_cached, spu_built, spu_queued, spu_optimized,
+				video_packets, video_decoded, video_output, video_errors, uwp_rsx::active_waits(),
+				saver_phase.load(std::memory_order_relaxed) & 15u, event_retries.load(std::memory_order_relaxed) != 0};
 		}
 
 		[[noreturn]] void monitor()
@@ -587,12 +597,18 @@ namespace uwp_diagnostics
 			bool tracking = false, held = false;
 			auto start = clock_type::now();
 			detector d;
+			poll_timer timer;
 			while (true)
 			{
+				timer.mark(poll_stage::other);
 				std::this_thread::sleep_for(500ms);
+				timer.mark(poll_stage::sleep);
 				if (enabled && !suspended) capture_log();
+				timer.mark(poll_stage::log);
 				std::lock_guard session_guard(session_mutex);
+				timer.mark(poll_stage::session);
 				if (enabled) queue_gameplay(d.last.work);
+				timer.mark(poll_stage::gameplay);
 				const number session = generation;
 				const bool crash = (flags.load() & fatal) != 0;
 				if (!active && !crash)
@@ -616,8 +632,10 @@ namespace uwp_diagnostics
 				}
 				if (!tracking || d.failed) continue;
 				const bool hold = paused || suspended;
-				const auto elapsed = static_cast<number>(std::chrono::duration_cast<std::chrono::seconds>(clock_type::now() - start).count());
-				const auto current = observe(base, built, loaded);
+				auto current = observe(base, built, loaded);
+				timer.mark(poll_stage::probe);
+				current.finish_poll(timer, first || hold || held);
+				const auto elapsed = static_cast<number>(std::chrono::duration_cast<std::chrono::seconds>(timer.cursor - start).count());
 				if (!hold && enabled) uwp_gameplay::reports.sample_memory(current.work.used_mib);
 				const bool video_started = !d.last.packets && current.packets;
 				const bool error_seen = d.last.errors != current.errors;
@@ -642,21 +660,22 @@ namespace uwp_diagnostics
 					if (changed || first) fs::remove_file(marker);
 					continue;
 				}
-				if (enabled && (elapsed - last_gameplay >= 5 || video_started || error_seen))
-				{
-					checkpoint_gameplay(current.work, false);
-					last_gameplay = elapsed;
-				}
 				const bool pressure = current.work.limit_mib && std::uint64_t{current.work.used_mib} * 100 >=
 					std::uint64_t{current.work.limit_mib} * 85;
 				const bool busy = current.busy || current.gated || current.pending || d.current[2] >= 2;
 				// Continue fast samples during loading and high memory use.
-				if (first || changed || video_started || error_seen || kind == event::recovery ||
+				timer.mark(poll_stage::other);
+				if (first || changed || current.poll_seconds || video_started || error_seen || kind == event::recovery ||
 					elapsed - last_write >= (elapsed <= 180 || pressure || busy ? 1u : 5u))
 				{
 					const auto body = encode(event::interrupted, active_id.empty() ? random_id() : active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d);
 					if (valid(body) && save(marker, body)) last_write = elapsed;
 				}
+				timer.mark(poll_stage::marker);
+				if (enabled && (elapsed - last_gameplay >= 5 || video_started || error_seen) &&
+					checkpoint_gameplay(current.work, false))
+					last_gameplay = elapsed;
+				timer.mark(poll_stage::gameplay);
 			}
 		}
 	}

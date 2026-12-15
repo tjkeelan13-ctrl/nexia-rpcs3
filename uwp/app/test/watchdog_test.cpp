@@ -1,4 +1,5 @@
 #include "uwp_watchdog.h"
+#include "uwp_rsx_transfer.h"
 #include <cassert>
 #include <iostream>
 
@@ -134,4 +135,75 @@ int main()
 	assert(queue.current[17] == 1);
 	queue.tick(5, q, true, false);
 	assert(queue.current[17] == 0);
+
+	// No carry-over of activity once a frame and Present advance. Keep
+	// the observation gap separate from time since the last sampled frame.
+	using namespace std::chrono_literals;
+	detector snapshots;
+	observation live{};
+	live.busy = 2;
+	live.saver = 5;
+	live.frame = live.present = 10;
+	poll_timer timer;
+	const auto origin = poll_timer::clock::time_point{};
+	timer.mark(poll_stage::sleep, origin + 60s);
+	live.finish_poll(timer, true);
+	assert(live.poll_seconds == 0);
+	snapshots.tick(1, live, false, false);
+	assert(snapshots.current[12] == 2);
+	{
+		event_retry retry;
+		{
+			event_retry second;
+			assert(event_retries.load() == 2);
+		}
+		live.retrying = event_retries.load() != 0;
+		uwp_rsx::activity submit(uwp_rsx::queue_submits);
+		uwp_rsx::activity present(uwp_rsx::shell_presents);
+		assert(uwp_rsx::active_waits() == 18);
+		uwp_rsx::activity dma(uwp_rsx::dma_waits);
+		uwp_rsx::activity readback(uwp_rsx::readback_waits);
+		uwp_rsx::activity copy(uwp_rsx::shell_copies);
+		live.waits = uwp_rsx::active_waits();
+		assert(live.waits == 31);
+		timer.mark(poll_stage::sleep, origin + 60500ms);
+		timer.mark(poll_stage::probe, origin + 61s);
+		live.finish_poll(timer, false);
+		snapshots.tick(2, live, false, false);
+		assert(snapshots.current[12] == 2);
+		snapshots.tick(3, live, false, false);
+		auto busy = poll_context::decode(snapshots.current[12]);
+		assert(busy.busy == 2 && busy.waits == 31 && busy.saver == 5 && busy.retrying);
+		assert(!busy.seconds && busy.stage == poll_stage::none);
+	}
+	assert(!uwp_rsx::active_waits());
+	assert(event_retries.load() == 0);
+	live.retrying = false;
+	live.waits = uwp_rsx::active_waits();
+	timer.mark(poll_stage::marker, origin + 84s);
+	timer.mark(poll_stage::sleep, origin + 84500ms);
+	timer.mark(poll_stage::probe, origin + 85s);
+	live.finish_poll(timer, false);
+	++live.main;
+	snapshots.tick(27, live, false, false);
+	const auto gap = poll_context::decode(snapshots.current[12]);
+	assert(gap.busy == 2 && gap.saver == 5 && !gap.waits && !gap.retrying);
+	assert(gap.seconds == 24 && gap.stage == poll_stage::marker && snapshots.current[4] == 0);
+	const auto wire = encode(event::interrupted, id, "0.1.35.80", 2048, 0, snapshots);
+	assert(valid(wire));
+	assert(with_faults(wire, memory_error).find("|2052|0|") != std::string::npos);
+	std::cout << wire << '\n';
+	timer.mark(poll_stage::sleep, origin + 85500ms);
+	live.finish_poll(timer, false);
+	++live.frame;
+	++live.present;
+	snapshots.tick(28, live, false, false);
+	assert(snapshots.current[12] == 2);
+	assert(snapshots.history.back()[12] == gap.encode());
+	timer.mark(poll_stage::sleep, origin + 300s);
+	live.finish_poll(timer, false);
+	snapshots.tick(243, live, true, false);
+	assert(snapshots.current[12] == 2);
+	constexpr auto clipped = poll_context::decode(poll_context{70000,32,17,300,poll_stage::sleep}.encode());
+	static_assert(clipped.busy == 2047 && !clipped.waits && clipped.saver == 1 && clipped.seconds == 127 && !clipped.retrying);
 }

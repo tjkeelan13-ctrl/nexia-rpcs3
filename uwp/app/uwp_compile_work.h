@@ -25,14 +25,21 @@ namespace uwp_work
 	// guest pointers have to survive a cache lookup to update priority.
 	using demand = std::shared_ptr<std::atomic<std::uint32_t>>;
 
-	// Automatic Xbox gameplay has two permanent workers. Two more can
-	// rejoin a burst, one pipeline at a time. A failed memory probe never
-	// licenses a new helper. Startup and explicit worker counts stay separate.
-	inline constexpr unsigned private_lane = 4;
+	// The original two primary and two spare workers handle ordinary
+	// draws. Two more of the existing preload threads may borrow one job
+	// at a time from deeper queues. Manual compiler limits are independent.
+	inline constexpr unsigned private_lane = 6;
 
-	inline constexpr bool assist(unsigned lane, unsigned free_mib)
+	inline constexpr unsigned minimum_queue(unsigned lane)
 	{
-		return lane < 2 || (lane == 2 && free_mib >= 960) || (lane == 3 && free_mib >= 1152);
+		return lane == 4 ? 6u : lane == 5 ? 12u : 1u;
+	}
+
+	inline constexpr bool assist(unsigned lane, unsigned free_mib, bool pressure = false)
+	{
+		if (lane < 4)
+			return lane < 2 || (lane == 2 && free_mib >= 960) || (lane == 3 && free_mib >= 1152);
+		return !pressure && ((lane == 4 && free_mib >= 1280) || (lane == 5 && free_mib >= 1408));
 	}
 
 	// Only the primary worker can borrow normal priority, only for one
@@ -45,10 +52,12 @@ namespace uwp_work
 
 		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now)
 		{
-			normal = !normal && lane == 0 && depth >= 16 && recent >= 4 && age >= 100'000 && now >= eligible;
+			// Boost only visible work still missing after a frame. Waiting
+			// for sixteen jobs missed nearly all short material bursts.
+			normal = !normal && lane == 0 && depth >= 3 && recent >= 2 && age >= 33'333 && now >= eligible;
 		}
 
-		void finished(std::uint64_t now) { eligible = now + 1'000'000; }
+		void finished(std::uint64_t now) { eligible = now + 350'000; }
 	};
 
 	template<typename Job>
@@ -111,10 +120,10 @@ namespace uwp_work
 		std::unique_ptr<Job> take(unsigned lane = private_lane, std::uint64_t now = 0, draw_priority* priority = nullptr)
 		{
 			std::lock_guard guard(lock);
-			if (waiting.empty()) return {};
+			if (waiting.size() < minimum_queue(lane)) return {};
 			auto best = waiting.begin();
 			bool deep = false;
-			unsigned fresh_hits = 0;
+			unsigned active_hits = 0;
 			std::pair<unsigned, std::uint32_t> top{};
 			if (++turn % 4 && waiting.size() > 1)
 			{
@@ -132,14 +141,14 @@ namespace uwp_work
 						it->observed = turn;
 						it->active = recent;
 					}
-					else if (!it->active || turn - it->observed >= private_lane)
+					else if (!it->active || turn - it->observed >= 4)
 						return;
 					const auto score = std::pair{recent ? 2u : 1u, it->active};
 					if (score > top || (score == top && it->ticket < best->ticket))
 					{
 						top = score;
 						best = it;
-						fresh_hits = recent;
+						active_hits = it->active;
 						deep = beyond_first_64;
 					}
 				};
@@ -168,13 +177,13 @@ namespace uwp_work
 			}
 			if (best->lane < private_lane) --queued[best->lane];
 			++totals.claimed;
-			totals.helpers += lane == 2 || lane == 3;
+			totals.helpers += lane >= 2 && lane < private_lane;
 			totals.deep += deep;
 			const auto age = now >= best->queued ? now - best->queued : 0;
 			if (age > totals.longest_us) totals.longest_us = age;
 			if (priority)
 			{
-				priority->select(lane, static_cast<unsigned>(waiting.size()), fresh_hits, age, now);
+				priority->select(lane, static_cast<unsigned>(waiting.size()), active_hits, age, now);
 				totals.promoted += priority->normal;
 			}
 			auto job = std::move(best->job);

@@ -20,6 +20,7 @@ namespace vk
 {
 	void acquire_global_submit_lock();
 	void release_global_submit_lock();
+	void uwp_reject_submission(VkResult result);
 	extern atomic_t<u64> g_uwp_present_wait_us, g_uwp_present_copy_us; // VKCommandStream.cpp
 	// Off: the RSX thread copies each frame to the shell itself, as before (LocalState/sync_present_copy).
 	extern bool g_uwp_async_present_copy; // VKCommandStream.cpp
@@ -165,11 +166,21 @@ namespace vk
 			// Fence behind this frame's work (queue order: signals once the copy is done).
 			if (const auto result = vkResetFences(dev, 1, &m_fences[image]); result != VK_SUCCESS)
 				return result;
-			acquire_global_submit_lock();
-			const auto submitted = vkQueueSubmit(dev.get_graphics_queue(), 0, nullptr, m_fences[image]);
-			release_global_submit_lock();
+			VkResult submitted{};
+			{
+				uwp_rsx::activity submitting(uwp_rsx::queue_submits);
+				acquire_global_submit_lock();
+				submitted = dev.uwp_submits.issue([&]
+				{
+					return vkQueueSubmit(dev.get_graphics_queue(), 0, nullptr, m_fences[image]);
+				});
+				release_global_submit_lock();
+			}
 			if (submitted != VK_SUCCESS)
+			{
+				uwp_reject_submission(submitted);
 				return submitted;
+			}
 
 			if (const auto result = hand_over(image); result != VK_SUCCESS)
 				return result;
