@@ -832,3 +832,9 @@ For the .67 Series X run, LittleBigPlanet 2 Special Edition (BCUS98372) reached 
 - **LBP1 glass** defaults to **Classic**. At 100% scale on BCUS98148, **Experimental** uses adjacent horizontal samples for 720p two-sample targets on the single-sample backend. It separates masked lighting writes and approximates the sample locations. It can increase GPU cost and memory use. Interpreter modes and CPU buffer read/write options disable the experiment. See [RPCS3 issue 11818](https://github.com/RPCS3/rpcs3/issues/11818) for background.
 
 To compare, update in place and keep the same drive, cache, 720p output and player count. Try Experimental before starting LBP1. Check the Pod windows, Popit and score bubbles. Quit to the game list, launch LBP2, skip the intro and run the 30-second test at the same tutorial sign. Compare frame time, gaps over 50 ms and audio shortfalls. The local game log includes the SPU assist totals at test completion and glass counters at renderer shutdown. Each setting can be reverted independently. The .67 release is preserved.
+
+## Xbox beta 0.1.35.69
+
+Settings now shows both choices for **LBP1 glass**, **LBP2 SPU wakeups**, **Game frame pacing** and **Xbox output**. In .68 the button caption could stay unchanged after a press had already saved the opposite choice. The new dropdowns open on the saved value. Selecting that value again leaves it alone.
+
+To test the Pod, open **Settings → LBP1 glass**, choose **Experimental** and launch LBP1 at 100% scale. If Experimental is already selected, just launch the game. Choose **Classic** before the next launch to revert. The glass effect remains experimental. This update leaves game rendering, scheduling, caches and audio unchanged.

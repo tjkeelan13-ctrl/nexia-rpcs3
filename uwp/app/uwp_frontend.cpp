@@ -547,7 +547,7 @@ namespace uwp_frontend
 		struct setting_item
 		{
 			std::string label;
-			cfg::_base* node; // null: a screen that A opens (on_open), showing value()
+			cfg::_base* node; // null for screens and local choices stored outside config.yml
 			std::vector<std::string> values; // empty: the node's own list (enums, bools)
 			std::string note;
 			std::function<void()> on_open;
@@ -560,6 +560,9 @@ namespace uwp_frontend
 			// In a game: saved to config.yml but not applied until the game boots again (the live switch breaks Dozen).
 			bool on_restart = false;
 			std::string pending; // the saved value the running game doesn't use yet
+			// A local preference has two labels, in marker-absent / marker-present order.
+			std::atomic<bool>* local_flag = nullptr;
+			const char* marker = nullptr;
 		};
 
 		struct modal
@@ -2036,14 +2039,16 @@ namespace uwp_frontend
 			g_ui->dirty = true;
 		}
 
-		void set_local_option(std::atomic<bool>& flag, const char* name, bool value)
+		bool set_local_option(std::atomic<bool>& flag, const char* name, bool value)
 		{
 			const auto path = g_host.local_dir + name;
-			if (value ? fs::write_file(path, fs::rewrite, std::string_view{"1"}) : (!fs::is_file(path) || fs::remove_file(path)))
+			const bool saved = value ? fs::write_file(path, fs::rewrite, std::string_view{"1"}) : (!fs::is_file(path) || fs::remove_file(path));
+			if (saved)
 				flag = value;
 			else
 				show_modal("Settings", "Could not save this setting. Check the free space on this Xbox.");
 			g_ui->dirty = true;
+			return saved;
 		}
 
 		void open_controllers()
@@ -2480,26 +2485,44 @@ namespace uwp_frontend
 			g_ui->dirty = true;
 		}
 
+		// Use a native selector for local preferences. An action button only
+		// takes a snapshot of its caption when the Settings tab is built.
+		setting_item local_choice(std::string label, std::atomic<bool>& flag, const char* marker,
+			const char* absent, const char* present, std::string note)
+		{
+			setting_item item{std::move(label), nullptr, {absent, present}, std::move(note)};
+			item.local_flag = &flag;
+			item.marker = marker;
+			return item;
+		}
+
+		void select_local_choice(const setting_item& item, u32 index)
+		{
+			// Building or removing a ComboBox can also send SelectionChanged.
+			// A repeat selection must never invert the saved preference.
+			if (g_in_game || !item.local_flag || index >= item.values.size() || item.local_flag->load() == (index != 0))
+				return;
+			if (set_local_option(*item.local_flag, item.marker, index != 0))
+				ui_log.notice("UI: setting '%s' = %s", item.label, item.values[index]);
+			else if (g_ui->dialog)
+				g_ui->dialog->refresh_settings = true; // restore the saved choice after a failed write
+		}
+
 		std::vector<setting_item> make_settings()
 		{
 			return {
 				{"Profiles", nullptr, {}, "Create, rename or switch local PS3 profiles and swap controllers.", [] { show_profiles(); }, [] { return std::string("Players 1 to 4"); }},
-				{"Game frame pacing", nullptr, {}, "Low latency helps SPUs wake the renderer, runs graphics work during waits and overlaps frame copies in all identified games. Standard turns these off. Applies on launch.",
-					[] { set_local_option(uwp_pacing::standard, "lbp_standard_pacing", !uwp_pacing::standard.load()); },
-					[] { return std::string(uwp_pacing::standard.load() ? "Standard" : "Low latency"); }},
-				{"LBP2 SPU wakeups", nullptr, {}, "On the US Special Edition disc, help waiting workers during graphics stalls in Low latency. Classic restores .67 scheduling. Applies next launch.",
-					[] { set_local_option(uwp_pacing::classic_lbp2, "lbp2_classic", !uwp_pacing::classic_lbp2.load()); },
-					[] { return std::string(uwp_pacing::classic_lbp2.load() ? "Classic" : "Adaptive"); }},
-				{"LBP1 glass", nullptr, {}, "Experimental lighting for US disc BCUS98148 at 100% scale. May reduce performance. Classic restores .67 rendering. Applies next launch.",
-					[] { set_local_option(uwp_output::try_lbp1_glass, "lbp1_glass", !uwp_output::try_lbp1_glass.load()); },
-					[] { return std::string(uwp_output::try_lbp1_glass.load() ? "Experimental" : "Classic"); }},
+				local_choice("Game frame pacing", uwp_pacing::standard, "lbp_standard_pacing", "Low latency", "Standard",
+					"Low latency helps SPUs wake the renderer, runs graphics work during waits and overlaps frame copies. Applies on the next launch."),
+				local_choice("LBP2 SPU wakeups", uwp_pacing::classic_lbp2, "lbp2_classic", "Adaptive", "Classic",
+					"Adaptive helps waiting workers during graphics stalls on the US Special Edition disc in Low latency. Classic restores .67 scheduling. Applies on the next launch."),
+				local_choice("LBP1 glass", uwp_output::try_lbp1_glass, "lbp1_glass", "Classic", "Experimental",
+					"Choose Experimental to test Pod lighting on US disc BCUS98148 at 100% scale. May reduce performance. Applies the next time you launch LBP1."),
 				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,
 					[] { return std::string(uwp_recovery::label(uwp_recovery::selected.load())); }},
 				{"Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "100 ms absorbs short delays in speech and music. Try 150 ms for persistent cuts or 34 ms for lower latency."},
-				{"Xbox output", nullptr, {}, "Press A to switch between 720p and 1080p. Restart Nexia to apply. 720p reduces frame transfers. Internal resolution is unchanged.", []()
-				{
-					set_local_option(uwp_output::prefer_1080p, "output_1080p", !uwp_output::prefer_1080p.load());
-				}, []() { return std::string(uwp_output::prefer_1080p.load() ? "1080p" : "720p"); }},
+				local_choice("Xbox output", uwp_output::prefer_1080p, "output_1080p", "720p", "1080p",
+					"Restart Nexia to apply. 720p reduces frame transfers. Internal resolution is unchanged."),
 				{"Resolution scale", &g_cfg.video.resolution_scale_percent, {"50", "75", "100", "150", "200", "300"}, "Internal rendering resolution in percent of 720p."},
 				{"Frame limit", &g_cfg.video.frame_limit, {}, "Auto follows the game's refresh rate."},
 				{"VSync", &g_cfg.video.vsync, {}, {}},
@@ -2545,6 +2568,11 @@ namespace uwp_frontend
 
 		void change_setting(setting_item& item, int dir)
 		{
+			if (item.local_flag)
+			{
+				if (dir) select_local_choice(item, item.local_flag->load() ? 0u : 1u);
+				return;
+			}
 			if (!item.node)
 			{
 				if (dir > 0 && item.on_open)
@@ -3798,10 +3826,11 @@ namespace uwp_frontend
 					const setting_item& s = ui.settings[i];
 					const int y = top + (i - scroll) * row_h;
 					draw_list_row(cv, y, row_h - 8, i == sel, s.label, s.note);
-					std::string value = s.node ? s.node->to_string() : s.value ? s.value() : std::string();
+					std::string value = s.local_flag ? s.values[s.local_flag->load() ? 1 : 0] :
+						s.node ? s.node->to_string() : s.value ? s.value() : std::string();
 					if (value == "true" || value == "false")
 						value = value == "true" ? "On" : "Off";
-					value = s.node ? "<  " + value + "  >" : value + "  >";
+					value = (s.node || s.local_flag) ? "<  " + value + "  >" : value + "  >";
 					const int vw = cv.text_width(value, 34);
 					cv.text(canvas_width - margin_x - 30 - vw, y + 10, value, 34, i == sel ? col_text : col_accent);
 				}
@@ -4286,11 +4315,11 @@ namespace uwp_frontend
 			return items;
 		}
 
-		// Empty for an action row (no node).
+		// Empty for an action row.
 		std::vector<std::string> setting_values(const setting_item& item)
 		{
 			if (!item.node)
-				return {};
+				return item.values;
 			return item.values.empty() ? item.node->to_list() : item.values;
 		}
 	}
@@ -4483,7 +4512,7 @@ namespace uwp_frontend
 			setting_view v;
 			v.label = item.label;
 			v.note = item.note;
-			if (!item.node)
+			if (!item.node && !item.local_flag)
 			{
 				v.action = true;
 				v.value = item.value ? item.value() : std::string("Open");
@@ -4493,6 +4522,11 @@ namespace uwp_frontend
 			v.toggle = v.values.size() == 2 && v.values[0] == "false" && v.values[1] == "true";
 			for (usz j = 0; j < v.values.size(); j++)
 				v.shown.push_back(v.toggle ? (v.values[j] == "true" ? "On" : "Off") : j < item.shown.size() ? item.shown[j] : v.values[j]);
+			if (item.local_flag)
+			{
+				v.current = item.local_flag->load() ? 1 : 0;
+				return v;
+			}
 			if (!g_in_game || item.pending == item.node->to_string())
 				item.pending.clear();
 			const std::string cur = item.pending.empty() ? item.node->to_string() : item.pending;
@@ -5011,6 +5045,11 @@ namespace uwp_frontend
 		if (index >= items.size())
 			return;
 		setting_item& item = items[index];
+		if (item.local_flag)
+		{
+			select_local_choice(item, value_index);
+			return;
+		}
 		const std::vector<std::string> values = setting_values(item);
 		if (!item.node || value_index >= values.size())
 			return;

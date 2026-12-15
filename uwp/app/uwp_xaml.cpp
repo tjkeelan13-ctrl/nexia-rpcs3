@@ -1267,7 +1267,11 @@ namespace uwp_xaml
 				else if (!accepted && d.on_cancel)
 					d.on_cancel();
 				if (d.refresh_settings && settings_built)
+				{
 					build_settings(settings_panel, false, &first_setting);
+					// The old control is detached. Focus a live element on return.
+					dialog_return_focus.reset();
+				}
 				if (!dialog_queue.empty())
 				{
 					show_next_dialog();
