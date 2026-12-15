@@ -25,21 +25,37 @@ namespace uwp_work
 	// guest pointers have to survive a cache lookup to update priority.
 	using demand = std::shared_ptr<std::atomic<std::uint32_t>>;
 
-	// The original two primary and two spare workers handle ordinary
-	// draws. Two more of the existing preload threads may borrow one job
-	// at a time from deeper queues. Manual compiler limits are independent.
-	inline constexpr unsigned private_lane = 6;
+	// A score or menu quad may appear only once per frame. Give a repeated
+	// HUD miss the weight of a small batch of scenery. The boost expires
+	// with the other fresh demand and cannot take the oldest job's turn.
+	inline constexpr unsigned miss_weight(bool hud) { return hud ? 8u : 1u; }
+
+	// Two primary and four spare workers. On LBP1 only, an existing
+	// seventh preload worker can borrow one deep-backlog job at a time.
+	inline constexpr unsigned cold_lane = 6;
+	inline constexpr unsigned private_lane = cold_lane + 1;
+	inline constexpr unsigned draw_lanes(bool lbp1) { return lbp1 ? private_lane : cold_lane; }
 
 	inline constexpr unsigned minimum_queue(unsigned lane)
 	{
-		return lane == 4 ? 6u : lane == 5 ? 12u : 1u;
+		return lane == 4 ? 6u : lane == 5 ? 12u : lane == cold_lane ? 32u : 1u;
 	}
 
 	inline constexpr bool assist(unsigned lane, unsigned free_mib, bool pressure = false)
 	{
 		if (lane < 4)
 			return lane < 2 || (lane == 2 && free_mib >= 960) || (lane == 3 && free_mib >= 1152);
-		return !pressure && ((lane == 4 && free_mib >= 1280) || (lane == 5 && free_mib >= 1408));
+		return !pressure && ((lane == 4 && free_mib >= 1280) || (lane == 5 && free_mib >= 1408) ||
+			(lane == cold_lane && free_mib >= 1792));
+	}
+
+	// The mixer requests a 6 ms handoff. A single handoff should not park
+	// an otherwise eligible helper for an entire 500 ms memory retry.
+	inline constexpr unsigned assist_delay(unsigned lane, unsigned free_mib, bool memory, bool audio, bool lbp1)
+	{
+		if (!assist(lane, free_mib, memory)) return 500'000;
+		if (lane >= 4 && audio) return lbp1 ? 16'000 : 500'000;
+		return 0;
 	}
 
 	// Only the primary worker can borrow normal priority, only for one
@@ -84,7 +100,7 @@ namespace uwp_work
 	public:
 		struct stats
 		{
-			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{};
+			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{}, cold_claims{};
 			std::uint64_t longest_us{};
 		};
 
@@ -178,6 +194,7 @@ namespace uwp_work
 			if (best->lane < private_lane) --queued[best->lane];
 			++totals.claimed;
 			totals.helpers += lane >= 2 && lane < private_lane;
+			totals.cold_claims += lane == cold_lane;
 			totals.deep += deep;
 			const auto age = now >= best->queued ? now - best->queued : 0;
 			if (age > totals.longest_us) totals.longest_us = age;

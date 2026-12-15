@@ -1,11 +1,24 @@
 #pragma once
 
+#include <array>
 #include <string>
 #include <string_view>
 
 namespace uwp_lbp::patchwork
 {
-	enum class provider { unknown, beacon, bonsai };
+	enum class provider { unknown, beacon, bonsai, infinite };
+	inline constexpr std::array providers{provider::beacon, provider::bonsai, provider::infinite};
+
+	inline constexpr const char* provider_name(provider server)
+	{
+		switch (server)
+		{
+		case provider::beacon: return "Beacon";
+		case provider::bonsai: return "Bonsai (Refresh)";
+		case provider::infinite: return "Infinite";
+		default: return "Unknown";
+		}
+	}
 
 	struct status
 	{

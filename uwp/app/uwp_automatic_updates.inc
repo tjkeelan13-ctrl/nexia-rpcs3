@@ -33,10 +33,11 @@ namespace addons
 		option("background", "Run startup updates in background");
 		if (uwp_title_updates::valid_id(data->id)) option(data->id, "Include this game");
 		rows.push_back({"Back to DLC & Updates", {}, [data] { home(data); }});
-		page("Automatic game updates", "Browse Nexia while updating. Y shows progress. Select a game to pause safely and play. The queue resumes when you return. Keep Nexia open.", std::move(rows), [data] { home(data); });
+		page("Automatic game updates", "Browse Nexia while updating. Y shows progress. Select a game to pause safely and play. Patched games wait for your review. Keep Nexia open.", std::move(rows), [data] { home(data); });
 	}
 
-	void start_chain(game_entry game, std::shared_ptr<const update_result> result, bool play_after)
+	void start_chain(game_entry game, std::shared_ptr<const update_result> result, bool play_after,
+		uwp_update_guard::review permission = {}, std::string reviewed_version = {})
 	{
 		if (g_in_game || g_installing || g_rpcn_busy || !Emu.IsStopped(true) || !g_host.no_storage.empty() ||
 			!result || result->packages.empty() || !result->error.empty()) return;
@@ -44,14 +45,23 @@ namespace addons
 		data->id = game.title_id;
 		data->version = effective_app_version(game.title_id, game.version);
 		data->hdd = rpcs3::utils::get_hdd0_dir();
-		if (data->hdd.empty() || g_installing.exchange(true)) return;
+		// Automatic checks still populate the library. A protected title holds
+		// only its own install, without interrupting the rest of the queue.
+		if ((play_after && data->version != reviewed_version) || !allow_update(*data, permission))
+		{
+			if (play_after) show_modal("Update held", "Game files or patches changed. Review the update in DLC & Updates.",
+				"Play installed version", [game] { start_game_entry(game, true); });
+			else set_status(game.title + "  ·  Update held  ·  Review in DLC & Updates", col_warn);
+			return;
+		}
+		if (g_installing.exchange(true)) return;
 		g_addon_job = std::make_shared<addon_job>();
 		g_addon_job->automatic = true;
 		g_addon_job->startup = !play_after;
 		g_addon_job->updating_id = game.title_id;
 		g_addon_job->background = !play_after && g_xaml_ui && !fs::is_file(off_path("background"));
 		g_addon_job->step("Updating " + game.title);
-		std::thread([data, game, result, play_after, job = g_addon_job]
+		std::thread([data, game, result, play_after, permission, job = g_addon_job]
 		{
 			std::string error;
 			std::size_t done = 0;
@@ -61,7 +71,7 @@ namespace addons
 				const auto current = effective_app_version(data->id, data->version);
 				if (uwp_title_updates::version_number(p.version) <= uwp_title_updates::version_number(current)) continue;
 				const auto label = game.title + "  ·  " + p.version + "  ·  " + std::to_string(done + 1) + "/" + std::to_string(result->packages.size());
-				error = install(*job, *data, nullptr, &p, label);
+				error = install(*job, *data, nullptr, &p, label, nullptr, nullptr, permission);
 				if (!error.empty()) break;
 				++done;
 			}
@@ -191,12 +201,20 @@ bool offer_pending_update(const game_entry& game)
 		addons::handled.insert(game.title_id);
 		std::erase_if(addons::ready_updates, [&](const auto& key) { return key.first == game.title_id; });
 	}
+	data->hdd = rpcs3::utils::get_hdd0_dir();
+	const auto risk = addons::update_risk(*data);
+	if (risk.file == uwp_update_guard::executable::unreadable)
+	{
+		set_status("Update held  ·  Check the game drive in DLC & Updates", col_warn);
+		return false;
+	}
 	g_ui->dialog = std::make_unique<modal>(modal{"Update before playing?",
 		game.title + "  ·  " + version + " to " + result->latest + "\n" +
 		std::to_string(result->packages.size()) + " package(s), " + std::to_string((total + 999999) / 1000000) +
-		" MB. Version-specific patches may change.",
-		"Update and play", [game, result] { addons::start_chain(game, result, true); },
-		"Play installed version", [game] { start_game_entry(game, true); }});
+		" MB." + (risk.held() ? "\n\n" + risk.warning() : " The next launch may need to compile new modules."),
+		risk.held() ? "Update anyway" : "Update and play",
+		[game, result, risk, version] { addons::start_chain(game, result, true, risk, version); },
+		"Play installed version", [game] { start_game_entry(game, true); }, false, risk.held()});
 	g_ui->dirty = true;
 	return true;
 }

@@ -1062,6 +1062,24 @@ bool package_reader::fill_data(std::map<std::string, install_entry*>& all_instal
 
 		std::string_view name = fmt::trim_back_sv(name_buf, "\0"sv);
 
+#ifdef RPCS3_UWP
+		// Refresher owns its backup. Even a manually approved game update
+		// may replace only the active executable. Check before any writes.
+		auto leaf = name.substr(name.find_last_of("/\\") + 1);
+		while (leaf.ends_with('.') || leaf.ends_with(' ')) leaf.remove_suffix(1);
+		if (leaf.size() == sizeof("EBOOT.BIN.ORIG") - 1)
+		{
+			std::string filename(leaf);
+			for (auto& c : filename) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+			if (filename == "EBOOT.BIN.ORIG")
+			{
+				pkg_log.error("Package entry targets a protected executable backup");
+				num_failures++;
+				break;
+			}
+		}
+#endif
+
 		if (leaves_directory(name))
 		{
 			num_failures++;

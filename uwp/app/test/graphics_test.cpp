@@ -474,6 +474,35 @@ static void test_scene_queue()
 	static_assert(!uwp_work::assist(4, 1279) && uwp_work::assist(4, 1280));
 	static_assert(!uwp_work::assist(5, 1407) && uwp_work::assist(5, 1408));
 	static_assert(!uwp_work::assist(4, 4096, true) && !uwp_work::assist(5, 4096, true));
+	static_assert(uwp_work::draw_lanes(false) == 6 && uwp_work::draw_lanes(true) == 7);
+	static_assert(!uwp_work::assist(6, 1791) && uwp_work::assist(6, 1792));
+	static_assert(!uwp_work::assist(6, 4096, true));
+	static_assert(uwp_work::assist_delay(6, 1792, false, false, true) == 0);
+	static_assert(uwp_work::assist_delay(6, 1792, false, true, true) == 16'000);
+	static_assert(uwp_work::assist_delay(6, 1792, true, true, true) == 500'000);
+	static_assert(uwp_work::assist_delay(5, 1407, false, true, true) == 500'000);
+	static_assert(uwp_work::assist_delay(5, 1408, false, true, false) == 500'000);
+	static_assert(uwp_work::assist_delay(3, 1152, true, true, true) == 0);
+
+	// Simulate an LBP1 scene change. A repeat HUD miss should get ahead
+	// of a handful of scenery misses without displacing a whole model.
+	std::array<uwp_work::demand, 143> cold;
+	for (unsigned i = 0; i < cold.size(); ++i)
+	{
+		cold[i] = std::make_shared<std::atomic<unsigned>>(0);
+		q.submit(i % 4, 1, cold[i], i);
+	}
+	*cold[100] += 4 * uwp_work::miss_weight(false);
+	*cold[140] += 20 * uwp_work::miss_weight(false);
+	*cold[142] += uwp_work::miss_weight(true);
+	assert(*q.take(6, 1000) == 140);
+	assert(*q.take(6, 1001) == 142);
+	assert(*q.take(6, 1002) == 100);
+	*cold[141] += uwp_work::miss_weight(true);
+	assert(*q.take(6, 1003) == 0); // oldest job still gets its turn
+	assert(*q.take(6, 1004) == 141);
+	while (q.take(6, 1005)) {}
+	assert(q.pending() == 31 && q.clear().cold_claims == 112);
 	for (unsigned i = 0; i < 12; ++i)
 		q.submit(0, 0, std::make_shared<std::atomic<unsigned>>(0), i);
 	assert(*q.take(5) == 0 && !q.take(5));
@@ -598,6 +627,11 @@ static void test_pipeline_burst()
 	queue[4] = queue[5] = 1;
 	jobs.select(0, 2, 8, true, load);
 	assert(jobs.peak_outstanding == 8);
+	uwp_rsx::lbp1_glass = true;
+	queue[6] = 1;
+	jobs.select(0, 2, 8, true, load);
+	assert(jobs.peak_outstanding == 9);
+	uwp_rsx::lbp1_glass = false;
 
 
 	// Model the 89-job first scene with no completions between submissions.

@@ -338,6 +338,23 @@ namespace addons
 		return "Could not save the license. Import the .rap separately.";
 	}
 
+	// The patch map belongs to the UI thread. Capture the decision before
+	// starting an exclusive job, outside g_data_mutex. Never read it in an
+	// installer thread. Recheck the drive after each download as well.
+	uwp_update_guard::review update_risk(const library& data)
+	{
+		const auto file = uwp_update_guard::check(data.hdd, data.id);
+		if (file == uwp_update_guard::executable::unreadable) return {file, false};
+		return {file, uwp_update_guard::has_patch(uwp_patches::list(data.id, data.version).rows)};
+	}
+
+	bool allow_update(const library& data, uwp_update_guard::review permission)
+	{
+		if (data.hdd != rpcs3::utils::get_hdd0_dir() || effective_app_version(data.id, data.version) != data.version) return false;
+		const auto now = update_risk(data);
+		return permission.permits(now.file) && (!now.patched || permission.patched);
+	}
+
 	using update_package = uwp_title_updates::package;
 	struct collection_review
 	{
@@ -345,7 +362,8 @@ namespace addons
 		staged_game stage;
 	};
 	std::string install(addon_job& job, const library& data, const pack* item, const update_package* update, const std::string& label,
-		std::shared_ptr<collection_review>* pending = nullptr, const collection_review* approved = nullptr)
+		std::shared_ptr<collection_review>* pending = nullptr, const collection_review* approved = nullptr,
+		uwp_update_guard::review permission = {})
 	{
 		if (data.hdd != rpcs3::utils::get_hdd0_dir() || data.hdd.empty()) return "PS3 storage changed. Open this game again.";
 		fs::device_stat space{};
@@ -416,7 +434,7 @@ namespace addons
 				if (file.size != item->remote->size || (!dest.empty() && dest != serial && dest != serial + "DLC0"))
 					return "Add-on package has an unexpected installation directory or size.";
 			}
-			else
+			// Apply the same payload checks to the catalog, Game Share and USB.
 			{
 				auto report = uwp_addon::collection::check(reader, data.hdd, true);
 				if (!report.error.empty()) return report.error;
@@ -438,6 +456,9 @@ namespace addons
 				if (auto error = prepare_license(*item, false, license_path, license_bytes); !error.empty()) return error;
 			}
 		}
+		if (update && (data.hdd != rpcs3::utils::get_hdd0_dir() ||
+			!permission.permits(uwp_update_guard::check(data.hdd, data.id))))
+			return "Game files changed or became unreadable. Review the update again in DLC & Updates.";
 		job.step("Installing " + label);
 		package_install_result result{};
 		std::deque<std::string> bootables;
@@ -454,14 +475,20 @@ namespace addons
 	}
 
 	void install_selection(view data, std::vector<std::size_t> chosen, std::vector<update_package> updates = {},
-		uwp_title_updates::source origin = uwp_title_updates::source::live, std::shared_ptr<const collection_review> approved = {})
+		uwp_title_updates::source origin = uwp_title_updates::source::live, std::shared_ptr<const collection_review> approved = {},
+		uwp_update_guard::review permission = {})
 	{
 		if (!updates.empty())
 		{
+			if (!allow_update(*data, permission))
+			{
+				show_modal("Update held", "Game files or patches changed. Reopen DLC & Updates and check again.");
+				return;
+			}
 			std::lock_guard lock(g_data_mutex);
 			handled.insert(data->id);
 		}
-		run(data->id, "Preparing packages", [data, chosen = std::move(chosen), updates = std::move(updates), origin, approved](addon_job& job)
+		run(data->id, "Preparing packages", [data, chosen = std::move(chosen), updates = std::move(updates), origin, approved, permission](addon_job& job)
 		{
 			const auto count = chosen.size() + updates.size();
 			std::size_t done = 0;
@@ -473,7 +500,7 @@ namespace addons
 				const auto* update = item ? nullptr : &updates[done];
 				const auto label = std::to_string(done + 1) + "/" + std::to_string(count) + "  " +
 					(item ? item->name : "PS3 update " + update->version);
-				error = install(job, *data, item, update, label, &pending, done == 0 ? approved.get() : nullptr);
+				error = install(job, *data, item, update, label, &pending, done == 0 ? approved.get() : nullptr, permission);
 				if (pending) break;
 				if (!error.empty())
 				{
@@ -532,11 +559,20 @@ namespace addons
 		}
 		u64 bytes = 0;
 		for (const auto& p : result->packages) bytes += p.size;
+		const auto risk = update_risk(*data);
+		if (risk.file == uwp_update_guard::executable::unreadable)
+		{
+			show_modal("Update held", risk.warning());
+			return;
+		}
 		show_modal("Update to " + result->latest + "?", data->id + "  ·  Currently " + data->version + "\n" +
 			std::to_string(result->packages.size()) + " PlayStation package(s), " + std::to_string((bytes + 1048575) >> 20) +
 			" MB. " + (result->origin == uwp_title_updates::source::live ? "" : "Using a backup list. ") +
-			"Nexia will verify and install each in order.\n\nVersion-specific community patches may stop applying. Completed updates remain installed if interrupted.",
-			"Download and install", [data, result] { install_selection(data, {}, result->packages, result->origin); });
+			"Completed updates are kept. The next launch may need to compile new modules." +
+			(risk.held() ? "\n\n" + risk.warning() : ""),
+			risk.held() ? "Update anyway" : "Download and install",
+			[data, result, risk] { install_selection(data, {}, result->packages, result->origin, {}, risk); });
+		g_ui->dialog->cancel_first = risk.held();
 	}
 
 	std::shared_ptr<const update_result> available(view data)
@@ -777,7 +813,7 @@ namespace addons
 			{
 				review = true;
 				label = "Review update " + result->latest;
-				detail = std::to_string(result->packages.size()) + " PS3 package(s) available" +
+				detail = update_risk(*data).held() ? "Automatic install held  ·  Select to review" : std::to_string(result->packages.size()) + " PS3 package(s) available" +
 					(result->origin == uwp_title_updates::source::live ? "" : "  ·  Backup list");
 			}
 			else detail = result->latest.empty() ? "No update listed for this edition" :

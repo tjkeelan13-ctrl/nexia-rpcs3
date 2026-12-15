@@ -162,10 +162,12 @@ namespace uwp_pacing
 	struct reservation_pressure
 	{
 		static constexpr word learn = 64, enabled = 32, history_mask = 31;
+		static constexpr word allow_late = 128, temporary = 256;
 		std::atomic<word> state{};
-		void reset(bool initial, bool automatic)
+		void reset(bool initial, bool automatic, bool late = false)
 		{
-			state.store((initial ? enabled : 0u) | (automatic ? learn : 0u), std::memory_order_relaxed);
+			state.store((initial ? enabled : 0u) | (automatic ? learn : 0u) | (late ? allow_late : 0u),
+				std::memory_order_relaxed);
 		}
 		void observe(us before)
 		{
@@ -174,14 +176,15 @@ namespace uwp_pacing
 			const word history = ((old << 1) | (before > 20'000)) & history_mask;
 			const auto delayed = std::popcount(history);
 			const bool on = delayed >= 4 || (delayed >= 2 && (old & enabled));
-			const word next = learn | history | (on ? enabled : 0u);
+			const word next = (old & allow_late) | learn | history | (on ? enabled : 0u);
 			if (old != next) state.compare_exchange_strong(old, next, std::memory_order_relaxed);
 		}
 	};
 	alignas(64) inline reservation_pressure label_pressure;
 	inline bool reservation_adaptive()
 	{
-		return (label_pressure.state.load(std::memory_order_relaxed) & reservation_pressure::enabled) != 0;
+		return (label_pressure.state.load(std::memory_order_relaxed) &
+			(reservation_pressure::enabled | reservation_pressure::temporary)) != 0;
 	}
 	enum assist_stat : unsigned
 	{
@@ -864,16 +867,43 @@ namespace uwp_pacing
 
 	struct label_watch
 	{
-		bool armed{};
-		bool arm(word address)
+		bool armed{}, eligible{}, assisting{};
+		unsigned rounded{};
+		bool arm(word address, bool default_unknown = false)
 		{
 			if (armed) return false;
 			watched_label.store(address);
 			armed = true;
+			eligible = default_unknown && (label_pressure.state.load(std::memory_order_relaxed) &
+				(reservation_pressure::allow_late | reservation_pressure::enabled)) == reservation_pressure::allow_late;
 			return true;
+		}
+
+		// Updated BCUS98148 can stall on labels without a matching SPU DMA.
+		// Such waits never train observe(). For one overdue wait, let the
+		// existing bounded reservation checks run without teaching the
+		// history a fictitious write or adding more RSX monitor time.
+		void end_assist()
+		{
+			if (assisting) label_pressure.state.fetch_and(~reservation_pressure::temporary, std::memory_order_relaxed);
+			eligible = assisting = false;
+		}
+		void after_park(us now, us age, us duration, bool signaled)
+		{
+			if (!eligible) return;
+			if (age >= sync_target + 33'333 || !signal_pending() || (assisting && audio_pending(now)))
+			{
+				end_assist();
+				return;
+			}
+			if (assisting || signaled || duration < 500 || duration > 4'000) return;
+			if (++rounded < 2 || age < sync_target || audio_pending(now)) return;
+			label_pressure.state.fetch_or(reservation_pressure::temporary, std::memory_order_relaxed);
+			assisting = true;
 		}
 		~label_watch()
 		{
+			end_assist();
 			if (armed) watched_label.store(0, std::memory_order_relaxed);
 		}
 		label_watch() = default;
@@ -911,7 +941,7 @@ namespace uwp_pacing
 		const bool low_latency = adaptive || id == "BCUS98148" || (!id.empty() && !standard.load());
 		active = low_latency;
 		assist_lbp2 = adaptive;
-		label_pressure.reset(adaptive, low_latency && !adaptive);
+		label_pressure.reset(adaptive, low_latency && !adaptive, id == "BCUS98148");
 	}
 
 	// The renderer can complete the flip (and clear the label) synchronously.

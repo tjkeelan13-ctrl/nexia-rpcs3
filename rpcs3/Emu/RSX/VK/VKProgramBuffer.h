@@ -137,7 +137,11 @@ namespace vk
 		template <typename... Args>
 		void add_pipeline_entry(RSXVertexProgram& vp, RSXFragmentProgram& fp, vk::pipeline_props& props, Args&& ...args)
 		{
-			get_graphics_pipeline(nullptr, vp, fp, props, false, false, std::forward<Args>(args)...);
+			get_graphics_pipeline(nullptr, vp, fp, props, false, false,
+#ifdef RPCS3_UWP
+				false, // Preloading has no current HUD draw.
+#endif
+				std::forward<Args>(args)...);
 		}
 
 		void preload_programs(rsx::program_cache_hint_t* cache_hint, const RSXVertexProgram& vp, const RSXFragmentProgram& fp)

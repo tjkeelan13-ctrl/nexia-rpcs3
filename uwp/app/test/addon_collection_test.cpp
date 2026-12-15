@@ -119,10 +119,32 @@ int main()
 	assert(inspect(changed, d, hdd) == assessment{} && !changed.read);
 	assert(!inspect(changed, d, hdd, true).error.empty());
 	reader unrelated("BCUS00000");
-	assert(inspect(unrelated, d, hdd, true) == assessment{} && !unrelated.read);
+	assert(inspect(unrelated, d, hdd, true) == assessment{} && unrelated.read);
+	unrelated.data.emplace_back("USRDIR/EBOOT.BIN", "");
+	assert(!inspect(unrelated, d, hdd, true).error.empty());
 	reader single;
 	single.data.erase(single.data.begin() + 2);
 	assert(inspect(single, d, hdd) == assessment{} && !single.exclusive);
+	assert(inspect(single, d, hdd, true) == assessment{});
+	for (const auto& name : {"USRDIR/Eboot.Bin", "USRDIR/EBOOT.bin.ORIG", "USRDIR/EBOOT.BIN. ",
+		"USRDIR/../PARAM.SFO", "USRDIR\\EBOOT.BIN", "USRDIR/A.edat.nexia-off", "USRDIR/EBOOT~1.BIN"})
+	{
+		auto unsafe = single;
+		unsafe.data.emplace_back(name, "");
+		blocked(unsafe, d);
+	}
+	single.meta.install_dir = "BCUS98245";
+	assert(!inspect(single, d, hdd, true).error.empty()); // shared PARAM.SFO
+	single.data.erase(single.data.begin() + 2);
+	assert(inspect(single, d, hdd, true) == assessment{});
+	single.meta.install_dir.clear(); // falls back to the header serial
+	single.data.emplace_back("param.sfo", "");
+	assert(!inspect(single, d, hdd, true).error.empty());
+	single.data.pop_back();
+	single.meta.install_dir = "BCUS98245/USRDIR";
+	assert(!inspect(single, d, hdd, true).error.empty());
+	single.meta.install_dir = "BCUS98148";
+	assert(!inspect(single, d, hdd, true).error.empty());
 
 	d.pins[hdd + "game"] = status::unsafe;
 	blocked(r, d);

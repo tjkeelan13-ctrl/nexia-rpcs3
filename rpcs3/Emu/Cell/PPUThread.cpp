@@ -4,6 +4,7 @@
 #include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_guest_trace.h"
 #include "uwp/app/uwp_xmb.h"
+#include "uwp/app/uwp_ppu_startup.h"
 #endif
 #include "Utilities/ppu_patch.h"
 #include "Utilities/JIT.h"
@@ -183,7 +184,7 @@ bool serialize<ppu_thread::cr_bits>(utils::serial& ar, typename ppu_thread::cr_b
 extern void ppu_initialize();
 extern void ppu_finalize(const ppu_module<lv2_obj>& info, bool force_mem_release = false);
 extern bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only = false, u64 file_size = 0);
-static void ppu_initialize2(class jit_compiler& jit, const ppu_module<lv2_obj>& module_part, const std::string& cache_path, const std::string& obj_name);
+static void ppu_initialize2(class jit_compiler& jit, const ppu_module<lv2_obj>& module_part, const std::string& cache_path, const std::string& obj_name, bool game_startup = false);
 extern bool ppu_load_exec(const ppu_exec_object&, bool virtual_load, const std::string&, utils::serial* = nullptr);
 extern std::pair<shared_ptr<lv2_overlay>, CellError> ppu_load_overlay(const ppu_exec_object&, bool virtual_load, const std::string& path, s64 file_offset, utils::serial* = nullptr);
 extern void ppu_unload_prx(const lv2_prx&);
@@ -5033,6 +5034,8 @@ extern void ppu_initialize()
 	const bool foreground_llvm = g_cfg.core.ppu_decoder == ppu_decoder_type::llvm && !g_cfg.core.llvm_precompilation;
 	uwp_xmb::startup home(Emu.IsVsh() && foreground_llvm,
 		!Emu.IsVsh() && foreground_llvm && !g_cfg.core.ppu_debug && !g_ppu_compile_background);
+	if (uwp_xmb::game_startup)
+		uwp_ppu::begin();
 #endif
 	auto& _main = g_fxo->get<main_ppu_module<lv2_obj>>();
 
@@ -5158,7 +5161,11 @@ extern void ppu_initialize()
 	ppu_initialize_patch_helpers();
 #ifdef RPCS3_UWP
 	if (!Emu.IsStopped())
+	{
 		home.finish(static_cast<u32>((get_system_time() - boot_start) / 1'000'000));
+		if (uwp_xmb::game_startup)
+			uwp_ppu::finish(ppu_log, get_system_time() - boot_start);
+	}
 	ppu_log.notice("UWP: startup PPU modules ready in %.2f s (directory precompile %s)", (get_system_time() - boot_start) / 1'000'000., scan_firmware ? "enabled" : "off");
 #endif
 }
@@ -5327,6 +5334,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		ppu_module<lv2_obj> part;
 #ifdef RPCS3_UWP
 		bool game_link = false;
+		bool game_startup = false;
 		u64 compile_cost = 0;
 #endif
 	};
@@ -5620,6 +5628,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 #ifdef RPCS3_UWP
 	// Don't change codegen for a game's main executable or shared system libraries.
 	const bool home_startup = !check_only && is_being_used_in_emulation && uwp_xmb::phase.load() != uwp_xmb::stage::idle;
+	const bool game_startup = !check_only && is_being_used_in_emulation && uwp_xmb::game_startup;
 	const bool vsh = Emu.IsVsh();
 	const bool home_module = vsh && (&info == g_fxo->try_get<main_ppu_module<lv2_obj>>() ||
 		info.path.starts_with(vfs::get("/dev_flash/vsh/module/")));
@@ -5913,6 +5922,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	}
 
 	// Multithreaded load_object
+#ifdef RPCS3_UWP
+	const u64 read_start = game_startup ? get_system_time() : 0;
+#endif
 	atomic_t<bool> compiled_new = false;
 	{
 		atomic_t<bool> check_only_needs_compilation = false;
@@ -5976,6 +5988,10 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	}
 
 	// Remove dropped entries
+#ifdef RPCS3_UWP
+	if (game_startup)
+		uwp_ppu::current.read += get_system_time() - read_start;
+#endif
 	std::erase_if(link_workload, [](const link_entry& entry) { return entry.drop; });
 
 	// The link list is stable until all workers join. Sort pointers so a worker
@@ -5990,10 +6006,10 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			// The existing per-launch readback cap also covers on-demand game modules.
 			// Do not retain extra objects for optional directory compilation or PS3 Home.
 			entry.game_link = !Emu.IsVsh() && !check_only && is_being_used_in_emulation && !g_ppu_compile_background;
+			entry.game_startup = game_startup;
 			for (const auto& func : entry.part.get_funcs())
 			{
-				// Guest code size plus per-function IR setup is a cheap estimate.
-				if (func.size) entry.compile_cost += u64{func.size} + 64;
+				entry.compile_cost += uwp_ppu::cost(func.size, game_startup ? func.blocks.size() : 0);
 			}
 #endif
 			workload.push_back(&entry);
@@ -6005,6 +6021,11 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 #ifdef RPCS3_UWP
 	uwp_xmb::order_ppu_jobs(workload, [](const auto* job) { return !!job->part.jit_bounds; },
 		[](const auto* job) { return job->compile_cost; });
+	if (game_startup)
+	{
+		uwp_ppu::current.hits += link_workload.size() - workload.size();
+		uwp_ppu::current.misses += workload.size();
+	}
 #else
 	std::stable_partition(workload.begin(), workload.end(), FN(!!x->part.jit_bounds));
 #endif
@@ -6148,13 +6169,12 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 								}
 							};
 						}
-#else
-						jit_compiler jit2({}, g_cfg.core.llvm_cpu.to_string(), 0x1);
-#endif
-						ppu_initialize2(jit2, part, cache_path, obj_name);
-#ifdef RPCS3_UWP
+						ppu_initialize2(jit2, part, cache_path, obj_name, entry.game_startup);
 						--uwp_diagnostics::compiling;
 						++uwp_diagnostics::compiled;
+#else
+						jit_compiler jit2({}, g_cfg.core.llvm_cpu.to_string(), 0x1);
+						ppu_initialize2(jit2, part, cache_path, obj_name);
 #endif
 					}
 
@@ -6211,10 +6231,14 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		threads.join();
 
 #ifdef RPCS3_UWP
+		if (game_startup)
+			uwp_ppu::current.compile += get_system_time() - compile_start;
 		ppu_log.notice("UWP: PPU compile queue %u parts, %u candidate workers, %.2f s elapsed",
 			::size32(workload), thread_count + 1, (get_system_time() - compile_start) / 1'000'000.);
 		if (const auto [peak, waited] = rpcs3::utils::uwp_compile_gate::take_stats(); peak)
 		{
+			if (game_startup)
+				uwp_ppu::current.waited += waited;
 			ppu_log.notice("UWP: compiled %u PPU modules, app memory peak %.2f GB, waited %.1f s for memory", workload.size(), peak / 1073741824., waited / 1'000'000.);
 		}
 #endif
@@ -6279,6 +6303,10 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			{
 				auto& jit = jits[mod_index / c_modules_per_jit];
 
+#ifdef RPCS3_UWP
+				if (game_startup && entry.is_compiled && entry.object)
+					++uwp_ppu::current.direct;
+#endif
 				const bool ok = entry.object
 					? jit->add(std::move(entry.object), cache_path + entry.obj_name)
 					: jit->add(cache_path + entry.obj_name); // freshly compiled modules
@@ -6407,6 +6435,10 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	}
 
 	ppu_log.notice("Linked and resolved PPU modules in %.3fs", (get_system_time() - link_start) / 1'000'000.);
+#ifdef RPCS3_UWP
+	if (game_startup)
+		uwp_ppu::current.link += get_system_time() - load_start;
+#endif
 
 	// Find a BLR-only function in order to copy it to all BLRs (some games need it)
 	for (const auto& func : info.get_funcs())
@@ -6448,7 +6480,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 #endif
 }
 
-static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module_part, const std::string& cache_path, const std::string& obj_name)
+static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module_part, const std::string& cache_path, const std::string& obj_name, [[maybe_unused]] bool game_startup)
 {
 #ifdef LLVM_AVAILABLE
 	using namespace llvm;
@@ -6558,6 +6590,17 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 #ifdef ARCH_X64 // TODO
 					// Run optimization passes
 					fpm.run(*func, fam);
+#ifdef RPCS3_UWP
+					if (game_startup && uwp_ppu::release_batch(num_func))
+					{
+						// Retire only completed analyses. Follow the same proxy
+						// order as the SPU compiler. All translated IR stays live.
+						mam.clear();
+						cgam.clear();
+						fam.clear();
+						lam.clear();
+					}
+#endif
 #endif // ARCH_X64
 				}
 				else

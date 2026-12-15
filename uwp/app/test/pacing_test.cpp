@@ -43,6 +43,61 @@ static void check_reservation_pressure()
 	assert(!reservation_adaptive());
 }
 
+static void check_late_label()
+{
+	using namespace uwp_pacing;
+	constexpr word address = 0x60200020;
+	standard = false;
+	begin("BCUS98148", "");
+	label_pressure.observe(4'966); // a real fast write must preserve the option
+	const auto baseline = label_pressure.state.load();
+	{
+		// Replay an unstamped 109 ms wait in ~1 ms parks. Help only
+		// within one frame of exceeding the sync target. Never satisfy it.
+		label_watch watch;
+		assert(watch.arm(address, true));
+		for (us age = 5'000; age <= 109'000; age += 1'000)
+		{
+			watch.after_park(500'000 + age, age, 1'000, false);
+			assert(reservation_adaptive() == (age >= 30'000 && age < 63'333));
+			assert(signal_pending() && watched_label == address);
+		}
+		assert(label_pressure.state == baseline);
+	}
+	for (unsigned reason = 0; reason < 3; ++reason)
+	{
+		label_watch watch;
+		assert(watch.arm(address, true));
+		watch.after_park(30'000, 30'000, 30'000, false); // preemption
+		watch.after_park(31'000, 31'000, 200, false);
+		watch.after_park(32'000, 32'000, 1'000, true); // renderer work
+		watch.after_park(33'000, 33'000, 1'000, false);
+		assert(!reservation_adaptive());
+		watch.after_park(34'000, 34'000, 1'000, false);
+		assert(reservation_adaptive());
+		if (reason == 0) continue; // early stop
+		if (reason == 1) assert(note_write(address, 34'001));
+		else need_audio(34'001);
+		watch.after_park(35'000, 35'000, 1'000, reason == 1);
+		assert(!reservation_adaptive());
+		watch.after_park(45'000, 45'000, 1'000, false);
+		assert(!reservation_adaptive());
+	}
+	assert(!watched_label && label_pressure.state == baseline);
+	for (std::string_view id : {"BCUS98148", "BCUS98372", "ANOTHER"})
+	{
+		begin(id, "");
+		label_watch watch;
+		// On LBP1 a known writer or custom backoff opts out.
+		assert(watch.arm(address, id != "BCUS98148"));
+		watch.after_park(31'000, 31'000, 1'000, false);
+		watch.after_park(32'000, 32'000, 1'000, false);
+		assert(reservation_adaptive() == assist_lbp2.load());
+		assert(!(label_pressure.state.load() & reservation_pressure::temporary));
+	}
+	end_session();
+}
+
 static void check_shared_relay()
 {
 	using namespace uwp_pacing;
@@ -630,6 +685,7 @@ int main()
 	check_yield_observer();
 	check_deferred_yield();
 	check_reservation_pressure();
+	check_late_label();
 	check_shared_relay();
 	check_reclaimed_time();
 	check_lbp2_waiters();

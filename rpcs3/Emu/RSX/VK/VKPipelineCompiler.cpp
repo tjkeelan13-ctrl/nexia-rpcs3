@@ -316,6 +316,8 @@ namespace vk
 		if (stats.peak)
 			rsx_log.notice("UWP: gameplay pipeline queue: %u claimed, %u by helpers, %u from beyond first 64, %u normal priority, peak %u waiting, longest queue wait %.1f ms",
 				stats.claimed, stats.helpers, stats.deep, stats.promoted, stats.peak, stats.longest_us / 1000.);
+		if (stats.cold_claims)
+			rsx_log.notice("UWP: LBP1 cold pipeline helper claimed %u jobs", stats.cold_claims);
 	}
 
 	// scoped_priority restores normal on destruction, so nesting it would
@@ -339,17 +341,18 @@ namespace vk
 		return uwp_work::memory_waiters.load(std::memory_order_relaxed) || uwp_pacing::audio_pending(get_system_time());
 	}
 
-	static bool can_assist_draws(unsigned lane)
+	static unsigned draw_assist_delay(unsigned lane)
 	{
 		// Recheck on the helper, not the submitting RSX thread. The last
 		// dispatch can precede the final claim by many seconds.
 		const auto probe = rpcs3::utils::g_uwp_app_memory;
 		u64 limit = 0;
 		const u64 usage = probe ? probe(&limit) : 0;
-		if (!usage || limit <= usage) return false;
+		if (!usage || limit <= usage) return 500'000;
 		const auto available = static_cast<unsigned>((limit - usage) >> 20);
-		if (lane >= 4 && available < rpcs3::utils::uwp_compile_gate::headroom_mb) return false;
-		return uwp_work::assist(lane, available, lane >= 4 && draw_pressure());
+		if (lane >= 4 && available < rpcs3::utils::uwp_compile_gate::headroom_mb) return 500'000;
+		return uwp_work::assist_delay(lane, available, uwp_work::memory_waiters.load(std::memory_order_relaxed) != 0,
+			lane >= 4 && uwp_pacing::audio_pending(get_system_time()), uwp_rsx::lbp1_glass);
 	}
 
 	static void wake_draw_workers(unsigned lane, unsigned depth)
@@ -361,7 +364,7 @@ namespace vk
 		thread_ctrl::notify(workers[1]);
 		if (lane >= 2 || depth >= 3) thread_ctrl::notify(workers[2]);
 		if (lane >= 3 || depth >= 6) thread_ctrl::notify(workers[3]);
-		for (unsigned i = 4; i < uwp_work::private_lane; ++i)
+		for (unsigned i = 4; i < uwp_work::draw_lanes(uwp_rsx::lbp1_glass); ++i)
 			if (depth >= uwp_work::minimum_queue(i)) thread_ctrl::notify(workers[i]);
 	}
 #endif
@@ -447,11 +450,11 @@ namespace vk
 			if (lane < uwp_work::private_lane && draws.pending() >= uwp_work::minimum_queue(lane))
 			{
 				if (thread_ctrl::state() == thread_state::aborting) return;
-				if (lane >= 2 && !can_assist_draws(lane))
+				if (const auto delay = lane >= 2 ? draw_assist_delay(lane) : 0u)
 				{
 					// Allow headroom to recover even if no new draws arrive.
 					// Mailbox work or an abort interrupts this bounded wait.
-					thread_ctrl::wait_on_custom<1>([&](auto& list) { list.template set<0>(m_work_queue); }, 500'000);
+					thread_ctrl::wait_on_custom<1>([&](auto& list) { list.template set<0>(m_work_queue); }, delay);
 					continue;
 				}
 				// Only one primary can run at normal priority. Leave the
@@ -1038,7 +1041,7 @@ namespace vk
 			!g_cfg.video.shader_compiler_threads_count;
 		if (shared && workers[0].m_load.lane.load(std::memory_order_relaxed) == uwp_work::private_lane)
 		{
-			for (unsigned i = 0; i < uwp_work::private_lane; ++i)
+			for (unsigned i = 0; i < uwp_work::draw_lanes(uwp_rsx::lbp1_glass); ++i)
 				workers[i].m_load.lane.store(i, std::memory_order_release);
 		}
 		const auto load = [workers, shared](u32 i)

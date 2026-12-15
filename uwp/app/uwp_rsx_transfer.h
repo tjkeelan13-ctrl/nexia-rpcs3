@@ -163,9 +163,10 @@ namespace uwp_rsx
 				return uwp_work::least_loaded(start, active, load);
 
 			const unsigned counts[4] = { load(0), load(1), load(2), load(3) };
-			// Workers 4 and 5 can each borrow one job. Include their active
-			// claims in diagnostics while keeping assignments on lanes 0–3.
-			const auto outstanding = counts[0] + counts[1] + counts[2] + counts[3] + load(4) + load(5);
+			// Count borrowed jobs too, while keeping assignments on lanes 0–3.
+			auto outstanding = counts[0] + counts[1] + counts[2] + counts[3];
+			for (unsigned i = 4; i < uwp_work::draw_lanes(lbp1_glass); ++i)
+				outstanding += load(i);
 			if (outstanding > peak_outstanding) peak_outstanding = outstanding;
 
 			// A blocked LLVM worker can outlive an entire level. Keep its

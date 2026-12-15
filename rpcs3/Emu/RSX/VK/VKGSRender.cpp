@@ -2306,7 +2306,7 @@ bool VKGSRender::load_program()
 			m_pipeline_properties,
 			allow_async, true
 #ifdef RPCS3_UWP
-			, &glass.pipelines
+			, glass.hud.candidate, &glass.pipelines
 #endif
 		);
 

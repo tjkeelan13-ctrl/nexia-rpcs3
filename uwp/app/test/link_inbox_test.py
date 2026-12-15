@@ -42,6 +42,7 @@ def main(client):
             "https://github.com/LittleBigRefresh/Refresher/releases/latest",
             "https://docs.lbpbonsai.com/rpcs3.html",
             "https://lbp.lbpbonsai.com/register",
+            "https://infinitelbp.com/login",
         ]
         prefix = str(Path(tmp) / "guide")
         sizes = subprocess.check_output([client, "--guides", prefix], text=True).splitlines()

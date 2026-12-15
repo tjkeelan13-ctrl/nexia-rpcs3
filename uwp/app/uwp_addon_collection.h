@@ -45,6 +45,26 @@ namespace uwp_addon::collection
 		return s;
 	}
 
+	// A single EDAT is still a package with arbitrary other entries. Check
+	// the entire inventory before creating files, including on Xbox's
+	// case-insensitive drives. A separate DLC folder has its own PARAM.SFO.
+	inline bool safe_entry(std::string_view path, bool separate)
+	{
+		if (path.empty()) return false;
+		while (!path.empty())
+		{
+			const auto slash = path.find('/');
+			const auto part = path.substr(0, slash);
+			if (!uwp_game_uninstall::leaf(part) || part.find('~') != part.npos) return false;
+			const auto name = lower(std::string(part));
+			if (name == "eboot.bin" || name == "eboot.bin.orig" || name.ends_with(files::suffix) ||
+				(!separate && name == "param.sfo")) return false;
+			if (slash == path.npos) break;
+			path.remove_prefix(slash + 1);
+		}
+		return true;
+	}
+
 	// An empty scan can also mean the drive was disconnected or a directory
 	// was unsafe. Check directory existence separately before accepting it.
 	template <class Disk>
@@ -127,20 +147,31 @@ namespace uwp_addon::collection
 		for (char& ch : target) if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
 		const bool targeted = meta.install_dir.size() >= 13 && game(target) &&
 			lower(meta.install_dir.substr(9, 4)) == "dlc0";
-		// On the general Install tab, leave base games and disc updates alone.
-		// In the game-specific DLC flow we can also reject a collection
-		// incorrectly aimed at the game directory itself.
-		if (!targeted && (!addon || !game(serial) || meta.content_type != 4 || (meta.package_type & 0x12))) return {};
+		if (!targeted && !addon) return {};
 
 		assessment result;
+		const auto& folder = meta.install_dir.empty() ? serial : meta.install_dir;
+		if (meta.content_type != 4 || (meta.package_type & 0x12) || !uwp_game_uninstall::leaf(folder) ||
+			!folder.starts_with(serial) || folder.find('~') != folder.npos)
+		{
+			result.error = "This add-on has an unexpected package type or destination.";
+			return result;
+		}
 		if (!reader.is_valid() || !reader.inspect_dlc_entries(result.entries))
 		{
 			result.error = "Could not verify the contents of this DLC package.";
 			return result;
 		}
 		for (const auto& entry : result.entries)
+		{
+			if (!safe_entry(entry.first, folder != serial))
+			{
+				result.error = "This add-on contains a protected game file or an unsafe path. No files were installed.";
+				return result;
+			}
 			if (lower(entry.first).ends_with(".edat")) ++result.count;
-		if (!result.multiple()) return {};
+		}
+		if (!result.multiple() || (!game(serial) && !targeted)) return {};
 
 		result.serial = serial;
 		result.hdd = hdd;

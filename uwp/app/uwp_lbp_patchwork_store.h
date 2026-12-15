@@ -18,15 +18,17 @@ namespace uwp_lbp::patchwork::detail
 	// when updating. Never accept a redirect, arbitrary URL or host suffix.
 	// https://beacon.lbpunion.com/autodiscover  (usesCustomDigestKey = false)
 	// https://lbp.lbpbonsai.com/autodiscover    (usesCustomDigestKey = true)
+	// https://infinitelbp.com/autodiscover      (usesCustomDigestKey = false)
 	inline constexpr std::string_view beacon_url = "http://lighthouse.lbpunion.com/LITTLEBIGPLANETPS3_XML";
 	inline constexpr std::string_view bonsai_url = "http://lbp.lbpbonsai.com/lbp";
+	inline constexpr std::string_view infinite_url = "http://infinitelbp.com/LITTLEBIGPLANETPS3_XML";
 	inline constexpr std::string_view bonsai_digest = "CustomServerDigest";
-	static_assert(beacon_url.size() < 70 && bonsai_url.size() < 70);
+	static_assert(beacon_url.size() < 70 && bonsai_url.size() < 70 && infinite_url.size() < 70);
 
 	inline constexpr auto url_file = "patchwork_url.txt";
 	inline constexpr auto digest_file = "patchwork_digest.txt";
 	inline constexpr auto key_file = "patchwork_lobby_password.txt";
-	// A renamed URL is the server journal. It is always one of two exact
+	// A renamed URL is the server journal. It is always one of three exact
 	// public strings. The key journal contains no key material.
 	inline constexpr auto saved_url = "nexia-provider.pending";
 	inline constexpr auto key_marker = "nexia-join.pending";
@@ -36,10 +38,21 @@ namespace uwp_lbp::patchwork::detail
 	inline constexpr auto interrupted = "An interrupted Patchwork change needs repair before playing.";
 	inline constexpr auto failed = "Could not save Patchwork settings. Check the game drive and available space.";
 
+	inline constexpr std::string_view endpoint(provider server)
+	{
+		switch (server)
+		{
+		case provider::beacon: return beacon_url;
+		case provider::bonsai: return bonsai_url;
+		case provider::infinite: return infinite_url;
+		default: return {};
+		}
+	}
+
 	inline provider identify(std::string_view url)
 	{
-		if (url == beacon_url) return provider::beacon;
-		if (url == bonsai_url) return provider::bonsai;
+		for (const auto server : providers)
+			if (url == endpoint(server)) return server;
 		return provider::unknown;
 	}
 
@@ -111,7 +124,7 @@ namespace uwp_lbp::patchwork::detail
 			}
 			info.server = current.url;
 			info.editable = true;
-			info.message = info.server == provider::beacon ? "Beacon" : "Bonsai";
+			info.message = provider_name(info.server);
 			info.message += info.join_key_set ? " - shared join key set." : " - randomized join key.";
 			return current;
 		}
@@ -163,8 +176,8 @@ namespace uwp_lbp::patchwork::detail
 
 		std::string select(provider target) const
 		{
-			if (target != provider::beacon && target != provider::bonsai)
-				return "Choose Beacon or Bonsai.";
+			const auto url = endpoint(target);
+			if (url.empty()) return "Choose Beacon, Bonsai or Infinite.";
 			const auto before = load();
 			if (!before.info.editable) return before.info.message;
 			if (target == before.info.server) return {};
@@ -174,7 +187,8 @@ namespace uwp_lbp::patchwork::detail
 			// the old URL until the digest and new URL have both been installed.
 			if (!disk.move(url_file, saved_url)) return failed;
 			const bool custom = target == provider::bonsai;
-			if (!change_digest(custom) || !disk.create(url_file, custom ? bonsai_url : beacon_url))
+			// Beacon and Infinite both use the default digest (no file).
+			if ((custom != before.custom_digest && !change_digest(custom)) || !disk.create(url_file, url))
 				return rollback();
 			if (!disk.remove(saved_url)) return interrupted;
 			return {};

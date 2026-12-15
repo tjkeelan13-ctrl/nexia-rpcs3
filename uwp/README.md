@@ -1043,3 +1043,16 @@ Install this update over your current Nexia beta on the same drive. Keep your ga
 - Change this under **Menu → DLC & Updates → Automatic game updates → Run startup updates in background**. Keep Nexia open and the drive connected. Installs pause during gameplay. Xbox suspension stops background work.
 
 The first console check is to launch an existing game with A, then try Menu → Start game. Also try a filtered result once the automatic update check finishes.
+
+## Xbox beta 0.1.35.86
+
+Install over the current beta on the same drive. Leave your saves and caches in place.
+
+- **Games → Menu → LittleBigPlanet Online → Fully offline** disconnects Network and PSN for just that title. If LBP1 blocks LittleBigStore, try this before launching, then check **My Content**. An installed pack still needs the matching game region, version and any required license. Some packs only add costumes. Community play requires an online connection.
+- **Online via RPCN** reconnects the selected game. There is also a switch under **Network**. For a first setup, update the game, choose **Prepare Refresher on USB**, follow the Windows steps, reconnect the drive and choose **Check this game’s patch**. Complete account approval and review the server terms yourself.
+- Compatible Patchwork setups can select **Beacon**, **Bonsai (Refresh)** or **Infinite** with the controller. The server and friends’ join code are shared by all patched games on the drive. Switching servers requires confirmation. These independent services use HTTP in game. Refresher advises caution with Infinite. Use a separate password and clear the join code before switching if you want to keep it private.
+- Startup checks continue. Automatic installs pause for that title when Nexia detects an executable backup, a potentially modified executable, an unreadable installation or an enabled matching community patch. Review the update under **DLC & Updates**. An approved update can still replace the active executable and require repatching. Keep backups and check the game version before reusing an old original.
+- Additional checks screen DLC package contents before installation. The installer rejects entries named EBOOT.BIN.ORIG. No game files or licenses are bundled.
+- LBP1 (BCUS98148) can borrow another graphics worker during large backlogs when memory and audio allow, prioritizes repeated HUD requests and adjusts long waits in the pod. Resolution and effects stay the same. After a game update, new code may still need a first compile. PPU startup now schedules branch-heavy jobs earlier and records cache hits and phase timings in the local log.
+
+For a console comparison, revisit the pod after the first load, then quit the game normally and launch it again. Compare the second load and one minute standing still in the pod.

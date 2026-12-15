@@ -22,6 +22,7 @@
 #include "uwp_heap_guard.h"
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
+#include "uwp_ppu_startup.h"
 #include "uwp_compile_work.h"
 #include "uwp_couch.h"
 #include "uwp_frame_timing.h"
@@ -976,6 +977,7 @@ namespace
 				uwp_spu::blends.exchange(0), uwp_spu::short_gets.exchange(0), uwp_spu::tail_gets.exchange(0));
 			sys_log.notice("UWP SPU selectors: %u byte comparisons, %u constant offsets folded",
 				uwp_spu::byte_selectors.exchange(0), uwp_spu::rotated_selectors.exchange(0));
+			uwp_ppu::report(sys_log);
 			sys_log.notice("UWP: session retired (SPU workers %u, pipeline jobs %u)", uwp_spu::active.load(), uwp_work::busy.load());
 			if (g_state != shell_state::failed)
 				g_state = shell_state::finished;

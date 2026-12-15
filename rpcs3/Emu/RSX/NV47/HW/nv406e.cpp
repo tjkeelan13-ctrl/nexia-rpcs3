@@ -81,7 +81,7 @@ namespace rsx
 			auto& timer = uwp_pacing::clock;
 			auto& stats = uwp_pacing::work;
 			timer.enter(start, flip, hardware, paced ? addr : 0u);
-			if (paced && !flip) watch.arm(addr);
+			if (paced && !flip) watch.arm(addr, !timer.known && g_uwp_rsx_idle_sleep_us == 200);
 #endif
 
 			while (sema != arg)
@@ -166,7 +166,10 @@ namespace rsx
 						break;
 					}
 					uwp_pacing::generation.wait(ticket, atomic_wait_timeout{u64{g_uwp_rsx_idle_sleep_us} * 1000});
-					timer.woke(stats, get_system_time() - now, ticket != uwp_pacing::generation.load());
+					const auto wake = get_system_time();
+					const bool signaled = ticket != uwp_pacing::generation.load();
+					timer.woke(stats, wake - now, signaled);
+					watch.after_park(wake, wake - start, wake - now, signaled);
 					continue;
 				}
 

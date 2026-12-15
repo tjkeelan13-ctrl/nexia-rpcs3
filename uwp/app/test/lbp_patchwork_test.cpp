@@ -84,11 +84,13 @@ namespace
 
 	void expect_locked(disk d)
 	{
+		d.operations = 0;
 		auto initial = d.files;
 		detail::store<disk> s{d};
 		assert(!s.load().info.editable);
 		assert(!s.select(provider::bonsai).empty());
 		assert(!s.select(provider::beacon).empty());
+		assert(!s.select(provider::infinite).empty());
 		assert(!s.set_key("replacement").empty() && !s.set_key("").empty());
 		assert(!s.load().info.needs_repair && !s.recover().empty());
 		assert(d.files == initial && d.operations == 0);
@@ -104,7 +106,8 @@ namespace
 		expect_locked(d);
 		for (const auto& bad : {"", "https://lbp.lbpbonsai.com/lbp", "http://lbp.lbpbonsai.com/lbp",
 			"http://lbp.lbpbonsai.com/lbp?query", "http://lbp.lbpbonsai.com.example.org/lbp",
-			"http://lbp.lbpbonsai.com@other/lbp", "http://lighthouse.lbpunion.com/LITTLEBIGPLANETPS3_XML\n"})
+			"http://lbp.lbpbonsai.com@other/lbp", "http://lighthouse.lbpunion.com/LITTLEBIGPLANETPS3_XML\n",
+			"http://infinitelbp.com.example.org/LITTLEBIGPLANETPS3_XML", "http://infinitelbp.com/LITTLEBIGPLANETPS3_XML/"})
 		{
 			d = {};
 			d.files[detail::url_file] = bad;
@@ -145,6 +148,13 @@ namespace
 		assert(d.files.at("patchwork_digest.txt") == "CustomServerDigest");
 		assert(d.files.at("patchwork_lobby_password.txt") == "private-key");
 		assert(s.load().info.server == provider::bonsai);
+		assert(s.select(provider::infinite).empty());
+		assert(s.load().info.server == provider::infinite);
+		assert(d.files.at(detail::url_file) == "http://infinitelbp.com/LITTLEBIGPLANETPS3_XML");
+		assert(!d.files.contains(detail::digest_file));
+		d.files[detail::digest_file] = detail::bonsai_digest;
+		expect_locked(d);
+		d.files.erase(detail::digest_file);
 		assert(s.select(provider::beacon).empty());
 		assert(d.files == initial);
 
@@ -166,22 +176,25 @@ namespace
 
 	void test_interruptions()
 	{
-		// Exercise each marker, digest, URL and cleanup failure in both
-		// directions, with transient errors and persistent drive loss.
-		for (auto target : {provider::beacon, provider::bonsai})
-		for (auto retry : {provider::beacon, provider::bonsai})
+		// Switching Beacon <-> Infinite has no digest operation. A drive
+		// loss at any step must leave the old or the new complete setup.
+		for (auto source : providers)
+		for (auto target : providers)
+		for (auto retry : providers)
 		for (bool unplug : {false, true})
 		for (int failure = 1; failure <= 4; ++failure)
 		{
+			const int last = source == provider::bonsai || target == provider::bonsai ? 4 : 3;
+			if (source == target || failure > last) continue;
 			disk d;
 			detail::store<disk> s{d};
-			if (target == provider::beacon) assert(s.select(provider::bonsai).empty());
+			assert(s.select(source).empty());
 			const auto initial = d.files;
 			d.operations = 0;
 			d.fail_on = failure;
 			d.disconnect = unplug;
 			assert(!s.select(target).empty());
-			if (!unplug && failure < 4) assert(d.files == initial);
+			if (!unplug && failure < last) assert(d.files == initial);
 			d.fail_on = 0;
 			d.disconnect = false;
 			if (d.files != initial)
@@ -191,8 +204,9 @@ namespace
 				assert(!s.set_key("").empty());
 				assert(!s.select(target).empty());
 				assert(s.recover().empty());
-				if (failure < 4) assert(d.files == initial);
+				if (failure < last) assert(d.files == initial);
 			}
+			assert(s.load().info.server == (failure == last ? target : source));
 			assert(s.select(retry).empty());
 			assert(s.load().info.server == retry);
 			assert(!d.files.contains(detail::saved_url));

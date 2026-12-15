@@ -333,6 +333,9 @@ public:
 		pipeline_properties& pipeline_properties,
 		bool compile_async,
 		bool allow_notification,
+#ifdef RPCS3_UWP
+		bool hud_candidate,
+#endif
 		Args&& ...args
 	)
 	{
@@ -357,7 +360,7 @@ public:
 			else if (allow_notification)
 			{
 				if (auto pending = m_pending_draws.find(&slot); pending != m_pending_draws.end())
-					pending->second->fetch_add(1, std::memory_order_relaxed);
+					pending->second->fetch_add(uwp_work::miss_weight(hud_candidate), std::memory_order_relaxed);
 			}
 		};
 #endif
