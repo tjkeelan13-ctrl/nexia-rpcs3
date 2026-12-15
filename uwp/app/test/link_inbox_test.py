@@ -35,8 +35,14 @@ def scan(data, side):
 def main(client):
     with tempfile.TemporaryDirectory() as tmp:
         # Decode each static guide before opening a loopback session. Never visit the URLs.
-        expected = ["https://www.lbpunion.com/beacon/", "https://beacon.lbpunion.com/",
-                    "https://docs.lbpbonsai.com/rpcs3.html", "https://lbp.lbpbonsai.com/register"]
+        expected = [
+            "https://www.lbpunion.com/beacon/",
+            "https://beacon.lbpunion.com/register",
+            "https://beacon.lbpunion.com/authentication",
+            "https://github.com/LittleBigRefresh/Refresher/releases/latest",
+            "https://docs.lbpbonsai.com/rpcs3.html",
+            "https://lbp.lbpbonsai.com/register",
+        ]
         prefix = str(Path(tmp) / "guide")
         sizes = subprocess.check_output([client, "--guides", prefix], text=True).splitlines()
         assert len(sizes) == len(expected)

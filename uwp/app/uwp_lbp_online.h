@@ -43,9 +43,15 @@ namespace uwp_lbp
 		const char* address;
 	};
 
-	inline constexpr std::array<guide, 4> guides{{
+	inline constexpr unsigned beacon_register = 1;
+	inline constexpr unsigned beacon_approval = 2;
+	inline constexpr unsigned refresher_release = 3;
+
+	inline constexpr std::array<guide, 6> guides{{
 		{"Beacon setup", "Open LBP Union and choose Patch RPCS3.", "https://www.lbpunion.com/beacon/"},
-		{"Beacon account", "Open the Beacon community site to register or sign in.", "https://beacon.lbpunion.com/"},
+		{"Register with Beacon", "Use your exact RPCN name. Verify your email and set up 2FA.", "https://beacon.lbpunion.com/register"},
+		{"Approve Beacon connection", "After the first 403, approve your RPCS3 request and retry.", "https://beacon.lbpunion.com/authentication"},
+		{"Download Refresher", "Open the latest release for your computer on GitHub.", "https://github.com/LittleBigRefresh/Refresher/releases/latest"},
 		{"Bonsai setup", "Open the RPCS3 guide for Bonsai, formerly Refresh.", "https://docs.lbpbonsai.com/rpcs3.html"},
 		{"Bonsai account", "Register with Bonsai before connecting in the game.", "https://lbp.lbpbonsai.com/register"}
 	}};

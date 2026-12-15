@@ -165,6 +165,8 @@ namespace uwp_frontend
 	// False for entries without a serial (the XMB, loose programs).
 	bool open_game_settings(const std::string& path);
 	void open_game_addons();
+	bool has_lbp_online();
+	void open_game_online();
 	void close_game_settings();
 	std::string game_settings_title();
 	bool game_settings_own(); // the game has settings of its own (custom or built-in)

@@ -54,6 +54,8 @@
 #include "Emu/savestate_utils.hpp"
 #include "Emu/Cell/Modules/sceNpTrophy.h"
 #include "Crypto/unpkg.h"
+#include "uwp_addon_collection.h"
+#include "uwp_refresher_download.h"
 #include "Utilities/Thread.h"
 #include "Utilities/File.h"
 #include "Utilities/bin_patch.h"
@@ -1381,7 +1383,10 @@ namespace uwp_frontend
 		};
 
 		// ---- Package (.pkg) install ----
-		void start_package_install(const std::string& path, const std::string& title, std::shared_ptr<staged_game> download = {})
+		void show_modal(std::string title, std::string text, std::string accept_label, std::function<void()> on_accept);
+
+		void start_package_install(const std::string& path, const std::string& title, std::shared_ptr<staged_game> download = {},
+			std::shared_ptr<const uwp_addon::collection::assessment> approved = {})
 		{
 			if (!g_host.no_storage.empty())
 			{
@@ -1398,7 +1403,7 @@ namespace uwp_frontend
 			g_job_title = "Installing " + title;
 			set_status(g_job_title + "...", col_warn);
 
-			std::thread([path, title, download, prog = g_job.get()]()
+			std::thread([path, title, download, approved, prog = g_job.get()]()
 			{
 				std::string error;
 				std::deque<package_reader> readers;
@@ -1410,12 +1415,22 @@ namespace uwp_frontend
 				fs::device_stat hdd{};
 				const bool known_free = fs::get_stat(path, pkg) && fs::statfs(rpcs3::utils::get_hdd0_dir(), hdd);
 				const u64 pkg_size = pkg.size;
+				const auto report = readers.front().is_valid() ?
+					uwp_addon::collection::check(readers.front(), rpcs3::utils::get_hdd0_dir()) : uwp_addon::collection::assessment{};
 
 				if (!readers[0].is_valid())
 				{
 					error = "The package is damaged or not a PS3 package.";
 				}
-				else if (!known_free && download)
+				else if (!report.error.empty())
+				{
+					error = report.error;
+				}
+				else if (approved && *approved != report)
+				{
+					error = "The package or drive changed. Reopen the collection to review it.";
+				}
+				else if (!known_free && (download || report.multiple()))
 				{
 					error = "Cannot check the PS3 installation drive. Reconnect it and try again.";
 				}
@@ -1423,6 +1438,21 @@ namespace uwp_frontend
 				{
 					error = fmt::format("The PS3 drive is full. The package needs about %u MB, but only %u MB are free. Free some space and try again.",
 						(pkg_size >> 20) + 64, hdd.avail_free >> 20);
+				}
+				else if (report.multiple() && !approved)
+				{
+					// Keep any Game Share download alive only while the prompt is
+					// active. Reopen it and check its inventory again on confirmation.
+					auto proof = std::make_shared<const uwp_addon::collection::assessment>(report);
+					post_ui([path, title, download, proof]()
+					{
+						g_installing = false;
+						set_status("Review DLC collection", col_dim);
+						show_modal("Install this collection?", proof->summary() +
+							"\n\nUse only packages you trust. Existing DLC is protected. Some items may still need licenses.",
+							"Install", [path, title, download, proof] { start_package_install(path, title, download, proof); });
+					});
+					return;
 				}
 				else
 				{
@@ -1448,7 +1478,7 @@ namespace uwp_frontend
 
 				// Match the content ID even when the folder holds a whole library.
 				u32 licenses = 0;
-				if (!download && error.empty())
+				if (!download && error.empty() && !report.multiple())
 				{
 					const std::string dir = path.substr(0, path.rfind('/') + 1);
 					const auto& header = readers.front().get_header();
@@ -1471,7 +1501,9 @@ namespace uwp_frontend
 				{
 					ui_log.success("UI: installed package %s", path);
 					set_status(fmt::format("Installed %s", title), col_ok);
-					post_modal("Package installed", licenses
+					post_modal("Package installed", report.multiple()
+						? report.summary() + "\n\nCheck DLC & Updates → Installed for individual items. In-game access can vary."
+						: licenses
 						? fmt::format("%s is installed, with %u license file(s) from the same folder. Installed games are on the Games tab.", title, licenses)
 						: fmt::format("%s is installed. Installed games are on the Games tab.", title));
 				}
@@ -3025,8 +3057,12 @@ namespace uwp_frontend
 
 		void show_online_guide(uwp_lbp::guide page)
 		{
-			show_guide_qr(page.label, page.address, std::string("Open on your phone\n") + page.address +
-				"\nUse a separate community account. Never enter a Sony password.");
+			std::string detail = std::string(page.detail) + "\n" + page.address;
+			if (std::string_view(page.address) == uwp_lbp::guides[uwp_lbp::beacon_register].address && !g_ui->rpcn_account.npid.empty())
+				detail += "\nYour RPCN name is " + g_ui->rpcn_account.npid + ". Choose a separate password.";
+			if (std::string_view(page.address) == uwp_lbp::guides[uwp_lbp::beacon_approval].address)
+				detail += "\nSign in, then rescan if needed. Only approve your own recent RPCS3 request.";
+			show_guide_qr(page.label, page.address, std::move(detail));
 		}
 
 		void check_updates(bool manual = false)
@@ -5292,11 +5328,11 @@ namespace uwp_frontend
 					});
 				}});
 			}
-			items.push_back({current.join_key_set ? "Change join key" : "Set a join key", "Use the same unique key as trusted friends. Applies across patched games.", [hdd]()
+			items.push_back({current.join_key_set ? "Change friends’ join code" : "Enter friends’ join code", "Patchwork Join Key for trusted friends. Applies to all patched games on this drive.", [hdd]()
 			{
-				show_modal("Shared join key", "Patchwork stores this key as readable text on the game drive. Never use a password or RPCN token. Change it for all patched games?", "Continue", [hdd]()
+				show_modal("Friends’ join code", "Use the same Patchwork key as your friends. It is stored as plain text for all patched games. Never enter a password, RPCN token or Beacon verification code.", "Continue", [hdd]()
 				{
-					ask_text(text_entry::kind::password, "Shared join key", "Use 1 to 15 letters, digits, - or _. Share only with trusted friends.", {}, [hdd](std::string key)
+					ask_text(text_entry::kind::password, "Friends’ join code", "Use 1 to 15 letters, digits, - or _. Share only with trusted friends.", {}, [hdd](std::string key)
 					{
 						if (key.empty()) return;
 						change_patchwork(hdd, [hdd, key]() { return uwp_lbp::patchwork::set_join_key(hdd, key); });
@@ -5305,9 +5341,9 @@ namespace uwp_frontend
 			}});
 			if (current.join_key_set)
 			{
-				items.push_back({"Remove join key", "Return to randomized join keys for all patched games.", [hdd]()
+				items.push_back({"Remove join code", "Return to randomized join keys for all patched games.", [hdd]()
 				{
-					show_modal("Remove join key", "Clear the shared key on this drive? Friends using the old key will no longer match.", "Remove", [hdd]()
+					show_modal("Remove join code", "Clear the shared key on this drive? Friends using the old key will no longer match.", "Remove", [hdd]()
 					{
 						change_patchwork(hdd, [hdd]() { return uwp_lbp::patchwork::set_join_key(hdd, {}); });
 					});
@@ -5315,59 +5351,7 @@ namespace uwp_frontend
 			}
 		}
 
-		void open_lbp_online()
-		{
-			if (!g_game_settings || g_in_game || g_installing || !g_host.no_storage.empty()) return;
-			const auto& gs = *g_game_settings;
-			if (!uwp_lbp::supported(gs.title_id, gs.title)) return;
-			const std::string hdd = rpcs3::utils::get_hdd0_dir();
-			const std::string base = hdd + "game/" + gs.title_id + "/";
-			const bool installed = fs::is_file(base + "PARAM.SFO") && fs::is_file(base + "USRDIR/EBOOT.BIN");
-			const auto current = uwp_lbp::patchwork::inspect(hdd);
-			refresh_rpcn_account();
-			auto menu = std::make_unique<list_menu>();
-			menu->title = "LittleBigPlanet Online";
-			const std::string status = fmt::format("%s   Version %s   HDD game files %s\n%s",
-				gs.title_id, gs.app_version.empty() ? "unknown" : gs.app_version, installed ? "found" : "missing", current.message);
-			menu->header = [status]()
-			{
-				return status + (game_uses_rpcn() ? "\nConnected + RPCN selected." : "\nOnline settings incomplete.") +
-					" File checks cannot confirm live access.";
-			};
-			menu->build = [id = gs.title_id, hdd, current]()
-			{
-				std::vector<menu_item> items;
-				add_patchwork_items(items, hdd, current);
-				const bool enable = !game_uses_rpcn();
-				items.push_back({enable ? "Enable RPCN for this game" : "Set this game offline",
-					enable ? "Set Network to Connected and PSN to RPCN for this title only." : "Disconnect Network and PSN for this title only.",
-					[id, enable]() { set_game_online(id, enable); }});
-				items.push_back({"RPCN account", "Create or manage your emulator account. Signing in here can also enable RPCN globally.", open_rpcn_menu});
-				items.push_back({"Check RPCN login", "Test the saved emulator account without changing settings.", []()
-				{
-					run_rpcn_job("Checking RPCN...", []() -> std::function<void()>
-					{
-						const auto result = uwp_rpcn::check_login();
-						return [result]()
-						{
-							show_modal("RPCN login", result.ok ? "RPCN accepted the account. Check community access separately in the game." : result.message);
-						};
-					});
-				}});
-				items.push_back({"Prepare the game drive", "Show the folder to choose in Refresher on a computer.", [hdd]()
-				{
-					show_modal("Prepare the game drive",
-						"Install the latest game updates in order and check that the game opens. Close Nexia before unplugging the drive. Back up the game data.\n\n"
-						"On the PC choose Patch LBP1/2/3 for RPCS3 in Refresher. Select this folder on the drive (its letter may change)\n" + hdd +
-						"\n\nFollow your server guide, then reconnect the drive before opening Nexia. Recheck Patchwork after a game update.");
-				}});
-				for (const auto& guide : uwp_lbp::guides)
-					items.push_back({guide.label, guide.detail, [guide]() { show_online_guide(guide); }});
-				return items;
-			};
-			g_ui->menu = std::move(menu);
-			g_ui->dirty = true;
-		}
+#include "uwp_lbp_setup.inc"
 
 		void list_game_patches()
 		{
@@ -5519,6 +5503,16 @@ namespace uwp_frontend
 		return true;
 	}
 
+	bool has_lbp_online()
+	{
+		return g_game_settings && uwp_lbp::supported(g_game_settings->title_id, g_game_settings->title);
+	}
+
+	void open_game_online()
+	{
+		if (has_lbp_online()) open_lbp_online();
+	}
+
 	void open_game_addons()
 	{
 		if (g_game_settings && !g_in_game && !g_installing)
@@ -5578,7 +5572,7 @@ namespace uwp_frontend
 				v.in_game = v.pause_only = v.action = true;
 				v.label = "LittleBigPlanet Online";
 				v.value = "Setup";
-				v.note = "Check RPCN, prepare Patchwork, switch between Beacon and Bonsai or set a join key.";
+				v.note = "Prepare Refresher, link Beacon or Bonsai and enter a shared join code.";
 				gs.rows.emplace_back(kind::online, 0);
 				out.push_back(std::move(v));
 			}

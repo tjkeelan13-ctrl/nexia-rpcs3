@@ -1,6 +1,9 @@
 #include "stdafx.h"
+#include "uwp_lbp_eboot.h"
 #include "uwp_lbp_patchwork_store.h"
+#include "Crypto/sha1.h"
 #include "Crypto/utils.h"
+#include "Loader/PSF.h"
 #include "uwp_storage.h"
 
 #include <mutex>
@@ -44,6 +47,64 @@ namespace uwp_lbp::patchwork
 				return {};
 			data.resize(*size);
 			return data;
+		}
+
+		struct elf_digest
+		{
+			sha1_context context{};
+			elf_digest() { sha1_starts(&context); }
+			void update(const unsigned char* data, std::size_t size) { sha1_update(&context, data, size); }
+			std::array<unsigned char, 20> finish()
+			{
+				std::array<unsigned char, 20> value{};
+				sha1_finish(&context, value.data());
+				return value;
+			}
+		};
+
+		eboot::result check_eboot(const std::string& hdd, const std::string& id, bool& backup)
+		{
+			using eboot::result;
+			if (!eboot::valid_serial(id) || hdd.empty() || !plain_dir(hdd)) return result::unreadable;
+			const auto games = hdd + (hdd.ends_with('/') || hdd.ends_with('\\') ? "" : "/") + "game";
+			const auto title = games + "/" + id;
+			const auto usrdir = title + "/USRDIR";
+			const auto path = usrdir + "/EBOOT.BIN";
+			for (const auto* directory : {&games, &title, &usrdir})
+			{
+				fs::stat_t stat{};
+				if (!fs::get_stat(*directory, stat))
+					return fs::g_tls_error == fs::error::noent ? result::missing : result::unreadable;
+				if (!stat.is_directory || stat.is_symlink) return result::unreadable;
+			}
+
+			// Refresher prefers the backup if one exists, even if the active
+			// executable has since been replaced with a newer update.
+			backup = fs::exists(path + ".ORIG");
+			if (!backup && fs::g_tls_error != fs::error::noent) return result::unreadable;
+			fs::stat_t stat{};
+			if (!fs::get_stat(path, stat))
+				return fs::g_tls_error == fs::error::noent ? result::missing : result::unreadable;
+			if (stat.is_directory || stat.is_symlink) return result::unreadable;
+
+			auto metadata = read_file(title + "/PARAM.SFO", 1u << 20);
+			if (!metadata) return result::unreadable;
+			if (metadata->empty()) return result::unknown;
+			const auto sfo = psf::load_object(fs::make_stream(std::move(*metadata)), "PARAM.SFO");
+			const auto category = psf::get_string(sfo, "CATEGORY");
+			if (psf::get_string(sfo, "TITLE_ID") != id || (category != "GD" && category != "HG"))
+				return result::unknown;
+
+			fs::file input{path};
+			if (!input) return result::unreadable;
+			elf_digest hash;
+			return eboot::scan(stat.size, [&](unsigned char* data, std::size_t size) -> std::size_t
+			{
+				DWORD count = 0;
+				if (!ReadFile(input.get_handle(), data, static_cast<DWORD>(size), &count, nullptr))
+					return std::string_view::npos;
+				return count;
+			}, hash);
 		}
 
 		struct game_drive
@@ -126,6 +187,13 @@ namespace uwp_lbp::patchwork
 		std::lock_guard lock(config_mutex);
 		const game_drive disk{hdd};
 		return detail::store<const game_drive>{disk}.load().info;
+	}
+
+	std::string inspect_game(const std::string& hdd, const std::string& id)
+	{
+		bool backup = false;
+		const auto state = check_eboot(hdd, id, backup);
+		return eboot::message(state, backup, state == eboot::result::detected && inspect(hdd).editable);
 	}
 
 	std::string set_provider(const std::string& hdd, provider target)

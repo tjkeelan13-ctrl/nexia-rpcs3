@@ -339,13 +339,20 @@ namespace addons
 	}
 
 	using update_package = uwp_title_updates::package;
-	std::string install(addon_job& job, const library& data, const pack* item, const update_package* update, const std::string& label)
+	struct collection_review
+	{
+		uwp_addon::collection::assessment report;
+		staged_game stage;
+	};
+	std::string install(addon_job& job, const library& data, const pack* item, const update_package* update, const std::string& label,
+		std::shared_ptr<collection_review>* pending = nullptr, const collection_review* approved = nullptr)
 	{
 		if (data.hdd != rpcs3::utils::get_hdd0_dir() || data.hdd.empty()) return "PS3 storage changed. Open this game again.";
 		fs::device_stat space{};
 		if (!fs::statfs(data.hdd, space)) return "Reconnect the PS3 installation drive.";
 		staged_game stage;
 		std::string path = item ? item->path : std::string{};
+		if (approved && !approved->stage.path.empty()) path = approved->stage.path;
 		if (path.empty())
 		{
 			auto progress = std::make_shared<games_net::progress>();
@@ -409,10 +416,27 @@ namespace addons
 				if (file.size != item->remote->size || (!dest.empty() && dest != serial && dest != serial + "DLC0"))
 					return "Add-on package has an unexpected installation directory or size.";
 			}
+			else
+			{
+				auto report = uwp_addon::collection::check(reader, data.hdd, true);
+				if (!report.error.empty()) return report.error;
+				if (approved && approved->report != report) return "The DLC collection changed. Review it again.";
+				if (report.multiple() && !approved)
+				{
+					if (!pending) return "Review this DLC collection separately.";
+					*pending = std::make_shared<collection_review>();
+					(*pending)->report = std::move(report);
+					(*pending)->stage.path.swap(stage.path);
+					return {};
+				}
+			}
 			// As with a manually selected PKG, extraction does not create an
 			// entitlement. Let RPCS3 check the EDAT at use. If a matching user
 			// file was selected, validate it before starting the extraction.
-			if (auto error = prepare_license(*item, false, license_path, license_bytes); !error.empty()) return error;
+			if (!approved)
+			{
+				if (auto error = prepare_license(*item, false, license_path, license_bytes); !error.empty()) return error;
+			}
 		}
 		job.step("Installing " + label);
 		package_install_result result{};
@@ -430,25 +454,27 @@ namespace addons
 	}
 
 	void install_selection(view data, std::vector<std::size_t> chosen, std::vector<update_package> updates = {},
-		uwp_title_updates::source origin = uwp_title_updates::source::live)
+		uwp_title_updates::source origin = uwp_title_updates::source::live, std::shared_ptr<const collection_review> approved = {})
 	{
 		if (!updates.empty())
 		{
 			std::lock_guard lock(g_data_mutex);
 			handled.insert(data->id);
 		}
-		run(data->id, "Preparing packages", [data, chosen = std::move(chosen), updates = std::move(updates), origin](addon_job& job)
+		run(data->id, "Preparing packages", [data, chosen = std::move(chosen), updates = std::move(updates), origin, approved](addon_job& job)
 		{
 			const auto count = chosen.size() + updates.size();
 			std::size_t done = 0;
 			std::string error;
+			std::shared_ptr<collection_review> pending;
 			for (; done < count; ++done)
 			{
 				const auto* item = updates.empty() ? &data->packs[chosen[done]] : nullptr;
 				const auto* update = item ? nullptr : &updates[done];
 				const auto label = std::to_string(done + 1) + "/" + std::to_string(count) + "  " +
 					(item ? item->name : "PS3 update " + update->version);
-				error = install(job, *data, item, update, label);
+				error = install(job, *data, item, update, label, &pending, done == 0 ? approved.get() : nullptr);
+				if (pending) break;
 				if (!error.empty())
 				{
 					error = label + "\n" + error;
@@ -465,8 +491,20 @@ namespace addons
 					if (uwp_title_updates::version_number(p.version) > uwp_title_updates::version_number(version)) remaining->packages.push_back(p);
 				publish(data->id, version, remaining);
 			}
-			return [data, version, done, count, error]
+			std::vector<std::size_t> rest;
+			if (pending) rest.assign(chosen.begin() + done, chosen.end());
+			return [data, version, done, count, error, pending, rest = std::move(rest)]
 			{
+				if (pending)
+				{
+					const auto prefix = done ? std::to_string(done) + " packages already installed.\n" : std::string{};
+					if (done) rescan();
+					show_modal("Install DLC collection?", prefix + data->packs[rest.front()].name + "\n" +
+						pending->report.summary() + "\n\nExisting DLC will be kept. Licenses are not imported with collections. "
+						"Some items may stay locked. A failed install can leave partial files.", "Install collection",
+						[data, rest, pending] { install_selection(data, rest, {}, uwp_title_updates::source::live, pending); });
+					return;
+				}
 				g_game_settings->app_version = version;
 				g_game_settings->patches_listed = false;
 				++g_game_settings_serial;
@@ -536,7 +574,8 @@ namespace addons
 		const bool direct = chosen.size() == 1 && item.direct();
 		const std::string transfer = direct ?
 			"\nDownload from PlayStation using a community listing. Nexia checks the file before installing." : "";
-		show_modal("Install DLC?", names + transfer + "\n\n" + note,
+		show_modal("Install DLC?", names + transfer + "\n\n" + note +
+			(direct ? "" : "\nCollections require another review and do not import licenses."),
 			direct ? "Download and install" : "Install", [data, chosen = std::move(chosen)] { install_selection(data, chosen); });
 	}
 
@@ -681,6 +720,42 @@ namespace addons
 			});
 	}
 
+	// Only official level-kit entries. User-supplied packages, titles already
+	// installed and items included with an edition are never in the batch.
+	void level_kits(view data)
+	{
+		std::vector<std::size_t> picks;
+		std::vector<menu_item> rows;
+		u64 bytes = 0;
+		std::size_t missing = 0;
+		for (std::size_t i = 0; i < data->packs.size(); ++i)
+		{
+			const auto& p = data->packs[i];
+			if (p.type != "Level kit" || !p.remote) continue;
+			rows.push_back({p.name, p.status(), [data, i] { details(data, i, [data] { level_kits(data); }); }});
+			if (!p.direct()) continue;
+			picks.push_back(i);
+			bytes += p.remote->size;
+			if (!p.with_license()) ++missing;
+		}
+		if (!picks.empty())
+		{
+			const auto label = "Download " + std::to_string(picks.size()) + " remaining from PlayStation";
+			const auto size = std::to_string((bytes + 1023) / 1024) + " KB";
+			rows.insert(rows.begin(), menu_item{label, size + "  ·  Review before installing", [data, picks, missing, label, size]
+			{
+				const auto note = missing ? std::to_string(missing) + " without a matching license file. Protected kits may stay locked." :
+					"Matching license files found. In-game access can still vary.";
+				show_modal("Install level kits?", label + " (" + size + "). " + note +
+					"\n\nMatching personal licenses will be imported for Player 1. Stops on the first error. Completed kits are kept.",
+					"Download and install", [data, picks] { install_selection(data, picks); });
+			}});
+		}
+		rows.push_back({"Back to DLC & Updates", {}, [data] { home(data); }});
+		page("Official level kits", "Select one kit or review the remaining PlayStation downloads. Local packages are separate.",
+			std::move(rows), [data] { home(data); });
+	}
+
 	void home(view data)
 	{
 		std::size_t ready = 0, installed = 0, included = 0, online = 0;
@@ -713,6 +788,8 @@ namespace addons
 		rows.push_back({"Automatic game updates", paused ? "Paused  ·  Review settings" :
 			automatic_enabled(data->id) ? "On  ·  Updates at startup" : "Off  ·  Manual checks available", [data] { update_preferences(data); }});
 		if (!data->packs.empty()) rows.push_back(search_row(data));
+		if (std::any_of(data->packs.begin(), data->packs.end(), [](const pack& p) { return p.remote && p.type == "Level kit"; }))
+			rows.push_back({"Official level kits", "Review individual kits or download the remaining kits together", [data] { level_kits(data); }});
 		if (online) rows.push_back({"Download DLC  ·  " + std::to_string(online), "Browse PlayStation packages", [data] { browse(data, filter::online); }});
 		if (ready) rows.push_back({"Ready to install  ·  " + std::to_string(ready), "Review matching packages", [data] { browse(data, filter::ready); }});
 		if (installed) rows.push_back({"Installed  ·  " + std::to_string(installed), "Detected add-on files, including disabled items", [data] { browse(data, filter::installed); }});

@@ -1721,7 +1721,11 @@ namespace uwp_xaml
 					return;
 				children->Clear();
 				std::vector<std::string> groups;
-				if (game_cfg_open) groups.emplace_back("DLC & Updates");
+				if (game_cfg_open)
+				{
+					groups.emplace_back("DLC & Updates");
+					if (uwp_frontend::has_lbp_online()) groups.emplace_back("LittleBigPlanet Online");
+				}
 				for (const auto& v : game_cfg_open ? uwp_frontend::get_game_settings() : uwp_frontend::get_settings())
 				{
 					if (v.in_game && !v.section.empty() && std::find(groups.begin(), groups.end(), v.section) == groups.end())
@@ -1735,7 +1739,7 @@ namespace uwp_xaml
 					// Segoe MDL2 Assets glyphs, as Windows' own Settings app uses them.
 					const wchar_t* glyph = g == "DLC & Updates" ? L"&#xE896;" : g == "Video" ? L"&#xE7F4;" : g == "Audio" ? L"&#xE767;" : g == "Stats overlay" ? L"&#xE9D9;"
 						: g == "Notifications" ? L"&#xEA8F;" : g == "Input" ? L"&#xE7FC;" : g == "Debug" ? L"&#xEBE8;" : g.starts_with("Advanced") ? L"&#xE950;"
-						: g == "CPU" ? L"&#xE964;" : g == "Network" ? L"&#xE968;" : g == "Patches" ? L"&#xE90F;" : L"&#xE713;";
+						: g == "CPU" ? L"&#xE964;" : (g == "Network" || g == "LittleBigPlanet Online") ? L"&#xE968;" : g == "Patches" ? L"&#xE90F;" : L"&#xE713;";
 					replace_all(markup, L"$GLYPH$", glyph);
 					const com<IInspectable> entry = load_xaml(markup, "pause entry");
 					const auto button = entry.as<IButtonBase>();
@@ -1749,6 +1753,11 @@ namespace uwp_xaml
 						{
 							screen_last = 0;
 							uwp_frontend::open_game_addons();
+						}
+						else if (game_cfg_open && g == "LittleBigPlanet Online")
+						{
+							screen_last = 0;
+							uwp_frontend::open_game_online();
 						}
 						else show_pause_page(pause_page::group, g);
 					}).get(), &token);

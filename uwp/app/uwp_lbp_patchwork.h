@@ -20,6 +20,10 @@ namespace uwp_lbp::patchwork
 	// Inspecting files never changes them or tests a network connection.
 	status inspect(const std::string& hdd);
 
+	// Run on a worker while stopped. Check the active HDD executable for
+	// this serial only. The drive's plugin and backup aren't proof of a patch.
+	std::string inspect_game(const std::string& hdd, const std::string& id);
+
 	// Only call while no game is running. Empty result means success.
 	// An empty join key restores Patchwork's randomized key.
 	std::string set_provider(const std::string& hdd, provider target);

@@ -1002,3 +1002,24 @@ Install over .81. Keep your existing games, profiles and saves.
 - **Search.** Click the left stick or press F3 to search. Search DLC covers the complete list across pages. Search fields also filter Games, Install, Settings and long lists. Use B to clear a list filter or return.
 
 The certificate replay, simulated installation and menu tests do not replace a live Xbox test. For LBP2 Special Edition, the backup list includes 26 packages from 1.06 to 1.33 totaling 3.31 GB.
+
+## Xbox beta 0.1.35.83
+
+Install over .81 or .82 to keep your data. This build includes .82's automatic PS3 game updates, manual checks, searchable DLC catalog and disc startup changes.
+
+### LittleBigPlanet Online
+
+Highlight a supported game in Games, press Menu and choose **LittleBigPlanet Online**. Offline play remains available.
+
+1. Install game updates before patching. **Prepare Refresher on USB** downloads [Refresher 2.3.4](https://github.com/LittleBigRefresh/Refresher/releases/tag/v2.3.4) for Windows x64 to the RPCS3 folder on your existing drive. Nexia checks the archive's SHA-256 and leaves existing files intact. The download QR opens the upstream release page for other platforms.
+2. Back up your game data and fully quit Nexia before moving the drive. Extract the archive on a computer. In Refresher choose **Patch LBP1/2/3 for RPCS3**, select the drive's RPCS3/dev_hdd0 folder, then select the right game and provider. [Beacon's setup guide](https://www.lbpunion.com/beacon/) covers its supported patcher. Nexia cannot run the desktop program on Xbox.
+3. Return the drive to Xbox and choose **Check this game’s patch**. This checks the active game file and the shared Patchwork setup, including signs of a stale backup after a game update. A successful file check does not confirm live connectivity.
+4. Create or check your RPCN account and enable RPCN for the selected game. For Beacon, use **Register with Beacon** on your phone. Use the exact RPCN name with a separate password, verify the email and follow Beacon's account prompts. The QR codes contain only public links.
+5. Try connecting in the patched game. If the first attempt needs approval, open **Approve Beacon connection**, sign in, rescan if needed and approve only your own recent RPCS3 connection. Retry in the game.
+6. **Enter friends’ join code** sets Patchwork's shared Join Key on compatible setups. Enter 1–15 letters, numbers, hyphens or underscores. This key is stored in plain text for patched games on the drive. Never use a password, email token or verification code.
+
+### DLC
+
+- **Games → Menu → DLC & Updates → Official level kits** groups the US LBP1 and LBP2 kits. Pick one, or review the remaining PlayStation downloads together. The batch excludes installed kits, items included with your edition and user-supplied packages. Downloads, compatibility and in-game access can vary.
+- For an LBP1 or LBP2 DLC collection on USB or Game Share, choose **Ready to install**. Nexia reviews the region and number of EDAT files before extraction. It rejects conflicting files in the shared DLC directory. Keep a backup in case a failed install leaves partial files. **Installed** reports individual detected items. A collection can still appear under **Ready to install** while its source is connected.
+- No DLC archives or license keys are included in this public release. A protected item may require a separate license. Console testing is still needed for live downloads, in-game access and community matchmaking.
