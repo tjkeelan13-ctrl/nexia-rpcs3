@@ -107,6 +107,8 @@ int main()
 	changed = reader{};
 	changed.meta.install_dir += "/../other";
 	blocked(changed, d);
+	changed.meta.install_dir = "bcus98245dlc0";
+	blocked(changed, d);
 	changed = reader{};
 	changed.meta.package_type = 0x10;
 	blocked(changed, d);

@@ -653,14 +653,16 @@ bool package_reader::inspect_dlc_entries(std::vector<std::pair<std::string, std:
 	if (!m_is_valid || m_header.pkg_platform != PKG_PLATFORM_TYPE_PS3 || m_header.file_count > 4096 ||
 		!read_entries(entries)) return false;
 
+	usz edats = 0;
+	bool unsupported = false;
 	for (const auto& entry : entries)
 	{
-		if (!entry.name_size || (entry.type & PKG_FILE_ENTRY_PSP) || entry.pad ||
-			(entry.type & ~PKG_FILE_ENTRY_KNOWN_BITS)) return false;
+		if (!entry.name_size || (entry.type & PKG_FILE_ENTRY_PSP)) return false;
 		const u8 type = entry.type & 0xff;
 		const bool folder = type == PKG_FILE_ENTRY_FOLDER || type == 0x12;
-		if (!folder && type != PKG_FILE_ENTRY_REGULAR && type != PKG_FILE_ENTRY_NPDRMEDAT && type != PKG_FILE_ENTRY_NPDRM)
-			return false;
+		if (entry.pad || (entry.type & ~PKG_FILE_ENTRY_KNOWN_BITS) ||
+			(!folder && type != PKG_FILE_ENTRY_REGULAR && type != PKG_FILE_ENTRY_NPDRMEDAT && type != PKG_FILE_ENTRY_NPDRM))
+			unsupported = true;
 
 		std::array<u8, PKG_MAX_FILENAME_SIZE + BUF_PADDING> buffer{};
 		if (decrypt(entry.name_offset, entry.name_size, m_dec_key.data(), buffer) != entry.name_size) return false;
@@ -670,12 +672,13 @@ bool package_reader::inspect_dlc_entries(std::vector<std::pair<std::string, std:
 		if (folder && !name.ends_with('/')) name.push_back('/');
 		if (!folder && name.ends_with('/')) return false;
 
+		std::string extension = name.size() >= 5 ? name.substr(name.size() - 5) : std::string{};
+		for (char& c : extension) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+		if (extension == ".edat") ++edats;
 		std::string id;
 		// Only inspect the public NPD header in the package. Never open
 		// the licensed data or collect any license or key material.
-		if (!folder && name.size() >= 5 && name[name.size() - 5] == '.' &&
-			(name[name.size() - 4] | 32) == 'e' && (name[name.size() - 3] | 32) == 'd' &&
-			(name[name.size() - 2] | 32) == 'a' && (name.back() | 32) == 't' && entry.file_size >= 0x100)
+		if (extension == ".edat" && entry.file_size >= 0x100)
 		{
 			if (decrypt(entry.file_offset, 64, m_dec_key.data(), buffer) != 64) return false;
 			if (std::memcmp(buffer.data(), "NPD\0", 4) == 0)
@@ -686,7 +689,8 @@ bool package_reader::inspect_dlc_entries(std::vector<std::pair<std::string, std:
 		}
 		out.emplace_back(std::move(name), std::move(id));
 	}
-	return true;
+	// Leave the existing installer in charge of single add-ons.
+	return edats < 2 || !unsupported;
 }
 #endif
 

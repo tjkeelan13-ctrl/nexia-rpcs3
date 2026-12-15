@@ -123,7 +123,9 @@ namespace uwp_addon::collection
 		const auto& meta = reader.get_metadata();
 		const auto& header = reader.get_header();
 		const std::string serial(header.title_id + 7, 9);
-		const bool targeted = meta.install_dir.size() >= 13 && game(meta.install_dir.substr(0, 9)) &&
+		auto target = meta.install_dir.substr(0, 9);
+		for (char& ch : target) if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+		const bool targeted = meta.install_dir.size() >= 13 && game(target) &&
 			lower(meta.install_dir.substr(9, 4)) == "dlc0";
 		// On the general Install tab, leave base games and disc updates alone.
 		// In the game-specific DLC flow we can also reject a collection
