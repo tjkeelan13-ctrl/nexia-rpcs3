@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -11,6 +12,42 @@ namespace uwp_diagnostics
 	using counter = std::atomic<std::uint32_t>;
 	inline counter frames{}, main_loop{}, ui{}, presents{}, linked{}, compiled{}, waiting{}, compiling{}, rsx_pending{};
 	inline counter flags{}, gpu_error{};
+	inline counter fence_waits{}, flush_waits{}, native_failure{};
+
+	// Record progress on the thread doing the work. Reading a counter
+	// only after a late watchdog wake loses when the last change happened.
+	// All stamps are local monotonic milliseconds. Only relative ages leave
+	// the process. Each shell phase shares one atomic with its entry time.
+	using instant = std::uint64_t;
+	static_assert(std::atomic<instant>::is_always_lock_free);
+	using steady = std::chrono::steady_clock;
+	inline instant millis(steady::time_point time = steady::now())
+	{
+		return static_cast<instant>(std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count());
+	}
+
+	enum class shell_phase : unsigned { none, controller, frame_lock, acquire, waiting_frame, copy, present, idle };
+	struct heartbeat
+	{
+		std::atomic<instant> stamp{};
+		void beat(instant now = millis()) { stamp.store(now, std::memory_order_relaxed); }
+		instant read() const { return stamp.load(std::memory_order_relaxed); }
+	};
+	inline heartbeat frame_beat, main_beat, overlay_beat, present_beat, shell_beat;
+	inline void enter_shell(shell_phase phase, instant now = millis())
+	{
+		shell_beat.beat((now << 3) | static_cast<unsigned>(phase));
+	}
+
+	// A complete suspend and resume can fall between polls. The serial
+	// records repeated transitions, even after both flags have latched.
+	inline counter lifecycle{};
+	inline void lifecycle_edge(bool entering)
+	{
+		auto value = lifecycle.load(std::memory_order_relaxed);
+		while (!lifecycle.compare_exchange_weak(value, (value + 4u) | (entering ? 1u : 2u),
+			std::memory_order_release, std::memory_order_relaxed)) {}
+	}
 	// Low nibble is the current phase (0 idle). Generation bits above
 	// the phase are local only and must never be included in a report.
 	inline std::atomic<unsigned> saver_phase{};

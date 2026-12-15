@@ -7,6 +7,7 @@ from ipaddress import ip_address, ip_network
 from pathlib import Path
 from threading import Thread
 from urllib.parse import quote
+import re
 import secrets
 import socket
 import stat
@@ -16,6 +17,42 @@ SECTOR = 2048
 EXTENT = 0xFFFFF800
 LIMIT = 64 << 30
 PRIVATE = tuple(map(ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+CONTENT_ID = re.compile(rb"[A-Z]{2}[0-9]{4}-[A-Z]{4}[0-9]{5}_[0-9]{2}-[A-Z0-9]{16}")
+
+
+def package_id(path, size):
+    """Return a PS3 catalog hint. The Xbox rechecks the original PKG before installing."""
+    with path.open("rb") as src:
+        header = src.read(128)
+    if (len(header) != 128 or size < 192 or header[:4] != b"\x7fPKG" or
+            header[4:8] not in (b"\x80\0\0\1", b"\0\0\0\1") or
+            int.from_bytes(header[24:32], "big") != size or header[84:96] != bytes(12)):
+        return ""
+    # A base game and its title updates can use the same serial as the
+    # DLC. Only advertise PS3 GameData without EBOOT or patch flags here.
+    offset, count, span = struct.unpack_from(">III", header, 8)
+    if not (192 <= offset <= size and 2 <= count <= 256 and 24 <= span <= min(1 << 20, size - offset)):
+        return ""
+    with path.open("rb") as src:
+        src.seek(offset)
+        metadata = src.read(span)
+    cursor, fields = 0, {}
+    for _ in range(count):
+        if cursor + 8 > len(metadata):
+            return ""
+        tag, length = struct.unpack_from(">II", metadata, cursor)
+        cursor += 8
+        if length > len(metadata) - cursor:
+            return ""
+        if tag in (2, 3):
+            if length != 4 or tag in fields:
+                return ""
+            fields[tag] = int.from_bytes(metadata[cursor:cursor + length], "big")
+        cursor += length
+    if fields.get(2) != 4 or 3 not in fields or fields[3] & 0x12:
+        return ""
+    candidate = header[48:84]
+    return candidate.decode("ascii") if CONTENT_ID.fullmatch(candidate) else ""
 
 
 def checked_stat(path):
@@ -52,14 +89,36 @@ class File:
         self.name = path.name
         self.info = snapshot(path)
         self.size = self.info[2]
+        self.content_id = ""
         if sidecar:
-            if path.suffix.lower() not in {".key", ".dkey"} or self.size not in (16, 32, 33, 34):
+            if path.suffix.lower() == ".rap":
+                if not CONTENT_ID.fullmatch(path.stem.encode()) or self.size != 16:
+                    raise ValueError("Choose a 16-byte RAP named for its PS3 content ID.")
+            elif path.suffix.lower() not in {".key", ".dkey"} or self.size not in (16, 32, 33, 34):
                 raise ValueError("Choose a matching personal disc key.")
         elif path.suffix.lower() not in {".iso", ".pkg", ".zip"} or not 0 < self.size <= LIMIT:
             raise ValueError("Choose an ISO, PKG or single-disc ZIP up to 64 GiB.")
+        elif path.suffix.lower() == ".pkg":
+            self.content_id = package_id(path, self.size)
 
     def send(self, out):
         send_file(out, self.path, self.info)
+
+
+def matching_licenses(items):
+    # Only try exact siblings of selected packages. Refuse ambiguous duplicates.
+    matches = {}
+    for item in items:
+        if not item.content_id:
+            continue
+        for suffix in (".rap", ".RAP"):
+            path = item.path.with_name(item.content_id + suffix)
+            try:
+                candidate = File(path, sidecar=True)
+            except (OSError, ValueError):
+                continue
+            matches.setdefault(item.content_id, {})[path] = candidate
+    return [next(iter(group.values())) for group in matches.values() if len(group) == 1]
 
 
 def both(number, width=4):
@@ -250,12 +309,17 @@ class Library(ThreadingHTTPServer):
         self.sources = {}
         self.prefix = f"/{secrets.randbelow(10**8):08d}/"
         links = []
+        file_count = 0
         for source in sources:
             name = quote(source.name, safe="")
-            if (self.prefix + name in self.sources or len(name) > 512 or len(links) >= 128):
-                raise ValueError("Select up to 128 files with distinct, shorter names.")
+            if not source.name.lower().endswith((".rap", ".key", ".dkey")):
+                file_count += 1
+            if (self.prefix + name in self.sources or len(name) > 512 or file_count > 128 or len(links) >= 256):
+                raise ValueError("Select up to 128 games or packages with distinct, shorter names.")
             self.sources[self.prefix + name] = source
-            links.append(f'<a href="{name}">{escape(source.name)}</a>')
+            cid = getattr(source, "content_id", "")
+            hint = f' data-ps3-content="{cid}"' if cid else ""
+            links.append(f'<a href="{name}"{hint}>{escape(source.name)}</a>')
         self.index = "\n".join(links).encode()
         super().__init__((host, 0), Handler)
 
@@ -330,13 +394,21 @@ def main():
                             break
             if keys and messagebox.askyesno("Include your disc keys?", f"Found {len(keys)} same-name key file(s). Share these too? Anyone with the address on this network could read them. Choose No for decrypted games.", default="no"):
                 items.extend(keys)
+            licenses = [] if folder else matching_licenses(items)
+            if licenses and messagebox.askyesno(
+                    "Share matching licenses?",
+                    f"Found {len(licenses)} RAP license(s) matching the selected packages. "
+                    "Anyone with the share address on this network can read them over HTTP. "
+                    "Choose No to share the packages without these licenses.", default="no"):
+                items.extend(licenses)
             if not messagebox.askokcancel("Start sharing?", f"Share {len(items)} selection(s) over HTTP on {host} until this window closes? Only continue on your private home network."):
                 return
             server = Library(host, items)
             Thread(target=server.serve_forever, daemon=True).start()
             network.configure(state="disabled")
             buttons.grid_remove()
-            label.set("On Xbox open Install → Browse a shared folder.\nEnter this address and choose your game.")
+            label.set("On Xbox open Install → Browse a shared folder.\nEnter this address to browse the files. "
+                      "For DLC, press Menu on the game and choose DLC & Updates.")
             code.set(f"{host}:{server.server_port}{server.prefix.rstrip('/')}")
             close.configure(text="Stop sharing and close")
         except (OSError, ValueError) as exc:

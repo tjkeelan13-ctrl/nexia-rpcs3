@@ -1,4 +1,5 @@
 """Exercise the native libcurl transfer with an isolated local file index."""
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import urlsplit
@@ -40,8 +41,11 @@ def zipped(path):
 
 
 class Files(BaseHTTPRequestHandler):
+    attempts = Counter()
+
     def do_GET(self):
         path = urlsplit(self.path).path
+        self.attempts[path] += 1
         payload = bytearray(512)
         payload[:8] = b"\x7fPKG\x80\x00\x00\x01"
         payload[24:32] = len(payload).to_bytes(8, "big")
@@ -54,6 +58,38 @@ class Files(BaseHTTPRequestHandler):
                 <a href="Demo%20Disc.ISO">dup</a><a href="http://other/Bad.iso">evil</a>
                 <a href="../x.iso">up</a><a href="..%2Fbad.iso">escape</a>
                 <a href="bad%00name.iso">zero</a><a href="key.rap">license</a>"""
+        elif path == "/addons/":
+            cid = "UP9000-BCUS12345_00-TESTCONTENT0000"
+            payload = f"""<a href="{cid}1.PKG">plain listing</a>
+                <a href="{cid}1.RAP">own</a><a href="{cid}1.RAP">same</a>
+                <a href="Ambiguous.pkg" data-ps3-content="{cid}2">two licenses</a>
+                <a href="{cid}2.rap">one</a><a href="{cid}2.RAP">two</a>
+                <a href="Invalid.pkg" data-ps3-content="{cid}10">bad ID</a>
+                <a href="Remote.pkg" data-ps3-content="{cid}3">no local license</a>
+                <a href="https://elsewhere.invalid/{cid}3.rap">offsite</a>
+                <a href="//elsewhere.invalid/{cid}3.rap">offsite</a>
+                <a href="..%2f{cid}3.rap">escaped</a>
+                <a href="..%5C{cid}3.rap">escaped</a>
+                <a href="{cid}3.rap?query">query</a>
+                <a href="Demo.iso" data-ps3-content="{cid}1">disc</a>""".encode()
+        elif path == "/licenses/":
+            payload = b'<a href="UP9000-BCUS12345_00-TESTCONTENT00001.rap">license only</a>'
+        elif path.endswith(".RAP"):
+            payload = b"0" * 32
+        elif path == "/short.rap":
+            payload = b"0" * 15
+        elif path == "/long.rap":
+            payload = b"0" * 17
+        elif path == "/first%20file.pkg":
+            if self.path != path + "?part=1&sig=AZ%2b+6":
+                code = 403
+            elif self.attempts[path] == 1:
+                code = 400
+                payload = b"First request rejected"
+        elif path in ("/permanent", "/denied.rap"):
+            code = 400
+        elif path == "/forbidden":
+            code = 403
         elif path == "/Demo%20Disc.dkey":
             payload = b"00112233445566778899AABBCCDDEEFF\r\n"
         elif path == "/invalid.key":
@@ -98,5 +134,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Files) as server:
     Thread(target=server.serve_forever, daemon=True).start()
     try:
         subprocess.run([sys.argv[1], f"127.0.0.1:{server.server_port}"], check=True, timeout=30)
+        assert Files.attempts["/first%20file.pkg"] == Files.attempts["/permanent"] == 2
+        assert Files.attempts["/forbidden"] == Files.attempts["/denied.rap"] == Files.attempts["/truncated"] == 1
     finally:
         server.shutdown()

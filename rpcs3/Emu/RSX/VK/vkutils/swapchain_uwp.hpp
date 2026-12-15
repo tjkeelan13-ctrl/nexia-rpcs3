@@ -5,6 +5,8 @@
 #include "util/logs.hpp"
 
 #include "uwp/app/uwp_present.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_gpu_submit.h"
 #include "uwp/app/uwp_rsx_transfer.h"
 #include <optional>
 
@@ -51,7 +53,8 @@ namespace vk
 				{
 					++waits;
 					uwp_rsx::activity waiting(uwp_rsx::readback_waits);
-					return vkWaitForFences(dev, 1, &m_fences[job.image], VK_TRUE, 1'000'000'000ull);
+					return uwp_vk::recheck_timeout(vkWaitForFences(dev, 1, &m_fences[job.image], VK_TRUE, 1'000'000'000ull),
+						VK_NOT_READY, VK_TIMEOUT, [&] { return vkGetFenceStatus(dev, m_fences[job.image]); });
 				}, VK_TIMEOUT);
 			}, [&]
 			{
@@ -67,7 +70,16 @@ namespace vk
 				m_copier_us += end - ready;
 			});
 			if (status != VK_SUCCESS)
+			{
+				// A failed readback can outlive the final call to present.
+				// Publish the fault here but leave recovery on the RSX thread.
+				u32 bits = uwp_diagnostics::graphics;
+				if (status == VK_ERROR_DEVICE_LOST) bits |= uwp_diagnostics::device_lost;
+				if (status == VK_ERROR_OUT_OF_HOST_MEMORY || status == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+					bits |= uwp_diagnostics::memory_error;
+				uwp_diagnostics::flags.fetch_or(bits);
 				uwp_present_log.error("Readback fence failed for image %u (%d) after %u wait(s)", job.image, static_cast<s32>(status), waits);
+			}
 			else if (waits > 1)
 				uwp_present_log.notice("Readback fence recovered for image %u after %u wait(s)", job.image, waits);
 			return status;
@@ -165,7 +177,10 @@ namespace vk
 		{
 			// Fence behind this frame's work (queue order: signals once the copy is done).
 			if (const auto result = vkResetFences(dev, 1, &m_fences[image]); result != VK_SUCCESS)
+			{
+				uwp_reject_submission(result);
 				return result;
+			}
 			VkResult submitted{};
 			{
 				uwp_rsx::activity submitting(uwp_rsx::queue_submits);
@@ -183,7 +198,12 @@ namespace vk
 			}
 
 			if (const auto result = hand_over(image); result != VK_SUCCESS)
+			{
+				// A timeout still quarantines all pending images until the
+				// normal swapchain drain. Actual device errors need recovery.
+				if (result != VK_ERROR_OUT_OF_DATE_KHR) uwp_reject_submission(result);
 				return result;
+			}
 
 			const u64 now = get_system_time();
 			if (!m_last_present_us)

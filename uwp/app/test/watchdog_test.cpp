@@ -206,4 +206,99 @@ int main()
 	assert(snapshots.current[12] == 2);
 	constexpr auto clipped = poll_context::decode(poll_context{70000,32,17,300,poll_stage::sleep}.encode());
 	static_assert(clipped.busy == 2047 && !clipped.waits && clipped.saver == 1 && clipped.seconds == 127 && !clipped.retrying);
+
+	// Repeat the .80 monitor gap with actual producer timestamps. The UI
+	// ticked only once immediately after the last sample. A pure counter
+	// comparison would misreport the UI as freshly responsive at t=409.
+	detector timeline;
+	observation beats{};
+	beats.frame = beats.present = beats.main = beats.overlay = 500;
+	beats.stamps = {390000, 389000, 389990, 389990, 389000, 0};
+	assert(timeline.tick(390, beats, false, false) == event::none);
+	poll_timer delayed{};
+	delayed.mark(poll_stage::probe, origin + 390s);
+	delayed.reset();
+	delayed.mark(poll_stage::sleep, origin + 408500ms);
+	delayed.mark(poll_stage::probe, origin + 409s);
+	beats.finish_poll(delayed, false);
+	++beats.main;
+	++beats.overlay;
+	main_beat.beat(408996);
+	overlay_beat.beat(390010);
+	enter_shell(shell_phase::frame_lock, 390020);
+	beats.stamps.main = main_beat.read();
+	beats.stamps.overlay = overlay_beat.read();
+	beats.stamps.shell = shell_beat.read();
+	beats.gated = 3;
+	beats.fence = true;
+	assert(timeline.tick(409, beats, false, false) == event::none);
+	assert(timeline.current[2] == 20 && timeline.current[4] == 0 && timeline.current[5] == 18 && timeline.current[6] == 20);
+	assert(timeline.current[12] == 308281344); // .80 poll encoding unchanged
+	auto host = host_context::decode(timeline.current[11]);
+	assert(host.gated == 3 && host.phase == shell_phase::frame_lock && host.phase_seconds == 18);
+	assert(host.longest_seconds == 18 && host.fence && !host.flush && !host.lifecycle_bits);
+	beats.flush = true;
+	beats.fence = false;
+	delayed.mark(poll_stage::sleep, origin + 410s);
+	beats.finish_poll(delayed, false);
+	assert(timeline.tick(410, beats, false, false) == event::none);
+	host = host_context::decode(timeline.current[11]);
+	assert(!host.fence && host.flush && host.phase_seconds == 19 && !host.longest_seconds);
+	assert(timeline.current[12] == 0);
+	constexpr auto max_host = host_context::decode(host_context{5000, true, true, shell_phase::present, 60, 600, 7, native_fault::other}.encode());
+	static_assert(max_host.gated == 2047 && max_host.phase == shell_phase::present && max_host.phase_seconds == 31 &&
+		max_host.longest_seconds == 31 && max_host.lifecycle_bits == 3 && max_host.fault == native_fault::other);
+
+	// Both lifecycle signals can arrive before the monitor next wakes.
+	// Mark them even when suspension was never observed in a poll, without
+	// calling a known OS pause a stall or letting it extend the next gap.
+	lifecycle_edge(true);
+	lifecycle_edge(false);
+	beats.transitions = lifecycle.load();
+	delayed.mark(poll_stage::sleep, origin + 550s);
+	beats.finish_poll(delayed, false);
+	assert(timeline.tick(550, beats, false, false) == event::none);
+	assert(host_context::decode(timeline.current[11]).lifecycle_bits == 3);
+	assert(timeline.current[2] == 0 && timeline.current[6] == 0);
+	assert(poll_context::decode(timeline.current[12]).seconds == 127);
+	auto previous_transition = beats.transitions;
+	lifecycle_edge(true);
+	lifecycle_edge(false);
+	beats.transitions = lifecycle.load();
+	assert(beats.transitions != previous_transition && (beats.transitions & 3) == 3);
+	delayed.mark(poll_stage::sleep, origin + 660s);
+	beats.finish_poll(delayed, false);
+	assert(timeline.tick(660, beats, false, false) == event::none);
+	delayed.mark(poll_stage::sleep, origin + 661s);
+	beats.finish_poll(delayed, false);
+	assert(timeline.tick(661, beats, false, false) == event::none && timeline.current[2] == 1);
+	++beats.frame;
+	++beats.present;
+	beats.stamps.frame = beats.stamps.present = beats.stamps.now = 662000;
+	assert(timeline.tick(662, beats, false, false) == event::none);
+	assert(timeline.current[11] == (3u << 26 | 3u)); // no stale phase or waits
+	assert(timeline.current[12] == 0);
+
+	// Allow only the fixed exception categories. No addresses, paths or
+	// free text from the native guard log can reach a report.
+	assert(read_native_fault("native fault: access\n") == native_fault::access);
+	assert(read_native_fault("native fault: execution\n") == native_fault::execution);
+	assert(read_native_fault("native fault: stack\n") == native_fault::stack);
+	assert(read_native_fault("native fault: other\n") == native_fault::other);
+	assert(read_native_fault("native fault: stack") == native_fault::none);
+	assert(!recovered_faults("", "", "native fault: stack\nextra"));
+	assert(recovered_faults("", "", "native fault: execution\n") == fatal);
+	assert(recovered_faults("·E RSX: Vulkan device lost, the renderer will be replaced: Timeout event (VK_TIMEOUT)\n", "", "") == (graphics | device_lost));
+	assert(!recovered_faults("·E RSX: VK_TIMEOUT\n", "", ""));
+	const auto interrupted = encode(event::interrupted, id, "0.1.35.81", rsx_queue_busy, 987, timeline);
+	auto tagged = with_faults(interrupted, fatal, native_fault::execution);
+	timeline.current[11] |= 2u << 28;
+	assert(tagged == encode(event::interrupted, id, "0.1.35.81", rsx_queue_busy | fatal, 987, timeline));
+	assert(valid(tagged) && with_faults(tagged, fatal, native_fault::execution) == tagged);
+	assert(with_faults(old, fatal, native_fault::stack) == with_faults(old, fatal));
+	assert(with_faults(body, fatal, native_fault::access) == body);
+	assert(with_faults("4|bad", fatal, native_fault::stack) == "4|bad");
+	beats.fault = native_fault::stack;
+	assert(timeline.tick(663, beats, false, true) == event::failure);
+	assert(host_context::decode(timeline.current[11]).fault == native_fault::stack);
 }

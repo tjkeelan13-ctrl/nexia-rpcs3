@@ -9,11 +9,60 @@
 
 int main()
 {
+	// Only the LBP2 frame/resize group bypasses a healthy offloader.
+	// The existing fault-mode fallback takes priority for every title.
+	static_assert(!uwp_vk::submit_inline(true, false, true));
+	static_assert(!uwp_vk::submit_inline(true, true, false));
+	static_assert(uwp_vk::submit_inline(true, true, true));
+	static_assert(uwp_vk::submit_inline(false, false, false));
+	static_assert(uwp_vk::submit_inline(false, true, true));
+
+	// A timeout can arrive late. Recheck for a signal or real device
+	// loss, but keep an unsignalled fence in the timeout path.
+	for (int status : {0, 1, -4})
+	{
+		unsigned polls = 0;
+		auto poll = [&] { ++polls; return status; };
+		assert(uwp_vk::recheck_timeout(0, 1, 2, poll) == 0);
+		assert(uwp_vk::recheck_timeout(-4, 1, 2, poll) == -4);
+		assert(polls == 0);
+		assert(uwp_vk::recheck_timeout(2, 1, 2, poll) == (status == 1 ? 2 : status));
+		assert(polls == 1);
+		unsigned slices = 0;
+		assert(uwp_vk::wait_accepted(0, 1, 2, [&] { return slices ? status : 1; },
+			[&] { ++slices; return 2; }) == (status == 1 ? 2 : status));
+		assert(slices == uwp_vk::wait_slices);
+	}
+	// No live buffer may retire just because a recovery was requested.
+	for (int initial : {0, 2, -2, -4})
+	{
+		for (int retry : {0, 2, -2, -4})
+		{
+			const int expected = initial == 2 ? retry : initial;
+			unsigned retries = 0, recoveries = 0, drains = 0;
+			const int status = uwp_vk::finish_pending(initial, 2, -4,
+				[&] { ++retries; return retry; },
+				[&](int result) { assert(result == expected); ++recoveries; },
+				[&] { assert(recoveries == 1); ++drains; });
+			assert(status == expected);
+			assert(retries == (initial == 2));
+			assert(recoveries == (status != 0));
+			assert(drains == (status != 0 && status != -4));
+		}
+	}
+
 	// A failed graphics batch must not allow a following readback submit
 	// or a wait on the rejected batch's fence. Earlier submissions must
 	// remain independently waitable even after an error.
 	for (const int rejection : {-1, -2, -4, -13})
 	{
+		// A failed fence reset happens outside vkQueueSubmit. Never
+		// resubmit that fence, even if another thread reports a fault.
+		uwp_vk::submission_gate<int> reset_failed;
+		reset_failed.reject(rejection);
+		reset_failed.reject(-99);
+		assert(reset_failed.issue([] { assert(false); return 0; }) == rejection);
+
 		uwp_vk::submission_gate<int> gpu;
 		unsigned issued = 0, polled = 0, blocked = 0;
 		const int previous = gpu.issue([&] { ++issued; return 0; });

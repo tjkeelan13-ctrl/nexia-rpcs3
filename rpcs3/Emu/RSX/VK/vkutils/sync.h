@@ -169,5 +169,9 @@ namespace vk
 	};
 
 	VkResult wait_for_fence(fence* pFence, u64 timeout = 0ull);
+#ifdef RPCS3_UWP
+	// Only for accepted work whose buffer is about to be reused.
+	VkResult finish_pending_fence(fence* pFence, VkResult status);
+#endif
 	VkResult wait_for_event(event* pEvent, u64 timeout = 0ull);
 }

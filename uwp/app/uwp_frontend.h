@@ -66,6 +66,7 @@ namespace uwp_frontend
 		std::string title, title_id, kind, version, source, path;
 		std::shared_ptr<const icon_data> icon; // empty when the game has none
 		bool can_uninstall = false;
+		std::string update{};
 	};
 
 	struct install_view
@@ -162,6 +163,7 @@ namespace uwp_frontend
 	// game's custom config (custom_configs/config_<serial>.yml), which RPCS3 applies on top of config.yml.
 	// False for entries without a serial (the XMB, loose programs).
 	bool open_game_settings(const std::string& path);
+	void open_game_addons();
 	void close_game_settings();
 	std::string game_settings_title();
 	bool game_settings_own(); // the game has settings of its own (custom or built-in)

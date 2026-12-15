@@ -381,11 +381,12 @@ namespace uwp_diagnostics
 			if (valid(checkpoint) && checkpoint.front() == '4')
 			{
 				// Preserve the last live sample even if the console terminated us without a callback.
+				const auto guard = rotated.heap ? tail(local + "heap_guard.prev.log", 4096, true) : std::string{};
 				const number extra = recovered_faults(
 					rotated.core ? tail(config + "RPCS3.prev.log", 256 * 1024, true) : std::string{},
 					rotated.mesa ? tail(local + "mesa.prev.log", 64 * 1024, true) : std::string{},
-					rotated.heap ? tail(local + "heap_guard.prev.log", 4096, true) : std::string{});
-				const bool incident_saved = enqueue(with_faults(checkpoint, extra));
+					guard);
+				const bool incident_saved = enqueue(with_faults(checkpoint, extra, read_native_fault(guard)));
 				bool gameplay_saved = true;
 				{
 					std::lock_guard lock(queue_mutex);
@@ -406,7 +407,8 @@ namespace uwp_diagnostics
 				detector d;
 				number bits = classify(log);
 				if (log.find("·F ") != log.npos || log.find("F {") != log.npos) bits |= fatal;
-				if (!tail(local + "heap_guard.prev.log", 1024, true).empty()) bits |= heap_error;
+				if (rotated.heap)
+					bits |= recovered_faults({}, {}, tail(local + "heap_guard.prev.log", 4096, true));
 				// This is a hint from an earlier build. Do not call it a confirmed crash or
 				// combine a menu-only run's memory readings with the saved game's log.
 				if (bits && !enqueue(encode(event::previous, random_id(), "0.0.0.0", bits, 0, d))) return;
@@ -583,10 +585,16 @@ namespace uwp_diagnostics
 			// The memory probe can enter WinRT. Sample all the live atomics
 			// afterwards so a delayed probe cannot mix old and new activity.
 			const auto memory = read_work();
-			return {frames - frame_base, main_loop, ui, presents, compiled - compile_base, linked - link_base,
+			observation current{frames - frame_base, main_loop, ui, presents, compiled - compile_base, linked - link_base,
 				waiting, compiling, rsx_pending.exchange(0), memory, spu_cached, spu_built, spu_queued, spu_optimized,
 				video_packets, video_decoded, video_output, video_errors, uwp_rsx::active_waits(),
 				saver_phase.load(std::memory_order_relaxed) & 15u, event_retries.load(std::memory_order_relaxed) != 0};
+			current.stamps = {0, frame_beat.read(), main_beat.read(), overlay_beat.read(), present_beat.read(), shell_beat.read()};
+			current.transitions = lifecycle.load(std::memory_order_acquire);
+			current.fence = fence_waits.load(std::memory_order_relaxed) != 0;
+			current.flush = flush_waits.load(std::memory_order_relaxed) != 0;
+			current.fault = native_fault(native_failure.load(std::memory_order_relaxed));
+			return current;
 		}
 
 		[[noreturn]] void monitor()
@@ -610,6 +618,7 @@ namespace uwp_diagnostics
 				if (enabled) queue_gameplay(d.last.work);
 				timer.mark(poll_stage::gameplay);
 				const number session = generation;
+				if (active && native_failure.load(std::memory_order_relaxed)) flags.fetch_or(fatal);
 				const bool crash = (flags.load() & fatal) != 0;
 				if (!active && !crash)
 				{
@@ -637,6 +646,7 @@ namespace uwp_diagnostics
 				current.finish_poll(timer, first || hold || held);
 				const auto elapsed = static_cast<number>(std::chrono::duration_cast<std::chrono::seconds>(timer.cursor - start).count());
 				if (!hold && enabled) uwp_gameplay::reports.sample_memory(current.work.used_mib);
+				const bool transition = d.last.transitions != current.transitions;
 				const bool video_started = !d.last.packets && current.packets;
 				const bool error_seen = d.last.errors != current.errors;
 				const auto kind = d.tick(elapsed, current, hold || held, crash);
@@ -665,7 +675,7 @@ namespace uwp_diagnostics
 				const bool busy = current.busy || current.gated || current.pending || d.current[2] >= 2;
 				// Continue fast samples during loading and high memory use.
 				timer.mark(poll_stage::other);
-				if (first || changed || current.poll_seconds || video_started || error_seen || kind == event::recovery ||
+				if (first || changed || transition || current.poll_seconds || video_started || error_seen || kind == event::recovery ||
 					elapsed - last_write >= (elapsed <= 180 || pressure || busy ? 1u : 5u))
 				{
 					const auto body = encode(event::interrupted, active_id.empty() ? random_id() : active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d);
@@ -709,10 +719,11 @@ namespace uwp_diagnostics
 		std::lock_guard session_guard(session_mutex);
 		if (started)
 		{
-			if (flags.load() & fatal)
+			if ((flags.load() & fatal) || native_failure.load())
 			{
 				const auto prior = tail(folder + "active.txt", 4096);
-				if (valid(prior) && prior.front() == '4') enqueue(with_faults(prior, flags.load()));
+				if (valid(prior) && prior.front() == '4')
+					enqueue(with_faults(prior, flags.load(), native_fault(native_failure.load())));
 				checkpoint_gameplay(read_work(), true);
 			}
 			std::lock_guard lock(queue_mutex);
@@ -730,6 +741,8 @@ namespace uwp_diagnostics
 		flags = 0;
 		missing_roots = 0;
 		gpu_error = 0;
+		native_failure = 0;
+		lifecycle = 0;
 		rsx_pending = 0;
 		spu_cached = 0;
 		spu_built = 0;
@@ -762,6 +775,7 @@ namespace uwp_diagnostics
 		uwp_gameplay::reports.boundary(true);
 		active = false;
 		paused = false;
+		if (native_failure.load()) flags.fetch_or(fatal);
 		if (started && !(flags.load() & fatal))
 		{
 			fs::remove_file(folder + "active.txt");

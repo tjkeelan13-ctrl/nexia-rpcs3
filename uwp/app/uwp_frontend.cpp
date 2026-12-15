@@ -22,6 +22,9 @@
 #include "uwp_output.h"
 #include "uwp_firmware.h"
 #include "uwp_game_download.h"
+#include "uwp_title_fetch.h"
+#include "uwp_addon_catalog.h"
+#include "uwp_addon_scan.h"
 #include "uwp_link_inbox.h"
 #include "uwp_lbp_online.h"
 #include "uwp_storage.h"
@@ -32,6 +35,7 @@
 #include "uwp_lbp_patchwork.h"
 #include "uwp_game_location.h"
 #include "uwp_game_uninstall_win.h"
+#include "uwp_addon_files.h"
 #include "uwp_textinput.h"
 
 #include "Emu/System.h"
@@ -594,6 +598,7 @@ namespace uwp_frontend
 				token,    // 16 characters, digits and capital letters
 				host,     // server address (host or host:port)
 				game_url,
+				search,
 			} type;
 			std::string title;
 			std::string prompt;
@@ -658,6 +663,21 @@ namespace uwp_frontend
 		// Running install job (firmware or package); done/total drive the progress bar.
 		std::unique_ptr<uwp_firmware::progress> g_job;
 		std::shared_ptr<uwp_game_download::progress> g_transfer;
+
+		struct addon_job
+		{
+			std::mutex mutex;
+			std::string title;
+			std::shared_ptr<uwp_game_download::progress> transfer;
+
+			void step(std::string label, std::shared_ptr<uwp_game_download::progress> progress = {})
+			{
+				std::lock_guard lock(mutex);
+				title = std::move(label);
+				transfer = std::move(progress);
+			}
+		};
+		std::shared_ptr<addon_job> g_addon_job; // UI thread owns this pointer
 		std::string g_job_title; // set on the UI thread before the job starts
 		atomic_t<bool> g_installing{false};
 		atomic_t<bool> g_uninstalling{false};
@@ -836,6 +856,9 @@ namespace uwp_frontend
 		}
 
 		void rescan();
+		void start_patch_download(bool manual);
+		void queue_title_checks_locked();
+		std::string update_badge_locked(const game_entry& game, std::string& version);
 
 		// Publishes a scan result: sorted games (XMB on top), then loose and bundled programs.
 		void publish_scan(std::vector<game_entry> games, const std::vector<game_entry>& programs, std::vector<install_entry> installs, bool final_pass)
@@ -872,6 +895,7 @@ namespace uwp_frontend
 			{
 				g_scanning = false;
 				g_scanning_usb = false;
+				queue_title_checks_locked();
 				if (g_scan_again)
 				{
 					g_scan_again = false;
@@ -1417,15 +1441,23 @@ namespace uwp_frontend
 						error = "The package couldn't be installed.";
 				}
 
-				// Only a user-selected local package may import adjacent licenses.
+				// Match the content ID even when the folder holds a whole library.
 				u32 licenses = 0;
 				if (!download && error.empty())
 				{
 					const std::string dir = path.substr(0, path.rfind('/') + 1);
-					for (const auto& e : fs::dir(dir))
+					const auto& header = readers.front().get_header();
+					const auto id = uwp_addon::content_id({reinterpret_cast<const char*>(&header), sizeof(header)});
+					if (!id.empty())
 					{
-						if (!e.is_directory && upper_ext(e.name) == ".RAP" && install_license(dir + e.name).empty())
-							licenses++;
+						for (const auto& e : fs::dir(dir))
+						{
+							if (!e.is_directory && e.size == 16 && uwp_addon::license_id(e.name) == id && install_license(dir + e.name).empty())
+							{
+								licenses++;
+								break;
+							}
+						}
 					}
 				}
 
@@ -3536,7 +3568,7 @@ namespace uwp_frontend
 			}
 			if (item.type == install_entry::kind::package)
 			{
-				return std::make_unique<modal>(modal{"Install package", fmt::format("Install %s\nfrom %s (%s)?\n\nLicense (.rap) files in the same folder are installed too.", item.title, item.path, size),
+				return std::make_unique<modal>(modal{"Install package", fmt::format("Install %s\nfrom %s (%s)?\n\nA matching .rap license in the same folder will also be imported.", item.title, item.path, size),
 					"Install", [path = item.path, title = item.title]() { start_package_install(path, title); }});
 			}
 
@@ -3675,7 +3707,7 @@ namespace uwp_frontend
 			case text_entry::kind::token: return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z');
 			case text_entry::kind::email:
 			case text_entry::kind::game_url: case text_entry::kind::host: return c != ' ';
-			case text_entry::kind::password: return true;
+			case text_entry::kind::search: case text_entry::kind::password: return true;
 			}
 			return true;
 		}
@@ -3699,7 +3731,7 @@ namespace uwp_frontend
 			uwp_textinput::scope sc = uwp_textinput::scope::username;
 			switch (e.type)
 			{
-			case text_entry::kind::username: sc = uwp_textinput::scope::username; break;
+			case text_entry::kind::search: case text_entry::kind::username: sc = uwp_textinput::scope::username; break;
 			case text_entry::kind::password: sc = uwp_textinput::scope::password; break;
 			case text_entry::kind::email: sc = uwp_textinput::scope::email; break;
 			case text_entry::kind::token: sc = uwp_textinput::scope::password; break;
@@ -4303,7 +4335,7 @@ namespace uwp_frontend
 				cv.paragraph(x + 440, y + 132, job.detail, 25, col_dim, 615);
 				cv.text(x + 440, y + 395, "B  Close", 27, col_accent);
 			}
-			else if (g_installing && (g_job || g_transfer || g_uninstalling))
+			else if (g_installing && (g_job || g_transfer || g_uninstalling || g_addon_job))
 			{
 				cv.fill(0, 0, canvas_width, canvas_height, col_shade);
 				const int w = 1000, h = 260, x = (canvas_width - w) / 2, y = (canvas_height - h) / 2;
@@ -4375,6 +4407,8 @@ namespace uwp_frontend
 			rescan();
 		// Is a newer release on GitHub? The header shows the answer.
 		check_updates();
+		// Refresh community patch metadata only. No patch is enabled by this check.
+		if (g_host.no_storage.empty()) start_patch_download(false);
 		g_ready = true;
 	}
 
@@ -4600,7 +4634,7 @@ namespace uwp_frontend
 
 		handle_input(pressed);
 
-		if (g_installing && (g_job || g_transfer || g_uninstalling))
+		if (g_installing && (g_job || g_transfer || g_uninstalling || g_addon_job))
 		{
 			const job_view job = get_job();
 			if (job.done != ui.last_job_done)
@@ -4775,7 +4809,11 @@ namespace uwp_frontend
 		out.games.clear();
 		out.games.reserve(g_games.size());
 		for (const game_entry& g : g_games)
-			out.games.push_back({g.title, g.title_id, g.kind, g.version, g.source, g.path, g.icon, g.removal.has_value()});
+		{
+			auto version = g.version;
+			const auto badge = update_badge_locked(g, version);
+			out.games.push_back({g.title, g.title_id, g.kind, version, g.source, g.path, g.icon, g.removal.has_value(), badge});
+		}
 		out.installs.clear();
 		for (const install_entry& i : g_installs)
 		{
@@ -4812,6 +4850,22 @@ namespace uwp_frontend
 			v.active = true;
 			v.title = "Uninstalling game";
 			v.detail = "Keep the drive connected until this finishes.";
+		}
+		else if (g_installing && g_addon_job)
+		{
+			v.active = true;
+			std::lock_guard lock(g_addon_job->mutex);
+			v.title = g_addon_job->title;
+			if (const auto& transfer = g_addon_job->transfer)
+			{
+				v.can_cancel = transfer->state.load() == games_net::phase::receiving;
+				const u64 bytes = transfer->received.load(), size = transfer->total.load();
+				v.total = size ? 1000 : 0;
+				v.done = size ? static_cast<u32>(std::min(bytes, size) * 1000 / size) : 0;
+				v.detail = std::to_string(bytes >> 20) + " MB downloaded";
+				if (size) v.detail += " of " + std::to_string((size + 1048575) >> 20) + " MB";
+			}
+			else v.detail = "Keep the drive connected.";
 		}
 		else if (g_installing && g_link_prompt)
 		{
@@ -4874,6 +4928,12 @@ namespace uwp_frontend
 
 	void cancel_download()
 	{
+		if (g_installing && g_addon_job)
+		{
+			std::lock_guard lock(g_addon_job->mutex);
+			if (g_addon_job->transfer) g_addon_job->transfer->cancel();
+			return;
+		}
 		if (g_uninstalling) return;
 		if (g_installing && g_link_prompt && !g_link_prompt->guide_title.empty())
 		{
@@ -5136,6 +5196,8 @@ namespace uwp_frontend
 			return version;
 		}
 
+#include "uwp_addon_manager.inc"
+
 		bool game_uses_rpcn()
 		{
 			return g_game_settings && g_game_settings->cfg->net.net_active == np_internet_status::enabled &&
@@ -5391,7 +5453,7 @@ namespace uwp_frontend
 							g_game_settings->patches_listed = false;
 					}
 					g_game_settings_serial++;
-					if (manual || (r == uwp_patches::result::updated && g_game_settings))
+					if (manual)
 						post_modal(r == uwp_patches::result::failed ? "Patches not downloaded" : "Patches", message);
 				});
 			});
@@ -5434,6 +5496,12 @@ namespace uwp_frontend
 			start_patch_download(false); // as the desktop Patch Manager: a newer list, if there is one
 		ui_log.notice("UI: settings of %s (%s)%s", game.title, game.title_id, g_game_settings->own_file ? ", from its custom config" : g_game_settings->built_in ? ", with built-in ones" : "");
 		return true;
+	}
+
+	void open_game_addons()
+	{
+		if (g_game_settings && !g_in_game && !g_installing)
+			addons::load(g_game_settings->title_id, g_game_settings->app_version);
 	}
 
 	void close_game_settings()
@@ -5632,7 +5700,7 @@ namespace uwp_frontend
 
 	void screen_select(u32 index)
 	{
-		if (!g_ui || !g_ui->menu || g_rpcn_busy)
+		if (!g_ui || !g_ui->menu || g_rpcn_busy || g_addon_job)
 			return;
 		const std::vector<menu_item> items = g_ui->menu->build();
 		if (index < items.size() && items[index].on_select)
@@ -5641,7 +5709,7 @@ namespace uwp_frontend
 
 	void screen_back()
 	{
-		if (!g_ui || !g_ui->menu || g_rpcn_busy) return;
+		if (!g_ui || !g_ui->menu || g_rpcn_busy || g_addon_job) return;
 		auto back = g_ui->menu->back;
 		if (back) back();
 		else screen_close();
@@ -5667,7 +5735,7 @@ namespace uwp_frontend
 		v.max_len = static_cast<u32>(e.max_len);
 		switch (e.type)
 		{
-		case text_entry::kind::username: v.input_scope = "Default"; break;
+		case text_entry::kind::search: case text_entry::kind::username: v.input_scope = "Default"; break;
 		case text_entry::kind::password: v.input_scope = "Password"; break;
 		case text_entry::kind::email: v.input_scope = "EmailSmtpAddress"; break;
 		case text_entry::kind::token: v.input_scope = "Password"; break;

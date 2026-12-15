@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <new>
+#include "uwp_diagnostics.h"
 #include "uwp_heap_guard.h"
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
@@ -19,15 +20,17 @@ namespace
 	using namespace uwp_heap;
 	static_assert(MEMORY_ALLOCATION_ALIGNMENT >= 16);
 
-	HANDLE s_log = INVALID_HANDLE_VALUE;
+	constinit std::atomic<HANDLE> s_log{nullptr};
+	static_assert(std::atomic<HANDLE>::is_always_lock_free);
+	static_assert(uwp_diagnostics::counter::is_always_lock_free);
 
 	void write_log(const char* text)
 	{
-		if (s_log != INVALID_HANDLE_VALUE)
+		if (const HANDLE log = s_log.load(); log && log != INVALID_HANDLE_VALUE)
 		{
 			DWORD written;
-			WriteFile(s_log, text, static_cast<DWORD>(std::strlen(text)), &written, nullptr);
-			FlushFileBuffers(s_log);
+			WriteFile(log, text, static_cast<DWORD>(std::strlen(text)), &written, nullptr);
+			FlushFileBuffers(log);
 		}
 		OutputDebugStringA(text);
 	}
@@ -127,6 +130,41 @@ extern "C" void uwp_heap_guard_summary(char* buf, std::size_t size, unsigned top
 extern "C" void uwp_heap_guard_open_log(const wchar_t* path)
 {
 	s_log = CreateFile2(path, GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, nullptr);
+}
+
+// Best effort on the faulting thread. One fixed write to the already-open
+// file, with no allocation, exception parameters, addresses or stack data.
+extern "C" void uwp_record_native_fault(const EXCEPTION_RECORD* record) noexcept
+{
+	const auto mark = [](std::uint32_t category, const auto& line)
+	{
+		std::uint32_t unset = 0;
+		if (!uwp_diagnostics::native_failure.compare_exchange_strong(unset, category)) return;
+		const HANDLE log = s_log.load();
+		if (!log || log == INVALID_HANDLE_VALUE) return;
+		DWORD written;
+		WriteFile(log, line, static_cast<DWORD>(sizeof(line) - 1), &written, nullptr);
+	};
+	switch (record->ExceptionCode)
+	{
+	case EXCEPTION_ACCESS_VIOLATION:
+	case EXCEPTION_IN_PAGE_ERROR:
+		if (record->NumberParameters && record->ExceptionInformation[0] == 8)
+			mark(2, "native fault: execution\n");
+		else
+			mark(1, "native fault: access\n");
+		break;
+	case EXCEPTION_ILLEGAL_INSTRUCTION:
+	case EXCEPTION_PRIV_INSTRUCTION:
+		mark(2, "native fault: execution\n");
+		break;
+	case EXCEPTION_STACK_OVERFLOW:
+		mark(3, "native fault: stack\n");
+		break;
+	default:
+		mark(4, "native fault: other\n");
+		break;
+	}
 }
 
 #define RA __builtin_return_address(0)

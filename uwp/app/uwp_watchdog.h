@@ -15,7 +15,7 @@ namespace uwp_diagnostics
 	enum class event : number { none, stall, recovery, failure, interrupted, previous, test, gameplay };
 	// A long gap between observations can make a single heartbeat look
 	// healthy. Record the interval and its longest measured section. Any
-	// section can include scheduler delays. No timing runs on a game thread.
+	// section can include scheduler delays. This timer runs on the monitor.
 	enum class poll_stage : number { none, sleep, log, session, gameplay, probe, marker, other };
 	struct poll_timer
 	{
@@ -68,6 +68,48 @@ namespace uwp_diagnostics
 		}
 	};
 
+	enum class native_fault : number { none, access, execution, stack, other };
+
+	// Xbox .81+ sample[11]. Preserve the separate live RSX/wait/saver
+	// observations in [12], GPU HRESULT, pause bit and PUT/GET semantics.
+	// Bits 0..10 gated workers, 11 fence wait, 12 flush wait, 13..15 XAML
+	// phase, 16..20 seconds in that phase, 21..25 seconds in the longest
+	// poll section (both capped at 31). 26/27 latch suspend/resume for this
+	// boot, 28..30 classify a recovered unhandled native fault.
+	struct host_context
+	{
+		number gated{};
+		bool fence{}, flush{};
+		shell_phase phase{};
+		number phase_seconds{}, longest_seconds{}, lifecycle_bits{};
+		native_fault fault{};
+
+		constexpr number encode() const
+		{
+			return (std::min)(gated, 2047u) | (number(fence) << 11) | (number(flush) << 12) |
+				((number(phase) & 7u) << 13) | ((std::min)(phase_seconds, 31u) << 16) |
+				((std::min)(longest_seconds, 31u) << 21) | ((lifecycle_bits & 3u) << 26) | ((number(fault) & 7u) << 28);
+		}
+		static constexpr host_context decode(number value)
+		{
+			return {value & 2047u, bool(value & 2048u), bool(value & 4096u), shell_phase(value >> 13 & 7u),
+				value >> 16 & 31u, value >> 21 & 31u, value >> 26 & 3u, native_fault(value >> 28 & 7u)};
+		}
+	};
+
+	struct thread_stamps
+	{
+		instant now{}, frame{}, main{}, overlay{}, present{}, shell{};
+
+		// Never report an event older than this boot or the last pause.
+		// A missing stamp (e.g. the legacy shell) retains the counter fallback.
+		number age(instant stamp, number fallback, number elapsed) const
+		{
+			if (!stamp || !now) return fallback;
+			return stamp >= now ? 0u : static_cast<number>((std::min)((now - stamp) / 1000, instant(elapsed)));
+		}
+	};
+
 	struct observation
 	{
 		number frame{}, main{}, overlay{}, present{}, built{}, loaded{}, gated{}, busy{}, pending{};
@@ -77,12 +119,18 @@ namespace uwp_diagnostics
 		bool retrying{};
 		number poll_seconds{};
 		poll_stage longest_stage{};
+		thread_stamps stamps{};
+		number longest_seconds{}, transitions{};
+		bool fence{}, flush{};
+		native_fault fault{};
 
 		void finish_poll(poll_timer& timer, bool reset)
 		{
 			const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(timer.cursor - timer.previous).count();
 			poll_seconds = !reset && seconds >= 2 ? static_cast<number>(seconds) : 0u;
 			longest_stage = poll_seconds ? timer.stage : poll_stage::none;
+			longest_seconds = poll_seconds ? static_cast<number>(std::chrono::duration_cast<std::chrono::seconds>(timer.longest).count()) : 0;
+			stamps.now = millis(timer.cursor);
 			timer.reset();
 		}
 	};
@@ -92,7 +140,7 @@ namespace uwp_diagnostics
 	struct detector
 	{
 		observation last{};
-		number frame_at{}, progress_at{}, main_at{}, overlay_at{}, present_at{}, sampled_at{};
+		number frame_at{}, progress_at{}, main_at{}, overlay_at{}, present_at{}, sampled_at{}, resume_at{};
 		bool stalled{}, failed{}, seen_present{}, seen_frame{};
 		std::deque<sample> history;
 		sample current{};
@@ -102,21 +150,42 @@ namespace uwp_diagnostics
 		event tick(number now, const observation& o, bool hold, bool crashed)
 		{
 			const bool frame = last.frame != o.frame;
+			const bool lifecycle_change = o.transitions != last.transitions;
+			// A suspension that fit entirely between polls should leave its
+			// timing evidence, but it must never be counted as a 90s freeze.
+			const bool boundary = hold || lifecycle_change;
 			seen_frame |= frame;
 			const bool advanced = last.built != o.built || last.loaded != o.loaded ||
 				last.work.pdone != o.work.pdone || last.work.ptotal != o.work.ptotal ||
 				last.work.fdone != o.work.fdone || last.work.ftotal != o.work.ftotal ||
 				last.prepared != o.prepared || last.optimized != o.optimized;
-			if (frame || hold) frame_at = now;
-			if (advanced || hold) progress_at = now;
-			if (last.main != o.main || hold) main_at = now;
-			if (last.overlay != o.overlay || hold) overlay_at = now;
+			if (boundary) resume_at = now;
+			const auto elapsed = now - resume_at;
+			const auto at = [&](instant stamp, number previous, bool changed)
+			{
+				return now - o.stamps.age(stamp, changed || boundary ? 0u : now - previous, elapsed);
+			};
+			frame_at = at(o.stamps.frame, frame_at, frame);
+			if (advanced || boundary) progress_at = now;
+			main_at = at(o.stamps.main, main_at, last.main != o.main);
+			overlay_at = at(o.stamps.overlay, overlay_at, last.overlay != o.overlay);
 			if (last.present != o.present) seen_present = true;
-			if (last.present != o.present || hold) present_at = now;
+			present_at = at(o.stamps.present, present_at, last.present != o.present);
 			last = o;
 			const bool delayed = !hold && o.poll_seconds >= 2;
 			const bool late = !hold && ((seen_frame && now - frame_at >= 2) || (seen_present && now - present_at >= 2));
 			poll_context context{o.busy};
+			host_context host{o.gated};
+			host.lifecycle_bits = o.transitions & 3u;
+			host.fault = o.fault;
+			if (late || delayed || crashed)
+			{
+				host.fence = o.fence;
+				host.flush = o.flush;
+				host.phase = shell_phase(o.stamps.shell & 7u);
+				host.phase_seconds = o.stamps.age(o.stamps.shell >> 3, 0, elapsed);
+				host.longest_seconds = delayed ? o.longest_seconds : 0;
+			}
 			if (late || delayed)
 			{
 				context.waits = o.waits;
@@ -129,17 +198,17 @@ namespace uwp_diagnostics
 				context.stage = o.longest_stage;
 			}
 			current = {now, o.frame, now - frame_at, now - progress_at, now - main_at, now - overlay_at,
-				now - present_at, o.work.used_mib, o.work.limit_mib, o.built, o.loaded, o.gated, context.encode(),
+				now - present_at, o.work.used_mib, o.work.limit_mib, o.built, o.loaded, host.encode(), context.encode(),
 				o.work.pdone, o.work.ptotal, o.work.fdone, o.work.ftotal,
 				// The main loop samples PUT/GET only during a no-frame gap. Drop
 				// prior observations on progress, and retain the latest fresh
 				// reading between polls of the same uninterrupted gap.
-				hold || frame ? 0u : o.pending ? o.pending : current[17], number(hold),
+				boundary || frame ? 0u : o.pending ? o.pending : current[17], number(hold),
 				o.cached, o.prepared, o.queued, o.optimized, o.packets, o.decoded, o.output, o.errors};
 			const number previous_memory = history.empty() ? 0 : history.back()[7];
 			const number change = o.work.used_mib > previous_memory ? o.work.used_mib - previous_memory : previous_memory - o.work.used_mib;
 			const bool pressure = o.work.limit_mib && std::uint64_t{o.work.used_mib} * 100 >= std::uint64_t{o.work.limit_mib} * 85;
-			if (history.empty() || (delayed && now > sampled_at) || now - sampled_at >= 10 ||
+			if (history.empty() || ((delayed || lifecycle_change) && now > sampled_at) || now - sampled_at >= 10 ||
 				(now - sampled_at >= 2 && (late || pressure || change >= 128)))
 			{
 				sampled_at = now;
@@ -152,7 +221,7 @@ namespace uwp_diagnostics
 				failed = true;
 				return event::failure;
 			}
-			if (hold) return event::none;
+			if (boundary) return event::none;
 			// Long loading screens are common. Continued compilation suppresses a no-frame alert.
 			// The compositor also presents once a second while the game's last image is held.
 			const bool frozen = (now - frame_at >= 90 && now - progress_at >= 90) ||
@@ -176,6 +245,7 @@ namespace uwp_diagnostics
 		const auto has = [s](std::string_view term) { return s.find(term) != s.npos; };
 		number bits = 0;
 		if (has("GPU device was lost") || has("DEVICE_LOST") || has("DEVICE_REMOVED")) bits |= device_lost;
+		if (has("Vulkan device lost, the renderer will be replaced: Timeout event (VK_TIMEOUT)")) bits |= graphics | device_lost;
 		if (has("OUT_OF_HOST_MEMORY") || has("OUT_OF_DEVICE_MEMORY") || has("E_OUTOFMEMORY") || has("out of memory") || has("Out of memory") || has("out of video") ||
 			has("bad_alloc") || has("allocation failed")) bits |= memory_error;
 		if (has("PPU") || has("LLVM") || has("ppu_initialize")) bits |= ppu;
@@ -191,6 +261,17 @@ namespace uwp_diagnostics
 		return bits;
 	}
 
+	// The host exception filter emits a fixed marker to the guard log.
+	// Never classify routine guest memory faults or arbitrary log text.
+	inline native_fault read_native_fault(std::string_view log)
+	{
+		if (log == "native fault: access\n") return native_fault::access;
+		if (log == "native fault: execution\n") return native_fault::execution;
+		if (log == "native fault: stack\n") return native_fault::stack;
+		if (log == "native fault: other\n") return native_fault::other;
+		return native_fault::none;
+	}
+
 	// Only classify explicit failures in the just-rotated logs. Ordinary boot
 	// settings, shader/cache progress and unrelated historical logs are not faults.
 	inline number recovered_faults(std::string_view core, std::string_view mesa, std::string_view heap)
@@ -203,7 +284,11 @@ namespace uwp_diagnostics
 			if (line.starts_with("·F ") && line.find("PAT:") == line.npos)
 				bits |= fatal | classify(line);
 			else if (line.starts_with("·E "))
-				bits |= classify(line) & (memory_error | device_lost | link_error | stop_timeout);
+			{
+				const auto found = classify(line);
+				bits |= found & (memory_error | device_lost | link_error | stop_timeout);
+				if (found & device_lost) bits |= found & graphics;
+			}
 			if (nl == core.npos) break;
 			core.remove_prefix(nl + 1);
 		}
@@ -214,6 +299,7 @@ namespace uwp_diagnostics
 			bits |= memory_error | graphics;
 		if (heap.starts_with("heap guard: "))
 			bits |= heap_error | (classify(heap) & memory_error);
+		if (read_native_fault(heap) != native_fault::none) bits |= fatal;
 		return bits;
 	}
 
@@ -364,10 +450,28 @@ namespace uwp_diagnostics
 		return offset;
 	}
 
-	// Keep the interrupted event, original ID, build and samples. Only merge flag bits.
-	inline std::string with_faults(std::string checkpoint, number extra)
+	// Preserve the interrupted event, original ID, build and all observations.
+	// A native marker from .81+ annotates the final 27-column sample.
+	inline std::string with_faults(std::string checkpoint, number extra, native_fault fault = native_fault::none)
 	{
-		if (!extra || !valid(checkpoint) || checkpoint.front() != '4') return checkpoint;
+		if ((!extra && fault == native_fault::none) || !valid(checkpoint) || checkpoint.front() != '4') return checkpoint;
+		if (fault != native_fault::none)
+		{
+			extra |= fatal;
+			const auto row = checkpoint.find_last_of("|;") + 1;
+			const auto last = std::string_view(checkpoint).substr(row);
+			if (std::count(last.begin(), last.end(), ',') == 26)
+			{
+				auto first = row;
+				for (int i = 0; i < 11; ++i) first = checkpoint.find(',', first) + 1;
+				const auto end = checkpoint.find(',', first);
+				number encoded{};
+				std::from_chars(checkpoint.data() + first, checkpoint.data() + end, encoded);
+				auto host = host_context::decode(encoded);
+				host.fault = fault;
+				checkpoint.replace(first, end - first, std::to_string(host.encode()));
+			}
+		}
 		const auto from = checkpoint.find('|', 35) + 1;
 		const auto to = checkpoint.find('|', from);
 		number bits{};

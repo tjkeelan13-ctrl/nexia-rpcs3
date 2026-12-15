@@ -806,7 +806,7 @@ namespace uwp_xaml
 			{
 				// Controls behind an overlay must not take the focus: disabled controls can't have it.
 				set_enabled(pivot_ctl, menu_visible && !dialog && !job_visible && !pause_open && !game_cfg_open && !loading_shown && !error_shown && !screen_open && !text_open());
-				set_enabled(pause_scroll_ctl, !dialog && !screen_open && !text_open());
+				set_enabled(pause_scroll_ctl, !dialog && !screen_open && !text_open() && !job_visible);
 				set_enabled(screen_scroll_ctl, !dialog && !job_visible && !text_open());
 				const bool text_enabled = !dialog && !job_visible;
 				set_enabled(text_field_ctl, text_enabled);
@@ -833,6 +833,8 @@ namespace uwp_xaml
 			std::string subtitle(const uwp_frontend::game_view& g)
 			{
 				std::string sub = g.title_id.empty() || g.title_id == "?" ? g.kind : g.title_id + "  ·  " + g.kind;
+				if (!g.update.empty())
+					sub = g.update + "  ·  " + sub;
 				if (!g.source.empty())
 					sub += "  ·  " + g.source;
 				return sub;
@@ -884,7 +886,7 @@ namespace uwp_xaml
 				set_text(t_detail_title, g.title);
 				set_text(t_detail_id, g.title_id == "?" ? std::string() : g.title_id);
 				set_text(t_detail_kind, g.kind);
-				set_text(t_detail_version, g.version);
+				set_text(t_detail_version, g.update.empty() ? g.version : g.version + "  ·  " + g.update);
 				set_text(t_detail_source, g.source);
 				set_text(t_detail_actions, g.can_uninstall ? "A  Start       X  Uninstall" : "A  Start");
 				const com<IImageSource> src = icon_source(g.icon);
@@ -964,7 +966,7 @@ namespace uwp_xaml
 				{
 					sig += g.path;
 					sig += '\x1f';
-					sig += g.title;
+					sig += g.title + "\x1f" + g.version + "\x1f" + g.update;
 					sig += g.can_uninstall ? "+" : "-";
 					sig += '\x1e';
 				}
@@ -1367,6 +1369,7 @@ namespace uwp_xaml
 					sig += '\x1f' + item.label + '\x1e' + item.detail;
 				if (sig == screen_sig)
 					return;
+				if (!screen_sig.empty() && !screen_sig.starts_with(sv->title + '\x1f')) screen_last = 0;
 				screen_sig = std::move(sig);
 
 				set_text(t_screen_title, sv->title);
@@ -1566,6 +1569,7 @@ namespace uwp_xaml
 					return;
 				children->Clear();
 				std::vector<std::string> groups;
+				if (game_cfg_open) groups.emplace_back("DLC & Updates");
 				for (const auto& v : game_cfg_open ? uwp_frontend::get_game_settings() : uwp_frontend::get_settings())
 				{
 					if (v.in_game && !v.section.empty() && std::find(groups.begin(), groups.end(), v.section) == groups.end())
@@ -1577,7 +1581,7 @@ namespace uwp_xaml
 					std::wstring markup = k_xaml_pause_entry;
 					replace_all(markup, L"$LABEL$", xml_text(g));
 					// Segoe MDL2 Assets glyphs, as Windows' own Settings app uses them.
-					const wchar_t* glyph = g == "Video" ? L"&#xE7F4;" : g == "Audio" ? L"&#xE767;" : g == "Stats overlay" ? L"&#xE9D9;"
+					const wchar_t* glyph = g == "DLC & Updates" ? L"&#xE896;" : g == "Video" ? L"&#xE7F4;" : g == "Audio" ? L"&#xE767;" : g == "Stats overlay" ? L"&#xE9D9;"
 						: g == "Notifications" ? L"&#xEA8F;" : g == "Input" ? L"&#xE7FC;" : g == "Debug" ? L"&#xEBE8;" : g.starts_with("Advanced") ? L"&#xE950;"
 						: g == "CPU" ? L"&#xE964;" : g == "Network" ? L"&#xE968;" : g == "Patches" ? L"&#xE90F;" : L"&#xE713;";
 					replace_all(markup, L"$GLYPH$", glyph);
@@ -1589,7 +1593,12 @@ namespace uwp_xaml
 					int64_t token = 0;
 					button->add_Click(make_handler<routed_handler>([this, g](IInspectable*, IRoutedEventArgs*)
 					{
-						show_pause_page(pause_page::group, g);
+						if (game_cfg_open && g == "DLC & Updates")
+						{
+							screen_last = 0;
+							uwp_frontend::open_game_addons();
+						}
+						else show_pause_page(pause_page::group, g);
 					}).get(), &token);
 					children->Append(el.get());
 					if (!focus || g == from)

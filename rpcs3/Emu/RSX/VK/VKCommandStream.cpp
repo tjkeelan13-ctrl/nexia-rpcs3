@@ -13,6 +13,7 @@
 #include "uwp/app/uwp_diagnostics.h"
 #include "vkutils/shared.h"
 #include "vkutils/device.h"
+#include <mutex>
 #endif
 
 namespace vk
@@ -33,8 +34,14 @@ namespace vk
 		if (result == VK_ERROR_DEVICE_LOST) bits |= uwp_diagnostics::device_lost;
 		if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) bits |= uwp_diagnostics::memory_error;
 		uwp_diagnostics::flags.fetch_or(bits);
+		// vkQueueSubmit failures already close the gate. A failed reset
+		// must also block submission with a potentially signalled fence.
+		{
+			std::lock_guard lock(g_submit_mutex);
+			if (g_render_device) g_render_device->uwp_submits.reject(result);
+		}
 		if (!g_render_device || !g_render_device->is_lost())
-			die_with_error(result, "UWP Vulkan queue submission failed. Requesting renderer recovery.");
+			die_with_error(result, "UWP Vulkan submission or fence failed. Requesting renderer recovery.");
 	}
 #endif
 

@@ -10,7 +10,7 @@ def main():
     names = {"uwp_rpcn_protection.cpp", "uwp_rpcn_recovery.cpp", "uwp_rpcn.cpp", "rpcn_config.cpp", "rpcn_client.cpp", "uwp_lbp_patchwork.cpp",
              "uwp_diagnostics.cpp", "uwp_link_inbox.cpp", "qrcodegen.c", "ISO.cpp", "uwp_game_download.cpp", "uwp_firmware.cpp", "uwp_frontend.cpp", "uwp_main.cpp", "uwp_xaml.cpp",
              "uwp_patches.cpp", "uwp_update.cpp", "uwp_input.cpp", "system_utils.cpp", "JITLLVM.cpp", "cellDmuxPamf.cpp",
-             "uwp_heap_guard.cpp", "uwp_d3d12_watch.cpp",
+             "Thread.cpp", "uwp_heap_guard.cpp", "uwp_d3d12_watch.cpp",
              "cellVpost.cpp", "RSXZCULL.cpp", "VKCommandStream.cpp", "sync.cpp", "VKPipelineCompiler.cpp", "VKProgramPipeline.cpp", "PPUThread.cpp", "sys_rsx.cpp", "BufferUtils.cpp",
              "PadHandler.cpp", "pad_types.cpp", "cellPad.cpp", "RSXFIFO.cpp", "cellJpgDec.cpp", "cellSaveData.cpp",
              "RSXThread.cpp", "RSXDisplayEngine.cpp", "cellAudio.cpp", "XAudio2Backend.cpp", "lv2.cpp", "sys_fs.cpp", "nv406e.cpp",

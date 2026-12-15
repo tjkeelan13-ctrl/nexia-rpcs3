@@ -10,6 +10,8 @@
 #include "Emu/RSX/uwp_rsx_sampler.h"
 
 #ifdef RPCS3_UWP
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_rsx_transfer.h"
 #include <chrono>
 #include <thread>
 #endif
@@ -171,9 +173,18 @@ namespace vk
 		}
 	}
 
+#ifdef RPCS3_UWP
+	void uwp_reject_submission(VkResult result);
+#endif
+
 	void fence::reset()
 	{
+#ifdef RPCS3_UWP
+		if (const auto status = vkResetFences(owner, 1, &handle); status != VK_SUCCESS)
+			uwp_reject_submission(status);
+#else
 		vkResetFences(owner, 1, &handle);
+#endif
 		flushed.release(false);
 	}
 
@@ -184,10 +195,40 @@ namespace vk
 
 	void fence::wait_flush()
 	{
+#ifdef RPCS3_UWP
+		if (flushed) return;
+		uwp_rsx::activity waiting(uwp_diagnostics::flush_waits);
+		// Keep ordinary handoffs on the original low-latency spin path.
+		const u64 start = get_system_time();
+		do
+		{
+			for (unsigned n = 0; n < 128; ++n)
+			{
+				if (flushed) return;
+				utils::pause();
+			}
+		}
+		while (get_system_time() - start < 2'000);
+
+		// The offloader still owns a pointer to this fence. Do not poll
+		// Vulkan, read uwp_submission or let a caller recycle the buffer
+		// until the producer publishes its result. Give it CPU time.
+		bool reported = false;
+		while (!flushed)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			if (!reported && !flushed && get_system_time() - start >= 10'000'000)
+			{
+				uwp_diagnostics::flags.fetch_or(uwp_diagnostics::graphics);
+				reported = true;
+			}
+		}
+#else
 		while (!flushed)
 		{
 			utils::pause();
 		}
+#endif
 	}
 
 	fence::operator bool() const
@@ -576,6 +617,33 @@ namespace vk
 		u64 start = get_system_time();
 		~uwp_fence_wait_timer() { g_uwp_fence_wait_us += get_system_time() - start; g_uwp_fence_waits++; }
 	};
+
+	void acquire_global_submit_lock();
+	void release_global_submit_lock();
+
+	VkResult finish_pending_fence(fence* pFence, VkResult status)
+	{
+		uwp_rsx::activity waiting(uwp_diagnostics::fence_waits);
+		return uwp_vk::finish_pending(status, VK_TIMEOUT, VK_ERROR_DEVICE_LOST, [&]
+		{
+			// One final bounded grace period for a live frame. A DMA wait
+			// has its own retry and quarantine policy and never comes here.
+			return uwp_vk::recheck_timeout(vkWaitForFences(pFence->owner, 1, &pFence->handle, VK_TRUE, 1'000'000'000ull),
+				VK_NOT_READY, VK_TIMEOUT, [&] { return vkGetFenceStatus(pFence->owner, pFence->handle); });
+		}, [](VkResult result)
+		{
+			die_with_error(result);
+		}, [&]
+		{
+			// Recovery marks the renderer lost but the driver can still be
+			// executing. Serialize the same drain used in renderer teardown
+			// before resetting the buffer or advancing its completion tag.
+			acquire_global_submit_lock();
+			const auto idle = vkDeviceWaitIdle(pFence->owner);
+			release_global_submit_lock();
+			ensure(idle == VK_SUCCESS || idle == VK_ERROR_DEVICE_LOST);
+		});
+	}
 #endif
 
 	VkResult wait_for_fence(fence* pFence, u64 timeout)
@@ -588,22 +656,23 @@ namespace vk
 		if (pFence->uwp_submission != VK_SUCCESS)
 			return pFence->uwp_submission;
 
+		uwp_rsx::activity waiting(uwp_diagnostics::fence_waits);
 		if (!timeout)
 		{
 			const auto result = uwp_vk::wait_accepted(pFence->uwp_submission, VK_NOT_READY, VK_TIMEOUT,
 				[&]
 				{
-					const VkResult status = vkGetFenceStatus(*g_render_device, pFence->handle);
+					const VkResult status = vkGetFenceStatus(pFence->owner, pFence->handle);
 					if (status == VK_NOT_READY) utils::pause();
 					return status;
 				},
-				[&] { return vkWaitForFences(*g_render_device, 1, &pFence->handle, VK_FALSE, 10'000'000ull); });
-			if (result != VK_SUCCESS)
-				die_with_error(result);
-			return result;
+				[&] { return vkWaitForFences(pFence->owner, 1, &pFence->handle, VK_FALSE, 10'000'000ull); });
+			return result == VK_SUCCESS ? result : finish_pending_fence(pFence, result);
 		}
-#endif
 
+		return uwp_vk::recheck_timeout(vkWaitForFences(pFence->owner, 1, &pFence->handle, VK_FALSE, timeout * 1000ull),
+			VK_NOT_READY, VK_TIMEOUT, [&] { return vkGetFenceStatus(pFence->owner, pFence->handle); });
+#else
 		if (timeout)
 		{
 			return vkWaitForFences(*g_render_device, 1, &pFence->handle, VK_FALSE, timeout * 1000ull);
@@ -625,6 +694,7 @@ namespace vk
 
 			return VK_SUCCESS;
 		}
+#endif
 	}
 
 	VkResult wait_for_event(event* pEvent, u64 timeout)

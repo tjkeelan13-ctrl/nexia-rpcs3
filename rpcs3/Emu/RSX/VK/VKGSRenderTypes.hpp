@@ -148,9 +148,14 @@ namespace vk
 			case VK_NOT_READY:
 				return false;
 			default:
+#ifdef RPCS3_UWP
+				vk::finish_pending_fence(m_submit_fence, status);
+				break;
+#else
 				// A lost device never signals the fence. Retire the work so that waiters are released.
 				if (vk::die_with_error(status)) break;
 				return false;
+#endif
 			}
 
 			lock.upgrade();
@@ -181,7 +186,7 @@ namespace vk
 				return VK_SUCCESS;
 			}
 
-			const auto ret = vk::wait_for_fence(m_submit_fence, timeout);
+			auto ret = vk::wait_for_fence(m_submit_fence, timeout);
 #ifdef RPCS3_UWP
 			if (m_submit_fence->uwp_submission != VK_SUCCESS)
 			{
@@ -194,7 +199,11 @@ namespace vk
 				}
 				return ret;
 			}
-#endif
+			// Untimed waits already perform this check. A timed wait can
+			// expire with the GPU still using the fence and command buffer.
+			if (timeout && ret != VK_SUCCESS)
+				ret = vk::finish_pending_fence(m_submit_fence, ret);
+#else
 			switch (ret)
 			{
 			case VK_SUCCESS:
@@ -205,6 +214,7 @@ namespace vk
 				if (vk::die_with_error(ret)) break;
 				return ret;
 			}
+#endif
 
 			lock.upgrade();
 

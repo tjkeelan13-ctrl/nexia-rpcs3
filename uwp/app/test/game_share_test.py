@@ -11,7 +11,53 @@ from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "share"))
-from NexiaGameShare import Disc, File, Library, Node, EXTENT, SECTOR, records
+from NexiaGameShare import Disc, File, Library, Node, EXTENT, SECTOR, matching_licenses, records
+
+
+def add_on(directory):
+    cid = "UP9000-BCUS12345_00-TESTCONTENT00001"
+    pkg = directory / "Extra Costume.pkg"
+    rap = directory / (cid + ".rap")
+    payload = bytearray(512)
+    payload[:8] = b"\x7fPKG\x80\0\0\1"
+    payload[24:32] = len(payload).to_bytes(8, "big")
+    payload[48:84] = cid.encode()
+    struct.pack_into(">III", payload, 8, 192, 2, 24)
+    struct.pack_into(">IIIIII", payload, 192, 2, 4, 4, 3, 4, 4)
+    for pos in (0, 4, 7, 8, 12, 16, 24, 48, 84, 196, 203, 215):
+        invalid = bytearray(payload)
+        invalid[pos] = 0xff
+        pkg.write_bytes(invalid)
+        assert not File(pkg).content_id
+    pkg.write_bytes(payload)
+    package = File(pkg)
+    assert package.content_id == cid
+    unrelated = directory / "UP9000-BCUS12345_00-TESTCONTENT00002.rap"
+    unrelated.write_bytes(bytes(16))
+    assert not matching_licenses([package])
+    rap.symlink_to(unrelated)
+    assert not matching_licenses([package])
+    rap.unlink()
+    for length in (15, 17, 32):
+        rap.write_bytes(b"0" * length)
+        assert not matching_licenses([package])
+    rap.write_bytes(bytes(range(16)))
+    try:
+        File(rap)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("RAP exposed without opt-in")
+    with Library("127.0.0.1", [package]) as server:
+        assert b".rap" not in server.index and len(server.sources) == 1
+    duplicate = directory / "copy"
+    duplicate.mkdir()
+    (duplicate / "Second.pkg").write_bytes(payload)
+    (duplicate / rap.name).write_bytes(bytes(16))
+    assert not matching_licenses([package, File(duplicate / "Second.pkg")])
+    licenses = matching_licenses([package, package])
+    assert len(licenses) == 1 and licenses[0].path == rap
+    return [package, *licenses]
 
 
 def read_iso(path):
@@ -87,7 +133,7 @@ def run(client):
             raise AssertionError("Key exposed without opt-in")
         image = Disc(game / "PS3_GAME")
         received = Path(tmp) / "received.iso"
-        with Library("127.0.0.1", [image]) as server:
+        with Library("127.0.0.1", [image, *add_on(Path(tmp))]) as server:
             Thread(target=server.serve_forever, daemon=True).start()
             try:
                 address = f"127.0.0.1:{server.server_port}"

@@ -19,6 +19,8 @@
 #ifdef RPCS3_UWP
 #include "Emu/RSX/uwp_rsx_wake.h"
 #include "Emu/CPU/CPUThread.h"
+#include "uwp/app/uwp_pacing.h"
+#include "uwp/app/uwp_gpu_submit.h"
 #include "uwp/app/uwp_rsx_inputs.h"
 #endif
 #include "Emu/RSX/Core/RSXRendererFactory.h"
@@ -2804,7 +2806,17 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore 
 	// Workaround for deadlock occuring during RSX offloader fault
 	// TODO: Restructure command submission infrastructure to avoid this condition
 	const bool sync_success = g_fxo->get<rsx::dma_manager>().sync();
+#ifdef RPCS3_UWP
+	// LBP2's frame handoff immediately needs queue order for the readback
+	// fence. Avoid bouncing the submit through a worker and spinning for it.
+	// Use the same path for the resize fence, which is waited immediately.
+	// Apply this to the whole group so the primary cannot overtake a signal.
+	const bool immediate = pFence || (m_current_frame && m_current_frame->swap_command_buffer == m_current_command_buffer);
+	const VkBool32 force_flush = uwp_vk::submit_inline(sync_success,
+		uwp_pacing::assist_lbp2.load(std::memory_order_relaxed), immediate);
+#else
 	const VkBool32 force_flush = !sync_success;
+#endif
 
 	if (vk::test_status_interrupt(vk::heap_dirty))
 	{
@@ -3203,9 +3215,10 @@ bool VKGSRender::on_renderctl(u32 request_code, void* args)
 	{
 	case vk::rctrl_queue_submit:
 	{
-		const auto packet = reinterpret_cast<vk::queue_submit_t*>(args);
-		vk::queue_submit(packet);
-		free(packet);
+		// VKCommandStream transfers a new queue_submit_t to the offloader.
+		// On Xbox the guarded operator new returns an interior pointer.
+		const std::unique_ptr<vk::queue_submit_t> packet(static_cast<vk::queue_submit_t*>(args));
+		vk::queue_submit(packet.get());
 		return true;
 	}
 	default:

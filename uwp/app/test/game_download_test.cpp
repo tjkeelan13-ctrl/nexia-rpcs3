@@ -22,6 +22,22 @@ int main(int argc, char** argv)
 	assert(read_sidecar(games[0].key_url) == "00112233445566778899AABBCCDDEEFF");
 	assert(read_sidecar(base + "/invalid.key").empty());
 	assert(read_sidecar(base + "/oversize.key").empty());
+	assert(read_sidecar(games[0].key_url, true).empty());
+	assert(read_sidecar(base + "/short.rap", true).empty());
+	assert(read_sidecar(base + "/long.rap", true).empty());
+	progress shared;
+	std::vector<entry> addons;
+	assert(browse(base + "/addons", shared, addons).empty() && addons.size() == 5);
+	assert(addons[0].name == "Ambiguous.pkg" && !addons[0].content_id.empty() && addons[0].license_url.empty());
+	assert(addons[1].name == "Demo.iso" && addons[1].content_id.empty() && addons[1].license_url.empty());
+	assert(addons[2].name == "Invalid.pkg" && addons[2].content_id.empty() && addons[2].license_url.empty());
+	assert(addons[3].name == "Remote.pkg" && !addons[3].content_id.empty() && addons[3].license_url.empty());
+	assert(addons[4].content_id == "UP9000-BCUS12345_00-TESTCONTENT00001");
+	assert(addons[4].license_url == "http://" + base + "/addons/" + addons[4].content_id + ".RAP");
+	assert(read_sidecar(addons[4].license_url, true).empty());
+	assert(read_sidecar(addons[4].license_url).empty());
+	progress only_licenses;
+	assert(!browse(base + "/licenses", only_licenses, addons).empty() && addons.empty());
 	progress large;
 	std::vector<entry> bad;
 	assert(!browse(base + "/too-large", large, bad).empty() && bad.empty());
@@ -45,6 +61,19 @@ int main(int argc, char** argv)
 	assert(download(games[1].url + "?key=private", package, plenty, save, type).empty());
 	assert(type == format::pkg && output.size() == 512);
 	output.clear();
+
+	progress retry;
+	const auto before = writes;
+	assert(download(base + "/first%20file.pkg?part=1&sig=AZ%2b+6", retry, plenty, save, type).empty());
+	assert(type == format::pkg && output.size() == 512 && retry.received == 512 && writes == before + 1);
+	output.clear();
+	progress permanent;
+	const auto rejected = download(base + "/permanent?secret", permanent, plenty, save, type);
+	assert(rejected.find("400") != std::string::npos && rejected.find("secret") == std::string::npos);
+	assert(type == format::unknown && output.empty() && permanent.received == 0);
+	progress forbidden;
+	assert(!download(base + "/forbidden", forbidden, plenty, save, type).empty());
+	assert(read_sidecar(base + "/denied.rap", true).empty());
 
 	for (const std::string path : {"/badcrc.zip", "/damaged.zip", "/multi.zip", "/text.zip", "/partial", "/truncated", "/wrong-size", "/wrong-platform", "/web", "/redirect", "/empty", "/missing", "/no-size"})
 	{

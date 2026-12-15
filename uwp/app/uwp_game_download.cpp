@@ -1,4 +1,5 @@
 #include "uwp_game_download.h"
+#include "uwp_addon_scan.h"
 #include "uwp_game_location.h"
 #include "uwp_tls.h"
 #include "uwp_disc_zip.h"
@@ -6,8 +7,11 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
+#include <map>
 #include <memory>
 #include <string_view>
+#include <thread>
 #include <curl/curl.h>
 
 namespace uwp_game_download
@@ -71,11 +75,22 @@ namespace uwp_game_download
 			return true;
 		}
 
+		std::string extension(std::string_view name)
+		{
+			const auto dot = name.rfind('.');
+			if (dot == name.npos || name.size() - dot > 5) return {};
+			std::string ext(name.substr(dot));
+			for (char& ch : ext)
+				if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+			return ext;
+		}
+
 		// Read only simple same-directory links from an HTTP file index. Never execute HTML,
 		// follow an index's external links, or use a remote filename for local storage.
 		void read_index(std::string_view page, const std::string& base, std::vector<entry>& games)
 		{
 			std::vector<entry> keys;
+			std::map<std::string, std::string> licenses;
 			while (!page.empty())
 			{
 				const auto pos = page.find("href="sv);
@@ -112,23 +127,51 @@ namespace uwp_game_download
 					name += static_cast<char>(c);
 					if (i + 1 != n || name.size() < 5)
 						continue;
-					const auto dot = name.rfind('.');
-					if (dot == name.npos) continue;
-					std::string ext = name.substr(dot);
-					for (char& ch : ext)
-						if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+					const auto ext = extension(name);
 					const bool key = ext == ".dkey" || ext == ".key";
-					if (!key && ext != ".iso" && ext != ".pkg" && ext != ".zip")
+					if (!key && ext != ".iso" && ext != ".pkg" && ext != ".zip" && ext != ".rap")
 						continue;
-					auto& dest = key ? keys : games;
-					if (dest.size() >= 128) continue;
 					std::string url = base + std::string(link);
-					if (prepare(url, false) && std::none_of(dest.begin(), dest.end(), [&](const entry& e) { return e.url == url; }))
-						dest.push_back({std::move(name), std::move(url)});
+					if (!prepare(url, false)) continue;
+					if (ext == ".rap")
+					{
+						const auto id = uwp_addon::license_id(name);
+						if (id.empty()) continue;
+						if (auto it = licenses.find(id); it != licenses.end())
+						{
+							if (it->second != url) it->second.clear(); // Ambiguous matches stay disabled.
+						}
+						else if (licenses.size() < 128)
+							licenses.emplace(id, std::move(url));
+						continue;
+					}
+					auto& dest = key ? keys : games;
+					if (dest.size() >= 128 || std::any_of(dest.begin(), dest.end(), [&](const entry& e) { return e.url == url; }))
+						continue;
+					auto& item = dest.emplace_back(entry{std::move(name), std::move(url)});
+					if (ext == ".pkg")
+					{
+						// Nexia Game Share reads the header. Plain file listings may have an ID.pkg filename.
+						constexpr auto marker = " data-ps3-content=\""sv;
+						auto id = std::string_view(item.name).substr(0, item.name.size() - ext.size());
+						if (page.starts_with(marker))
+						{
+							id = page.substr(marker.size());
+							const auto end = id.find('"');
+							if (end == id.npos) continue;
+							id = id.substr(0, end);
+						}
+						if (uwp_addon::valid_id(id)) item.content_id = id;
+					}
 				}
 			}
 			for (auto& game : games)
 			{
+				if (extension(game.name) == ".pkg")
+				{
+					if (auto it = licenses.find(game.content_id); it != licenses.end()) game.license_url = it->second;
+					continue;
+				}
 				const auto stem = game.name.substr(0, game.name.rfind('.'));
 				for (const auto& key : keys)
 				{
@@ -300,13 +343,31 @@ namespace uwp_game_download
 			curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
 			curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, cancelled);
 			curl_easy_setopt(c, CURLOPT_XFERINFODATA, &t.prog);
-			const auto result = curl_easy_perform(c);
+			auto result = curl_easy_perform(c);
 			long status = 0;
 			curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+			// Some sources reject the first GET but accept a second request for the
+			// same address. Try once on a fresh connection, preserving signed URLs.
+			// Never replay after accepting data, on cancellation, or for keys/licenses.
+			const bool retry = !t.sidecar && status == 400 && result == CURLE_HTTP_RETURNED_ERROR &&
+				!t.prog.received.load() && t.error.empty() && t.prog.state.load() == phase::receiving;
+			if (retry)
+			{
+				std::this_thread::sleep_for(250ms);
+				if (t.prog.state.load() == phase::receiving)
+				{
+					curl_easy_setopt(c, CURLOPT_FRESH_CONNECT, 1L);
+					curl_easy_setopt(c, CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
+					result = curl_easy_perform(c);
+					curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+				}
+			}
 			if (t.prog.state.exchange(phase::checking) == phase::cancelled)
 				return "Download cancelled.";
 			if (!t.error.empty())
 				return t.error;
+			if (retry && status == 400)
+				return "The server rejected the address twice (HTTP 400). Check the address or send a fresh direct link.";
 			if (status && status != 200)
 				return "Server returned HTTP " + std::to_string(status) + ". Check the address and access to the file.";
 			if (result != CURLE_OK || status != 200)
@@ -317,7 +378,7 @@ namespace uwp_game_download
 		}
 	}
 
-	std::string read_sidecar(std::string url)
+	std::string read_sidecar(std::string url, bool license)
 	{
 		if (url.empty()) return {};
 		progress state;
@@ -325,6 +386,7 @@ namespace uwp_game_download
 		transfer t{state, unused, 0, true, true};
 		if (!fetch(url, t).empty()) return {};
 		if (t.buffer.size() == 16) return t.buffer;
+		if (license || extension(url) == ".rap") return {};
 		while (t.buffer.size() > 32 && (t.buffer.back() == '\r' || t.buffer.back() == '\n')) t.buffer.pop_back();
 		if (t.buffer.size() != 32 || t.buffer.find_first_not_of("0123456789abcdefABCDEF") != t.buffer.npos) return {};
 		return t.buffer;

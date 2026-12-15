@@ -1393,6 +1393,7 @@ namespace
 			// Serve main-thread requests for as long as the app lives (shutdown needs them too).
 			for (u32 ticks = 1;; ticks++)
 			{
+				uwp_diagnostics::main_beat.beat();
 				++uwp_diagnostics::main_loop;
 				run_main_thread_queue();
 				Sleep(10);
@@ -1900,7 +1901,9 @@ namespace
 		bool have_frame = false, upload = false, trim = false;
 		u64 serial = 0;
 		{
+			uwp_diagnostics::enter_shell(uwp_diagnostics::shell_phase::frame_lock);
 			std::lock_guard lock(g_frame_mutex);
+			uwp_diagnostics::enter_shell(uwp_diagnostics::shell_phase::acquire);
 			if (generation != g_display_generation)
 			{
 				generation = g_display_generation;
@@ -2371,6 +2374,8 @@ namespace
 	// Presents the emulator's frames into the XAML game panel while a game boots or runs.
 	DWORD WINAPI xaml_render_thread(void*)
 	{
+		using uwp_diagnostics::enter_shell;
+		using uwp_diagnostics::shell_phase;
 		const xaml_gfx& g = g_xaml_gfx;
 		static const float dark[4] = {0.08f, 0.085f, 0.105f, 1};
 		bool was_in_game = false;
@@ -2382,6 +2387,7 @@ namespace
 		for (;;)
 		{
 			// Holding View + Menu opens the pause menu (checked here, between frames).
+			enter_shell(shell_phase::controller);
 			if (uwp_frontend::poll_pause_combo())
 				uwp_xaml::request_pause_menu();
 
@@ -2395,6 +2401,7 @@ namespace
 				g_xaml_frame_live = false;
 				was_in_game = false;
 				presented_serial.reset();
+				enter_shell(shell_phase::idle);
 				Sleep(33);
 				continue;
 			}
@@ -2411,11 +2418,14 @@ namespace
 			if (!new_game && (st == shell_state::running || st == shell_state::booting)
 				&& presented_serial == display_serial && std::chrono::steady_clock::now() < refresh_at)
 			{
+				enter_shell(shell_phase::frame_lock);
 				std::unique_lock lock(g_frame_mutex);
+				enter_shell(shell_phase::waiting_frame);
 				g_frame_ready.wait_for(lock, std::chrono::milliseconds(16), [&] { return g_frame_serial != game.serial; });
 				continue;
 			}
 
+			enter_shell(shell_phase::copy);
 			if (game.have_frame)
 			{
 				uwp_rsx::activity copying(uwp_rsx::shell_copies);
@@ -2435,11 +2445,14 @@ namespace
 			}
 			HRESULT hr_present;
 			{
+				enter_shell(shell_phase::present);
 				uwp_rsx::activity presenting(uwp_rsx::shell_presents);
 				hr_present = g.sc->Present(1, 0);
 			}
+			enter_shell(shell_phase::idle);
 			if (hr_present == S_OK)
 			{
+				uwp_diagnostics::present_beat.beat();
 				++uwp_diagnostics::presents;
 				presented_serial = display_serial;
 				refresh_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -2579,10 +2592,16 @@ namespace
 			CloseHandle(CreateThread(nullptr, 16 * 1024 * 1024, emulator_thread, nullptr, 0, nullptr));
 			CloseHandle(CreateThread(nullptr, 1024 * 1024, xaml_render_thread, nullptr, 0, nullptr));
 		};
-		h.poll_overlay = [](uwp_xaml::overlay_state& ov) { ++uwp_diagnostics::ui; fill_overlay_state(ov); };
+		h.poll_overlay = [](uwp_xaml::overlay_state& ov)
+		{
+			uwp_diagnostics::overlay_beat.beat();
+			++uwp_diagnostics::ui;
+			fill_overlay_state(ov);
+		};
 		h.suspending = []()
 		{
 			uwp_diagnostics::suspended = true;
+			uwp_diagnostics::lifecycle_edge(true);
 			// Capture the OS request even if the main thread cannot finish pausing.
 			sys_log.notice("UWP: suspend requested (frames %u, presents %u, DMA %u, submit %u, readback %u, shell copy %u, Present %u)",
 				uwp_diagnostics::frames.load(), uwp_diagnostics::presents.load(), uwp_rsx::dma_waits.load(),
@@ -2591,6 +2610,7 @@ namespace
 		};
 		h.resuming = []()
 		{
+			uwp_diagnostics::lifecycle_edge(false);
 			uwp_frontend::resume_game();
 			std::lock_guard lock(g_frame_mutex);
 			g_frame_timing.gap();
@@ -2779,6 +2799,7 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 				uwp_gameplay::reports.frame(last && now > last ? now - last : 0, fence_us, now - start, counts, height);
 		}
 	}
+	uwp_diagnostics::frame_beat.beat();
 	++uwp_diagnostics::frames;
 	g_frame_ready.notify_one();
 }
