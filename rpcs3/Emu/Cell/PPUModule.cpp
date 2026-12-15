@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "Emu/Cell/PPUModule.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_spu_images.h"
+#endif
 
 #include "Utilities/bin_patch.h"
 #include "Utilities/StrUtil.h"
@@ -1425,12 +1428,12 @@ static void ppu_check_patch_spu_images(const ppu_module<lv2_obj>& mod, const ppu
 
 			if (prog.p_type == 0x1u /* LOAD */ && prog.p_filesz > 0u)
 			{
+#ifndef RPCS3_UWP
 				if (prog.p_vaddr && !is_firmware && _main == &mod)
 				{
-					extern void utilize_spu_data_segment(u32 vaddr, const void* ls_data_vaddr, u32 size);
-
 					utilize_spu_data_segment(prog.p_vaddr, (elf_header + prog.p_offset), prog.p_filesz);
 				}
+#endif
 
 				sha1_update(&sha2, (elf_header + prog.p_offset), prog.p_filesz);
 			}
@@ -1490,6 +1493,34 @@ static void ppu_check_patch_spu_images(const ppu_module<lv2_obj>& mod, const ppu
 			}
 		}
 
+#ifdef RPCS3_UWP
+		if (!is_firmware)
+		{
+			uwp_spu_images::discovered.observe({Emu.GetTitleID(), Emu.GetAppVersion()}, hash);
+			const auto state = uwp_spu_images::apply(hash, {elf_header, seg.size - prefix_addr}, obj.progs,
+				uwp_spu_images::original.load(), !applied.empty(), !!Emu.DeserialManager());
+			if (state != uwp_spu_images::result::absent)
+			{
+				uwp_spu_images::record(state);
+				ppu_loader.notice("UWP SPU MLAA: %s, %s, existing patch entries=%u", uwp_spu_images::label(state), hash, applied.size());
+				if (state == uwp_spu_images::result::fast)
+				{
+					applied.push_back(0x3744);
+					applied.push_back(0x3430);
+				}
+			}
+			// Xbox warmup copies the image. Take the copy only after the regular
+			// patch engine and the optional built-in optimization have finished.
+			if (_main == &mod)
+			{
+				for (const auto& prog : obj.progs)
+				{
+					if (prog.p_type == 1u && prog.p_vaddr && prog.p_filesz)
+						utilize_spu_data_segment(prog.p_vaddr, elf_header + prog.p_offset, prog.p_filesz);
+				}
+			}
+		}
+#endif
 		if (applied.empty())
 		{
 			ppu_loader.warning("SPU executable hash: %s%s", hash, dump);
@@ -2474,6 +2505,10 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 	}
 
 	Emu.SetExecutableHash(hash);
+#ifdef RPCS3_UWP
+	uwp_spu_images::current = uwp_spu_images::result::absent;
+	uwp_spu_images::discovered.begin({Emu.GetTitleID(), Emu.GetAppVersion()});
+#endif
 
 	// Apply the patch
 	std::vector<u32> applied;

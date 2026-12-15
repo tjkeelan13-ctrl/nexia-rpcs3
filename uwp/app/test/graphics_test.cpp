@@ -1,3 +1,4 @@
+#include "uwp_spu_images.h"
 #include "uwp_graphics.h"
 #include "uwp_rsx_transfer.h"
 #include "uwp_rsx_protection.h"
@@ -403,8 +404,69 @@ static void test_sample_pairs()
 	assert(!r.enabled && !p.requested && !p.targets);
 }
 
+static void test_spu_images()
+{
+	using namespace uwp_spu_images;
+	const std::string id(mlaa_hash);
+	catalog index;
+	const key a{"BCUS98372", "01.06"}, b{"BCUS98148", "01.01"};
+	index.observe(a, id);
+	index.observe(a, id);
+	index.observe(a, "SPU-abc");
+	index.observe(a, "PPU-" + id.substr(4));
+	index.observe(a, "SPU-" + std::string(40, 'z'));
+	assert(index.snapshot(a) == hashes{id});
+	assert(index.snapshot(b).empty());
+	assert(index.snapshot({a.first, "01.33"}).empty());
+	index.observe(b, id);
+	index.begin(a);
+	assert(index.snapshot(a).empty() && index.snapshot(b) == hashes{id});
+
+	// Reproduce the segment table, never the contents, of the observed program.
+	struct segment { unsigned p_type, p_vaddr, p_filesz, p_memsz, p_offset; };
+	const std::array<segment, 4> table{{
+		{1, 0x3000, 0x8aa0, 0x8aa0, 0x100},
+		{1, 0xbb00, 0x20, 0x20, 0x8c00},
+		{1, 0xbc00, 0, 0x32170, 0x8c00},
+		{4, 0, 0x34, 0x34, 0x8c20}
+	}};
+	const std::vector<std::uint8_t> untouched(0x92b4, 0xcc);
+	auto image = untouched;
+	auto wrong = id;
+	wrong.back() = '1';
+	assert(uwp_spu_images::apply(wrong, image, table, false, false, false) == result::absent);
+	assert(uwp_spu_images::apply(id, image, table, true, false, false) == result::native);
+	assert(uwp_spu_images::apply(id, image, table, false, true, false) == result::external);
+	assert(uwp_spu_images::apply(id, image, table, false, false, true) == result::restored);
+	assert(uwp_spu_images::apply(id, std::span(image).first(0x8b9f), table, false, false, false) == result::rejected);
+	for (unsigned segment::*field : {&segment::p_type, &segment::p_offset, &segment::p_vaddr, &segment::p_filesz, &segment::p_memsz})
+	{
+		auto malformed = table;
+		++(malformed[0].*field);
+		assert(uwp_spu_images::apply(id, image, malformed, false, false, false) == result::rejected);
+	}
+	auto duplicate = table;
+	duplicate[1] = table[0];
+	assert(uwp_spu_images::apply(id, image, duplicate, false, false, false) == result::rejected);
+	assert(image == untouched);
+	assert(uwp_spu_images::apply(id, image, table, false, false, false) == result::fast);
+	auto expected = untouched;
+	const std::uint8_t r30[]{0x40, 0x80, 0, 0x1e}, r6[]{0x40, 0x80, 0, 6};
+	std::copy_n(r30, 4, expected.begin() + 0x844);
+	std::copy_n(r6, 4, expected.begin() + 0x530);
+	assert(image == expected);
+	record(result::fast);
+	record(result::fast);
+	record(result::absent);
+	assert(current == result::fast);
+	record(result::external);
+	assert(current == result::mixed);
+	current = result::absent;
+}
+
 int main()
 {
+	test_spu_images();
 	test_transform_updates();
 	test_input_trace();
 	test_hud_streams();

@@ -2294,7 +2294,12 @@ static inline void uwp_relay_stamp(u32 line, u64 stamp, const atomic_t<u32>& fla
 
 static inline void uwp_spu_dma_finished(u32 addr, u32 size)
 {
-	uwp_pacing::notify_label_write(addr, size);
+	uwp_pacing::notify_label_write(addr, size, []() -> uwp_guest_trace::writer_site
+	{
+		if (const auto cpu = get_current_cpu_thread<spu_thread>())
+			return uwp_guest_trace::writer_site::make(cpu->index, cpu->pc);
+		return {};
+	});
 	if (!size || size > 0x4000 || addr >= 0xc000'0000) return;
 	const bool graphics = uwp_pacing::watched_label.load(std::memory_order_relaxed) != 0;
 	if (!graphics && !uwp_pacing::audio_deadline.load(std::memory_order_relaxed)) return;

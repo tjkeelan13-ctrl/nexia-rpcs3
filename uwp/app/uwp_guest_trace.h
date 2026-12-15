@@ -53,6 +53,41 @@ namespace uwp_guest_trace
 	alignas(64) inline std::array<bucket, stages> buckets;
 	inline word current() { return epoch.load(std::memory_order_acquire); }
 	inline bool active() { return (current() & 1u) != 0; }
+	// The trace's local log may include the SPU worker index and its last
+	// saved code offset. Never put them in the CSV or the upload payload.
+	// The JIT may have saved the PC earlier, and queued DMA may complete on
+	// a later instruction. This identifies a writer context, not a job ID.
+	struct writer_site
+	{
+		word value{};
+		static constexpr writer_site make(word worker, word pc)
+		{
+			if (worker >= 255 || (pc & ~0x3fffcu)) return {};
+			return {((worker + 1) << 16) | (pc >> 2)};
+		}
+		constexpr word worker() const { return (value >> 16) - 1; }
+		constexpr word pc() const { return (value & 0xffffu) << 2; }
+	};
+
+	// One RSX waiter, potentially several concurrent overlapping SPU PUTs.
+	// Only the first timestamp's CAS winner publishes. The RSX never waits
+	// for attribution. Missing, late or mismatched samples stay unknown.
+	alignas(64) inline std::atomic<us> writer_sample{};
+	template<class Site>
+	inline void publish_writer(us now, Site site)
+	{
+		const word generation = current();
+		if (!(generation & 1u)) return;
+		const auto value = site().value;
+		writer_sample.store((now << 32) | (us{generation & 255u} << 24) | value, std::memory_order_relaxed);
+	}
+	inline writer_site take_writer(word stamp, word generation)
+	{
+		if (!(generation & 1u)) return {};
+		const us sample = writer_sample.exchange(0, std::memory_order_relaxed);
+		if ((sample >> 32) != stamp || ((sample >> 24) & 255u) != (generation & 255u)) return {};
+		return {static_cast<word>(sample & 0x00ffffffu)};
+	}
 	inline void stop()
 	{
 		auto e = current();
@@ -68,6 +103,7 @@ namespace uwp_guest_trace
 	{
 		stop();
 		drain();
+		writer_sample.store(0, std::memory_order_relaxed);
 		epoch.fetch_add(1, std::memory_order_release);
 	}
 	inline void record(stage which, word generation, us elapsed)
@@ -150,6 +186,40 @@ namespace uwp_guest_trace
 		word compilers{}, new_spu{}, new_pipelines{};
 		cpu_sample cpu{};
 		std::array<measurement, stages> waits{};
+		writer_site writer{};
+		us observed{};
+	};
+
+	struct writer_report
+	{
+		struct group
+		{
+			writer_site site{};
+			us count{}, total{}, peak{}, slow{};
+		};
+		std::array<group, 32> sites{};
+		us observed{}, frames{}, unknown{}, overflow{};
+
+		// One sample per frame: the longest wait before a first overlapping
+		// write. An overlapping write need not satisfy the semaphore.
+		void add(const frame& f)
+		{
+			if (!f.observed) return;
+			observed += f.observed;
+			++frames;
+			if (!f.writer.value) { ++unknown; return; }
+			for (auto& g : sites)
+			{
+				if (g.count && g.site.value != f.writer.value) continue;
+				g.site = f.writer;
+				++g.count;
+				g.total += f.label_before;
+				g.peak = std::max(g.peak, f.label_before);
+				g.slow += f.duration > 50'000;
+				return;
+			}
+			++overflow;
+		}
 	};
 
 	struct recorder

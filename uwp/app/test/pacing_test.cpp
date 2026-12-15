@@ -899,6 +899,59 @@ int main()
 			assert(checks <= 6 && count <= checks);
 		}
 	}
+	{
+		// Multiple writers, time wrap, stale reports and per-frame maxima.
+		namespace trace = uwp_guest_trace;
+		auto issue = [](word addr, us when, word worker)
+		{
+			bool sampled = false;
+			if (note_write(addr, when)) trace::publish_writer(when, [&]
+			{
+				sampled = true;
+				return trace::writer_site::make(worker, 0x1234);
+			});
+			return sampled;
+		};
+		{
+			label_watch watch;
+			watch.arm(0x2000);
+			assert(!issue(0x2000, 10, 1)); // no sampling outside a test
+		}
+		trace::start();
+		wait_clock signals;
+		timings results;
+		const us crossing = us{UINT32_MAX} - 30'000;
+		{
+			label_watch watch;
+			watch.arm(0x2000);
+			signals.enter(crossing, false, true);
+			assert(!issue(0x2004, crossing + 50, 2));
+			assert(issue(0x2000, crossing + 31'000, 0));
+			assert(!issue(0x2000, crossing + 31'001, 3));
+			signals.leave(results, crossing + 31'002);
+			assert(results.waits.writer.value && results.waits.writer.worker() == 0);
+			assert(results.waits.writer.pc() == 0x1234 && results.waits.writer_epoch == trace::current());
+		}
+		for (word i = 1; i <= 2; ++i)
+		{
+			label_watch watch;
+			watch.arm(0x2004);
+			const auto when = crossing + 100'000 * i;
+			signals.enter(when, false, true);
+			assert(issue(0x2004, when + 20'000 * i, i));
+			signals.leave(results, when + 20'000 * i + 1);
+			assert(results.waits.writer.worker() == (i == 1 ? 0u : 2u));
+		}
+		assert(results.waits.observed == 3 && results.waits.before_max == 40'000);
+		trace::publish_writer(100, [] { return trace::writer_site::make(0, 0); });
+		assert(!trace::take_writer(101, trace::current()).value);
+		trace::publish_writer(100, [] { return trace::writer_site::make(0, 0); });
+		assert(!trace::take_writer(100, trace::current() + 2).value);
+		trace::publish_writer(100, [] { return trace::writer_site::make(0, 0); });
+		trace::start();
+		assert(!trace::take_writer(100, trace::current()).value);
+		trace::stop();
+	}
 	label_history recent;
 	for (unsigned i = 0; i < 12; ++i) recent.remember(0x2000 + i * 16, 1, true);
 	assert(!recent.known(0x2000, 2) && recent.known(0x2040, 2));

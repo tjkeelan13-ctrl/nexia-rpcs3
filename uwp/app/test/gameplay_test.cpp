@@ -42,6 +42,36 @@ int main()
 		trace.add(frame{});
 		assert(trace.totals[ppu_event].total == 2000);
 		const auto table = csv(trace.rows, false);
+		writer_report writers;
+		auto& f = trace.rows[0];
+		writers.add(f);
+		assert(!writers.frames);
+		f.observed = 2;
+		writers.add(f);
+		f.writer = writer_site::make(5, 0x3fffc);
+		assert(f.writer.worker() == 5 && f.writer.pc() == 0x3fffc);
+		assert(!writer_site::make(0, 0x10a).value && !writer_site::make(0, 0x40000).value);
+		assert(!writer_site::make(255, 0).value);
+		assert(table == csv(trace.rows, false)); // writer identity remains local
+		f.label_before = 29'500;
+		f.duration = 50'000;
+		writers.add(f);
+		f.label_before = 40'500;
+		f.duration = 50'001;
+		writers.add(f);
+		assert(writers.observed == 6 && writers.frames == 3 && writers.unknown == 1);
+		const auto& primary = writers.sites[0];
+		assert(primary.site.value == f.writer.value && primary.count == 2 && primary.total == 70'000);
+		assert(primary.peak == 40'500 && primary.slow == 1);
+		for (word i = 0; i < writers.sites.size(); ++i)
+		{
+			f.writer = writer_site::make(0, i * 4);
+			writers.add(f);
+		}
+		assert(writers.overflow == 1);
+		f.writer = primary.site;
+		writers.add(f);
+		assert(primary.count == 3 && writers.overflow == 1);
 		const std::string id(32, 'a');
 		const auto wire = uwp_trace_upload::encode(id, "0.1.35.58", table);
 		assert(!wire.empty() && uwp_trace_upload::valid(wire));

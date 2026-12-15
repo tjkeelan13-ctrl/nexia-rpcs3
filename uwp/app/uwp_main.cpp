@@ -27,6 +27,7 @@
 #include "uwp_guest_trace.h"
 #include "Emu/RSX/uwp_rsx_sampler.h"
 #include "uwp_output.h"
+#include "uwp_spu_images.h"
 #include "uwp_audio.h"
 #include "uwp_recovery.h"
 #include "uwp_pacing.h"
@@ -867,6 +868,7 @@ namespace
 			}
 			// Finish telemetry before retiring the last frame and its trace.
 			uwp_pacing::end_session();
+			uwp_spu_images::current = uwp_spu_images::result::absent;
 			flush_completed_trace();
 			uwp_diagnostics::stop();
 			{
@@ -1256,6 +1258,7 @@ namespace
 			uwp_couch::classic_sticks = fs::is_file(g_local_dir + "classic_sticks");
 			uwp_pacing::standard = fs::is_file(g_local_dir + "lbp_standard_pacing");
 			uwp_pacing::classic_lbp2 = fs::is_file(g_local_dir + "lbp2_classic");
+			uwp_spu_images::original = fs::is_file(g_local_dir + uwp_spu_images::original_marker);
 			uwp_output::classic_lbp1 = fs::is_file(g_local_dir + uwp_output::classic_glass_marker);
 			uwp_output::classic_effects = fs::is_file(g_local_dir + uwp_output::classic_effects_marker);
 			{
@@ -1789,6 +1792,16 @@ namespace
 				poll[3], poll[4], poll[5], poll[6], poll[7], poll[8], poll[9], poll[10], poll[11]);
 			sys_log.always()("UWP PPU poll timing (30 s): %u us inside LV2 sleep handoff, %u deadlines reached in handoff, %u zero yields sampled (1/16), %u pending",
 				poll[12], poll[13], poll[14], poll[15]);
+		}
+		uwp_guest_trace::writer_report writers;
+		for (const auto& row : rows) writers.add(row);
+		sys_log.always()("UWP label attribution (30 s): %u waits with SPU writes in %u frames, %u unknown and %u overflow frames",
+			writers.observed, writers.frames, writers.unknown, writers.overflow);
+		for (const auto& g : writers.sites)
+		{
+			if (!g.count) break;
+			sys_log.always()("UWP longest pre-write per frame (30 s): SPU index %u, last PC 0x%05x, %u frames (%u over 50 ms), %u us mean, %u us peak",
+				g.site.worker(), g.site.pc(), g.count, g.slow, g.total / g.count, g.peak);
 		}
 		const auto csv = uwp_guest_trace::csv(rows, truncated);
 		const bool saved = fs::write_file(folder + "guest-trace.csv", fs::rewrite, csv);
@@ -2679,6 +2692,8 @@ std::string uwp_timing::pause_summary()
 		w.longest / 1000., w.fence_us / 1000., w.copy_us / 1000.,
 		w.source_us / 1000., w.idle_us / 1000., w.wait_us / 1000.,
 		w.missing_us / 1000., uwp_audio::totals.recovery.load() ? "100% tempo   Adaptive" : "Buffer", uwp_audio::totals.target_ms.load(), uwp_output::active.height);
+	if (const auto state = uwp_spu_images::current.load(); state != uwp_spu_images::result::absent)
+		fmt::append(out, "   MLAA %s", uwp_spu_images::label(state));
 	return out;
 }
 
@@ -2718,6 +2733,9 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 				sample.sync = uwp_gameplay::delta(source.detail.semaphore, m.prior.detail.semaphore);
 				sample.label_before = source.detail.waits.before_max;
 				sample.label_after = source.detail.waits.after_max;
+				sample.observed = source.detail.waits.observed;
+				if (source.detail.waits.writer_epoch == uwp_guest_trace::current())
+					sample.writer = source.detail.waits.writer;
 				sample.fence = fence_us;
 				sample.copy = now - start;
 				sample.empty = uwp_gameplay::delta(counts.empty, m.last_empty);

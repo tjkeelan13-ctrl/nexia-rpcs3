@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_lbp_online.h"
+#include "uwp_guest_trace.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -646,11 +647,12 @@ namespace uwp_pacing
 		if (changed) probe_hits.fetch_add(1, std::memory_order_relaxed);
 	}
 
-	inline void note_write(word address, us now)
+	inline bool note_write(word address, us now)
 	{
 		us expected = address;
-		watched_label.compare_exchange_strong(expected, (now << 32) | address, std::memory_order_relaxed);
+		const bool first = watched_label.compare_exchange_strong(expected, (now << 32) | address, std::memory_order_relaxed);
 		producer.signaled(now);
+		return first;
 	}
 
 	inline constexpr bool overlaps_label(word label, word address, word size)
@@ -957,6 +959,8 @@ namespace uwp_pacing
 		word wakes{}, known{}, confirmed{}, ppu{};
 		word spurs{}, assisted{};
 		word rechecks{}, second_changes{}, early{};
+		uwp_guest_trace::writer_site writer{};
+		word writer_epoch{};
 	};
 	struct timings
 	{
@@ -1031,8 +1035,13 @@ namespace uwp_pacing
 				const us before = now - start - after;
 				label_pressure.observe(before);
 				auto& w = result.waits;
+				if (!w.observed || before > w.before_max)
+				{
+					w.before_max = before;
+					w.writer_epoch = uwp_guest_trace::current();
+					w.writer = uwp_guest_trace::take_writer(stamp, w.writer_epoch);
+				}
 				++w.observed;
-				w.before_max = std::max(w.before_max, before);
 				w.after_max = std::max<us>(w.after_max, after);
 				w.before_late += before > sync_target;
 				w.after_late += after > 1'000;
