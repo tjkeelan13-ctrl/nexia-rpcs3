@@ -147,6 +147,8 @@ namespace
 	std::mutex g_frame_spare_mutex; // only the emulator side; guards g_frame_spare
 	u32 g_frame_width = 0, g_frame_height = 0;
 	u64 g_frame_serial = 0;
+	// Protected by g_frame_mutex. An in-app stop can be shorter than one UI tick.
+	u64 g_display_generation = 0;
 
 	void save_screenshot(std::vector<u8> data, u32 width, u32 height, bool is_bgra);
 
@@ -808,13 +810,28 @@ namespace
 		};
 		g_emu_callbacks.on_stop = []()
 		{
-			uwp_pacing::active = false;
+			// The core has joined the guest threads and destroyed the renderer.
+			// Finish telemetry before retiring the last frame and its trace.
+			uwp_pacing::end_session();
+			flush_completed_trace();
+			uwp_diagnostics::stop();
 			{
+				std::lock_guard spare_lock(g_frame_spare_mutex);
 				std::lock_guard lock(g_frame_mutex);
 				uwp_guest_trace::stop();
-				g_guest_trace.capturing = false;
+				g_guest_trace = {};
+				++g_trace_generation;
+				g_frame_timing = {};
+				std::vector<u8>().swap(g_frame_pixels);
+				std::vector<u8>().swap(g_frame_spare);
+				g_frame_width = g_frame_height = 0;
+				g_frame_serial = 0;
+				++g_display_generation;
 			}
-			uwp_diagnostics::stop();
+			g_frame_ready.notify_all();
+			uwp_graphics::slow_readback = false;
+			uwp_spu::building = false;
+			sys_log.notice("UWP: session retired (SPU workers %u, pipeline jobs %u)", uwp_spu::active.load(), uwp_work::busy.load());
 			if (g_state != shell_state::failed)
 				g_state = shell_state::finished;
 			// The game's session so far as RPCS3.game.log (also copied at the next launch, for runs
@@ -824,6 +841,7 @@ namespace
 				logs::listener::sync_all();
 				fs::copy_file(g_android_config_dir + "RPCS3.log", g_android_config_dir + "RPCS3.game.log", true);
 			}
+			log_app_memory("end");
 			uwp_frontend::on_emulation_stopped();
 		};
 		g_emu_callbacks.on_ready = []() {};
@@ -1305,7 +1323,6 @@ namespace
 			}
 
 			// Serve main-thread requests for as long as the app lives (shutdown needs them too).
-			bool logged_end = false;
 			for (u32 ticks = 1;; ticks++)
 			{
 				++uwp_diagnostics::main_loop;
@@ -1319,11 +1336,6 @@ namespace
 				{
 					watch_app_memory(ticks);
 					report_stall(ticks);
-				}
-				else if (!logged_end && Emu.IsStopped(true))
-				{
-					log_app_memory("end");
-					logged_end = true;
 				}
 			}
 		}
@@ -1753,22 +1765,30 @@ namespace
 		const u8* pixels = nullptr; // Owned by the render thread until its next update.
 	};
 
-	game_frame update_game_frame(ID3D11Device* dev, ID3D11DeviceContext* ctx, shell_state st, bool new_game = false)
+	game_frame update_game_frame(ID3D11Device* dev, ID3D11DeviceContext* ctx, shell_state st)
 	{
-		static u64 shown_serial = 0;
+		// Only the presentation thread may release its last CPU image and texture.
+		// Never zero the producer serial here: the next game may have submitted already.
+		static u64 shown_serial = 0, generation = 0;
 		static ID3D11Texture2D* frame_tex = nullptr;
 		static std::vector<u8> shown_pixels;
 		bool have_frame = false, upload = false;
 		u64 serial = 0;
-		if (st == shell_state::running || st == shell_state::booting)
 		{
 			std::lock_guard lock(g_frame_mutex);
-			if (new_game)
+			if (generation != g_display_generation)
 			{
-				// A new game: the last picture of the previous one must not show.
-				g_frame_serial = 0;
+				generation = g_display_generation;
 				shown_serial = 0;
+				std::vector<u8>().swap(shown_pixels);
+				if (frame_tex)
+				{
+					frame_tex->Release();
+					frame_tex = nullptr;
+				}
 			}
+			if (st != shell_state::running && st != shell_state::booting)
+				return {};
 			serial = g_frame_serial;
 			if (g_frame_serial && g_frame_width == uwp_output::active.width && g_frame_height == uwp_output::active.height)
 			{
@@ -2063,6 +2083,7 @@ namespace
 				bool menu_changed = false;
 				if (uwp_frontend::frame(window, menu_pixels, menu_changed))
 				{
+					update_game_frame(dev, ctx, shell_state::finished);
 					static ID3D11Texture2D* menu_tex = nullptr;
 					if (!menu_tex)
 					{
@@ -2225,7 +2246,8 @@ namespace
 			const shell_state st = effective_state();
 			if (!g.sc || !g.rtv || (!in_game && st != shell_state::running))
 			{
-				// The menu covers the panel: nothing to present.
+				// Retire the old image even when there is no next game.
+				update_game_frame(g.dev, g.ctx, shell_state::finished);
 				g_xaml_have_frame = false;
 				g_xaml_frame_live = false;
 				was_in_game = false;
@@ -2235,7 +2257,7 @@ namespace
 			}
 
 			const bool new_game = in_game && !was_in_game;
-			const game_frame game = update_game_frame(g.dev, g.ctx, st, new_game);
+			const game_frame game = update_game_frame(g.dev, g.ctx, st);
 			was_in_game = in_game;
 			g_xaml_have_frame = game.have_frame;
 			g_xaml_frame_live = game.frame_live;

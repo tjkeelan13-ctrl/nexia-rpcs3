@@ -3996,17 +3996,14 @@ namespace uwp_frontend
 		uwp_input_menu_capture(false);
 		g_paused_by_menu = false;
 		g_paused_by_suspend = false;
-		const bool was_playing = g_in_game.exchange(false);
-		if (was_playing)
-		{
-			ui_log.notice("UI: emulation stopped, back to the menu");
-			set_status("Returned from the game", col_dim);
-		}
+		// Keep launches gated until the previous game's config has been retired.
+		const bool was_playing = g_in_game.load();
+		g_user_asked_for_screenshot = false;
 		// g_cfg still holds the game's own settings (custom or built-in config) on top of config.yml. The menu and the
 		// next boot save all of g_cfg to config.yml, so they would become every game's settings: read the file again.
 		const auto requested = was_playing && uwp_diagnostics::needs_certificate_repair(uwp_diagnostics::flags.load())
 			? uwp_diagnostics::missing_roots.load() : 0;
-		g_host.run_on_main([requested]()
+		g_host.run_on_main([requested, was_playing]()
 		{
 			if (!Emu.IsStopped(true))
 				return; // a restart booted the game again
@@ -4018,6 +4015,12 @@ namespace uwp_frontend
 					g_backup_cfg.from_string(g_cfg.to_string());
 				else
 					ui_log.error("UI: could not read config.yml again after the game");
+			}
+			if (was_playing)
+			{
+				ui_log.notice("UI: emulation stopped, back to the menu");
+				set_status("Returned from the game", col_dim);
+				g_in_game = false;
 			}
 		});
 	}

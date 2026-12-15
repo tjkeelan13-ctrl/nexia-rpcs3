@@ -39,27 +39,40 @@ namespace vk
 
 #ifdef RPCS3_UWP
 	atomic_t<u64> g_uwp_pipelines_created = 0; // VKProgramPipeline.cpp
-	static atomic_t<u64> g_uwp_pipelines_saved = 0; // g_uwp_pipelines_created when the cache was loaded or last saved
-	static std::unique_ptr<named_thread<std::function<void()>>> g_uwp_cache_saver;
-
-	// What the saver does and since when, logged when a stop has to wait for it: on .77 three stops (PS Home,
-	// 50 Cent) waited over 10 s for it, one with no new pipeline since its last 67 ms save.
 	enum uwp_saver_phase : u32 { uwp_saver_waiting, uwp_saver_getting, uwp_saver_writing, uwp_saver_renaming };
-	static atomic_t<u32> g_uwp_saver_phase = uwp_saver_waiting;
-	static atomic_t<u64> g_uwp_saver_phase_since = 0;
 
-	static void uwp_saver_set_phase(uwp_saver_phase phase)
+	// A slow USB write can outlive the renderer. Its file and completion
+	// counters must never point at the next renderer's cache.
+	struct cache_save_state
 	{
-		g_uwp_saver_phase_since = get_system_time();
-		g_uwp_saver_phase = phase;
-	}
+		const std::string path;
+		atomic_t<u64> saved{0}, since{0};
+		atomic_t<u32> phase{uwp_saver_waiting};
 
-	static void uwp_save_pipeline_cache()
+		explicit cache_save_state(const std::string& file) : path(file) {}
+		void set_phase(uwp_saver_phase value)
+		{
+			since = get_system_time();
+			phase = value;
+		}
+	};
+
+	using cache_worker = named_thread<std::function<void()>>;
+	static std::shared_ptr<cache_save_state> g_cache_state;
+	static std::unique_ptr<cache_worker> g_uwp_cache_saver;
+	struct pending_write
+	{
+		std::string path;
+		std::unique_ptr<cache_worker> worker;
+	};
+	static std::vector<pending_write> g_pending_writes;
+
+	static void uwp_save_pipeline_cache(cache_save_state& session)
 	{
 		const auto start = get_system_time();
 		const u64 count = g_uwp_pipelines_created;
 		std::vector<u8> data;
-		uwp_saver_set_phase(uwp_saver_getting);
+		session.set_phase(uwp_saver_getting);
 
 		for (int attempt = 0; attempt < 3; attempt++)
 		{
@@ -94,15 +107,15 @@ namespace vk
 		// took 969 s (GTA V, 11 MB) and a Portal 2 stop waited 173 s+ on one, so write and rename are timed
 		// apart too. From here on only local copies are used: a stop may leave this thread writing.
 		const auto got = get_system_time();
-		const std::string path = g_uwp_pipeline_cache_path;
+		const std::string& path = session.path;
 		const std::string tmp = path + ".tmp";
-		uwp_saver_set_phase(uwp_saver_writing);
+		session.set_phase(uwp_saver_writing);
 		const bool written = fs::write_file(tmp, fs::rewrite, data);
 		const auto wrote = get_system_time();
-		uwp_saver_set_phase(uwp_saver_renaming);
+		session.set_phase(uwp_saver_renaming);
 		if (written && fs::rename(tmp, path, true))
 		{
-			g_uwp_pipelines_saved = count;
+			session.saved = count;
 			const auto end = get_system_time();
 			const auto log = end - start >= 1'000'000 ? &rsx_log.warning : &rsx_log.notice;
 			(*log)("UWP: saved the pipeline cache (%u KB, %u pipelines made this session) in %.0f ms (%.0f ms getting it, %.0f ms writing it, %.0f ms renaming it)",
@@ -482,6 +495,17 @@ namespace vk
 		{
 			VkPipelineCacheCreateInfo drv_cache_info{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
 #ifdef RPCS3_UWP
+			g_compiler_index = 0;
+			g_uwp_pipelines_created = 0;
+			std::erase_if(g_pending_writes, [](const pending_write& entry)
+			{
+				return static_cast<thread_state>(*entry.worker) == thread_state::finished;
+			});
+			bool pending = false;
+			for (const auto& entry : g_pending_writes)
+				pending |= entry.path == g_uwp_pipeline_cache_path;
+			if (pending)
+				rsx_log.warning("UWP: a previous cache write is pending for this game, skipping saves this run");
 			std::vector<u8> initial;
 			if (fs::file f{g_uwp_pipeline_cache_path}; !g_uwp_pipeline_cache_path.empty() && f)
 				initial = f.to_vector<u8>();
@@ -498,15 +522,16 @@ namespace vk
 
 			rsx_log.notice("UWP: pipeline cache: loaded %u KB from %s", initial.size() >> 10, g_uwp_pipeline_cache_path.empty() ? "(no game)" : g_uwp_pipeline_cache_path);
 
-			if (g_pipeline_cache && !g_uwp_pipeline_cache_path.empty())
+			if (!pending && g_pipeline_cache && !g_uwp_pipeline_cache_path.empty())
 			{
-				g_uwp_pipelines_saved = g_uwp_pipelines_created.load();
-				uwp_saver_set_phase(uwp_saver_waiting);
+				g_cache_state = std::make_shared<cache_save_state>(g_uwp_pipeline_cache_path);
+				g_cache_state->set_phase(uwp_saver_waiting);
 
 				// Save after a quiet interval. Delay snapshots during heavy scene changes.
-				g_uwp_cache_saver = std::make_unique<named_thread<std::function<void()>>>("VK Pipeline Cache Saver", []()
+				g_uwp_cache_saver = std::make_unique<cache_worker>("VK Pipeline Cache Saver", [owner = g_cache_state]()
 				{
-					u64 saved = g_uwp_pipelines_created, seen = saved, last_save = get_system_time();
+					auto& session = *owner;
+					u64 saved = session.saved.load(), seen = saved, last_save = get_system_time();
 					u64 last_check = get_system_time();
 
 					while (thread_ctrl::state() != thread_state::aborting)
@@ -529,10 +554,10 @@ namespace vk
 
 						if (uwp_work::save_due(now_count != saved, quiet, uwp_work::busy.load() != 0, get_system_time() - last_save))
 						{
-							uwp_save_pipeline_cache();
-							uwp_saver_set_phase(uwp_saver_waiting);
+							uwp_save_pipeline_cache(session);
+							session.set_phase(uwp_saver_waiting);
 							// A busy driver can decline the snapshot. Keep dirty data eligible.
-							saved = g_uwp_pipelines_saved.load();
+							saved = session.saved.load();
 							last_save = get_system_time();
 						}
 					}
@@ -591,15 +616,17 @@ namespace vk
 #ifdef RPCS3_UWP
 		if (g_uwp_cache_saver)
 		{
+			auto& session = *g_cache_state;
+			*g_uwp_cache_saver = thread_state::aborting;
 			const u64 stop_start = get_system_time();
-			const u32 phase = g_uwp_saver_phase;
-			rsx_log.notice("UWP: stopping the pipeline cache saver (%s for %.0f ms)", uwp_saver_phase_name(phase), (stop_start - g_uwp_saver_phase_since) / 1000.);
+			const u32 phase = session.phase;
+			rsx_log.notice("UWP: stopping the pipeline cache saver (%s for %.0f ms)", uwp_saver_phase_name(phase), (stop_start - session.since) / 1000.);
 
 			// A file write on the USB drive can hang for minutes (969 s in GTA V, 173 s+ in a Portal 2 stop
 			// that the player then ended from Xbox Home). Give it 2 s, then let it finish in the background:
 			// it only uses its own copies by then, and the tmp file + rename keeps the old cache intact if
 			// the app ends first.
-			const auto in_file_io = [] { const u32 p = g_uwp_saver_phase; return p == uwp_saver_writing || p == uwp_saver_renaming; };
+			const auto in_file_io = [&session] { const u32 p = session.phase; return p == uwp_saver_writing || p == uwp_saver_renaming; };
 			while (in_file_io() && get_system_time() - stop_start < 2'000'000)
 				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
@@ -607,9 +634,8 @@ namespace vk
 			if (in_file_io())
 			{
 				rsx_log.warning("UWP: the pipeline cache saver is stuck %s (%.0f ms), leaving it to finish in the background",
-					uwp_saver_phase_name(g_uwp_saver_phase), (get_system_time() - g_uwp_saver_phase_since) / 1000.);
-				*g_uwp_cache_saver = thread_state::aborting; // ends its loop after this save, without a join
-				(void)g_uwp_cache_saver.release(); // never joined or freed; the thread ends on its own
+					uwp_saver_phase_name(session.phase), (get_system_time() - session.since) / 1000.);
+				g_pending_writes.push_back({session.path, std::move(g_uwp_cache_saver)});
 				left_running = true;
 			}
 			else
@@ -622,9 +648,13 @@ namespace vk
 
 			// Not again when the saver already wrote everything: the stop waits for this save. Not either
 			// while a write still hangs: this one would wait on the same drive.
-			if (!left_running && g_pipeline_cache && g_uwp_pipelines_created != g_uwp_pipelines_saved)
-				uwp_save_pipeline_cache();
+			if (!left_running && g_pipeline_cache && g_uwp_pipelines_created != session.saved)
+				uwp_save_pipeline_cache(session);
+			g_cache_state.reset();
 		}
+		g_num_pipe_compilers = 0;
+		g_compiler_index = 0;
+		g_uwp_pipelines_created = 0;
 #endif
 
 		if (g_pipeline_cache)

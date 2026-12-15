@@ -5,6 +5,19 @@
 int main()
 {
 	{
+		using namespace uwp_pacing;
+		begin("GAME_A", "");
+		watched_label = 0x1234567800000040ull;
+		audio_deadline = 123456;
+		end_session();
+		assert(!active && !watched_label && !audio_deadline);
+		end_session();
+		watched_label = 0x100;
+		begin("GAME_B", "");
+		assert(active && !watched_label && !audio_deadline);
+		end_session();
+	}
+	{
 		uwp_pacing::producer_budget worker;
 		worker.signaled(10);
 		assert(worker.take(11) && !worker.retry(12));

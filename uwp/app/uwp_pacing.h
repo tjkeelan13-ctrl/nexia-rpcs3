@@ -452,9 +452,18 @@ namespace uwp_pacing
 		label_watch& operator=(const label_watch&) = delete;
 	};
 
+	// Called after guest producers and the RSX consumer have stopped. Never
+	// carry a guest address or an audio wake deadline into another title.
+	inline void end_session()
+	{
+		active = false;
+		watched_label = 0;
+		audio_deadline = 0;
+	}
+
 	inline void begin(std::string_view id, std::string_view /*title*/)
 	{
-		audio_deadline = 0;
+		end_session();
 		read_peak = 0;
 		label_signals = 0;
 		probes = probe_hits = 0;

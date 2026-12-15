@@ -973,12 +973,25 @@ VKGSRender::~VKGSRender()
 	// Descriptors
 	vk::descriptors::flush();
 
+#ifdef RPCS3_UWP
+	// The UWP swapchain is three image/readback pairs owned by this renderer.
+	// Join the copier and free them with the allocator and accounting still live.
+	// Keep the device for global teardown, then destroy it in the full pass.
+	m_swapchain->destroy(false);
+	m_shaders_cache.reset();
+	m_prog_buffer.reset();
+	g_uwp_pipeline_cache_path.clear();
+#endif
+
 	// Global resources
 	vk::destroy_global_resources();
 
 	// Device handles/contexts
 	m_swapchain->destroy();
 	m_instance.destroy();
+#ifdef RPCS3_UWP
+	rsx_log.notice("UWP: renderer shutdown complete (frame copier, swapchain, shader caches and Vulkan device released)");
+#endif
 
 #if defined(HAVE_X11) && defined(HAVE_VULKAN)
 	if (m_display_handle)
