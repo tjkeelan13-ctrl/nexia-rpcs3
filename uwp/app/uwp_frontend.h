@@ -109,6 +109,7 @@ namespace uwp_frontend
 		std::shared_ptr<const icon_data> code;
 		bool can_cancel = false;
 		bool automatic = false;
+		bool can_background = false;
 		bool server = false; // an RPCN server call, not an install
 	};
 
@@ -144,6 +145,10 @@ namespace uwp_frontend
 	void get_snapshot(snapshot& out);
 	void clear_select_pending();
 	job_view get_job();
+	// UI thread. Hidden startup jobs still hold the installer lock.
+	std::string background_update_status();
+	bool show_background_update();
+	void background_current_update();
 	void cancel_download();
 	std::optional<dialog_view> take_pending_dialog();
 

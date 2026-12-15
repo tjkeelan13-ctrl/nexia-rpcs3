@@ -21,6 +21,7 @@
 #include <dxgi1_3.h>
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <optional>
 #include <unordered_map>
@@ -501,12 +502,15 @@ namespace uwp_xaml
 			com<IPanel> settings_panel, pause_settings_panel;
 			com<IUIElement> games_list_el, games_empty_el, details_el, install_list_el, install_empty_el, usb_hint_el, update_el, games_busy_el, install_busy_el;
 			com<ITextBlock> t_firmware, t_version, t_update, t_status, t_games_empty, t_install_empty;
+			com<ITextBlock> t_background_update;
+			std::string last_background_update;
 			com<ITextBlock> t_detail_title, t_detail_id, t_detail_kind, t_detail_version, t_detail_source, t_detail_placeholder, t_detail_actions;
 			com<IImage> detail_icon, job_code;
 			std::shared_ptr<const uwp_frontend::icon_data> shown_code;
 			com<ITextBlock> t_loading_title, t_loading_detail, t_job_title, t_job_detail, t_dialog_title, t_dialog_text, t_error;
 			com<IRangeBase> loading_bar_range, job_bar_range;
 			com<IProgressBar> loading_bar, job_bar;
+			com<IControl> job_background;
 			com<IContentControl> dialog_accept, dialog_cancel;
 			com<IUIElement> screen_layer, text_layer, text_error_el;
 			com<IControl> screen_scroll_ctl, text_ok_ctl, text_cancel_ctl;
@@ -545,7 +549,9 @@ namespace uwp_xaml
 			u64 game_cfg_serial = 0; // uwp_frontend::game_settings_serial() the page was built at
 			std::optional<u32> game_cfg_row; // the row last used on the game's page, focused again when it is rebuilt
 			bool game_cfg_rebuild = false;   // show_pause_page() builds the same page again
-			bool job_visible = false;
+			bool job_visible = false, job_offer_background = false;
+			// Avoid transferring a double press of A between the library and the job card.
+			std::chrono::steady_clock::time_point next_activation{};
 			std::optional<uwp_frontend::dialog_view> dialog;
 			std::deque<uwp_frontend::dialog_view> dialog_queue;
 			com<IInspectable> dialog_return_focus;
@@ -610,6 +616,7 @@ namespace uwp_xaml
 				t_update = find_el<ITextBlock>(root, L"UpdateText");
 				update_el = find_el<IUIElement>(root, L"UpdateText");
 				t_status = find_el<ITextBlock>(root, L"StatusText");
+				t_background_update = find_el<ITextBlock>(root, L"BackgroundUpdate");
 				t_detail_title = find_el<ITextBlock>(root, L"DetailTitle");
 				t_detail_id = find_el<ITextBlock>(root, L"DetailId");
 				t_detail_kind = find_el<ITextBlock>(root, L"DetailKind");
@@ -628,6 +635,7 @@ namespace uwp_xaml
 				t_job_detail = find_el<ITextBlock>(root, L"JobDetail");
 				job_bar_range = find_el<IRangeBase>(root, L"JobBar");
 				job_bar = find_el<IProgressBar>(root, L"JobBar");
+				job_background = find_el<IControl>(root, L"JobBackground");
 				t_dialog_title = find_el<ITextBlock>(root, L"DialogTitle");
 				t_dialog_text = find_el<ITextBlock>(root, L"DialogText");
 				dialog_accept = find_el<IContentControl>(root, L"DialogAccept");
@@ -727,6 +735,7 @@ namespace uwp_xaml
 				list_search_bar = find_el<IUIElement>(root, L"ListSearchBar");
 				dlc_search = find_el<IControl>(root, L"DlcSearch");
 				on_click(L"DlcSearch", [this]() { open_dlc_search(); });
+				on_click(L"JobBackground", [this]() { run_in_background(); });
 				// The rest of RPCS3's home menu: lists open as screens over the pause menu (B goes back to it).
 				on_click(L"PauseProfiles", [this]() { screen_last = 0; uwp_frontend::open_profiles(); });
 				on_click(L"PauseTest", [this]()
@@ -907,6 +916,7 @@ namespace uwp_xaml
 				// Controls behind an overlay must not take the focus: disabled controls can't have it.
 				set_enabled(pivot_ctl, menu_visible && !dialog && !job_visible && !pause_open && !game_cfg_open && !loading_shown && !error_shown && !screen_open && !text_open());
 				set_enabled(pause_scroll_ctl, !dialog && !screen_open && !text_open() && !job_visible);
+				set_enabled(job_background, job_offer_background && !dialog && !error_shown);
 				const bool screen_enabled = !dialog && !job_visible && !text_open();
 				set_enabled(screen_scroll_ctl, screen_enabled);
 				set_enabled(list_search.box.as<IControl>(), screen_enabled);
@@ -920,7 +930,12 @@ namespace uwp_xaml
 			// Focus for the top layer once an overlay over it has gone: the text field, the screen, or the menu.
 			void focus_top()
 			{
-				if (text_open())
+				if (job_visible)
+				{
+					if (job_offer_background && !dialog && !error_shown)
+						request_focus(job_background.as<IInspectable>());
+				}
+				else if (text_open())
 					request_focus(text_field_ctl.as<IInspectable>());
 				else if (screen_open && !screen_buttons.empty())
 					request_focus(screen_buttons[std::min<usz>(screen_last, screen_buttons.size() - 1)]);
@@ -1042,7 +1057,7 @@ namespace uwp_xaml
 					games_sel->get_SelectedIndex(&sel);
 					idx = sel;
 				}
-				if (idx >= 0 && idx < static_cast<int>(game_rows.size()))
+				if (idx >= 0 && idx < static_cast<int>(game_rows.size()) && accept_activation())
 					uwp_frontend::start_game(game_rows[idx].path);
 			}
 
@@ -1257,6 +1272,18 @@ namespace uwp_xaml
 					t_status->put_Foreground(brush[static_cast<u32>(snap.status_color)].get());
 			}
 
+			// Transfer progress changes without invalidating the library snapshot.
+			// Keep warnings and errors on the normal status line throughout.
+			void sync_background_update()
+			{
+				auto line = uwp_frontend::background_update_status();
+				if (line == last_background_update) return;
+				set_text(t_background_update, line);
+				if (line.empty() != last_background_update.empty())
+					set_visible(t_background_update.as<IUIElement>(), !line.empty());
+				last_background_update = std::move(line);
+			}
+
 			// ---- Settings ----
 			// One row per setting: a label with its note, and a switch (on / off) or a drop-down list.
 			// `per_game`: the settings of the game open with Menu on the Games tab (game_cfg_open).
@@ -1430,7 +1457,7 @@ namespace uwp_xaml
 					show_next_dialog();
 					return;
 				}
-				if (dialog_return_focus && (screen_open || text_open()))
+				if (job_visible || (dialog_return_focus && (screen_open || text_open())))
 					focus_top(); // the screen may have been rebuilt meanwhile
 				else if (pause_open)
 					request_focus(find_el<IInspectable>(root, L"PauseResume"));
@@ -1798,6 +1825,7 @@ namespace uwp_xaml
 				games_sel->get_SelectedIndex(&idx);
 				if (idx < 0 || idx >= static_cast<int32_t>(game_rows.size()))
 					return;
+				if (uwp_frontend::show_background_update()) return;
 				if (!uwp_frontend::open_game_settings(game_rows[idx].path))
 				{
 					show_dialog({"No settings for this entry", "Only games have settings of their own. The PS3 system menu and programs use the settings of the Settings tab.", {}, {}});
@@ -1888,14 +1916,33 @@ namespace uwp_xaml
 			}
 
 			// ---- Overlays ----
+			bool accept_activation()
+			{
+				const auto now = std::chrono::steady_clock::now();
+				if (now < next_activation) return false;
+				next_activation = now + std::chrono::milliseconds(300);
+				return true;
+			}
+
+			void run_in_background()
+			{
+				// A completion or a launch request may have changed the job since the last tick.
+				if (job_offer_background && !dialog && !error_shown && uwp_frontend::get_job().can_background && accept_activation())
+					uwp_frontend::background_current_update();
+			}
+
 			void sync_job()
 			{
 				const uwp_frontend::job_view job = uwp_frontend::get_job();
-				if (job.active != job_visible)
+				const bool offer = job.active && job.can_background;
+				if (job.active != job_visible || offer != job_offer_background)
 				{
 					job_visible = job.active;
+					job_offer_background = offer;
 					set_visible(job_layer, job.active);
+					set_visible(job_background.as<IUIElement>(), offer);
 					update_gating();
+					if (offer) focus_top();
 					// The install is over: the controls behind the progress card get the focus back
 					// (a result dialog may follow and takes it).
 					if (!job.active && !dialog && !pause_open && !loading_shown && !error_shown)
@@ -2076,6 +2123,7 @@ namespace uwp_xaml
 
 				if (uwp_frontend::model_ready())
 				{
+					if (menu_visible) sync_background_update();
 					sync_screen();
 					sync_text();
 					if (focus_results)

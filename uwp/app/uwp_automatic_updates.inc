@@ -30,9 +30,10 @@ namespace addons
 			}});
 		};
 		option({}, "Update library at startup");
+		option("background", "Run startup updates in background");
 		if (uwp_title_updates::valid_id(data->id)) option(data->id, "Include this game");
 		rows.push_back({"Back to DLC & Updates", {}, [data] { home(data); }});
-		page("Automatic game updates", "Nexia installs available PS3 updates one game at a time. If an update remains at launch, you can play first. Both switches must be on. Manual checks always work.", std::move(rows), [data] { home(data); });
+		page("Automatic game updates", "Browse Nexia while updating. Y shows progress. Select a game to pause safely and play. The queue resumes when you return. Keep Nexia open.", std::move(rows), [data] { home(data); });
 	}
 
 	void start_chain(game_entry game, std::shared_ptr<const update_result> result, bool play_after)
@@ -46,6 +47,9 @@ namespace addons
 		if (data->hdd.empty() || g_installing.exchange(true)) return;
 		g_addon_job = std::make_shared<addon_job>();
 		g_addon_job->automatic = true;
+		g_addon_job->startup = !play_after;
+		g_addon_job->updating_id = game.title_id;
+		g_addon_job->background = !play_after && g_xaml_ui && !fs::is_file(off_path("background"));
 		g_addon_job->step("Updating " + game.title);
 		std::thread([data, game, result, play_after, job = g_addon_job]
 		{
@@ -68,25 +72,48 @@ namespace addons
 				return uwp_title_updates::version_number(p.version) <= uwp_title_updates::version_number(version);
 			});
 			publish(data->id, version, remaining);
-			post_ui([game, version, done, error, play_after, job]
+			post_ui([game, version, done, error, play_after, job, remaining]
 			{
+				if (g_addon_job != job) return;
 				const bool stopped = job->stop.load();
+				const bool cancelled = stopped && error == "Download cancelled.";
+				job->failed = !error.empty() && !cancelled;
 				g_addon_job.reset();
 				g_installing = false;
-				if (stopped) paused = true;
+				if (stopped && !job->play_when_safe) paused = true;
+				if (stopped && !job->failed && !remaining->packages.empty())
+				{
+					// A play request pauses only until the game exits. A manual
+					// stop keeps this entry pending until Resume is selected.
+					std::lock_guard lock(g_data_mutex);
+					handled.erase(game.title_id);
+					std::erase_if(ready_updates, [&](const auto& key) { return key.first == game.title_id; });
+					const version_key key{game.title_id, game.version};
+					checks[key] = {version, remaining};
+					ready_updates.push_back(key);
+				}
 				if (done) rescan();
-				if (!error.empty() && !stopped)
+				if (job->failed)
 				{
 					set_status(game.title + "  ·  Update stopped  ·  Retry in DLC & Updates", col_warn);
 					const auto message = game.title + "  ·  Version " + version + "\n" + error +
 						"\n\nCompleted updates are kept. Use Menu > DLC & Updates to retry.";
 					if (play_after) show_modal("Update stopped", message, "Play installed version", [game] { start_game_entry(game, true); });
-					else show_modal("Automatic update stopped", message);
+					else if (!job->background) show_modal("Automatic update stopped", message);
+					else ui_log.warning("UI: background game update stopped for %s at %s", game.title_id, version);
+					return;
+				}
+				if (job->play_when_safe)
+				{
+					// A completed extraction is durable. Partial downloads are
+					// discarded by staged_game before we release the job.
+					const auto& next = *job->play_when_safe;
+					start_game_entry(next, next.title_id == job->updating_id);
 					return;
 				}
 				if (stopped) set_status("Automatic updates paused for this session", col_warn);
 				else set_status(game.title + "  ·  Updated to " + version, col_ok);
-				if (play_after) start_game_entry(game, true);
+				if (play_after && !stopped) start_game_entry(game, true);
 			});
 		}).detach();
 	}
@@ -114,6 +141,36 @@ namespace addons
 		if (!automatic_enabled(game.title_id) || !result || !result->error.empty() || result->packages.empty()) return;
 		start_chain(game, result, false);
 	}
+}
+
+void offer_pause_for_play(const game_entry& game)
+{
+	const auto job = g_addon_job;
+	if (!job || !job->startup || !job->background || job->stop.load() || g_in_game || g_ui->dialog) return;
+	g_ui->dialog = std::make_unique<modal>(modal{"Pause updates to play?",
+		game.title + "\n\nA download restarts from the current package. An installation finishes safely first. Updates resume when you return to Nexia.",
+		"Pause and play", [job, game]
+		{
+			if (g_in_game || g_rpcn_busy || !g_host.no_storage.empty() || !Emu.IsStopped(true)) return;
+			if (job->failed)
+			{
+				show_modal("Update stopped", "Check the game and storage before starting it again.");
+				return;
+			}
+			if (!g_installing && !g_addon_job)
+			{
+				// The last package completed while the question was displayed.
+				start_game_entry(game, game.title_id == job->updating_id);
+				return;
+			}
+			if (job != g_addon_job || !job->background || job->stop.load()) return;
+			job->play_when_safe = game;
+			job->background = false;
+			std::lock_guard lock(job->mutex);
+			job->stop = true;
+			if (job->transfer) job->transfer->cancel();
+		}, "Keep updating", {}});
+	g_ui->dirty = true;
 }
 
 bool offer_pending_update(const game_entry& game)

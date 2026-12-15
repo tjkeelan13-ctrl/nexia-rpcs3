@@ -1023,3 +1023,12 @@ Highlight a supported game in Games, press Menu and choose **LittleBigPlanet Onl
 - **Games → Menu → DLC & Updates → Official level kits** groups the US LBP1 and LBP2 kits. Pick one, or review the remaining PlayStation downloads together. The batch excludes installed kits, items included with your edition and user-supplied packages. Downloads, compatibility and in-game access can vary.
 - For an LBP1 or LBP2 DLC collection on USB or Game Share, choose **Ready to install**. Nexia reviews the region and number of EDAT files before extraction. It rejects conflicting files in the shared DLC directory. Keep a backup in case a failed install leaves partial files. **Installed** reports individual detected items. A collection can still appear under **Ready to install** while its source is connected.
 - No DLC archives or license keys are included in this public release. A protected item may require a separate license. Console testing is still needed for live downloads, in-game access and community matchmaking.
+
+## Xbox beta 0.1.35.84
+
+Install over your current beta. Includes .82 and .83 changes.
+
+- Startup game updates run in the background by default while you browse Nexia. The footer shows the game, package and download percentage. Press **Y** or **F5** to see details. Select **Run in background** to return to the library. With progress open, **B** pauses automatic updates.
+- Select a game and choose **Pause and play** to interrupt the queue. The current download can stop. An installation already writing files must finish before the game starts. Updates resume after returning to Nexia. Completed packages are kept. An interrupted download restarts from the beginning of that package.
+- Under **Games → Menu → DLC & Updates → Automatic game updates**, toggle **Run startup updates in background**. The library and per-game switches still control automatic installs. **Resume automatic updates** restarts the queue after a manual pause.
+- Keep Nexia open and the USB drive connected. Other installation and drive-management operations wait for the active job. Manual installs and **Update and play** keep their progress screen. The app does not perform installs during gameplay or while suspended by the Xbox dashboard.

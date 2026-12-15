@@ -675,6 +675,10 @@ namespace uwp_frontend
 			std::shared_ptr<uwp_game_download::progress> transfer;
 			bool automatic = false; // set once before handing this job to a worker
 			std::atomic<bool> stop{false};
+			// UI-only fields. Never read or write these from the transfer worker.
+			bool startup = false, background = false, failed = false;
+			std::string updating_id;
+			std::optional<game_entry> play_when_safe;
 
 			void step(std::string label, std::shared_ptr<uwp_game_download::progress> progress = {})
 			{
@@ -2852,6 +2856,7 @@ namespace uwp_frontend
 
 		void start_game_entry(const game_entry& game, bool checked = false);
 		bool offer_pending_update(const game_entry& game);
+		void offer_pause_for_play(const game_entry& game);
 
 		// Offer the same verified firmware sources as Install. A new deployment
 		// can lose LocalState/dev_flash while the game and its caches survive on USB.
@@ -2892,7 +2897,10 @@ namespace uwp_frontend
 		void start_game_entry(const game_entry& game, bool checked)
 		{
 			if (g_installing)
+			{
+				if (g_addon_job && g_addon_job->background) offer_pause_for_play(game);
 				return;
+			}
 			if (!g_in_game && g_host.no_storage.empty() && uwp_lbp::supported(game.title_id, game.title) &&
 				!firmware_has_roots(0))
 			{
@@ -4459,7 +4467,7 @@ namespace uwp_frontend
 
 	bool boot(const std::string& path)
 	{
-		if (g_rpcn_busy) return false;
+		if (g_rpcn_busy || g_installing) return false;
 		if (!g_host.no_storage.empty())
 		{
 			ui_log.error("UWP: not booting '%s': %s", path, g_host.no_storage);
@@ -4884,6 +4892,32 @@ namespace uwp_frontend
 		g_select_pending = false;
 	}
 
+	bool show_background_update()
+	{
+		if (!g_installing || !g_addon_job || !g_addon_job->background) return false;
+		g_addon_job->background = false;
+		return true;
+	}
+
+	void background_current_update()
+	{
+		if (g_installing && g_addon_job && g_addon_job->startup && !g_addon_job->stop.load() && g_xaml_ui)
+			g_addon_job->background = true;
+	}
+
+	std::string background_update_status()
+	{
+		if (!g_installing || !g_addon_job || !g_addon_job->background) return {};
+		std::lock_guard lock(g_addon_job->mutex);
+		std::string label = g_addon_job->title;
+		if (const auto& transfer = g_addon_job->transfer)
+		{
+			const u64 bytes = transfer->received.load(), total = transfer->total.load();
+			if (total) label += "  ·  " + std::to_string(std::min(bytes, total) * 100 / total) + "%";
+		}
+		return label + "    ·    Y  Update details";
+	}
+
 	job_view get_job()
 	{
 		job_view v;
@@ -4901,7 +4935,9 @@ namespace uwp_frontend
 		}
 		else if (g_installing && g_addon_job)
 		{
+			if (g_addon_job->background) return v;
 			v.active = true;
+			v.can_background = g_addon_job->startup && !g_addon_job->stop.load();
 			std::lock_guard lock(g_addon_job->mutex);
 			v.title = g_addon_job->title;
 			if (const auto& transfer = g_addon_job->transfer)
@@ -4918,7 +4954,8 @@ namespace uwp_frontend
 			if (v.automatic)
 			{
 				v.can_cancel = !g_addon_job->stop.load();
-				if (!v.can_cancel) v.detail = "Stopping safely after the current operation.";
+				if (!v.can_cancel) v.detail = g_addon_job->play_when_safe ?
+					"Starting your game when the current operation is safe to stop." : "Stopping safely after the current operation.";
 			}
 		}
 		else if (g_installing && g_link_prompt)
@@ -5026,6 +5063,7 @@ namespace uwp_frontend
 
 	void request_rescan()
 	{
+		if (show_background_update() || g_installing) return;
 		rescan();
 	}
 
@@ -5044,6 +5082,7 @@ namespace uwp_frontend
 
 	std::optional<dialog_view> uninstall_prompt(const std::string& path)
 	{
+		if (show_background_update()) return std::nullopt;
 		game_entry game;
 		{
 			std::lock_guard lock(g_data_mutex);
@@ -5056,6 +5095,7 @@ namespace uwp_frontend
 
 	std::optional<dialog_view> install_prompt(const std::string& path)
 	{
+		if (show_background_update()) return std::nullopt;
 		if (g_installing)
 			return std::nullopt;
 		install_entry item;
@@ -5478,7 +5518,7 @@ namespace uwp_frontend
 
 	bool open_game_settings(const std::string& path)
 	{
-		if (g_in_game || !g_ready)
+		if (g_in_game || g_installing || !g_ready)
 			return false;
 		game_entry game;
 		{
@@ -5682,6 +5722,7 @@ namespace uwp_frontend
 
 	void open_setting(u32 index)
 	{
+		if (show_background_update() || g_installing) return;
 		auto& items = xaml_settings();
 		if (index < items.size() && !items[index].node && items[index].on_open && !g_in_game)
 			items[index].on_open();
