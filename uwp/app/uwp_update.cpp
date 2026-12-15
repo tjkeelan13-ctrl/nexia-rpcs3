@@ -1,11 +1,13 @@
 #include "stdafx.h"
 #include "uwp_update.h"
+#include "uwp_update_release.h"
 #include "uwp_tls.h"
 #include "util/logs.hpp"
 
 #include <windows.h>
 #include <curl/curl.h>
 
+#include <chrono>
 #include <mutex>
 
 LOG_CHANNEL(upd_log, "Update");
@@ -20,8 +22,9 @@ namespace uwp_update
 
 		const std::string g_app_version = RPCS3_XBOX_VERSION;
 		std::mutex g_mutex;
-		atomic_t<status> g_status = status::unknown;
-		std::string g_latest;
+		report g_report;
+		using steady = std::chrono::steady_clock;
+		steady::time_point g_last_check{};
 
 		struct start_args
 		{
@@ -31,40 +34,10 @@ namespace uwp_update
 		usz curl_append(char* data, usz size, usz n, void* user)
 		{
 			std::string& out = *static_cast<std::string*>(user);
-			if (out.size() + size * n > c_max_answer)
+			if (!size || n > (c_max_answer - out.size()) / size)
 				return 0;
 			out.append(data, size * n);
 			return size * n;
-		}
-
-		// A tag like "v0.1.34.75": the version without the "v", or empty for other tags.
-		std::string version_of(std::string_view tag)
-		{
-			if (tag.size() < 2 || (tag[0] != 'v' && tag[0] != 'V'))
-				return {};
-			tag.remove_prefix(1);
-			for (const char c : tag)
-				if ((c < '0' || c > '9') && c != '.')
-					return {};
-			return std::string(tag);
-		}
-
-		// The highest vX.Y.Z.W "tag_name" in GitHub's release list.
-		std::string newest_tag(const std::string& json)
-		{
-			std::string best;
-			constexpr std::string_view key = "\"tag_name\"";
-			for (usz pos = json.find(key); pos != std::string::npos; pos = json.find(key, pos + 1))
-			{
-				const usz open = json.find('"', json.find(':', pos + key.size()) + 1);
-				const usz close = open == std::string::npos ? std::string::npos : json.find('"', open + 1);
-				if (close == std::string::npos)
-					break;
-				const std::string v = version_of(std::string_view(json).substr(open + 1, close - open - 1));
-				if (!v.empty() && (best.empty() || compare(v, best) > 0))
-					best = v;
-			}
-			return best;
 		}
 
 		std::string fetch(long& http)
@@ -102,33 +75,38 @@ namespace uwp_update
 			return answer;
 		}
 
+		void finish(report r, const start_args& args)
+		{
+			{
+				std::lock_guard lock(g_mutex);
+				g_report = std::move(r);
+				g_last_check = steady::now();
+			}
+			if (args.on_done) args.on_done();
+		}
+
 		DWORD WINAPI check_thread(void* arg)
 		{
 			const std::unique_ptr<start_args> args(static_cast<start_args*>(arg));
 			long http = 0;
 			const std::string answer = fetch(http);
-			if (http != 200)
+			report result;
+			result.state = http == 429 || http == 403 ? status::limited : status::unavailable;
+			if (http == 200)
 			{
-				if (http)
-					upd_log.warning("Update check: GitHub answered %d", http);
-				return 0;
+				result.latest = feed::reader(answer).newest();
+				if (!result.latest.empty() && feed::parse_version(g_app_version))
+				{
+					const int cmp = compare(result.latest, g_app_version);
+					result.state = cmp > 0 ? status::outdated : cmp < 0 ? status::ahead : status::current;
+					upd_log.notice("Update check: installed %s, newest Xbox release %s", g_app_version, result.latest);
+				}
+				else
+					upd_log.warning("Update check: no usable Xbox package information");
 			}
-
-			const std::string latest = newest_tag(answer);
-			if (latest.empty())
-			{
-				upd_log.notice("Update check: no releases found");
-				return 0;
-			}
-			const bool outdated = compare(latest, g_app_version) > 0;
-			upd_log.notice("Update check: installed %s, newest release %s%s", g_app_version, latest, outdated ? " (update available)" : "");
-			{
-				std::lock_guard lock(g_mutex);
-				g_latest = latest;
-			}
-			g_status = outdated ? status::outdated : status::current;
-			if (args->on_done)
-				args->on_done();
+			else if (http)
+				upd_log.warning("Update check: GitHub answered %d", http);
+			finish(std::move(result), *args);
 			return 0;
 		}
 	}
@@ -138,25 +116,35 @@ namespace uwp_update
 		return g_app_version;
 	}
 
-	void start(std::function<void()> on_done)
+	report get_report()
 	{
+		std::lock_guard lock(g_mutex);
+		return g_report;
+	}
+
+	request start(std::function<void()> on_done, bool manual)
+	{
+		{
+			std::lock_guard lock(g_mutex);
+			const auto state = g_report.state;
+			if (state == status::checking) return request::running;
+			const auto interval = !manual ? std::chrono::hours(4) :
+				state == status::limited ? std::chrono::minutes(5) :
+				state == status::unavailable ? std::chrono::seconds(5) : std::chrono::seconds(60);
+			if (state != status::unknown && steady::now() - g_last_check < interval) return request::too_soon;
+			g_report = {status::checking, {}};
+		}
+
 		auto* args = new start_args{std::move(on_done)};
 		// Give the TLS handshake enough stack space.
 		if (const HANDLE h = CreateThread(nullptr, 2 * 1024 * 1024, check_thread, args, 0, nullptr))
+		{
 			CloseHandle(h);
-		else
-			delete args;
-	}
-
-	status get_status()
-	{
-		return g_status;
-	}
-
-	std::string latest_version()
-	{
-		std::lock_guard lock(g_mutex);
-		return g_latest;
+			return request::started;
+		}
+		finish({status::unavailable, {}}, *args);
+		delete args;
+		return request::failed;
 	}
 
 	int compare(const std::string& a, const std::string& b)

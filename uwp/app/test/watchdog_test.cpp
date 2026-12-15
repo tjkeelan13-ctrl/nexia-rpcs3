@@ -108,4 +108,30 @@ int main()
 	assert(incident_version(v25) == "0.1.35.25");
 	assert(incident_version("bad").empty());
 	assert(incident_version(encode(event::test, id, "0.1.35.62", 0, 0, detector{})).empty());
+
+	const auto bookmark = id + "|4200";
+	assert(recovery_offset(v25, bookmark) == 4200);
+	assert(recovery_offset(v25, id + "|0") == 0);
+	assert(!recovery_offset(body, bookmark));
+	assert(!recovery_offset("4|bad", bookmark));
+	assert(!recovery_offset(v25, std::string(32, 'c') + "|4200"));
+	for (const char* invalid : {"", "-1", "01", "18446744073709551616", "12x", "12|34", "file"})
+		assert(!recovery_offset(v25, id + "|" + invalid));
+
+	detector queue;
+	observation q{};
+	q.pending = 2;
+	queue.tick(1, q, false, false);
+	assert(queue.current[17] == 2);
+	q.pending = 0;
+	queue.tick(2, q, false, false);
+	assert(queue.current[17] == 2);
+	++q.frame;
+	queue.tick(3, q, false, false);
+	assert(queue.current[17] == 0);
+	q.pending = 1;
+	queue.tick(4, q, false, false);
+	assert(queue.current[17] == 1);
+	queue.tick(5, q, true, false);
+	assert(queue.current[17] == 0);
 }

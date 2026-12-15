@@ -6,6 +6,7 @@
 #include <array>
 #include <charconv>
 #include <deque>
+#include <optional>
 
 namespace uwp_diagnostics
 {
@@ -45,7 +46,11 @@ namespace uwp_diagnostics
 			last = o;
 			current = {now, o.frame, now - frame_at, now - progress_at, now - main_at, now - overlay_at,
 				now - present_at, o.work.used_mib, o.work.limit_mib, o.built, o.loaded, o.gated, o.busy,
-				o.work.pdone, o.work.ptotal, o.work.fdone, o.work.ftotal, o.pending, number(hold),
+				o.work.pdone, o.work.ptotal, o.work.fdone, o.work.ftotal,
+				// The main loop samples PUT/GET only during a no-frame gap. Drop
+				// prior observations on progress, and retain the latest fresh
+				// reading between polls of the same uninterrupted gap.
+				hold || frame ? 0u : o.pending ? o.pending : current[17], number(hold),
 				o.cached, o.prepared, o.queued, o.optimized, o.packets, o.decoded, o.output, o.errors};
 			const number previous_memory = history.empty() ? 0 : history.back()[7];
 			const number change = o.work.used_mib > previous_memory ? o.work.used_mib - previous_memory : previous_memory - o.work.used_mib;
@@ -256,6 +261,22 @@ namespace uwp_diagnostics
 		if (!valid(body) || body.front() < '1' || body.front() > '4') return {};
 		body.remove_prefix(35);
 		return body.substr(0, body.find('|'));
+	}
+
+	// A disposable local bookmark only. No credential, filename, or user
+	// identifier. The same random incident ID must be present in the watchdog
+	// and the rotated process log before that log can contribute counters.
+	inline std::optional<std::uint64_t> recovery_offset(std::string_view checkpoint, std::string_view bookmark)
+	{
+		if (!valid(checkpoint) || checkpoint.front() != '4' || bookmark.size() < 34 ||
+			bookmark.substr(0, 33) != checkpoint.substr(2, 33)) return {};
+		bookmark.remove_prefix(33);
+		if (bookmark.size() > 1 && bookmark.front() == '0') return {};
+		std::uint64_t offset{};
+		const auto end = bookmark.data() + bookmark.size();
+		const auto parsed = std::from_chars(bookmark.data(), end, offset);
+		if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
+		return offset;
 	}
 
 	// Keep the interrupted event, original ID, build and samples. Only merge flag bits.

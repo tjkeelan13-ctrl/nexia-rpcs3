@@ -1,4 +1,5 @@
 #include "uwp_game_download.h"
+#include "uwp_game_location.h"
 #include "uwp_tls.h"
 #include "uwp_disc_zip.h"
 
@@ -14,7 +15,7 @@ namespace uwp_game_download
 	namespace
 	{
 		using namespace std::literals;
-		constexpr std::uint64_t reserve = 128ull << 20;
+		using uwp_game_location::reserve;
 		constexpr std::size_t max_listing = 512 * 1024;
 		constexpr std::size_t batch = 256 * 1024;
 		constexpr auto invalid_file = "Use a direct file link to a PS3 ISO, PKG or ZIP containing one ISO. Web pages and split files cannot be installed.";
@@ -153,6 +154,7 @@ namespace uwp_game_download
 			std::string buffer{};
 			std::string error{};
 			std::unique_ptr<disc_zip> archive{};
+			std::optional<std::uint64_t> separate_install_free{};
 
 			bool identify()
 			{
@@ -165,9 +167,9 @@ namespace uwp_game_download
 						declared = (declared << 8) | static_cast<unsigned char>(data[i]);
 					if (data[6] != 0 || data[7] != 1 || declared != size || size < 192)
 						return false;
-					if (free_bytes - reserve - size < size)
+					if (!uwp_game_location::fits_package(size, free_bytes, separate_install_free))
 					{
-						error = "Free space for both the PKG and its installed files, then try again.";
+						error = "Check free space for both the download and the PS3 installation drive.";
 						return false;
 					}
 					type = format::pkg;
@@ -230,7 +232,7 @@ namespace uwp_game_download
 					}
 					if (!listing && static_cast<std::uint64_t>(length) + reserve > free_bytes)
 					{
-						error = "There is not enough free space on the game drive for this download.";
+						error = "The selected location has too little free space for this download.";
 						return 0;
 					}
 					prog.total = length > 0 ? static_cast<std::uint64_t>(length) : 0;
@@ -344,10 +346,12 @@ namespace uwp_game_download
 		return games.empty() ? "No games found. Use a folder with a web file listing that links directly to .iso, .pkg or .zip files." : std::string{};
 	}
 
-	std::string download(std::string url, progress& prog, std::uint64_t free_bytes, const sink& write, format& type)
+	std::string download(std::string url, progress& prog, std::uint64_t free_bytes, const sink& write, format& type,
+		std::optional<std::uint64_t> separate_install_free)
 	{
 		type = format::unknown;
 		transfer t{prog, write, free_bytes, false};
+		t.separate_install_free = separate_install_free;
 		if (auto error = fetch(url, t); !error.empty())
 			return error;
 		if (t.archive)

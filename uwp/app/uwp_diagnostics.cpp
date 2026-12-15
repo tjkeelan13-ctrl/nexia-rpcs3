@@ -3,6 +3,7 @@
 #include "uwp_storage.h"
 #include "uwp_tls.h"
 #include "uwp_trace_upload.h"
+#include "util/logs.hpp"
 
 #include <bcrypt.h>
 #include <curl/curl.h>
@@ -11,6 +12,8 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+
+LOG_CHANNEL(incident_log, "UWPIncident");
 
 namespace uwp_diagnostics
 {
@@ -40,6 +43,7 @@ namespace uwp_diagnostics
 		std::deque<log_request> log_requests;
 		u64 log_begin{}, pairing_epoch{};
 		bool paired_at_boot{}, have_log_begin{};
+		std::string active_id; // session_mutex, stable only for this boot
 		std::string latest_incident, acknowledged_incident, incident_notice;
 		std::atomic<bool> enabled{}, wake{}, active{}, started{};
 		counter generation{};
@@ -96,6 +100,17 @@ namespace uwp_diagnostics
 			return folder + "pending-log-" + std::to_string(index - trace_slots) + ".txt";
 		}
 
+		bool clear_bookmark()
+		{
+			bool clean = true;
+			for (const auto* name : {"active-log.txt", "active-log.txt.tmp"})
+			{
+				const auto file = folder + name;
+				if (fs::is_file(file) && !fs::remove_file(file) && fs::is_file(file)) clean = false;
+			}
+			return clean;
+		}
+
 		bool clear_details_locked()
 		{
 			++pairing_epoch;
@@ -104,7 +119,7 @@ namespace uwp_diagnostics
 			pending_details = false;
 			trace_notice.clear();
 			log_notice.clear();
-			bool clean = true;
+			bool clean = clear_bookmark();
 			for (number i = 0; i < details; ++i)
 			{
 				const auto path = detail_slot(i);
@@ -136,11 +151,11 @@ namespace uwp_diagnostics
 
 		// Extract counters from at most the final 4 MiB of this session's log.
 		// Never open a saved game log belonging to an earlier pairing.
-		std::string log_payload(const log_request& job)
+		std::string log_payload(const log_request& job, const std::string& path, std::string_view version)
 		{
 			constexpr u64 limit = 4 * 1024 * 1024;
 			if (job.end <= job.start) return {};
-			fs::file file{live_log};
+			fs::file file{path};
 			if (!file || job.end > file.size()) return {};
 			const auto count = std::min(job.end - job.start, limit);
 			std::string raw(static_cast<std::size_t>(count), '\0');
@@ -154,7 +169,7 @@ namespace uwp_diagnostics
 			}
 			// No general text, paths, IDs, addresses or chat reach the queue.
 			const auto csv = uwp_log_upload::csv(lines, job.exit);
-			return uwp_trace_upload::encode(job.id, RPCS3_XBOX_VERSION, csv, uwp_trace_upload::format::log_v1);
+			return uwp_trace_upload::encode(job.id, version, csv, uwp_trace_upload::format::log_v1);
 		}
 
 		void request_log_locked(const std::string& id, bool exit)
@@ -209,7 +224,7 @@ namespace uwp_diagnostics
 				epoch = pairing_epoch;
 				if (!job.end) log_position(job.end);
 			}
-			const auto body = log_payload(job);
+			const auto body = log_payload(job, live_log, RPCS3_XBOX_VERSION);
 			std::lock_guard lock(queue_mutex);
 			if (enabled && epoch == pairing_epoch) save_detail_locked(body, true);
 		}
@@ -321,12 +336,42 @@ namespace uwp_diagnostics
 			return true;
 		}
 
+		// Startup only, before any threads are started. Consent is recorded
+		// at game boot and revoked on disconnect, pairing change or normal
+		// exit. Never scan RPCS3.game.log for a detailed capture.
+		void recover_counters(const std::string& config, bool rotated, std::string_view checkpoint)
+		{
+			const auto bookmark = tail(folder + "active-log.txt", 64);
+			if (!clear_bookmark() || !enabled || !rotated || config.empty()) return;
+			const auto offset = recovery_offset(checkpoint, bookmark);
+			if (!offset) return;
+			const std::string id(checkpoint.substr(2, 32));
+			const auto path = config + "RPCS3.prev.log";
+			fs::file previous{path};
+			if (!previous || previous.size() <= *offset) return;
+			const u64 end = previous.size();
+			// The logger can be behind the append position at begin(). Only
+			// accept a complete session stamp within a bounded lookahead.
+			std::string prefix(static_cast<std::size_t>(std::min<u64>(end - *offset, 256 * 1024)), '\0');
+			if (previous.seek(*offset) != *offset || previous.read(prefix.data(), prefix.size()) != prefix.size()) return;
+			const std::string stamp = "UWPIncident: Session " + id;
+			const auto pos = prefix.find(stamp);
+			if (pos == prefix.npos) return;
+			const auto after = pos + stamp.size();
+			const auto rest = std::string_view(prefix).substr(after);
+			const auto newline = rest.starts_with("\r\n") ? 2 : rest.starts_with("\n") ? 1 : 0;
+			if (!newline) return;
+			const auto body = log_payload({id, *offset + after + newline, end, true}, path, incident_version(checkpoint));
+			if (!body.empty()) save_detail_locked(body, true);
+		}
+
 		// Read only bounded tails, converting recognized phrases into fixed counters. No strings from
 		// the old log, even a fault message, are retained. Older versions did not have a watchdog.
 		void recover(const std::string& local, const std::string& config, rotated_logs rotated)
 		{
 			const auto marker = folder + "active.txt";
 			const auto checkpoint = tail(marker, 4096);
+			recover_counters(config, rotated.core, checkpoint);
 			if (valid(checkpoint) && checkpoint.front() == '4')
 			{
 				// Preserve the last live sample even if the console terminated us without a callback.
@@ -530,7 +575,7 @@ namespace uwp_diagnostics
 		observation observe(number frame_base, number compile_base, number link_base)
 		{
 			return {frames - frame_base, main_loop, ui, presents, compiled - compile_base, linked - link_base,
-				waiting, compiling, rsx_pending, read_work(), spu_cached, spu_built, spu_queued, spu_optimized,
+				waiting, compiling, rsx_pending.exchange(0), read_work(), spu_cached, spu_built, spu_queued, spu_optimized,
 				video_packets, video_decoded, video_output, video_errors};
 		}
 
@@ -586,7 +631,7 @@ namespace uwp_diagnostics
 					if (enqueue(encode(kind, random_id(), RPCS3_XBOX_VERSION, flags, gpu_error, d)))
 						fs::remove_file(marker);
 					else
-						save(marker, encode(event::interrupted, random_id(), RPCS3_XBOX_VERSION, flags, gpu_error, d));
+						save(marker, encode(event::interrupted, active_id.empty() ? random_id() : active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d));
 					continue;
 				}
 				if (kind != event::none)
@@ -609,7 +654,7 @@ namespace uwp_diagnostics
 				if (first || changed || video_started || error_seen || kind == event::recovery ||
 					elapsed - last_write >= (elapsed <= 180 || pressure || busy ? 1u : 5u))
 				{
-					const auto body = encode(event::interrupted, random_id(), RPCS3_XBOX_VERSION, flags, gpu_error, d);
+					const auto body = encode(event::interrupted, active_id.empty() ? random_id() : active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d);
 					if (valid(body) && save(marker, body)) last_write = elapsed;
 				}
 			}
@@ -656,6 +701,10 @@ namespace uwp_diagnostics
 			if (!log_requests.empty()) seal_logs_locked();
 			paired_at_boot = enabled.load();
 			have_log_begin = paired_at_boot && !live_log.empty() && log_position(log_begin);
+			active_id = random_id();
+			if (clear_bookmark() && have_log_begin && !active_id.empty() &&
+				save(folder + "active-log.txt", active_id + "|" + std::to_string(log_begin)))
+				incident_log.always()("Session %s", active_id);
 		}
 		uwp_gameplay::reports.begin();
 		paused = false;
@@ -678,7 +727,7 @@ namespace uwp_diagnostics
 		{
 			detector initial;
 			initial.tick(0, observe(frames, compiled, linked), false, false);
-			const auto body = encode(event::interrupted, random_id(), RPCS3_XBOX_VERSION, 0, 0, initial);
+			const auto body = encode(event::interrupted, active_id.empty() ? random_id() : active_id, RPCS3_XBOX_VERSION, 0, 0, initial);
 			if (valid(body)) save(folder + "active.txt", body);
 		}
 	}
@@ -698,6 +747,7 @@ namespace uwp_diagnostics
 		{
 			fs::remove_file(folder + "active.txt");
 			std::lock_guard lock(queue_mutex);
+			clear_bookmark();
 			fs::remove_file(folder + "active-gameplay.txt");
 		}
 	}

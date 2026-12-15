@@ -4,6 +4,7 @@
 // settings, drawn in software into a BGRA canvas the shell shows while no game runs.
 
 #include "util/types.hpp"
+#include "uwp_update.h"
 
 #include <functional>
 #include <memory>
@@ -93,9 +94,7 @@ namespace uwp_frontend
 		bool scanning = false;
 		bool scanning_usb = false;
 		std::string app_version;   // this package's version
-		std::string update_latest; // the newest release on GitHub, empty: no answer (yet)
-		bool update_checked = false; // GitHub answered: current or outdated
-		bool update_outdated = false;
+		uwp_update::report update;
 	};
 
 	struct job_view

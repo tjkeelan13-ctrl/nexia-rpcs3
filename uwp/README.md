@@ -135,8 +135,22 @@ Profiles are separate from controller slots. In **Settings → Profiles**, use *
   the Xbox system keyboard (Enter or Menu confirms, A reopens it, B cancels; a USB keyboard works
   too). If the system keyboard can't be shown, the menu draws its own (A type, B delete, X shift,
   Y symbols, Menu done, View shows a password).
-  A successful login sets PSN to RPCN. The login is saved in `LocalState/rpcs3/rpcn.yml` (the
-  same file as desktop RPCS3's, so one can be copied over), with the password stored hashed.
+  A successful login sets PSN to RPCN. The Xbox build protects the whole local login in
+  `LocalState/rpcs3/rpcn.yml` with the Windows user’s data protection key. This is a binary file.
+  Install updates over the existing app. On first use Nexia migrates the previous standard Xbox
+  config after locally verifying that it can decrypt the new copy. If protection fails the old
+  file remains in place and the account screen shows a warning. Do not share either file.
+  People playing under the same Xbox app user share the emulator’s RPCN account.
+
+### Before uninstalling or resetting Nexia
+
+Under **Settings → RPCN account → Back up RPCN login**, choose a unique recovery phrase of 12–64 bytes and keep it somewhere separate from the drive. The encrypted file is `<drive>/RPCS3/Nexia-RPCN.backup`. It contains one login, including the activation token if present. It uses AES-256-GCM and a fresh salt with PBKDF2-HMAC-SHA256 (600,000 rounds). Replace it when your login changes. Removing the local account leaves the drive copy intact. Keep both the file and phrase private.
+
+After reinstalling, connect the game drive, select the same RPCN server and choose **Restore RPCN login**. Enter the recovery phrase. Restore checks the encrypted file before replacing the local login. **Check the login** tests access and can enable RPCN. A missing backup, lost phrase or changed server credentials may require signing in again. The backup covers only RPCN. Keep separate copies of games and saves.
+
+### Choosing game storage
+
+After confirming a QR link or choosing a shared file, select **USB** or **Xbox local**. The menu shows reported free space and usable space after a 128 MiB reserve. **Refresh storage** checks again. The transfer rechecks the destination and never switches drives automatically. ISO downloads and single-disc ZIP contents stay in USB PS3ISO or LocalState/games and appear in **Games**. Uninstalling the app removes local copies. Keep your existing drive connected for saved data, updates and play. For a PKG, the choice is temporary download space. The package installs into the mounted PS3 system drive so games, patches and DLC share the same installation.
 
 ### Local diagnostics
 
@@ -146,7 +160,7 @@ The Nexia app excludes the upstream log uploader from its build. The `startup PP
 
 ### Version and update notice
 
-At launch, the menu checks this fork's GitHub releases and compares `vX.Y.Z.W` tags with the package manifest. The header shows an available update or the installed version. [Release history](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/releases)
+The version badge checks for uploaded Xbox packages at launch and when returning from a game after four hours. **Settings → Nexia updates** lets you check again or scan the release QR code. Download the newer NexiaRPCS3-Xbox-Beta.appx and install it in place with Xbox Device Portal. Keep the existing app installed to preserve its local data. Checks include betas and report connection failures separately. [Release history](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/releases)
 
 ### Controls
 
@@ -307,7 +321,11 @@ Play through the same scene twice with the same settings and cache drive. After 
 4. Pick one community server. Scan the [Beacon](https://www.lbpunion.com/beacon/) or [Bonsai](https://docs.lbpbonsai.com/rpcs3.html) guide and follow its registration and Patchwork instructions. Quit Nexia before disconnecting the drive. **Prepare the game drive** shows which dev_hdd0 folder to select in [Refresher](https://github.com/LittleBigRefresh/Refresher/releases) on a computer. Choose its LBP1/2/3 RPCS3 mode. Keep the community server address separate from the RPCN account host.
 5. Reconnect the drive before restarting Nexia. Reopen the screen to check the game version and presence of game files, the Patchwork plugin and server file. These checks cannot verify the game patch, update level or live service. Test community level browsing before multiplayer. Follow the chosen provider's instructions again after an update if necessary.
 
-The QR codes are static HTTPS addresses. They contain no account or game data. The Xbox does not install Patchwork or sign up for a community service automatically. Neither server is operated by Nexia. Reachability and matchmaking on Series X need hardware testing.
+With the Refresher 2.3.4 RPCS3 build of Patchwork 1.3 installed, reopen **LittleBigPlanet Online** and choose **Switch to Beacon** or **Switch to Bonsai**. Nexia recognizes the plugin by SHA-256 and matches the server URL and digest to the two providers’ published settings. It leaves other plugin versions and custom configurations alone. Use **Repair interrupted change** if a drive went offline during a change. Server settings apply to all patched LBP games on that drive. Community progress and account approval are provider-specific. A server switch preserves the join key. The game endpoints use HTTP.
+
+**Set a join key** takes a unique, shared value of 1–15 ASCII letters, digits, hyphens or underscores. Patchwork stores it in readable form on the drive. Share only with trusted players and never use an account password or token. **Remove join key** restores randomized keys. Recheck the community guide after any update to the game, plugin or server configuration.
+
+The community QR codes are static HTTPS addresses. They contain no account or game data. The Xbox does not install Patchwork or sign up for a community service automatically. Neither server is operated by Nexia. Reachability and matchmaking on Series X need hardware testing.
 
 ## Xbox beta 0.1.35.29
 
@@ -943,3 +961,9 @@ Install over .77 to keep profiles, saves and warm caches. These changes apply au
 - The private inbox keeps 100 reports and 48 detailed records. Traces and test log counters share a random ID. Offline consoles queue up to eight traces and sixteen log extracts and retry while running. A hard shutdown before collection or a full queue can prevent delivery. Use **Quit to Games** after playing for the end-of-session counters.
 
 To compare versions, watch the same busy cutscene on first encounter and on replay. Open Popit twice and run the 30-second test during visible effects. The new queue statistics record actual helper claims, selections beyond the old 64-job search, and maximum time waiting for a worker. A long compilation on a worker differs from a long displayed frame. Compare both rendering completeness and frame times on the console.
+
+## Xbox beta 0.1.35.79
+
+- The renderer keeps recent requests visible to the next workers and rotates through the middle of long material queues. It still assigns every fourth claim to the oldest job. The previous graphics and pacing defaults are unchanged.
+- On a paired console the next launch can recover filtered numeric log counters from a matching interrupted session. The local session marker and the rotated log must agree. No raw log, account file or backup is uploaded.
+- Regression check on Xbox — play the LBP2 introduction through the Negativitron, then open Popit and try a new material. Check whether each model appears complete on first use. If the app exits, reopen it to deliver the interruption report. Follow with a return to LBP1 and verify the Pod and couch co-op.

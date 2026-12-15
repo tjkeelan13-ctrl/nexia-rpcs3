@@ -7,7 +7,8 @@ from pathlib import Path
 
 
 def main():
-    names = {"uwp_diagnostics.cpp", "uwp_link_inbox.cpp", "qrcodegen.c", "ISO.cpp", "uwp_game_download.cpp", "uwp_firmware.cpp", "uwp_frontend.cpp", "uwp_main.cpp", "uwp_xaml.cpp",
+    names = {"uwp_rpcn_protection.cpp", "uwp_rpcn_recovery.cpp", "uwp_rpcn.cpp", "rpcn_config.cpp", "rpcn_client.cpp", "uwp_lbp_patchwork.cpp",
+             "uwp_diagnostics.cpp", "uwp_link_inbox.cpp", "qrcodegen.c", "ISO.cpp", "uwp_game_download.cpp", "uwp_firmware.cpp", "uwp_frontend.cpp", "uwp_main.cpp", "uwp_xaml.cpp",
              "uwp_patches.cpp", "uwp_update.cpp", "uwp_input.cpp", "system_utils.cpp", "JITLLVM.cpp", "cellDmuxPamf.cpp",
              "uwp_heap_guard.cpp", "uwp_d3d12_watch.cpp",
              "cellVpost.cpp", "RSXZCULL.cpp", "VKPipelineCompiler.cpp", "VKProgramPipeline.cpp", "PPUThread.cpp", "sys_rsx.cpp", "BufferUtils.cpp",

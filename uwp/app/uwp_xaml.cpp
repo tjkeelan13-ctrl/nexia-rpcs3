@@ -1096,11 +1096,12 @@ namespace uwp_xaml
 				set_text(t_firmware, snap.firmware.empty() ? "Set up firmware on the Install tab" : "Firmware " + snap.firmware);
 				if (t_firmware)
 					t_firmware->put_Foreground(brush[snap.firmware.empty() ? 2 : 1].get());
-				set_text(t_version, "Version " + snap.app_version);
+				const bool attention = snap.update.needs_attention();
+				set_text(t_version, "v" + snap.app_version + "   " + snap.update.badge());
 				if (t_version)
-					t_version->put_Foreground(brush[!snap.update_checked ? 0 : snap.update_outdated ? 2 : 1].get());
-				set_text(t_update, snap.update_outdated ? fmt::format("Update %s available:\n%s", snap.update_latest, uwp_update::releases_page) : std::string());
-				set_visible(update_el, snap.update_outdated);
+					t_version->put_Foreground(brush[attention ? 2 : snap.update.state == uwp_update::status::current ? 1 : 0].get());
+				set_text(t_update, attention ? "Settings > Nexia updates" : "");
+				set_visible(update_el, attention);
 				set_visible(usb_hint_el, snap.scanning_usb);
 				set_text(t_status, snap.status);
 				if (t_status)

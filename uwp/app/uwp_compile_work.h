@@ -60,10 +60,14 @@ namespace uwp_work
 			std::unique_ptr<Job> job;
 			unsigned lane;
 			std::uint32_t previous = 0;
-			std::uint64_t queued = 0;
+			std::uint64_t queued = 0, ticket = 0;
+			std::uint32_t active = 0;
+			unsigned observed = 0;
 		};
 		std::mutex lock;
 		std::list<entry> waiting;
+		typename std::list<entry>::iterator sweep = waiting.end();
+		std::uint64_t sequence{};
 		unsigned turn{};
 		std::atomic<unsigned> queued[private_lane]{};
 		std::atomic<unsigned> depth{};
@@ -90,7 +94,7 @@ namespace uwp_work
 		{
 			auto next = std::make_unique<Job>(std::forward<Args>(args)...);
 			std::lock_guard guard(lock);
-			waiting.push_back({std::move(misses), std::move(next), lane, 0, now});
+			waiting.push_back({std::move(misses), std::move(next), lane, 0, now, sequence++});
 			const auto size = static_cast<unsigned>(waiting.size());
 			if (size > totals.peak) totals.peak = size;
 			if (lane < private_lane) ++queued[lane];
@@ -109,48 +113,72 @@ namespace uwp_work
 			std::lock_guard guard(lock);
 			if (waiting.empty()) return {};
 			auto best = waiting.begin();
-			unsigned position = 0;
-			std::uint64_t top = 0;
+			bool deep = false;
+			unsigned fresh_hits = 0;
+			std::pair<unsigned, std::uint32_t> top{};
 			if (++turn % 4 && waiting.size() > 1)
 			{
-				// Compare *new* misses since the last scan before lifetime
-				// demand. A menu opened over stale level work needs to count
-				// immediately. Break ties in arrival order. Scan from both ends
-				// on exceptional bursts. The oldest wins every fourth claim.
-				const auto inspect = [&](auto it, unsigned index)
+				// A single scan sees multiple pieces of the same model. Leave
+				// unclaimed demand visible to the other workers for one round.
+				// Fresh misses always win. Expired totals cannot starve new
+				// scenes, and every fourth claim still takes the oldest job.
+				const auto inspect = [&](auto it, bool beyond_first_64)
 				{
 					const auto hits = it->misses->load(std::memory_order_relaxed);
 					const std::uint32_t recent = hits - it->previous;
-					it->previous = hits;
-					const std::uint64_t score = (std::uint64_t{recent} << 32) | hits;
-					if (score > top || (score == top && index < position))
+					if (recent)
+					{
+						it->previous = hits;
+						it->observed = turn;
+						it->active = recent;
+					}
+					else if (!it->active || turn - it->observed >= private_lane)
+						return;
+					const auto score = std::pair{recent ? 2u : 1u, it->active};
+					if (score > top || (score == top && it->ticket < best->ticket))
 					{
 						top = score;
 						best = it;
-						position = index;
+						fresh_hits = recent;
+						deep = beyond_first_64;
 					}
 				};
 				const auto size = static_cast<unsigned>(waiting.size());
 				auto first = waiting.begin();
-				auto last = waiting.end();
-				for (unsigned i = 0; i < 128 && i < size - i; ++i)
+				if (size <= 256)
 				{
-					inspect(first++, i);
-					if (i + 1 < size - i) inspect(--last, size - i - 1);
+					for (unsigned i = 0; i < size; ++i)
+						inspect(first++, i >= 64);
+				}
+				else
+				{
+					// Keep the 256-entry work bound while rotating through the
+					// middle of long queues. List insertion keeps sweep valid.
+					auto last = waiting.end();
+					for (unsigned i = 0; i < 96; ++i)
+					{
+						inspect(first++, i >= 64);
+						inspect(--last, true);
+					}
+					if (sweep == waiting.end() || sweep->ticket < first->ticket || sweep->ticket >= last->ticket)
+						sweep = first;
+					for (unsigned i = 0; i < 64 && sweep != last; ++i)
+						inspect(sweep++, true);
 				}
 			}
 			if (best->lane < private_lane) --queued[best->lane];
 			++totals.claimed;
 			totals.helpers += lane == 2 || lane == 3;
-			totals.deep += position >= 64;
+			totals.deep += deep;
 			const auto age = now >= best->queued ? now - best->queued : 0;
 			if (age > totals.longest_us) totals.longest_us = age;
 			if (priority)
 			{
-				priority->select(lane, static_cast<unsigned>(waiting.size()), static_cast<unsigned>(top >> 32), age, now);
+				priority->select(lane, static_cast<unsigned>(waiting.size()), fresh_hits, age, now);
 				totals.promoted += priority->normal;
 			}
 			auto job = std::move(best->job);
+			if (sweep == best) ++sweep;
 			waiting.erase(best);
 			depth.store(static_cast<unsigned>(waiting.size()), std::memory_order_release);
 			return job;
@@ -160,6 +188,8 @@ namespace uwp_work
 		{
 			std::lock_guard guard(lock);
 			waiting.clear();
+			sweep = waiting.end();
+			sequence = 0;
 			turn = 0;
 			for (auto& count : queued) count = 0;
 			depth = 0;

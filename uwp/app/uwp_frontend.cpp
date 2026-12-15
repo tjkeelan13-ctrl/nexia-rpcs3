@@ -28,6 +28,9 @@
 #include "uwp_update.h"
 #include "uwp_patches.h"
 #include "uwp_rpcn.h"
+#include "uwp_rpcn_record.h"
+#include "uwp_lbp_patchwork.h"
+#include "uwp_game_location.h"
 #include "uwp_textinput.h"
 
 #include "Emu/System.h"
@@ -525,7 +528,7 @@ namespace uwp_frontend
 			if (item.type == install_entry::kind::online_firmware)
 				return "PlayStation download  ·  197 MB";
 			if (item.type == install_entry::kind::link_inbox)
-				return "Scan the QR code  ·  Paste your link on another device";
+				return "Scan the QR code  ·  Choose Xbox or USB after sending the link";
 			if (item.type == install_entry::kind::pending_disc)
 				return fmt::format("Waiting for a personal disc key  ·  %.2f GiB  ·  Retry without downloading", item.size / 1073741824.0);
 			if (item.type == install_entry::kind::game_download)
@@ -895,11 +898,11 @@ namespace uwp_frontend
 				if (e.name == "." || e.name == "..")
 					continue;
 				if (e.is_directory)
-					add_game_folder(games, games_dir + e.name, "games folder");
+					add_game_folder(games, games_dir + e.name, "Xbox local");
 				else if (e.name.starts_with("Nexia-") && e.name.ends_with(".awaitkey"))
 					installs.push_back({install_entry::kind::pending_disc, games_dir + e.name, e.size, "Retry disc  " + e.name});
 				else if (upper_ext(e.name) == ".ISO")
-					add_iso(games, games_dir + e.name, "games folder");
+					add_iso(games, games_dir + e.name, "Xbox local");
 				else if (is_program_file(e.name))
 					programs.push_back({e.name, "program  ·  games folder", games_dir + e.name, nullptr, {}, {}, "Program", "games folder"});
 			}
@@ -1373,9 +1376,13 @@ namespace uwp_frontend
 				{
 					error = "The package is damaged or not a PS3 package.";
 				}
+				else if (!known_free && download)
+				{
+					error = "Cannot check the PS3 installation drive. Reconnect it and try again.";
+				}
 				else if (known_free && hdd.avail_free < pkg_size + (64u << 20))
 				{
-					error = fmt::format("The USB drive is full: the package needs about %u MB, but only %u MB are free. Free some space and try again.",
+					error = fmt::format("The PS3 drive is full. The package needs about %u MB, but only %u MB are free. Free some space and try again.",
 						(pkg_size >> 20) + 64, hdd.avail_free >> 20);
 				}
 				else
@@ -1494,11 +1501,11 @@ namespace uwp_frontend
 		}
 
 		// Logs in with the saved account and reports the result; on success games use RPCN from now on.
-		void rpcn_check_login()
+		void run_login(std::function<uwp_rpcn::result()> attempt)
 		{
-			run_rpcn_job("Logging in to RPCN...", []() -> std::function<void()>
+			run_rpcn_job("Logging in to RPCN...", [attempt = std::move(attempt)]() -> std::function<void()>
 			{
-				const uwp_rpcn::result res = uwp_rpcn::check_login();
+				const auto res = attempt();
 				return [res]()
 				{
 					if (!res.ok)
@@ -1516,6 +1523,11 @@ namespace uwp_frontend
 			});
 		}
 
+		void rpcn_check_login()
+		{
+			run_login(uwp_rpcn::check_login);
+		}
+
 		void rpcn_enter_token(std::string prompt)
 		{
 			ask_text(text_entry::kind::token, "RPCN token", std::move(prompt), {}, [](std::string token)
@@ -1527,9 +1539,7 @@ namespace uwp_frontend
 					show_modal("Invalid token", "The token has 16 characters: digits and capital letters.");
 					return;
 				}
-				uwp_rpcn::save_token(token);
-				refresh_rpcn_account();
-				rpcn_check_login();
+				run_login([token]() { return uwp_rpcn::activate_and_save(token); });
 			}, true);
 		}
 
@@ -1579,7 +1589,7 @@ namespace uwp_frontend
 								{
 									if (!res.ok)
 									{
-										show_modal("Account not created", res.message);
+										show_modal("RPCN account", res.message);
 										return;
 									}
 									rpcn_enter_token(fmt::format("The account is created and saved on this console. RPCN emailed a token to %s: enter it here. "
@@ -1611,12 +1621,7 @@ namespace uwp_frontend
 							show_modal("Invalid token", "The token has 16 characters: digits and capital letters.");
 							return;
 						}
-						// Deriving the password takes a moment (200k PBKDF2 rounds): do it on the worker too.
-						run_rpcn_job("Logging in to RPCN...", [username, password, token]() -> std::function<void()>
-						{
-							uwp_rpcn::save_login(username, password, token);
-							return []() { rpcn_check_login(); };
-						});
+						run_login([username, password, token]() { return uwp_rpcn::login_and_save(username, password, token); });
 					}, true);
 				});
 			});
@@ -1657,7 +1662,7 @@ namespace uwp_frontend
 							if (res.ok)
 								rpcn_check_login();
 							else
-								show_modal("Password not changed", res.message);
+								show_modal("RPCN password", res.message);
 						};
 					});
 				});
@@ -1701,15 +1706,85 @@ namespace uwp_frontend
 			});
 		}
 
+		void account_job(std::string heading, std::function<uwp_rpcn::result()> job, bool forget = false)
+		{
+			if (g_in_game || g_installing) return;
+			run_rpcn_job(heading, [heading, job = std::move(job), forget]() -> std::function<void()>
+			{
+				const auto res = job();
+				return [res, heading, forget]()
+				{
+					if (forget && res.ok && rpcn_enabled()) set_rpcn_enabled(false);
+					if (!res.message.empty()) show_modal(heading, res.message);
+				};
+			});
+		}
+
+		void rpcn_backup(bool restore)
+		{
+			if (g_in_game || g_installing) return;
+			const auto path = uwp_rpcn_record::recovery_path(rpcs3::utils::get_hdd0_dir(), g_host.local_dir);
+			if (path.empty() || !g_host.no_storage.empty())
+			{
+				show_modal("RPCN recovery", "Connect the external game drive with the RPCS3 folder and reopen Nexia.");
+				return;
+			}
+			const bool exists = fs::is_file(path);
+			if (restore)
+			{
+				if (!exists && !fs::is_file(path + ".previous"))
+				{
+					show_modal("No encrypted backup", "Nexia could not find " + path + ". Check the drive.");
+					return;
+				}
+				show_modal("Restore an RPCN login", "Replace this Xbox user's local login from the game drive? The server must match " +
+					g_ui->rpcn_account.host + ". Game saves and network settings stay unchanged.", "Restore", [path]()
+				{
+					ask_text(text_entry::kind::password, "Restore RPCN", "Enter the recovery phrase for this backup.", {}, [path](std::string phrase)
+					{
+						account_job("Restore RPCN", [path, phrase]() { return uwp_rpcn::import_backup(path, phrase); });
+					});
+				});
+				return;
+			}
+
+			show_modal("Back up RPCN", (exists ? "Replace the existing encrypted login at " : "Save an encrypted copy of this login at ") + path +
+				"?\n\nUse a separate phrase. Anyone with the file and phrase can use the login. Keep both safe. Removing an account here leaves this copy on the drive.",
+				exists ? "Replace backup" : "Back up", [path, exists]()
+			{
+				ask_text(text_entry::kind::password, "Back up RPCN", "Choose a unique recovery phrase of 12 to 64 bytes. Keep it off the game drive.", {}, [path, exists](std::string phrase)
+				{
+					if (phrase.size() < 12 || phrase.size() > 64 || phrase.find_first_not_of(' ') == std::string::npos)
+					{
+						show_modal("Choose a longer phrase", "Use 12 to 64 bytes and include characters other than spaces.");
+						return;
+					}
+					ask_text(text_entry::kind::password, "Confirm recovery phrase", "Enter the same phrase again.", {}, [path, phrase, exists](std::string again)
+					{
+						if (phrase != again)
+						{
+							show_modal("Phrases differ", "Nothing was saved.");
+							return;
+						}
+						account_job("Back up RPCN", [path, phrase, exists]() { return uwp_rpcn::export_backup(path, phrase, exists); });
+					});
+				});
+			});
+		}
+
 		void open_rpcn_menu()
 		{
+			if (g_in_game || g_installing) return;
 			refresh_rpcn_account();
 			auto menu = std::make_unique<list_menu>();
 			menu->title = "RPCN account";
 			menu->header = []()
 			{
 				const uwp_rpcn::account& acc = g_ui->rpcn_account;
-				std::string text = "RPCN is RPCS3's free replacement for the PlayStation Network: online play, rooms, scores and trophies sync between RPCS3 users.\n\n";
+				if (acc.locked) return std::string("Cannot unlock this file. Check the Xbox user and restart, or restore a backup. The original file is intact.");
+				std::string text = acc.legacy ? "Warning: existing RPCN file is still unencrypted. Retry protection.\n" :
+					acc.has_password ? "Encrypted for this Xbox user. Back up before uninstalling.\n" :
+					"Use an RPCN account for online play. Never enter a Sony password.\n";
 				if (acc.npid.empty())
 					text += "Account: none on this console";
 				else
@@ -1721,6 +1796,12 @@ namespace uwp_frontend
 			{
 				const uwp_rpcn::account& acc = g_ui->rpcn_account;
 				std::vector<menu_item> items;
+				if (acc.legacy)
+					items.push_back({"Retry local encryption", "Keep the existing login and retry Xbox protection.", [] { account_job("Protect RPCN", uwp_rpcn::protect_again); }});
+				if (acc.has_password)
+					items.push_back({"Back up RPCN login", "Save an encrypted recovery file on the external game drive.", [] { rpcn_backup(false); }});
+				items.push_back({"Restore RPCN login", "Recover a login using the game drive and your recovery phrase.", [] { rpcn_backup(true); }});
+				if (acc.locked) return items;
 				if (!acc.npid.empty())
 				{
 					items.push_back({"Check the login", "Connects to the server and logs in with the saved account.", rpcn_check_login});
@@ -1747,20 +1828,16 @@ namespace uwp_frontend
 							show_modal("Invalid server", "Enter a host name or address, optionally followed by :port.");
 							return;
 						}
-						uwp_rpcn::save_host(host);
-						refresh_rpcn_account();
+						account_job("RPCN server", [host]() { return uwp_rpcn::save_host(host); });
 					}, true);
 				}});
 				if (!acc.npid.empty())
 				{
 					items.push_back({"Remove the account from this console", "Forgets the username, password and token here. The account itself stays.", []()
 					{
-						show_modal("Remove the RPCN account", fmt::format("Remove %s from this console? You can log in again later.", g_ui->rpcn_account.npid), "Remove", []()
+						show_modal("Remove the RPCN account", fmt::format("Remove %s from this console? Any encrypted game drive backup stays on the drive.", g_ui->rpcn_account.npid), "Remove", []()
 						{
-							uwp_rpcn::forget_account();
-							if (rpcn_enabled())
-								set_rpcn_enabled(false);
-							refresh_rpcn_account();
+							account_job("Remove RPCN login", uwp_rpcn::forget_account, true);
 						});
 					}});
 				}
@@ -2604,10 +2681,14 @@ namespace uwp_frontend
 				g_ui->dialog->refresh_settings = true; // restore the saved choice after a failed write
 		}
 
+		void open_updates();
+
 		std::vector<setting_item> make_settings()
 		{
 			return {
 				{"Profiles", nullptr, {}, "Keep up to 16 saved profiles and play with up to four at a time.", [] { show_profiles(); }, [] { return std::string("16 profiles / 4 players"); }},
+				{"Nexia updates", nullptr, {}, "Check Xbox releases or scan a QR code for the update.", open_updates,
+					[] { return "v" + uwp_update::app_version(); }},
 				local_choice("Game frame pacing", uwp_pacing::standard, "lbp_standard_pacing", "Low latency", "Standard",
 					"Low latency overlaps rendering and frame copies. The tested US discs of LittleBigPlanet and LittleBigPlanet 2 Special Edition always use Low latency. Relaunch to apply to other games."),
 				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,
@@ -2646,6 +2727,8 @@ namespace uwp_frontend
 				{"PSN", &g_cfg.net.psn_status, {}, "RPCN: online play through RPCS3's server (needs an account). Simulated: signed in, offline."},
 				{"RPCN account", nullptr, {}, "Create an account or log in for online play (A to open).", open_rpcn_menu, []()
 				{
+					if (g_ui->rpcn_account.locked) return std::string("Locked");
+					if (g_ui->rpcn_account.legacy) return std::string("Encryption needed");
 					return g_ui->rpcn_account.npid.empty() ? std::string("Not set up") : g_ui->rpcn_account.npid;
 				}},
 				{"Crash reports", nullptr, {}, "Pair once to send performance, audio and crash counters to your private inbox. Disconnect here to stop.", open_diagnostics, []()
@@ -2774,7 +2857,8 @@ namespace uwp_frontend
 		std::shared_ptr<const std::vector<games_net::entry>> g_library_items;
 
 		void enter_game_source(bool folder, std::string initial);
-		void start_transfer(std::string url, bool folder, std::string key_url = {}, std::string pending = {});
+		void start_transfer(std::string url, bool folder, std::string key_url = {}, std::string pending = {},
+			uwp_game_location::location destination = {});
 
 		// The listener exists only while this screen is open. Its worker returns a
 		// proposed source. Only an explicit controller confirmation starts a transfer.
@@ -2783,19 +2867,20 @@ namespace uwp_frontend
 			std::string address;
 			std::shared_ptr<icon_data> code;
 			std::string guide_title;
+			std::string guide_detail;
 		};
 		std::shared_ptr<link_prompt> g_link_prompt;
 		std::atomic<bool> g_stop_link{false};
 
 		// A static guide uses the existing QR display without starting the
 		// local transfer server or putting account or game data in the URL.
-		void show_online_guide(uwp_lbp::guide page)
+		void show_guide_qr(std::string title, const std::string& address, std::string detail)
 		{
 			if (g_in_game || g_installing.exchange(true)) return;
-			auto qr = uwp_link_inbox::guide_code(page.address);
+			auto qr = uwp_link_inbox::guide_code(address);
 			g_link_prompt = std::make_shared<link_prompt>();
-			g_link_prompt->guide_title = page.label;
-			g_link_prompt->address = page.address;
+			g_link_prompt->guide_title = std::move(title);
+			g_link_prompt->guide_detail = std::move(detail);
 			if (qr.side)
 			{
 				auto icon = std::make_shared<icon_data>();
@@ -2803,6 +2888,62 @@ namespace uwp_frontend
 				icon->px.assign(qr.pixels.begin(), qr.pixels.end());
 				g_link_prompt->code = std::move(icon);
 			}
+			g_ui->dirty = true;
+		}
+
+		void show_online_guide(uwp_lbp::guide page)
+		{
+			show_guide_qr(page.label, page.address, std::string("Open on your phone\n") + page.address +
+				"\nUse a separate community account. Never enter a Sony password.");
+		}
+
+		void check_updates(bool manual = false)
+		{
+			using uwp_update::request;
+			const auto result = uwp_update::start([] { g_data_serial++; }, manual);
+			if (result == request::started) g_data_serial++;
+			if (manual && result == request::too_soon)
+			{
+				const auto state = uwp_update::get_report().state;
+				show_modal("Nexia updates", state == uwp_update::status::limited ? "GitHub is limiting requests. Try again in five minutes." :
+					state == uwp_update::status::unavailable ? "Wait five seconds before retrying." :
+					"Checked within the last minute. You can check again in a minute.");
+			}
+		}
+
+		void open_updates()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Nexia updates";
+			menu->header = []()
+			{
+				const auto r = uwp_update::get_report();
+				std::string heading = "Installed v" + uwp_update::app_version() + "    " + r.badge() + "\n";
+				if (r.state == uwp_update::status::unavailable) return heading + "Could not verify the latest Xbox package. Check your connection and try again.";
+				if (r.state == uwp_update::status::limited) return heading + "GitHub declined the request. Try again in five minutes.";
+				if (r.state == uwp_update::status::ahead) return heading + "This version is newer than the public release (v" + r.latest + ").";
+				return heading + "Nexia checks GitHub at launch. Install updates through Xbox Device Portal.";
+			};
+			menu->build = []()
+			{
+				std::vector<menu_item> items;
+				items.push_back({"Check for updates", "Search published Xbox packages, including betas.", [] { check_updates(true); }});
+				items.push_back({"Show release QR code", "Open the GitHub release on another device.", []
+				{
+					const auto r = uwp_update::get_report();
+					show_guide_qr(r.state == uwp_update::status::outdated ? "Update to v" + r.latest : "Nexia Xbox releases",
+						r.release_page(), "Scan to open the Xbox release page.\ngithub.com/tjkeelan13-ctrl/nexia-rpcs3/releases\n"
+						"Choose NexiaRPCS3-Xbox-Beta.appx. Close Nexia and use Home > Add in Xbox Device Portal. Keep the existing app installed.");
+				}});
+				items.push_back({"How to update", "Keep your app data by updating in place.", []
+				{
+					show_modal("Update in place", "1. Back up important saves. Scan the release QR and download NexiaRPCS3-Xbox-Beta.appx on your phone or PC."
+						"\n2. Close Nexia. In Xbox Device Portal choose Home > Add and install the newer package over this one."
+						"\n3. Reopen Nexia to check the version. Removing Nexia erases local app data.");
+				}});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
 			g_ui->dirty = true;
 		}
 
@@ -2845,9 +2986,9 @@ namespace uwp_frontend
 						return;
 					}
 					set_status("Link received", col_ok);
-					show_modal(source.folder ? "Browse this folder?" : "Download to your game drive?",
+					show_modal(source.folder ? "Browse this folder?" : "Choose a storage location?",
 						"Source  " + source.host + "\n\nContinue only if you sent this link and trust the source.",
-						source.folder ? "Browse" : "Download", [source]() { start_transfer(source.url, source.folder); });
+						source.folder ? "Browse" : "Choose storage", [source]() { start_transfer(source.url, source.folder); });
 				});
 			}).detach();
 		}
@@ -2862,7 +3003,7 @@ namespace uwp_frontend
 			}
 			auto menu = std::make_unique<list_menu>();
 			menu->title = "My game library";
-			menu->header = []() { return "Choose a file to download to your game drive. Only install copies you trust."; };
+			menu->header = []() { return "Choose a file, then pick USB or Xbox storage. Only install copies you trust."; };
 			menu->build = []()
 			{
 				std::vector<menu_item> rows;
@@ -2872,11 +3013,11 @@ namespace uwp_frontend
 				}});
 				for (const auto& game : *g_library_items)
 				{
-					rows.push_back({game.name, "Download to Xbox", [game]()
+					rows.push_back({game.name, "Choose storage", [game]()
 					{
 						show_modal("Download game?", game.name + (game.key_url.empty()
-							? "\n\nKeep the game drive connected until the transfer finishes."
-							: "\n\nThis shared folder includes a disc key. If your ISO needs it, Nexia will retrieve and verify it before saving it."), "Download",
+							? "\n\nSelect USB or Xbox local storage next."
+							: "\n\nThis shared folder includes a disc key. If your ISO needs it, Nexia will retrieve and verify it before saving it."), "Choose storage",
 							[game]() { start_transfer(game.url, false, game.key_url); });
 					}});
 				}
@@ -2931,6 +3072,8 @@ namespace uwp_frontend
 				}
 			};
 			if (dir.size() > 2 && dir[1] == ':') collect(dir.substr(0, 2) + "/PS3KEYS/");
+			const auto hdd = rpcs3::utils::get_hdd0_dir();
+			if (hdd.size() > 2 && hdd[1] == ':' && !dir.starts_with(hdd.substr(0, 2))) collect(hdd.substr(0, 2) + "/PS3KEYS/");
 			collect(dir);
 			collect(rpcs3::utils::get_redump_key_dir());
 			if (const auto key = archive.match_disc_key(candidates); !key.empty()) return key;
@@ -3036,7 +3179,8 @@ namespace uwp_frontend
 			new_key.path.clear();
 		}
 
-		game_result receive_game(const std::string& url, games_net::progress& prog, const std::string& key_url, const std::string& pending)
+		game_result receive_game(const std::string& url, games_net::progress& prog, const std::string& key_url, const std::string& pending,
+			const uwp_game_location::location& destination)
 		{
 			game_result result;
 			if (!pending.empty())
@@ -3048,13 +3192,21 @@ namespace uwp_frontend
 				return result;
 			}
 			const auto hdd = rpcs3::utils::get_hdd0_dir();
-			const bool external = hdd.size() >= 3 && hdd[1] == ':' && ((hdd[0] >= 'D' && hdd[0] <= 'Z') || (hdd[0] >= 'd' && hdd[0] <= 'z'));
-			const std::string dir = external ? hdd.substr(0, 2) + "/PS3ISO/" : g_host.local_dir + "games/";
+			const auto& dir = destination.folder;
 			fs::device_stat space{};
-			if ((!fs::is_dir(dir) && !fs::create_path(dir)) || !fs::statfs(dir, space))
+			if (dir.empty() || destination != uwp_game_location::resolve(destination.kind, g_host.local_dir, hdd, g_host.no_storage.empty()) ||
+				!fs::is_dir(destination.root) || fs::is_symlink(dir) || (!fs::is_dir(dir) && !fs::create_path(dir)) ||
+				!fs::statfs(dir, space) || !uwp_game_location::usable(space.avail_free))
 			{
-				result.error = "Cannot check the game drive. Check its connection or restart with your USB drive attached.";
+				result.error = "The selected location is unavailable or full. Reconnect the drive or choose another location.";
 				return result;
+			}
+			std::optional<std::uint64_t> separate_install_free;
+			if (!g_host.no_storage.empty() || hdd.empty()) separate_install_free = 0;
+			else if (dir.front() != hdd.front())
+			{
+				fs::device_stat install_space{};
+				separate_install_free = fs::statfs(hdd, install_space) ? install_space.avail_free : 0;
 			}
 
 			auto stage = std::make_shared<staged_game>();
@@ -3070,7 +3222,7 @@ namespace uwp_frontend
 			result.error = games_net::download(url, prog, space.avail_free, [&](const char* data, std::size_t size)
 			{
 				return uwp_storage::write_all(output, data, size);
-			}, type);
+			}, type, separate_install_free);
 			output.close();
 			if (!result.error.empty())
 				return result;
@@ -3098,24 +3250,99 @@ namespace uwp_frontend
 			return result;
 		}
 
-		void start_transfer(std::string url, bool folder, std::string key_url, std::string pending)
+		void choose_storage(std::string url, std::string key_url)
 		{
+			using namespace uwp_game_location;
+			if (g_in_game || g_installing || g_rpcn_busy) return;
+			const auto hdd = rpcs3::utils::get_hdd0_dir();
+			const auto usb = resolve(target::usb, g_host.local_dir, hdd, g_host.no_storage.empty());
+			const auto local = resolve(target::local, g_host.local_dir, hdd, true);
+			// Drive queries can go through the USB broker. Take one snapshot on
+			// the menu worker, then recheck the chosen location before writing.
+			run_rpcn_job("Checking storage...", [usb, local, url = std::move(url), key_url = std::move(key_url)]() -> std::function<void()>
+			{
+				struct choice
+				{
+					location dest;
+					std::string label;
+					bool available = false;
+				};
+				std::vector<choice> choices;
+				for (const bool external : {true, false})
+				{
+					const auto& dest = external ? usb : local;
+					std::string label = external ? "USB" : "Xbox local";
+					if (external && !dest.root.empty()) label += " " + dest.root.substr(0, 2);
+					fs::device_stat space{};
+					const bool known = !dest.root.empty() && !fs::is_symlink(dest.folder) &&
+						fs::statfs(fs::is_dir(dest.folder) ? dest.folder : dest.root, space);
+					if (known)
+						label += fmt::format("   %.2f GiB free   /   %.2f GiB usable", space.avail_free / 1073741824.0, usable(space.avail_free) / 1073741824.0);
+					else
+						label += "   Unavailable";
+					choices.push_back({dest, std::move(label), known && usable(space.avail_free) > 0});
+				}
+				return [choices = std::move(choices), url, key_url]()
+				{
+					if (g_in_game || g_installing) return;
+					auto menu = std::make_unique<list_menu>();
+					menu->title = "Choose storage";
+					menu->header = []()
+					{
+						return "ISOs and ZIP discs stay where you choose. Downloads leave 128 MiB free.\n"
+							"PKGs install on the PS3 drive. This selects their temporary location.\n"
+							"Keep your existing drive for saves, updates and game data.";
+					};
+					menu->build = [choices, url, key_url]()
+					{
+						std::vector<menu_item> rows;
+						for (const auto& entry : choices)
+						{
+							const char* note = !entry.available ? "Connect a drive or free space, then refresh." :
+								entry.dest.kind == target::local ? "Local games are erased if you uninstall Nexia." : "Keep the drive connected during download and play.";
+							rows.push_back({entry.label, note, [entry, url, key_url]()
+							{
+								if (!entry.available)
+								{
+									show_modal("Storage unavailable", "Reconnect the drive or free space, then choose Refresh storage.");
+									return;
+								}
+								start_transfer(url, false, key_url, {}, entry.dest);
+							}});
+						}
+						rows.push_back({"Refresh storage", "Check both locations again.", [url, key_url]() { choose_storage(url, key_url); }});
+						return rows;
+					};
+					g_ui->menu = std::move(menu);
+					g_ui->dirty = true;
+				};
+			});
+		}
+
+		void start_transfer(std::string url, bool folder, std::string key_url, std::string pending, uwp_game_location::location destination)
+		{
+			if (!folder && pending.empty() && destination.kind == uwp_game_location::target::choose)
+			{
+				choose_storage(std::move(url), std::move(key_url));
+				return;
+			}
 			if (g_in_game || g_installing.exchange(true))
 				return;
 			g_ui->menu.reset();
 			g_job.reset();
 			g_transfer_started = std::chrono::steady_clock::now();
 			g_transfer = std::make_shared<games_net::progress>();
-			g_job_title = folder ? "Reading game library" : pending.empty() ? "Downloading game" : "Checking disc keys";
+			g_job_title = folder ? "Reading game library" : !pending.empty() ? "Checking disc keys" :
+				destination.kind == uwp_game_location::target::local ? "Downloading to Xbox local storage" : "Downloading to USB";
 			set_status(g_job_title, col_warn);
-			std::thread([url = std::move(url), folder, key_url = std::move(key_url), pending = std::move(pending), prog = g_transfer]()
+			std::thread([url = std::move(url), folder, key_url = std::move(key_url), pending = std::move(pending), destination, prog = g_transfer]()
 			{
 				game_result result;
 				auto items = std::make_shared<std::vector<games_net::entry>>();
 				if (folder)
 					result.error = games_net::browse(url, *prog, *items);
 				else
-					result = receive_game(url, *prog, key_url, pending);
+					result = receive_game(url, *prog, key_url, pending, destination);
 
 				post_ui([url, folder, items, result = std::move(result)]()
 				{
@@ -3150,7 +3377,7 @@ namespace uwp_frontend
 					{
 						set_status("Package ready", col_ok);
 						show_modal("Install this package?", result.title + "  " + result.id +
-							"\n\nUpdates may change installed files. Digital games may also need your own license. The temporary copy is removed when done.", "Install",
+							"\n\nInstall on the current PS3 drive? The downloaded PKG is temporary and will be removed. Updates may change installed files.", "Install",
 							[pkg = result.package, title = result.title]() { start_package_install(pkg->path, title, pkg); });
 						return;
 					}
@@ -3161,6 +3388,11 @@ namespace uwp_frontend
 					}
 					rescan();
 					set_status("Added " + result.title, col_ok);
+					if (!g_host.no_storage.empty())
+					{
+						show_modal("Game added to Xbox", result.title + " is saved locally. Reconnect your PS3 game drive before playing.");
+						return;
+					}
 					show_modal("Game added", result.title + "  " + result.id + (result.key_installed ? "\n\nDisc key verified and saved. Start playing now?" : "\n\nReady in Games. Start playing now?"), "Play now", [result]()
 					{
 						start_game_entry({result.title, result.id + "  ·  ISO", result.path, nullptr, result.id, {}, "Disc image (ISO)", "game drive"});
@@ -3175,8 +3407,6 @@ namespace uwp_frontend
 			if (item.type == install_entry::kind::link_inbox || item.type == install_entry::kind::pending_disc ||
 				item.type == install_entry::kind::game_download || item.type == install_entry::kind::library)
 			{
-				if (!g_host.no_storage.empty())
-					return std::make_unique<modal>(modal{"Connect a game drive", g_host.no_storage, {}, {}});
 				if (item.type == install_entry::kind::pending_disc)
 					return std::make_unique<modal>(modal{"Retry saved disc?", "Check personal keys in PS3KEYS and PS3ISO on the game drive. Only a verified key will be saved.", "Retry",
 						[path = item.path]() { start_transfer({}, false, {}, path); }});
@@ -3378,7 +3608,7 @@ namespace uwp_frontend
 			case text_entry::kind::username: sc = uwp_textinput::scope::username; break;
 			case text_entry::kind::password: sc = uwp_textinput::scope::password; break;
 			case text_entry::kind::email: sc = uwp_textinput::scope::email; break;
-			case text_entry::kind::token: sc = uwp_textinput::scope::code; break;
+			case text_entry::kind::token: sc = uwp_textinput::scope::password; break;
 			case text_entry::kind::game_url: case text_entry::kind::host: sc = uwp_textinput::scope::url; break;
 			}
 			const text_entry::kind type = e.type;
@@ -3775,7 +4005,7 @@ namespace uwp_frontend
 
 			// The text so far.
 			cv.fill(x + 50, cy, w - 100, 70, 0xff101116);
-			std::string shown = e.type == text_entry::kind::password && !e.reveal ? std::string(e.value.size(), '*') : e.value;
+			std::string shown = (e.type == text_entry::kind::token || (e.type == text_entry::kind::password && !e.reveal)) ? std::string(e.value.size(), '*') : e.value;
 			shown += '_';
 			// Keep the end in view.
 			while (shown.size() > 1 && cv.text_width(shown, 34) > w - 140)
@@ -3841,6 +4071,12 @@ namespace uwp_frontend
 			const int fw_w = cv.text_width(fw, 28);
 			cv.text(canvas_width - margin_x - fw_w, margin_y + 16, fw, 28, g_fw_version.empty() ? col_warn : col_ok);
 
+			const auto update = uwp_update::get_report();
+			const int vx = margin_x + cv.text_width("Nexia RPCS3 ", 48) + cv.text_width("Xbox beta   ", 30);
+			const int vw = static_cast<int>(canvas_width) - margin_x - fw_w - vx - 28;
+			cv.text(vx, margin_y + 16, "v" + uwp_update::app_version() + "   " + update.badge(), 27,
+				update.needs_attention() ? col_warn : update.state == uwp_update::status::current ? col_ok : col_dim, vw);
+
 			static constexpr std::string_view tab_names[] = {"Games", "Install", "Settings"};
 			int tx = margin_x;
 			for (u32 i = 0; i < 3; i++)
@@ -3853,6 +4089,8 @@ namespace uwp_frontend
 				tx += tw + 60;
 			}
 			cv.text(tx, margin_y + 78, "LB / RB", 26, 0xff5c6270);
+			if (update.needs_attention())
+				cv.text(tx + cv.text_width("LB / RB    ", 26), margin_y + 78, "Settings > Nexia updates", 24, col_warn, 420);
 			if (g_scanning_usb)
 			{
 				constexpr std::string_view usb_hint = "Reading USB drives...";
@@ -4033,12 +4271,13 @@ namespace uwp_frontend
 		if (!fs::is_file(g_host.local_dir + "autoboot"))
 			rescan();
 		// Is a newer release on GitHub? The header shows the answer.
-		uwp_update::start([]() { g_data_serial++; });
+		check_updates();
 		g_ready = true;
 	}
 
 	bool boot(const std::string& path)
 	{
+		if (g_rpcn_busy) return false;
 		if (!g_host.no_storage.empty())
 		{
 			ui_log.error("UWP: not booting '%s': %s", path, g_host.no_storage);
@@ -4158,6 +4397,7 @@ namespace uwp_frontend
 				ui_log.notice("UI: emulation stopped, back to the menu");
 				set_status("Returned from the game", col_dim);
 				g_in_game = false;
+				check_updates();
 			}
 		});
 	}
@@ -4446,10 +4686,7 @@ namespace uwp_frontend
 		out.scanning = g_scanning;
 		out.scanning_usb = g_scanning_usb;
 		out.app_version = uwp_update::app_version();
-		const uwp_update::status upd = uwp_update::get_status();
-		out.update_checked = upd != uwp_update::status::unknown;
-		out.update_outdated = upd == uwp_update::status::outdated;
-		out.update_latest = uwp_update::latest_version();
+		out.update = uwp_update::get_report();
 	}
 
 	void clear_select_pending()
@@ -4476,7 +4713,7 @@ namespace uwp_frontend
 			if (!g_link_prompt->guide_title.empty())
 			{
 				v.title = g_link_prompt->guide_title;
-				v.detail = "Open on your phone\n" + g_link_prompt->address + "\nUse a separate community account. Never enter a Sony password.";
+				v.detail = g_link_prompt->guide_detail;
 				return v;
 			}
 			v.title = "Send from phone or PC";
@@ -4805,30 +5042,97 @@ namespace uwp_frontend
 			g_ui->dirty = true;
 		}
 
+		void open_lbp_online();
+
+		void change_patchwork(const std::string& hdd, std::function<std::string()> change)
+		{
+			if (!g_game_settings || g_in_game || g_installing || !g_host.no_storage.empty() ||
+				!Emu.IsStopped(true) || hdd != rpcs3::utils::get_hdd0_dir()) return;
+			run_rpcn_job("Updating Patchwork...", [change = std::move(change)]() -> std::function<void()>
+			{
+				const auto error = change();
+				return [error]()
+				{
+					open_lbp_online();
+					if (!error.empty()) show_modal("Patchwork", error);
+					else show_modal("Patchwork saved", "Game drive settings updated. Start the game to test community access.");
+				};
+			});
+		}
+
+		void add_patchwork_items(std::vector<menu_item>& items, const std::string& hdd, const uwp_lbp::patchwork::status& current)
+		{
+			using namespace uwp_lbp::patchwork;
+			if (current.needs_repair)
+			{
+				items.push_back({"Repair interrupted change", "Finish the move or recover the previous configuration before playing.", [hdd]()
+				{
+					show_modal("Repair Patchwork", "Recover the shared settings on this drive for all patched LittleBigPlanet games?", "Repair", [hdd]()
+					{
+						change_patchwork(hdd, [hdd]() { return uwp_lbp::patchwork::recover(hdd); });
+					});
+				}});
+			}
+			if (!current.editable) return;
+			for (auto server : {provider::beacon, provider::bonsai})
+			{
+				if (server == current.server) continue;
+				const std::string name = server == provider::beacon ? "Beacon" : "Bonsai";
+				items.push_back({"Switch to " + name, "Applies to all patched games on the drive. Keeps the join key.", [server, hdd, name]()
+				{
+					show_modal("Switch to " + name, "Use " + name + " for every Patchwork game on this drive? Community accounts and levels are separate. "
+						"The game uses HTTP. Your RPCN server and per-game network settings stay unchanged.", "Switch", [server, hdd]()
+					{
+						change_patchwork(hdd, [hdd, server]() { return set_provider(hdd, server); });
+					});
+				}});
+			}
+			items.push_back({current.join_key_set ? "Change join key" : "Set a join key", "Use the same unique key as trusted friends. Applies across patched games.", [hdd]()
+			{
+				show_modal("Shared join key", "Patchwork stores this key as readable text on the game drive. Never use a password or RPCN token. Change it for all patched games?", "Continue", [hdd]()
+				{
+					ask_text(text_entry::kind::password, "Shared join key", "Use 1 to 15 letters, digits, - or _. Share only with trusted friends.", {}, [hdd](std::string key)
+					{
+						if (key.empty()) return;
+						change_patchwork(hdd, [hdd, key]() { return uwp_lbp::patchwork::set_join_key(hdd, key); });
+					});
+				});
+			}});
+			if (current.join_key_set)
+			{
+				items.push_back({"Remove join key", "Return to randomized join keys for all patched games.", [hdd]()
+				{
+					show_modal("Remove join key", "Clear the shared key on this drive? Friends using the old key will no longer match.", "Remove", [hdd]()
+					{
+						change_patchwork(hdd, [hdd]() { return uwp_lbp::patchwork::set_join_key(hdd, {}); });
+					});
+				}});
+			}
+		}
+
 		void open_lbp_online()
 		{
-			if (!g_game_settings || g_in_game) return;
+			if (!g_game_settings || g_in_game || g_installing || !g_host.no_storage.empty()) return;
 			const auto& gs = *g_game_settings;
 			if (!uwp_lbp::supported(gs.title_id, gs.title)) return;
 			const std::string hdd = rpcs3::utils::get_hdd0_dir();
 			const std::string base = hdd + "game/" + gs.title_id + "/";
 			const bool installed = fs::is_file(base + "PARAM.SFO") && fs::is_file(base + "USRDIR/EBOOT.BIN");
-			const bool plugin = fs::is_file(hdd + "plugins/patchwork.sprx");
-			const bool target = fs::is_file(hdd + "plugins/patchwork/patchwork_url.txt");
+			const auto current = uwp_lbp::patchwork::inspect(hdd);
 			refresh_rpcn_account();
 			auto menu = std::make_unique<list_menu>();
 			menu->title = "LittleBigPlanet Online";
-			const std::string status = fmt::format("%s   Version %s   HDD game files %s   Patchwork %s   Server file %s",
-				gs.title_id, gs.app_version.empty() ? "unknown" : gs.app_version, installed ? "found" : "missing",
-				plugin ? "found" : "missing", target ? "found" : "missing");
+			const std::string status = fmt::format("%s   Version %s   HDD game files %s\n%s",
+				gs.title_id, gs.app_version.empty() ? "unknown" : gs.app_version, installed ? "found" : "missing", current.message);
 			menu->header = [status]()
 			{
 				return status + (game_uses_rpcn() ? "\nConnected + RPCN selected." : "\nOnline settings incomplete.") +
-					" File checks cannot confirm patch compatibility or server access.\nUpdate this game, then use Refresher on a PC to configure one community server. Keep the RPCN host separate.";
+					" File checks cannot confirm live access.";
 			};
-			menu->build = [id = gs.title_id, hdd]()
+			menu->build = [id = gs.title_id, hdd, current]()
 			{
 				std::vector<menu_item> items;
+				add_patchwork_items(items, hdd, current);
 				const bool enable = !game_uses_rpcn();
 				items.push_back({enable ? "Enable RPCN for this game" : "Set this game offline",
 					enable ? "Set Network to Connected and PSN to RPCN for this title only." : "Disconnect Network and PSN for this title only.",
@@ -5063,7 +5367,7 @@ namespace uwp_frontend
 				v.in_game = v.pause_only = v.action = true;
 				v.label = "LittleBigPlanet Online";
 				v.value = "Setup";
-				v.note = "Check RPCN, game files and Patchwork, or scan the Beacon and Bonsai guides.";
+				v.note = "Check RPCN, prepare Patchwork, switch between Beacon and Bonsai or set a join key.";
 				gs.rows.emplace_back(kind::online, 0);
 				out.push_back(std::move(v));
 			}
@@ -5237,14 +5541,14 @@ namespace uwp_frontend
 		v.title = e.title;
 		v.prompt = e.prompt;
 		v.value = e.value;
-		v.password = e.type == text_entry::kind::password;
+		v.password = e.type == text_entry::kind::password || e.type == text_entry::kind::token;
 		v.max_len = static_cast<u32>(e.max_len);
 		switch (e.type)
 		{
 		case text_entry::kind::username: v.input_scope = "Default"; break;
 		case text_entry::kind::password: v.input_scope = "Password"; break;
 		case text_entry::kind::email: v.input_scope = "EmailSmtpAddress"; break;
-		case text_entry::kind::token: v.input_scope = "Default"; break;
+		case text_entry::kind::token: v.input_scope = "Password"; break;
 		case text_entry::kind::game_url: case text_entry::kind::host: v.input_scope = "Url"; break;
 		}
 		return v;

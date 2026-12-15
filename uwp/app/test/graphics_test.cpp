@@ -339,6 +339,39 @@ static void test_scene_queue()
 	q.clear();
 	assert(!q.take());
 
+	// One worker noticing a batch of visible materials must not consume
+	// its siblings' priority. Four claims ago the scene changed entirely.
+	for (unsigned i = 0; i < signals.size(); ++i)
+	{
+		*signals[i] = (i >= 10 && i <= 18) ? 1000 - i : 0;
+		q.push(signals[i], i);
+	}
+	for (const auto i : {10u, 11u, 12u, 0u})
+		assert(*q.take() == i);
+	*signals[77] = 7;
+	*signals[78] = 6;
+	*signals[79] = 5;
+	for (const auto i : {77u, 78u, 79u, 1u})
+		assert(*q.take() == i);
+	// Cold jobs can still finish in arrival order. Hits from the
+	// previous scene no longer give them permanent priority.
+	assert(*q.take() == 2);
+	q.clear();
+
+	// More than 256 pending jobs formerly left a permanently unscanned
+	// middle. A hot job there must be noticed without draining either end.
+	for (unsigned i = 0; i < 512; ++i)
+		q.push(std::make_shared<std::atomic<unsigned>>(i == 224), i);
+	std::array<bool, 512> taken{};
+	for (unsigned i = 0; i < taken.size(); ++i)
+	{
+		auto job = q.take();
+		assert(job && !taken.at(*job));
+		taken[*job] = true;
+		if (i == 2) assert(taken[224]);
+	}
+	assert(!q.take() && q.clear().deep == 1);
+
 	// One claim per token, including while new work enters the queue.
 	std::array<std::atomic<unsigned>, 512> seen{};
 	std::atomic<unsigned> ready{};

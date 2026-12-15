@@ -14,6 +14,9 @@ add_executable(rpcs3_uwp WIN32
     uwp_link_inbox.cpp
     third_party/qrcodegen/qrcodegen.c
     uwp_rpcn.cpp
+    uwp_rpcn_protection.cpp
+    uwp_rpcn_recovery.cpp
+    uwp_lbp_patchwork.cpp
     uwp_update.cpp
     uwp_patches.cpp
     uwp_patches_json.cpp

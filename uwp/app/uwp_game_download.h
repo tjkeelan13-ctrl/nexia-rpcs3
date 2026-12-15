@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -37,5 +38,6 @@ namespace uwp_game_download
 	std::string read_sidecar(std::string url);
 	bool validate_source(std::string& url, bool folder);
 	std::string browse(std::string url, progress& prog, std::vector<entry>& games);
-	std::string download(std::string url, progress& prog, std::uint64_t free_bytes, const sink& write, format& type);
+	std::string download(std::string url, progress& prog, std::uint64_t free_bytes, const sink& write, format& type,
+		std::optional<std::uint64_t> separate_install_free = std::nullopt);
 }
