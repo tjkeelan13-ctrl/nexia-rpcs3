@@ -2180,7 +2180,15 @@ namespace uwp_frontend
 					}
 					if (const auto user = disk.create(current, name))
 					{
-						choose_user(port, *user);
+						if (port < uwp_couch::ports)
+							choose_user(port, *user);
+						else
+						{
+							// An extra user has no controller until selected from a player slot.
+							// Never rewrite assignments or change the current save owner here.
+							show_profiles();
+							show_modal("Profile created", name + " is saved. Choose Player 1 to 4 and select Use " + name + " when they want to play.");
+						}
 						return;
 					}
 					show_modal("Profiles", "Couldn't create a profile. Check free space and available PS3 user slots. Existing profiles are unchanged.");
@@ -2291,7 +2299,7 @@ namespace uwp_frontend
 						line += "\nQuit to Games and relaunch to change Player 1. Restart keeps this user.";
 				}
 				else
-					line = "PS3 saves and trophies follow Player 1. Each game controls when it saves.";
+					line = fmt::format("%u of %u profiles saved    4 players at once. Select a player to switch. Player 1 owns normal saves.", data->users.size(), uwp_profiles::limit);
 				return line + "\n" + pad_status();
 			};
 			menu->build = [data, edit, choosing, renaming]()
@@ -2326,6 +2334,12 @@ namespace uwp_frontend
 						items.push_back({fmt::format("Player %u%s    %s", i + 1, pending ? " next launch" : "",
 							data->valid ? data->name(user) : "Choose profile"), detail, [i] { show_profiles(i); }});
 					}
+					if (data->users.size() < uwp_profiles::limit)
+						items.push_back({"Create profile", "Save a new profile without changing any player or replacing their saves.",
+							[] { name_user(uwp_couch::ports); }});
+					else
+						items.push_back({"Profile limit reached", "All 16 profiles are in use. Choose a player to switch between saved profiles.",
+							[] { show_modal("Profiles", "The PS3 supports 16 local profiles. You can switch players without deleting progress."); }});
 					if (!data->users.empty())
 						items.push_back({"Rename profile", "Choose any local PS3 user, including one without a controller.",
 							[] { show_profiles(uwp_couch::ports, true); }});
@@ -2345,7 +2359,8 @@ namespace uwp_frontend
 					[edit] { switch_pads(edit); }});
 				if (!edit || data->valid)
 				{
-					items.push_back({"Create profile", "Name a new PS3 user and assign it to this slot.", [edit] { name_user(edit); }});
+					if (data->users.size() < uwp_profiles::limit)
+						items.push_back({"Create and assign", "Create a new user for this player. The previous profile and its saves stay on the drive.", [edit] { name_user(edit); }});
 					if (edit && current)
 						items.push_back({"Guest", "Remove this assignment. Saved progress stays on the drive.", [edit] { choose_user(edit, 0); }});
 				}
@@ -2511,7 +2526,7 @@ namespace uwp_frontend
 		std::vector<setting_item> make_settings()
 		{
 			return {
-				{"Profiles", nullptr, {}, "Create, rename or switch local PS3 profiles and swap controllers.", [] { show_profiles(); }, [] { return std::string("Players 1 to 4"); }},
+				{"Profiles", nullptr, {}, "Keep up to 16 saved profiles and play with up to four at a time.", [] { show_profiles(); }, [] { return std::string("16 profiles / 4 players"); }},
 				local_choice("Game frame pacing", uwp_pacing::standard, "lbp_standard_pacing", "Low latency", "Standard",
 					"Low latency overlaps rendering and frame copies. The tested US discs of LittleBigPlanet and LittleBigPlanet 2 Special Edition always use Low latency. Relaunch to apply to other games."),
 				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,
