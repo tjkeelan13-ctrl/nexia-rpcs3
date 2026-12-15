@@ -1227,6 +1227,33 @@ namespace uwp_frontend
 			bool mkdir(const std::string& p) const { return fs::create_dir(p); }
 			bool rename_dir(const std::string& from, const std::string& to) const { return fs::rename(from, to, false); }
 
+			bool plain_dir(const std::string& p) const
+			{
+				fs::stat_t info{};
+				return fs::get_stat(p, info) && info.is_directory && !info.is_symlink;
+			}
+
+			// Only used on a newly detached save directory. Never follow a
+			// junction on removable storage or reinterpret an entry as a path.
+			bool remove_tree(const std::string& p, unsigned depth = 0) const
+			{
+				if (depth > 64 || !plain_dir(p)) return false;
+				{
+					const auto dir = fs::dir(p);
+					if (!dir) return false;
+					for (const auto& item : dir)
+					{
+						if (item.name == "." || item.name == "..") continue;
+						if (item.name.empty() || item.name.find_first_of("/\\:") != std::string::npos) return false;
+						const auto child = p + "/" + item.name;
+						fs::stat_t entry{};
+						if (!fs::get_stat(child, entry) || entry.is_symlink) return false;
+						if (entry.is_directory ? !remove_tree(child, depth + 1) : !fs::remove_file(child)) return false;
+					}
+				}
+				return fs::remove_dir(p);
+			}
+
 			std::vector<std::string> subdirs(const std::string& p) const
 			{
 				std::vector<std::string> dirs;
@@ -2235,24 +2262,70 @@ namespace uwp_frontend
 				});
 		}
 
-		void show_reset_profiles()
+		void confirm_delete_data(u32 user, const std::string& name, unsigned saves)
 		{
 			if (!can_reset_profile())
 			{
-				show_modal("Reset profile saves", "Quit to Games first. A paused game can still hold or write profile data.");
+				show_modal("Delete data", "Quit to Games and finish any installation before deleting saves.");
+				return;
+			}
+			const auto home = profiles().home;
+			show_modal("Delete data for " + name + "?",
+				fmt::format("User %s has %u recognized save folders. This permanently deletes ALL native game saves for this profile, including saved progress and costumes. It keeps the profile, trophies, licenses, emulator save states, earlier backups and other players' saves. This cannot be undone.", uwp_profiles::folder(user), saves),
+				"Delete data", [user, name, saves, home]
+				{
+					if (!can_reset_profile())
+					{
+						show_modal("Delete data", "A game or installation is running. Nothing was deleted.");
+						return;
+					}
+					const auto disk = profiles();
+					const auto known = disk.scan();
+					const auto it = known.users.find(user);
+					if (disk.home != home || !known.valid || it == known.users.end() ||
+						it->second.name != name || it->second.saves != saves)
+					{
+						show_modal("Delete data", "The profile, game drive or saves changed. Reopen Profiles and choose again.");
+						return;
+					}
+					const auto result = disk.delete_savedata(known, user);
+					show_profiles();
+					if (result.success)
+						show_modal("Data deleted", name + " can start fresh. The profile and player assignments are unchanged.");
+					else if (result.pending.empty())
+						show_modal("Delete data", "No saves were deleted. Check the game drive and try again.");
+					else
+						show_modal("Deletion incomplete", std::string(result.fresh ?
+							"The profile has a new save folder. Some old data may remain in " :
+							"Could not restore the save folder. Check the drive before playing. Previous saves are in ") +
+							disk.path(user) + result.pending + ".");
+				});
+		}
+
+		void show_save_profiles(bool deleting)
+		{
+			if (!can_reset_profile())
+			{
+				show_modal(deleting ? "Delete data" : "Reset profile saves", "Quit to Games first. A paused game can still hold or write profile data.");
 				return;
 			}
 			const auto data = std::make_shared<uwp_profiles::catalog>(profiles().scan());
 			auto menu = std::make_unique<list_menu>();
-			menu->title = "Reset profile saves";
-			menu->header = [] { return std::string("Choose a local profile. Reset affects all native game saves for that profile only; a backup is kept."); };
+			menu->title = deleting ? "Delete data" : "Reset profile saves";
+			menu->header = [deleting] { return std::string(deleting ?
+				"Choose a profile to permanently clear all its native game saves. You will be asked to confirm." :
+				"Choose a local profile. Reset keeps a backup of its native game saves."); };
 			menu->back = [] { show_profiles(); };
-			menu->build = [data]
+			menu->build = [data, deleting]
 			{
 				std::vector<menu_item> items;
 				for (const auto& [user, info] : data->users)
 					items.push_back({info.name, fmt::format("User %s    %u save folders", uwp_profiles::folder(user), info.saves),
-						[user, name = info.name] { confirm_reset_profile(user, name); }});
+						[user, name = info.name, saves = info.saves, deleting]
+						{
+							if (deleting) confirm_delete_data(user, name, saves);
+							else confirm_reset_profile(user, name);
+						}});
 				items.push_back({"Cancel", "Leave all saves unchanged.", [] { show_profiles(); }});
 				return items;
 			};
@@ -2344,7 +2417,12 @@ namespace uwp_frontend
 						items.push_back({"Rename profile", "Choose any local PS3 user, including one without a controller.",
 							[] { show_profiles(uwp_couch::ports, true); }});
 					if (!data->users.empty())
-						items.push_back({"Reset profile saves", "Start fresh with one profile. Quit the game first. Old saves are backed up.", show_reset_profiles});
+					{
+						items.push_back({"Reset profile saves", "Start fresh with one profile and keep a backup. Quit the game first.",
+							[] { show_save_profiles(false); }});
+						items.push_back({"Delete data", "Permanently clear one profile's game saves. Keep the profile. Quit the game first.",
+							[] { show_save_profiles(true); }});
+					}
 					items.push_back({"Controllers", "Identify pads, choose the first pad or enable unused slots.", open_controllers});
 					return items;
 				}
@@ -2355,6 +2433,9 @@ namespace uwp_frontend
 				if (current)
 					items.push_back({"Reset " + data->name(current) + " saves", "Reset native game progress for this profile only. A backup is kept.",
 						[data, current] { confirm_reset_profile(current, data->name(current)); }});
+				if (current && data->users.contains(current))
+					items.push_back({"Delete data", "Permanently clear all native game saves for " + data->name(current) + ". Quit the game first.",
+						[data, current] { confirm_delete_data(current, data->name(current), data->users.at(current).saves); }});
 				items.push_back({"Swap controllers", "Wrong characters? Exchange two controllers now. Keep all profiles in place.",
 					[edit] { switch_pads(edit); }});
 				if (!edit || data->valid)

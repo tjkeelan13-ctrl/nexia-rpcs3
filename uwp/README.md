@@ -119,6 +119,8 @@ Download and extract the **NexiaRPCS3-Xbox-Beta** artifact from a successful [Xb
 
 ## Using the menu
 
+Profiles are separate from controller slots. In **Settings → Profiles**, use **Create profile** to add a user, then pick a player slot to assign them. You can store up to 16 profiles and use four at a time. After quitting a game, **Reset profile saves** keeps a backup. **Delete data** permanently clears the selected profile's native saves across all games after confirmation and leaves the profile itself in place.
+
 - **Games**: the XMB, game folders and `.iso` files in `LocalState/games/`, games installed into the
   emulated HDD, and folders/ISOs in `GAMES/`, `PS3ISO/` or the root of a USB drive. Encrypted
   (redump) ISOs need their `.dkey` next to them. Opens on the last played game.
@@ -894,7 +896,15 @@ For comparison, keep the same cache drive, scene and 720p output. Break a score 
 
 ## Xbox beta 0.1.35.76
 
-The graphics and timing fixes tested in .75 now apply automatically. Update in place and keep your saves, profiles and caches.
+Update in place to keep your profiles, saves and caches. The graphics and timing fixes tested in .75 now apply automatically.
+
+### Profiles
+
+- **Settings → Profiles → Create profile** saves a new local user without changing any controller assignment. Keep up to 16 profiles with four players active at once. Choose **Player 1–4 → Use [name]** to switch. Player 1 changes take effect when you quit to Games and launch again. Games control which guests can save.
+- **Settings → Profiles → Delete data** lets you select a saved profile even when it has no controller. Quit the game first. Confirming permanently deletes that user's native saves across all games, including progress and costumes stored there. The profile, assignments, other players' saves, trophies, licenses, existing backups and emulator save states stay on the drive.
+- Choose **Reset profile saves** to start fresh with a backup instead.
+
+### Built-in fixes
 
 - **LittleBigPlanet** on BCUS98148 keeps the paired reflections and synchronized particle buffers. The existing graphics compatibility checks still apply. Use 100% resolution scale for the tested path.
 - **LittleBigPlanet 2 Special Edition** on BCUS98372 keeps adaptive SPU wakeups. The exact MLAA program tested on version 01.06 uses the built-in optimization before SPU warmup. The pause screen reports **MLAA Fast** when the optimization applies. This skips edge smoothing and can make edges appear more jagged.

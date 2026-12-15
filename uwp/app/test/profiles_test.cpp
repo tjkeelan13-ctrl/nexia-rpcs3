@@ -19,6 +19,17 @@ struct disk
 		fs::rename(from, to, ec);
 		return !ec;
 	}
+	bool plain_dir(const std::string& path) const
+	{
+		std::error_code ec;
+		return fs::is_directory(fs::symlink_status(path, ec)) && !ec;
+	}
+	bool fail_remove{};
+	bool remove_tree(const std::string& path) const
+	{
+		std::error_code ec;
+		return !fail_remove && plain_dir(path) && fs::remove_all(path, ec) && !ec;
+	}
 	std::vector<std::string> subdirs(const std::string& path) const
 	{
 		std::vector<std::string> names;
@@ -51,6 +62,25 @@ int main()
 	const std::string root = (fs::temp_directory_path() / ("nexia-profiles-" + std::to_string(
 		std::chrono::steady_clock::now().time_since_epoch().count()))).string() + "/";
 	assert(fs::create_directory(root));
+	// Store all sixteen local PS3 accounts without reassigning a single pad.
+	{
+		const store<disk> roster{{}, root + "roster/", root + "pad-map"};
+		fs::create_directories(roster.path(1) + "savedata");
+		std::ofstream(roster.path(1) + "localusername") << "Original";
+		for (id user = 2; user <= limit; ++user)
+			assert(roster.create(roster.scan(), "Friend" + std::to_string(user)) == user);
+		assert(roster.scan().users.size() == limit && !roster.create(roster.scan(), "Overflow"));
+		assert(roster.load() == original && roster.save({1, 2, 3, 4}));
+		std::ofstream(roster.path(2) + "savedata/keep") << "session";
+		auto assigned = *roster.load();
+		assert(assign(assigned, 1, limit) && roster.save(assigned));
+		assert(roster.scan().users.size() == limit && roster.scan().name(2) == "Friend2");
+		assert(roster.disk.read(roster.path(2) + "savedata/keep", 64) == "session");
+		assert((roster.load() == bindings{1, limit, 3, 4}));
+		assert(!assign(assigned, 4, 5));
+		assert(assign(assigned, 1, 2) && roster.save(assigned));
+		assert((roster.load() == bindings{1, 2, 3, 4}));
+	}
 	const store<disk> users{{}, root + "home/", root + "mapping"};
 	assert(!users.load());
 	const auto game = users.path(1) + "savedata/GAME/";
@@ -162,6 +192,46 @@ int main()
 	const auto again = users.reset_savedata(users.scan(), 3);
 	assert(again.success && again.backup == "savedata.nexia-backup-2");
 	assert(users.disk.read(users.path(3) + reset.backup + "/GAME/PROGRESS.DAT", 64) == "maya-level");
+	// Permanent deletion is scoped to one user, leaving backup archives,
+	// account details, save states, licenses, trophies and assignments intact.
+	const auto maya = users.path(3);
+	const auto native = maya + "savedata";
+	const auto pending = maya + "savedata.nexia-delete-";
+	const auto state = state_root(root + "states/", 3);
+	fs::create_directories(state);
+	std::ofstream(state + "save") << "state";
+	fs::create_directories(native + "/GAME/levels");
+	std::ofstream(native + "/GAME/PARAM.SFO") << "new";
+	std::ofstream(native + "/GAME/levels/item") << "progress";
+	const auto live = users.scan();
+	assert(!users.delete_savedata(live, 0).success && !users.delete_savedata(live, 2).success);
+	assert(!users.delete_savedata(live, max_id + 1).success && !users.delete_savedata({}, 3).success);
+	assert(users.rename(live, 3, "Changed"));
+	assert(!users.delete_savedata(live, 3).success);
+	assert(users.rename(users.scan(), 3, "MAYA"));
+	assert(!failing.delete_savedata(live, 3).success);
+	assert(users.disk.read(native + "/GAME/levels/item", 64) == "progress" && users.disk.absent(pending + "1"));
+	fs::rename(native, native + ".hold");
+	fs::create_directory_symlink(users.path(1) + "savedata", native);
+	assert(!users.delete_savedata(live, 3).success && fs::is_symlink(native));
+	fs::remove(native);
+	fs::rename(native + ".hold", native);
+	auto interrupted = users;
+	interrupted.disk.fail_remove = true;
+	const auto partial = interrupted.delete_savedata(live, 3);
+	assert(!partial.success && partial.fresh && partial.pending == "savedata.nexia-delete-1");
+	assert(users.disk.read(maya + partial.pending + "/GAME/levels/item", 64) == "progress");
+	assert(fs::is_empty(native) && users.load() == slots);
+	fs::create_directories(native + "/NEWGAME");
+	std::ofstream(native + "/NEWGAME/PARAM.SFO") << "next";
+	const auto removed = users.delete_savedata(users.scan(), 3);
+	assert(removed.success && removed.pending.empty() && removed.fresh);
+	assert(users.disk.absent(pending + "2") && fs::is_empty(native));
+	assert(users.disk.read(maya + partial.pending + "/GAME/levels/item", 64) == "progress");
+	assert(users.disk.read(maya + reset.backup + "/GAME/PROGRESS.DAT", 64) == "maya-level");
+	assert(users.disk.read(maya + "trophy/keep", 64) == "trophy" && users.disk.read(maya + "exdata/keep", 64) == "license");
+	assert(users.disk.read(game + "PROGRESS.DAT", 64) == "player-one-level" && users.disk.read(state + "save", 64) == "state");
+	assert(users.load() == slots && users.scan().name(3) == "MAYA" && users.scan().users.at(3).saves == 0);
 	const auto before_removal = users.scan();
 	fs::remove(users.path(3) + "localusername");
 	assert(!users.rename(before_removal, 3, "Gone"));

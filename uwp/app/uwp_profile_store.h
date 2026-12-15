@@ -147,6 +147,46 @@ namespace uwp_profiles
 			return {};
 		}
 
+		struct delete_result
+		{
+			bool success{};
+			std::string pending;
+			bool fresh{};
+		};
+
+		// Called only after confirmation with emulation stopped. Stage on the
+		// same volume, and never remove anything until fresh savedata exists.
+		// A failed cleanup may be partial. Report it and never retry a stale
+		// quarantine from another operation or touch reset backups.
+		delete_result delete_savedata(const catalog& known, id user) const
+		{
+			if (!known.valid || !user || user > max_id || !known.users.contains(user) ||
+				home.size() < 2 || home.back() != '/' || !disk.plain_dir(home.substr(0, home.size() - 1)))
+				return {};
+			const auto dir = path(user);
+			const auto source = dir + "savedata";
+			if (!disk.plain_dir(home + folder(user)) || !disk.plain_dir(source) ||
+				disk.read(dir + "localusername", 64) != known.name(user) || load() != known.slots)
+				return {};
+			for (unsigned n = 1; n <= 1000; ++n)
+			{
+				const auto name = "savedata.nexia-delete-" + std::to_string(n);
+				const auto pending = dir + name;
+				if (!disk.absent(pending)) continue;
+				if (!disk.rename_dir(source, pending)) return {};
+				if (!disk.mkdir(source))
+				{
+					if (disk.rename_dir(pending, source)) return {};
+					return {false, name, false};
+				}
+				if (!disk.plain_dir(source) || !disk.plain_dir(pending) ||
+					!disk.remove_tree(pending) || !disk.absent(pending))
+					return {false, name, true};
+				return {true, {}, true};
+			}
+			return {};
+		}
+
 		bool save(const bindings& slots) const
 		{
 			if (decode(encode(slots)) != slots) return false;
