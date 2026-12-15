@@ -343,9 +343,12 @@ public:
 		const bool already_existing_vertex_program = std::get<1>(vp_search);
 		const vertex_program_type& vertex_program = std::get<0>(vp_search);
 		const fragment_program_type& fragment_program = std::get<0>(fp_search);
-		const pipeline_key key = { vertex_program.id, fragment_program.id, pipeline_properties };
-
+		pipeline_key key = { vertex_program.id, fragment_program.id, pipeline_properties };
 #ifdef RPCS3_UWP
+		// Fragment outputs can mask off color writes. Do this even on the first
+		// draw, without changing the RSX state reused by the next shader.
+		backend_traits::validate_pipeline_properties(vertex_program, fragment_program, key.properties);
+
 		uwp_work::demand misses;
 		auto observe = [&](const pipeline_storage_type& slot)
 		{
@@ -370,7 +373,9 @@ public:
 		if (already_existing_vertex_program && already_existing_fragment_program)
 		{
 			// There is a high chance the pipeline object was compiled if the two shaders already existed before
+#ifndef RPCS3_UWP
 			backend_traits::validate_pipeline_properties(vertex_program, fragment_program, pipeline_properties);
+#endif
 
 			reader_lock lock(m_pipeline_mutex);
 			if (const auto I = m_storage.find(key); I != m_storage.end())
@@ -469,7 +474,11 @@ public:
 		auto result = backend_traits::build_pipeline(
 			vertex_program,                 // VS, must already be decompiled and recompiled above
 			fragment_program,               // FS, must already be decompiled and recompiled above
+#ifdef RPCS3_UWP
+			key.properties,                 // Match the cache lookup and disk descriptor
+#else
 			pipeline_properties,             // Pipeline state
+#endif
 			compile_async,                  // Allow asynchronous compilation
 			callback,                       // Insertion and notification callback
 #ifdef RPCS3_UWP

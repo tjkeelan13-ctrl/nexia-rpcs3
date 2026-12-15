@@ -123,6 +123,15 @@ namespace rsx
 						continue;
 
 #ifdef RPCS3_UWP
+					// Old and new descriptor filenames share the same binary format.
+					// Never reuse an attachment pointer from a previous process.
+					if constexpr (requires { pdata.pipeline_properties.state.cs.pAttachments = pdata.pipeline_properties.state.att_state; })
+					{
+						auto& state = pdata.pipeline_properties.state;
+						if (state.cs.attachmentCount > std::size(state.att_state))
+							continue;
+						state.cs.pAttachments = state.att_state;
+					}
 					auto entry = unpack(pdata, &reads);
 #else
 					auto entry = unpack(pdata);
@@ -388,7 +397,14 @@ namespace rsx
 				data.fp_multisampled_textures,
 				data.fp_mrt_count,
 			};
+#ifdef RPCS3_UWP
+			// The live vertex program comparison also distinguishes jump targets.
+			const usz state_hash = rpcs3::hash64(rpcs3::hash_array(state_params), rpcs3::hash_array(data.vp_jump_table));
+			if constexpr (requires { data.pipeline_properties.state.cs.pAttachments = nullptr; })
+				data.pipeline_properties.state.cs.pAttachments = nullptr;
+#else
 			const usz state_hash = rpcs3::hash_array(state_params);
+#endif
 
 			const std::string pipeline_file_name = fmt::format("%llX+%llX+%llX+%llX.bin", data.vertex_program_hash, data.fragment_program_hash, data.pipeline_storage_hash, state_hash);
 			const std::string pipeline_path = root_path + "/pipelines/" + pipeline_class_name + "/" + version_prefix + "/" + pipeline_file_name;

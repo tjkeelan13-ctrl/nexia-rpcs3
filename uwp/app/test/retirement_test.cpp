@@ -119,7 +119,28 @@ int main()
 	assert(expiry.collect(pipelines, 768, 10'000'000, 60'000'000, current, previous).empty());
 	assert(expiry.collect(pipelines, 256, 30'000'000, 60'000'000, current, previous, 48).size() == 48);
 	assert(pipelines.at(0).get() == current && pipelines.at(1).get() == previous && !pipelines.at(2) && pipelines.at(3));
-	assert(expiry.collect(pipelines, 512, 10'000'000, 60'000'000, current, previous).size() == 675 - 448);
+	assert(expiry.collect(pipelines, 512, 10'000'000, 60'000'000, current, previous).size() == 674 - 448);
+	// 500 resident programs plus the observed 192-job burst fit in a
+	// 512-entry resident budget until the compilers actually publish.
+	{
+		decltype(pipelines) burst;
+		for (unsigned i = 0; i < 692; ++i)
+		{
+			if (i < 500) burst[i] = std::make_unique<program>();
+			else burst[i].reset();
+		}
+		uwp_shader::pipeline_expiry policy;
+		assert(policy.collect(burst, 512, 10'000'000, 60'000'000, current, previous).empty());
+		for (unsigned i = 500; i < 520; ++i)
+		{
+			burst[i] = std::make_unique<program>();
+			burst[i]->uwp_last_use = 60'001'000;
+		}
+		assert(policy.collect(burst, 512, 10'000'000, 60'100'000, current, previous).empty());
+		assert(policy.collect(burst, 512, 10'000'000, 60'250'000, current, previous).size() == 520 - 448);
+		assert(!burst.at(600) && burst.at(500));
+		assert(policy.collect(burst, 256, 10'000'000, 60'260'000, current, previous, 48).size() == 48);
+	}
 	using uwp_output::choose;
 	using uwp_output::paired_glass;
 	static_assert(paired_glass("BCUS98148"));

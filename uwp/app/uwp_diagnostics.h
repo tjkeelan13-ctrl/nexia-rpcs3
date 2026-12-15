@@ -48,6 +48,8 @@ namespace uwp_diagnostics
 	bool paired();
 	// Call only after a completed test, outside the render/audio locks.
 	bool queue_guest_trace(const std::string& csv);
+	// The core log has just been flushed and the game has stopped.
+	void queue_exit_log();
 	std::string pair(std::string code);
 	void disconnect();
 	void retry();

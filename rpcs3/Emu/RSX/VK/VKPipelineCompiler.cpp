@@ -14,6 +14,7 @@
 
 #ifdef RPCS3_UWP
 #include "Crypto/sha256.h"
+#include "Emu/system_utils.hpp"
 #include "uwp/app/uwp_rsx_transfer.h"
 #include "uwp/app/uwp_shader_cache.h"
 #include <array>
@@ -44,7 +45,7 @@ namespace vk
 
 #ifdef RPCS3_UWP
 	atomic_t<u64> g_uwp_pipelines_created = 0; // VKProgramPipeline.cpp
-	enum uwp_saver_phase : u32 { uwp_saver_waiting, uwp_saver_getting, uwp_saver_writing, uwp_saver_renaming };
+	enum uwp_saver_phase : u32 { uwp_saver_waiting, uwp_saver_getting, uwp_saver_checking, uwp_saver_quota, uwp_saver_open, uwp_saver_writing, uwp_saver_closing, uwp_saver_renaming, uwp_saver_stat };
 
 	// A slow USB write can outlive the renderer. Its file and completion
 	// counters must never point at the next renderer's cache.
@@ -53,6 +54,8 @@ namespace vk
 		const std::string path, local;
 		std::mutex capture;
 		bool stopping = false;
+		std::atomic<bool> superseded{false};
+		u64 prior_bytes = 0;
 		atomic_t<u64> saved{0}, since{0};
 		atomic_t<u32> phase{uwp_saver_waiting};
 		// Only the saver touches these while it is running. A zero byte
@@ -114,26 +117,30 @@ namespace vk
 	static bool uwp_commit_pipeline_cache(cache_save_state& session, const std::vector<u8>& data, bool local, u64& wrote)
 	{
 		const auto& path = local ? session.local : session.path;
-		if (path.empty()) return false;
+		if (path.empty() || session.superseded.load()) return false;
 		std::unique_lock budget(g_local_cache_write, std::defer_lock);
 		if (local)
 		{
 			// A pending write may outlive its renderer. Serialize the quota
 			// check and the replacement, but never queue shutdown behind it.
-			if (!budget.try_lock() || data.size() > driver_cache::max_file) return false;
+			if (!budget.try_lock() || session.superseded.load() || data.size() > driver_cache::max_file) return false;
+			session.set_phase(uwp_saver_quota);
 			const auto dir = fs::get_parent_dir(path);
 			fs::device_stat st{};
 			if (!fs::create_path(dir) || fs::is_symlink(dir) || !fs::statfs(dir, st) ||
 				!driver_cache::fits(data.size(), fs::get_dir_size(dir, 4096), st.avail_free)) return false;
 		}
 
+		session.set_phase(uwp_saver_open);
 		const std::string tmp = path + ".tmp";
 		if (fs::is_symlink(tmp) || fs::is_symlink(path)) return false;
 		fs::file file{tmp, fs::rewrite + fs::lock};
 		if (!file) return false;
+		session.set_phase(uwp_saver_writing);
 		DWORD bytes = 0;
 		const bool written = WriteFile(file.get_handle(), data.data(), static_cast<DWORD>(data.size()), &bytes, nullptr)
 			&& bytes == data.size();
+		session.set_phase(uwp_saver_closing);
 		file.close();
 		wrote = get_system_time();
 		session.set_phase(uwp_saver_renaming);
@@ -142,24 +149,17 @@ namespace vk
 		return false;
 	}
 
-	static void uwp_save_pipeline_cache(cache_save_state& session, bool background = false)
+	// Copy before relinquishing Vulkan ownership. A detached file writer
+	// can only see a byte vector and a session-local cache path.
+	static void uwp_snapshot(std::vector<u8>& data, u64 limit)
 	{
-		// Stop must wait for Vulkan access, but not for a slow drive. Close
-		// the race between observing an idle worker and starting its read.
-		std::unique_lock capture(session.capture);
-		if (background && session.stopping) return;
-		const auto start = get_system_time();
-		const u64 count = g_uwp_pipelines_created;
-		std::vector<u8> data;
-		session.set_phase(uwp_saver_getting);
-
 		for (int attempt = 0; attempt < 3; attempt++)
 		{
 			usz size = 0;
 			if (vkGetPipelineCacheData(*g_render_device, g_pipeline_cache, &size, nullptr) != VK_SUCCESS || !size)
 				return;
 
-			if (size > (background ? driver_cache::legacy_limit : driver_cache::max_file))
+			if (size > limit)
 			{
 				rsx_log.error("UWP: pipeline cache is %u MB, not saving it", size >> 20);
 				return;
@@ -177,6 +177,20 @@ namespace vk
 
 			data.clear();
 		}
+	}
+
+	static void uwp_save_pipeline_cache(cache_save_state& session, bool background = false)
+	{
+		// Stop must wait for Vulkan access, but not for a slow drive. Close
+		// the race between observing an idle worker and starting its read.
+		std::unique_lock capture(session.capture);
+		if (background && session.stopping) return;
+		const auto start = get_system_time();
+		const u64 count = g_uwp_pipelines_created;
+		std::vector<u8> data;
+		session.set_phase(uwp_saver_getting);
+
+		uwp_snapshot(data, background ? driver_cache::legacy_limit : driver_cache::max_file);
 
 		if (data.empty())
 			return;
@@ -186,7 +200,7 @@ namespace vk
 		// took 969 s (GTA V, 11 MB) and a Portal 2 stop waited 173 s+ on one, so write and rename are timed
 		// apart too. From here on only local copies are used: a stop may leave this thread writing.
 		const auto got = get_system_time();
-		session.set_phase(uwp_saver_writing);
+		session.set_phase(uwp_saver_checking);
 		capture.unlock();
 
 		// Rebuilding an evicted pipeline can leave the driver blob unchanged.
@@ -194,11 +208,14 @@ namespace vk
 		// reread its contents, or hash on the synchronous shutdown path.
 		std::array<u8, 32> digest{};
 		bool hashed = false;
-		if (background && data.size() <= (32u << 20))
+		// A growing cache cannot match the previous blob. Avoid a 15-32 MiB
+		// SHA pass on every such save and never demote this thread under
+		// saturated guest workers. Two equal-size snapshots seed the digest.
+		if (background && data.size() == session.prior_bytes && data.size() <= (32u << 20))
 		{
-			thread_ctrl::scoped_priority guest_first(-1);
 			hashed = mbedtls_sha256_ret(data.data(), data.size(), digest.data(), 0) == 0;
 		}
+		session.prior_bytes = data.size();
 		if (hashed && data.size() == session.committed.size && digest == session.digest)
 		{
 			const auto& path = session.committed_local ? session.local : session.path;
@@ -221,6 +238,7 @@ namespace vk
 		if (local || (background && uwp_commit_pipeline_cache(session, data, false, wrote)))
 		{
 			const auto& path = local ? session.local : session.path;
+			session.set_phase(uwp_saver_stat);
 			session.committed = {};
 			fs::stat_t persisted{};
 			if (hashed && fs::get_stat(path, persisted) && !persisted.is_directory &&
@@ -245,7 +263,12 @@ namespace vk
 		switch (phase)
 		{
 		case uwp_saver_getting: return "getting the cache data";
+		case uwp_saver_checking: return "checking the snapshot";
+		case uwp_saver_quota: return "checking local space";
+		case uwp_saver_open: return "opening the temporary file";
 		case uwp_saver_writing: return "writing the file";
+		case uwp_saver_closing: return "closing the file";
+		case uwp_saver_stat: return "checking the saved file";
 		case uwp_saver_renaming: return "renaming the file";
 		default: return "waiting";
 		}
@@ -257,6 +280,47 @@ namespace vk
 	void pipe_compiler::clear_draw_queue()
 	{
 		s_draws.clear();
+		const auto stats = uwp_work::shared_draws<pipe_compiler_job>.clear();
+		if (stats.peak)
+			rsx_log.notice("UWP: gameplay pipeline queue: %u claimed, %u by helpers, %u from beyond first 64, %u normal priority, peak %u waiting, longest queue wait %.1f ms",
+				stats.claimed, stats.helpers, stats.deep, stats.promoted, stats.peak, stats.longest_us / 1000.);
+	}
+
+	// scoped_priority restores normal on destruction, so nesting it would
+	// leave a background worker at normal priority for all later compiles.
+	struct draw_priority_guard
+	{
+		const bool promoted;
+		explicit draw_priority_guard(bool normal) : promoted(normal)
+		{
+			if (promoted) thread_ctrl::set_native_priority(0);
+		}
+
+		~draw_priority_guard()
+		{
+			if (promoted) thread_ctrl::set_native_priority(-1);
+		}
+	};
+
+	static bool can_assist_draws(unsigned lane)
+	{
+		// Recheck on the helper, not the submitting RSX thread. The last
+		// dispatch can precede the final claim by many seconds.
+		const auto probe = rpcs3::utils::g_uwp_app_memory;
+		u64 limit = 0;
+		const u64 usage = probe ? probe(&limit) : 0;
+		return usage && limit > usage && uwp_work::assist(lane, static_cast<unsigned>((limit - usage) >> 20));
+	}
+
+	static void wake_draw_workers(unsigned lane, unsigned depth)
+	{
+		// Only the submitting renderer accesses the group, never a worker
+		// during teardown. thread_ctrl::notify latches until the next wait.
+		const auto workers = g_pipe_compilers->begin();
+		thread_ctrl::notify(workers[0]);
+		thread_ctrl::notify(workers[1]);
+		if (lane >= 2 || depth >= 3) thread_ctrl::notify(workers[2]);
+		if (lane >= 3 || depth >= 6) thread_ctrl::notify(workers[3]);
 	}
 #endif
 
@@ -281,48 +345,85 @@ namespace vk
 	{
 		thread_ctrl::scoped_priority low_prio(-1);
 
-		while (thread_ctrl::state() != thread_state::aborting)
-		{
-			for (auto&& entry : m_work_queue.pop_all())
-			{
-				if (thread_ctrl::state() == thread_state::aborting)
-				{
-					break;
-				}
-
 #ifdef RPCS3_UWP
-				uwp_work::pipeline_load::running account(m_load);
-				auto visible = entry.queued_draw ? s_draws.take() : nullptr;
-				ensure(!entry.queued_draw || visible);
-				auto& job = visible ? *visible : entry;
-#else
-				auto& job = entry;
+		uwp_work::draw_priority priority;
 #endif
-				if (!job.is_graphics_job)
-				{
-					auto compiled = int_compile_compute_pipe(job.compute_data, job.inputs, job.flags);
-					job.callback_func(compiled);
-					continue;
-				}
+		const auto run = [this](pipe_compiler_job& job, [[maybe_unused]] bool promoted = false)
+		{
+			if (!job.is_graphics_job)
+			{
+				auto compiled = int_compile_compute_pipe(job.compute_data, job.inputs, job.flags);
+				job.callback_func(compiled);
+				return;
+			}
 
-				if (job.create_info_func)
-				{
-					auto compiled = int_compile_graphics_pipe(job.create_info_func, job.inputs, {}, job.flags);
-					job.callback_func(compiled);
-					continue;
-				}
+			if (job.create_info_func)
+			{
+				auto compiled = int_compile_graphics_pipe(job.create_info_func, job.inputs, {}, job.flags);
+				job.callback_func(compiled);
+				return;
+			}
 
+			auto compiled = [&]
+			{
 #ifdef RPCS3_UWP
+				draw_priority_guard priority_scope(promoted);
 				if (job.deferred_shaders[0])
 				{
 					job.graphics_modules[0] = job.deferred_shaders[0]->compile_once();
 					job.graphics_modules[1] = job.deferred_shaders[1]->compile_once();
 				}
 #endif
-				auto compiled = int_compile_graphics_pipe(job.graphics_data, job.graphics_modules, job.inputs, {}, job.flags);
-				job.callback_func(compiled);
+				return int_compile_graphics_pipe(job.graphics_data, job.graphics_modules, job.inputs, {}, job.flags);
+			}();
+			// Cache publication and file I/O always run at background priority.
+			job.callback_func(compiled);
+		};
+
+		while (thread_ctrl::state() != thread_state::aborting)
+		{
+			for (auto&& entry : m_work_queue.pop_all())
+			{
+				if (thread_ctrl::state() == thread_state::aborting)
+				{
+					return;
+				}
+
+#ifdef RPCS3_UWP
+				uwp_work::pipeline_load::running account(m_load);
+				auto visible = entry.queued_draw ? s_draws.take() : nullptr;
+				ensure(!entry.queued_draw || visible);
+				run(visible ? *visible : entry);
+#else
+				run(entry);
+#endif
 			}
 
+#ifdef RPCS3_UWP
+			auto& draws = uwp_work::shared_draws<pipe_compiler_job>;
+			const unsigned lane = m_load.lane.load(std::memory_order_acquire);
+			if (lane < uwp_work::private_lane && draws.pending())
+			{
+				if (thread_ctrl::state() == thread_state::aborting) return;
+				if (lane >= 2 && !can_assist_draws(lane))
+				{
+					// Allow headroom to recover even if no new draws arrive.
+					// Mailbox work or an abort interrupts this bounded wait.
+					thread_ctrl::wait_on_custom<1>([&](auto& list) { list.template set<0>(m_work_queue); }, 500'000);
+					continue;
+				}
+				if (auto job = draws.take(lane, get_system_time(), &priority))
+				{
+					// A single claim, never a private batch. Return to private
+					// work and check shutdown and memory before each next draw.
+					m_load.reserve();
+					uwp_work::pipeline_load::running account(m_load);
+					run(*job, priority.normal);
+					if (priority.normal) priority.finished(get_system_time());
+					continue;
+				}
+			}
+#endif
 			thread_ctrl::wait_on(m_work_queue);
 		}
 	}
@@ -526,6 +627,14 @@ namespace vk
 		}
 
 #ifdef RPCS3_UWP
+		const unsigned lane = m_load.lane.load(std::memory_order_acquire);
+		if (misses && lane < uwp_work::private_lane)
+		{
+			const auto depth = uwp_work::shared_draws<pipe_compiler_job>.submit(lane, get_system_time(),
+				std::move(misses), create_info, modules, vs_inputs, fs_inputs, flags, callback);
+			wake_draw_workers(lane, depth);
+			return {};
+		}
 		m_load.reserve();
 		if (misses)
 		{
@@ -556,6 +665,14 @@ namespace vk
 
 		glsl::shader* shaders[] = { vs, fs };
 #ifdef RPCS3_UWP
+		const unsigned lane = m_load.lane.load(std::memory_order_acquire);
+		if (misses && lane < uwp_work::private_lane)
+		{
+			const auto depth = uwp_work::shared_draws<pipe_compiler_job>.submit(lane, get_system_time(),
+				std::move(misses), create_info, shaders, vs_inputs, fs_inputs, flags, callback);
+			wake_draw_workers(lane, depth);
+			return {};
+		}
 		m_load.reserve();
 		if (misses)
 		{
@@ -783,7 +900,7 @@ namespace vk
 			// that the player then ended from Xbox Home). Give it 2 s, then let it finish in the background:
 			// it only uses its own copies by then, and the tmp file + rename keeps the old cache intact if
 			// the app ends first.
-			const auto in_file_io = [&session] { const u32 p = session.phase; return p == uwp_saver_writing || p == uwp_saver_renaming; };
+			const auto in_file_io = [&session] { const u32 p = session.phase; return p >= uwp_saver_checking; };
 			while (in_file_io() && get_system_time() - stop_start < 2'000'000)
 				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
@@ -803,10 +920,33 @@ namespace vk
 			if (const u64 took = get_system_time() - stop_start; took >= 1'000'000)
 				rsx_log.warning("UWP: the pipeline cache saver took %.0f ms to stop", took / 1000.);
 
-			// Not again when the saver already wrote everything: the stop waits for this save. Not either
-			// while a write still hangs: this one would wait on the same drive.
-			if (!left_running && g_pipeline_cache && g_uwp_pipelines_created != session.saved)
-				uwp_save_pipeline_cache(session);
+			if (g_pipeline_cache && g_uwp_pipelines_created != session.saved)
+			{
+				if (!left_running)
+				{
+					uwp_save_pipeline_cache(session);
+				}
+				else if (!session.local.empty() && g_pending_writes.size() < 4)
+				{
+					// A stale background snapshot can miss an entire cutscene. Freeze
+					// the newest blob while the device still exists, then try a local
+					// commit off-thread. The original writer must relinquish the local
+					// write lock first. Never wait on that lock or touch its scratch file.
+					session.superseded.store(true);
+					auto bytes = std::make_shared<std::vector<u8>>();
+					uwp_snapshot(*bytes, driver_cache::max_file);
+					if (!bytes->empty())
+					{
+						auto rescue = std::make_shared<cache_save_state>(session.path, session.local);
+						g_pending_writes.push_back({session.path, std::make_unique<cache_worker>("VK Last Snapshot", [rescue, bytes]()
+						{
+							u64 wrote = 0;
+							const bool ok = uwp_commit_pipeline_cache(*rescue, *bytes, true, wrote);
+							rsx_log.notice("UWP: last local pipeline snapshot %s (%u KB)", ok ? "saved" : "deferred", bytes->size() >> 10);
+						})});
+					}
+				}
+			}
 			g_cache_state.reset();
 		}
 		g_num_pipe_compilers = 0;
@@ -832,9 +972,20 @@ namespace vk
 		auto* const workers = g_pipe_compilers->begin();
 		const auto start = static_cast<u32>(g_compiler_index++);
 		const auto active = static_cast<u32>(g_num_pipe_compilers);
-		const auto load = [workers](u32 i)
+		// Automatic mode drops from eight preload workers to two at game
+		// startup. Enroll only the two primary and two spare workers, and
+		// only once their device and cache have both been initialized.
+		const bool shared = burst && active == 2 && g_pipe_compilers->size() >= 8 &&
+			!g_cfg.video.shader_compiler_threads_count;
+		if (shared && workers[0].m_load.lane.load(std::memory_order_relaxed) == uwp_work::private_lane)
 		{
-			return (workers + i)->m_load.count.load(std::memory_order_relaxed);
+			for (unsigned i = 0; i < uwp_work::private_lane; ++i)
+				workers[i].m_load.lane.store(i, std::memory_order_release);
+		}
+		const auto load = [workers, shared](u32 i)
+		{
+			const auto waiting = shared ? uwp_work::shared_draws<pipe_compiler::pipe_compiler_job>.assigned(i) : 0u;
+			return waiting + workers[i].m_load.count.load(std::memory_order_relaxed);
 		};
 		const auto index = burst
 			? burst->select(start, active, static_cast<u32>(g_pipe_compilers->size()),

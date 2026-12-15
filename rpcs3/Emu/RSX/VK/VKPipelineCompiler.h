@@ -291,6 +291,31 @@ namespace rpcs3
 	template <>
 	inline usz hash_struct<vk::pipeline_props>(const vk::pipeline_props& pipelineProperties)
 	{
+#ifdef RPCS3_UWP
+		// The disk cache uses this hash in the filename. XOR would lose the
+		// order of render targets and cancel two identical attachments.
+		auto state = pipelineProperties.state;
+		state.ia.pNext = state.ds.pNext = state.rs.pNext = state.ms.pNext = nullptr;
+		state.ms.pSampleMask = nullptr;
+		usz seed = hash64(fnv_seed, pipelineProperties.renderpass_key);
+		seed = hash64(seed, hash_struct(state.ia));
+		seed = hash64(seed, hash_struct(state.ds));
+		seed = hash64(seed, hash_struct(state.rs));
+		seed = hash64(seed, hash_struct(state.ms));
+		seed = hash64(seed, state.temp_storage.msaa_sample_mask);
+		seed = hash64(seed, state.cs.attachmentCount);
+		seed = hash64(seed, state.cs.logicOpEnable);
+		seed = hash64(seed, static_cast<u32>(state.cs.logicOp));
+		for (const auto& value : state.cs.blendConstants)
+		{
+			seed = hash64(seed, hash_struct(value));
+		}
+		for (usz i = 0; i < state.cs.attachmentCount; ++i)
+		{
+			seed = hash64(seed, hash_struct(state.att_state[i]));
+		}
+		return seed;
+#else
 		usz seed = hash_base(pipelineProperties.renderpass_key);
 		seed ^= hash_struct(pipelineProperties.state.ia);
 		seed ^= hash_struct(pipelineProperties.state.ds);
@@ -308,5 +333,6 @@ namespace rpcs3
 			seed ^= hash_struct(pipelineProperties.state.att_state[i]);
 		}
 		return hash_base(seed);
+#endif
 	}
 }

@@ -25,10 +25,32 @@ namespace uwp_work
 	// guest pointers have to survive a cache lookup to update priority.
 	using demand = std::shared_ptr<std::atomic<std::uint32_t>>;
 
-	// Every asynchronous draw puts one token on an eligible compiler.
-	// Whichever token runs next can service the most frequently requested
-	// missing pipeline, even if another worker has a long private batch.
-	// The oldest always wins ties and every fourth turn. No job is dropped.
+	// Automatic Xbox gameplay has two permanent workers. Two more can
+	// rejoin a burst, one pipeline at a time. A failed memory probe never
+	// licenses a new helper. Startup and explicit worker counts stay separate.
+	inline constexpr unsigned private_lane = 4;
+
+	inline constexpr bool assist(unsigned lane, unsigned free_mib)
+	{
+		return lane < 2 || (lane == 2 && free_mib >= 960) || (lane == 3 && free_mib >= 1152);
+	}
+
+	// Only the primary worker can borrow normal priority, only for one
+	// repeatedly missed pipeline in a sustained backlog. Its next job runs
+	// low even after a very long compile, and a fast hit cannot retrigger it.
+	struct draw_priority
+	{
+		bool normal = false;
+		std::uint64_t eligible = 0;
+
+		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now)
+		{
+			normal = !normal && lane == 0 && depth >= 16 && recent >= 4 && age >= 100'000 && now >= eligible;
+		}
+
+		void finished(std::uint64_t now) { eligible = now + 1'000'000; }
+	};
+
 	template<typename Job>
 	class draw_queue
 	{
@@ -36,51 +58,118 @@ namespace uwp_work
 		{
 			demand misses;
 			std::unique_ptr<Job> job;
+			unsigned lane;
+			std::uint32_t previous = 0;
+			std::uint64_t queued = 0;
 		};
 		std::mutex lock;
 		std::list<entry> waiting;
 		unsigned turn{};
+		std::atomic<unsigned> queued[private_lane]{};
+		std::atomic<unsigned> depth{};
 
 	public:
+		struct stats
+		{
+			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{};
+			std::uint64_t longest_us{};
+		};
+
+	private:
+		stats totals{};
+
+	public:
+		// Nominal lanes support load balancing and diagnostics. No worker
+		// owns a queued job. An idle helper can take the next one even when
+		// the scene has stopped making new pipeline requests.
+		unsigned assigned(unsigned lane) const { return queued[lane].load(std::memory_order_relaxed); }
+		unsigned pending() const { return depth.load(std::memory_order_acquire); }
+
 		template<typename... Args>
-		void push(demand misses, Args&&... args)
+		unsigned submit(unsigned lane, std::uint64_t now, demand misses, Args&&... args)
 		{
 			auto next = std::make_unique<Job>(std::forward<Args>(args)...);
 			std::lock_guard guard(lock);
-			waiting.push_back({std::move(misses), std::move(next)});
+			waiting.push_back({std::move(misses), std::move(next), lane, 0, now});
+			const auto size = static_cast<unsigned>(waiting.size());
+			if (size > totals.peak) totals.peak = size;
+			if (lane < private_lane) ++queued[lane];
+			depth.store(size, std::memory_order_release);
+			return size;
 		}
 
-		std::unique_ptr<Job> take()
+		template<typename... Args>
+		void push(demand misses, Args&&... args)
+		{
+			submit(private_lane, 0, std::move(misses), std::forward<Args>(args)...);
+		}
+
+		std::unique_ptr<Job> take(unsigned lane = private_lane, std::uint64_t now = 0, draw_priority* priority = nullptr)
 		{
 			std::lock_guard guard(lock);
 			if (waiting.empty()) return {};
 			auto best = waiting.begin();
+			unsigned position = 0;
+			std::uint64_t top = 0;
 			if (++turn % 4 && waiting.size() > 1)
 			{
-				std::uint32_t top = 0;
-				unsigned inspected = 0;
-				for (auto it = best; it != waiting.end() && inspected < 64; ++it, ++inspected)
+				// Compare *new* misses since the last scan before lifetime
+				// demand. A menu opened over stale level work needs to count
+				// immediately. Break ties in arrival order. Scan from both ends
+				// on exceptional bursts. The oldest wins every fourth claim.
+				const auto inspect = [&](auto it, unsigned index)
 				{
 					const auto hits = it->misses->load(std::memory_order_relaxed);
-					if (hits > top)
+					const std::uint32_t recent = hits - it->previous;
+					it->previous = hits;
+					const std::uint64_t score = (std::uint64_t{recent} << 32) | hits;
+					if (score > top || (score == top && index < position))
 					{
-						top = hits;
+						top = score;
 						best = it;
+						position = index;
 					}
+				};
+				const auto size = static_cast<unsigned>(waiting.size());
+				auto first = waiting.begin();
+				auto last = waiting.end();
+				for (unsigned i = 0; i < 128 && i < size - i; ++i)
+				{
+					inspect(first++, i);
+					if (i + 1 < size - i) inspect(--last, size - i - 1);
 				}
+			}
+			if (best->lane < private_lane) --queued[best->lane];
+			++totals.claimed;
+			totals.helpers += lane == 2 || lane == 3;
+			totals.deep += position >= 64;
+			const auto age = now >= best->queued ? now - best->queued : 0;
+			if (age > totals.longest_us) totals.longest_us = age;
+			if (priority)
+			{
+				priority->select(lane, static_cast<unsigned>(waiting.size()), static_cast<unsigned>(top >> 32), age, now);
+				totals.promoted += priority->normal;
 			}
 			auto job = std::move(best->job);
 			waiting.erase(best);
+			depth.store(static_cast<unsigned>(waiting.size()), std::memory_order_release);
 			return job;
 		}
 
-		void clear()
+		stats clear()
 		{
 			std::lock_guard guard(lock);
 			waiting.clear();
 			turn = 0;
+			for (auto& count : queued) count = 0;
+			depth = 0;
+			return std::exchange(totals, stats{});
 		}
 	};
+
+	// Automatic draws use no per-worker tokens. Preserve the token queue for
+	// manual settings independently so no wake can consume the wrong job.
+	template<typename Job> inline draw_queue<Job> shared_draws;
 
 	// A worker can be busy with a private batch even when its public queue is empty.
 	template <typename Load>
@@ -128,6 +217,7 @@ namespace uwp_work
 	struct pipeline_load
 	{
 		std::atomic<std::uint32_t> count{};
+		std::atomic<unsigned> lane{private_lane};
 		void reserve() { ++count; }
 		struct running
 		{

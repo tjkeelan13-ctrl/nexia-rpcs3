@@ -8,6 +8,7 @@
 #include <curl/curl.h>
 #include <roapi.h>
 #include <chrono>
+#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -17,12 +18,28 @@ namespace uwp_diagnostics
 	{
 		using namespace std::chrono_literals;
 		using clock_type = std::chrono::steady_clock;
-		constexpr number slots = 8, performance_slots = 4, trace_slots = 3;
+		constexpr number slots = 8, performance_slots = 4;
+		// Separate quotas: neither game exits nor tests evict a queued trace.
+		constexpr number trace_slots = 8, log_slots = 16, details = trace_slots + log_slots;
 		constexpr char endpoint[] = "https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/api/";
 		std::string folder;
 		std::mutex queue_mutex;
 		std::mutex session_mutex; // boot/stop and durable heartbeat
-		std::string token, notice, trace_notice;
+		std::string token, notice, trace_notice, log_notice, live_log;
+		std::atomic<bool> pending_details{true}, retry_details{};
+		number detail_cursor{};
+		// Only offsets and random correlation IDs are enqueued for extraction.
+		// RPCS3.log is append-only within this process, including across games.
+		struct log_request
+		{
+			std::string id;
+			u64 start{}, end{};
+			bool exit{};
+			clock_type::time_point ready{};
+		};
+		std::deque<log_request> log_requests;
+		u64 log_begin{}, pairing_epoch{};
+		bool paired_at_boot{}, have_log_begin{};
 		std::string latest_incident, acknowledged_incident, incident_notice;
 		std::atomic<bool> enabled{}, wake{}, active{}, started{};
 		counter generation{};
@@ -73,9 +90,128 @@ namespace uwp_diagnostics
 			return folder + "pending-" + std::to_string(index) + ".txt";
 		}
 
-		std::string trace_slot(number index)
+		std::string detail_slot(number index)
 		{
-			return folder + "pending-trace-" + std::to_string(index) + ".txt";
+			if (index < trace_slots) return folder + "pending-trace-" + std::to_string(index) + ".txt";
+			return folder + "pending-log-" + std::to_string(index - trace_slots) + ".txt";
+		}
+
+		bool clear_details_locked()
+		{
+			++pairing_epoch;
+			paired_at_boot = have_log_begin = false;
+			log_requests.clear();
+			pending_details = false;
+			trace_notice.clear();
+			log_notice.clear();
+			bool clean = true;
+			for (number i = 0; i < details; ++i)
+			{
+				const auto path = detail_slot(i);
+				for (const auto& file : {path, path + ".tmp"})
+					if (fs::is_file(file) && !fs::remove_file(file) && fs::is_file(file)) clean = false;
+			}
+			return clean;
+		}
+
+		bool save_detail_locked(const std::string& body, bool log)
+		{
+			auto& status = log ? log_notice : trace_notice;
+			for (number i = log ? trace_slots : 0; i < (log ? details : trace_slots); ++i)
+			{
+				const auto path = detail_slot(i);
+				if (fs::is_file(path)) continue;
+				if (body.empty() || !save(path, body))
+				{
+					status = log ? "Could not queue log counters." : "Could not queue the trace.";
+					return false;
+				}
+				status = log ? "Log counters queued." : "Trace queued.";
+				pending_details = true;
+				return true;
+			}
+			status = log ? "Log queue full. Game log stays local." : "Trace queue full. Latest CSV stays local.";
+			return false;
+		}
+
+		// Extract counters from at most the final 4 MiB of this session's log.
+		// Never open a saved game log belonging to an earlier pairing.
+		std::string log_payload(const log_request& job)
+		{
+			constexpr u64 limit = 4 * 1024 * 1024;
+			if (job.end <= job.start) return {};
+			fs::file file{live_log};
+			if (!file || job.end > file.size()) return {};
+			const auto count = std::min(job.end - job.start, limit);
+			std::string raw(static_cast<std::size_t>(count), '\0');
+			if (file.seek(job.end - count) != job.end - count || file.read(raw.data(), count) != count) return {};
+			std::string_view lines = raw;
+			if (job.end - count > job.start)
+			{
+				const auto end = lines.find('\n');
+				if (end == lines.npos) return {};
+				lines.remove_prefix(end + 1);
+			}
+			// No general text, paths, IDs, addresses or chat reach the queue.
+			const auto csv = uwp_log_upload::csv(lines, job.exit);
+			return uwp_trace_upload::encode(job.id, RPCS3_XBOX_VERSION, csv, uwp_trace_upload::format::log_v1);
+		}
+
+		void request_log_locked(const std::string& id, bool exit)
+		{
+			if (!enabled || !paired_at_boot) return;
+			if (!have_log_begin || !uwp_trace_upload::valid_id(id) || log_requests.size() >= log_slots)
+			{
+				log_notice = "Game log counters unavailable for this capture.";
+				return;
+			}
+			// Let the normal log writer drain without forcing a gameplay disk sync.
+			// Exit follows sync_all, so earlier captures may be sealed immediately.
+			log_requests.push_back({id, log_begin, 0, exit, clock_type::now() + (exit ? 0ms : 100ms)});
+		}
+
+		// Read from an open handle. Directory metadata may lag an open
+		// writer, in particular on Xbox before RPCS3.log is closed.
+		bool log_position(u64& end)
+		{
+			fs::file file{live_log};
+			if (!file) return false;
+			end = file.size();
+			return true;
+		}
+
+		// Seal any captures before a title switch. An unreadable range is
+		// discarded instead of falling through to another game's data.
+		void seal_logs_locked()
+		{
+			u64 end{};
+			if (!log_position(end) || !end)
+			{
+				std::erase_if(log_requests, [](const auto& job) { return !job.end; });
+				log_notice = "Game log inaccessible.";
+				return;
+			}
+			for (auto& job : log_requests)
+				if (!job.end) job.end = end;
+		}
+
+		// Called only on the diagnostics monitor, independent of HTTP retries
+		// and outside the session, frame, audio and queue locks during parsing.
+		void capture_log()
+		{
+			log_request job;
+			u64 epoch{};
+			{
+				std::lock_guard lock(queue_mutex);
+				if (!enabled || suspended || log_requests.empty() || clock_type::now() < log_requests.front().ready) return;
+				job = std::move(log_requests.front());
+				log_requests.pop_front();
+				epoch = pairing_epoch;
+				if (!job.end) log_position(job.end);
+			}
+			const auto body = log_payload(job);
+			std::lock_guard lock(queue_mutex);
+			if (enabled && epoch == pairing_epoch) save_detail_locked(body, true);
 		}
 
 		// The last server acknowledgement is independent of routine gameplay
@@ -93,18 +229,16 @@ namespace uwp_diagnostics
 
 		// Do not let routine gameplay samples evict failures during an outage.
 		// Only consoles already paired to the owner's inbox collect these.
-		void discard_gameplay_locked()
+		bool discard_gameplay_locked()
 		{
 			uwp_gameplay::reports.clear();
-			for (number i = 0; i < trace_slots; ++i)
-				if (fs::is_file(trace_slot(i))) fs::remove_file(trace_slot(i));
-			trace_notice.clear();
 			acknowledged_incident.clear();
 			fs::remove_file(folder + "last-incident-ack.txt");
 			refresh_incident_notice_locked();
 			fs::remove_file(folder + "active-gameplay.txt");
 			for (number i = slots; i < slots + performance_slots; ++i)
 				if (fs::is_file(slot(i))) fs::remove_file(slot(i));
+			return clear_details_locked();
 		}
 
 		// Caller holds queue_mutex. Performance summaries never displace
@@ -264,57 +398,79 @@ namespace uwp_diagnostics
 			return http;
 		}
 
-		// Only upload to the same private paired origin. An old server must
-		// explicitly acknowledge the capability probe before receiving a trace.
-		void upload_trace(clock_type::time_point& next)
+		void pairing_expired_locked()
 		{
-			if (uwp_guest_trace::active() || clock_type::now() < next) return;
+			enabled = false;
+			discard_gameplay_locked();
+			token.clear();
+			fs::remove_file(folder + "pairing");
+			notice = "Pairing expired. Pair again to share saved reports.";
+		}
+
+		// Only upload to the same private paired origin. An old server must
+		// acknowledge the exact capability before it receives any payload.
+		void upload_detail(clock_type::time_point& next)
+		{
+			if (retry_details.exchange(false)) next = clock_type::now();
+			if (!pending_details || uwp_guest_trace::active() || clock_type::now() < next) return;
 			std::string key, body, path;
+			uwp_trace_upload::format kind{};
 			{
 				std::lock_guard lock(queue_mutex);
 				if (!enabled || suspended) return;
-				for (number i = 0; i < trace_slots; ++i)
+				for (number i = 0; i < details; ++i)
 				{
-					const auto candidate = trace_slot(i);
+					const number index = (detail_cursor + i) % details;
+					const auto candidate = detail_slot(index);
 					if (!fs::is_file(candidate)) continue;
 					body = tail(candidate, uwp_trace_upload::max_bytes);
-					if (!uwp_trace_upload::valid(body))
+					if (!uwp_trace_upload::valid(body, &kind) ||
+						(index >= trace_slots) != (kind == uwp_trace_upload::format::log_v1))
 					{
-						trace_notice = "An invalid queued trace is retained locally.";
+						(index >= trace_slots ? log_notice : trace_notice) = "Invalid report retained locally.";
 						continue;
 					}
+					// Rotate on failure as well, so one rejected item cannot block others.
+					detail_cursor = (index + 1) % details;
 					path = candidate;
 					break;
 				}
-				if (path.empty()) return;
+				if (path.empty())
+				{
+					pending_details = false;
+					return;
+				}
 				key = token;
 			}
+			const bool log = kind == uwp_trace_upload::format::log_v1;
 			std::string response;
-			const long capability = post("trace", std::string(uwp_trace_upload::probe), key, response);
-			if (capability != 200 || response != "ready")
-			{
-				std::lock_guard lock(queue_mutex);
-				if (token == key) trace_notice = "Trace saved locally; private server has not enabled trace uploads.";
-				next = clock_type::now() + 10min;
-				return;
-			}
+			const long capability = post("trace", std::string(uwp_trace_upload::probe(kind)), key, response);
 			{
 				std::lock_guard lock(queue_mutex);
 				if (!enabled || suspended || token != key) return;
+				if (capability == 401) return pairing_expired_locked();
+				if (capability != 200 || response != "ready")
+				{
+					(log ? log_notice : trace_notice) = "Private inbox unavailable. Retry queued.";
+					next = clock_type::now() + 1min;
+					return;
+				}
 			}
 			response.clear();
 			const long http = post("trace", body, key, response);
 			std::lock_guard lock(queue_mutex);
 			if (token != key) return;
+			if (http == 401) return pairing_expired_locked();
+			auto& status = log ? log_notice : trace_notice;
 			if (http == 200 && response == "saved")
 			{
 				if (tail(path, uwp_trace_upload::max_bytes) == body) fs::remove_file(path);
-				trace_notice = "Detailed trace delivered.";
+				status = log ? "Log counters delivered." : "Trace delivered.";
 				next = clock_type::now() + 1s;
 			}
 			else
 			{
-				trace_notice = "Detailed trace queued; delivery not acknowledged.";
+				status = log ? "Log counters pending." : "Trace pending.";
 				next = clock_type::now() + 1min;
 			}
 		}
@@ -328,7 +484,14 @@ namespace uwp_diagnostics
 			for (;;)
 			{
 				std::this_thread::sleep_for(1s);
-				if (!enabled || suspended || (!wake.exchange(false) && clock_type::now() < next)) continue;
+				if (!enabled || suspended) continue;
+				// Detail delivery has its own backoff. Acknowledging a trace must
+				// not leave its companion log waiting for the next minute tick.
+				if (!wake.exchange(false) && clock_type::now() < next)
+				{
+					upload_detail(next_trace);
+					continue;
+				}
 				next = clock_type::now() + 1min;
 				for (number i = 0; i < slots + performance_slots; ++i)
 				{
@@ -356,18 +519,11 @@ namespace uwp_diagnostics
 						notice = "Last report delivered.";
 						continue;
 					}
-					if (http == 401)
-					{
-						enabled = false;
-						discard_gameplay_locked();
-						token.clear();
-						fs::remove_file(folder + "pairing");
-						notice = "Pairing expired. Pair again to share saved reports.";
-					}
+					if (http == 401) pairing_expired_locked();
 					else notice = "Delivery pending. Retrying automatically.";
 					break;
 				}
-				upload_trace(next_trace);
+				upload_detail(next_trace);
 			}
 		}
 
@@ -389,6 +545,7 @@ namespace uwp_diagnostics
 			while (true)
 			{
 				std::this_thread::sleep_for(500ms);
+				if (enabled && !suspended) capture_log();
 				std::lock_guard session_guard(session_mutex);
 				if (enabled) queue_gameplay(d.last.work);
 				const number session = generation;
@@ -463,6 +620,7 @@ namespace uwp_diagnostics
 	{
 		if (local.empty()) return;
 		folder = local + "diagnostics/";
+		live_log = config.empty() ? std::string{} : config + "RPCS3.log";
 		if (!fs::create_path(folder) && !fs::is_dir(folder)) return;
 		read_work = probe;
 		latest_incident = tail(folder + "last-incident.txt", 4096);
@@ -474,8 +632,7 @@ namespace uwp_diagnostics
 		{
 			token.clear();
 			// Never transfer reports from a previous pairing to a new owner.
-			for (number i = 0; i < trace_slots; ++i)
-				if (fs::is_file(trace_slot(i))) fs::remove_file(trace_slot(i));
+			clear_details_locked();
 		}
 		recover(local, config, rotated);
 		started = true;
@@ -496,6 +653,9 @@ namespace uwp_diagnostics
 			}
 			std::lock_guard lock(queue_mutex);
 			fs::remove_file(folder + "active-gameplay.txt");
+			if (!log_requests.empty()) seal_logs_locked();
+			paired_at_boot = enabled.load();
+			have_log_begin = paired_at_boot && !live_log.empty() && log_position(log_begin);
 		}
 		uwp_gameplay::reports.begin();
 		paused = false;
@@ -551,34 +711,35 @@ namespace uwp_diagnostics
 
 	bool queue_guest_trace(const std::string& csv)
 	{
-		std::string key;
+		u64 epoch{};
 		{
 			std::lock_guard lock(queue_mutex);
-			if (!enabled) return false;
-			key = token;
+			if (!enabled || !paired_at_boot) return false;
+			epoch = pairing_epoch;
 		}
-		const auto body = uwp_trace_upload::encode(random_id(), RPCS3_XBOX_VERSION, csv);
-		if (body.empty()) return false;
+		const auto id = random_id();
+		const auto body = uwp_trace_upload::encode(id, RPCS3_XBOX_VERSION, csv, uwp_trace_upload::format::trace_v2);
 		std::lock_guard lock(queue_mutex);
-		if (!enabled || token != key) return false;
-		for (number i = 0; i < trace_slots; ++i)
-		{
-			const auto path = trace_slot(i);
-			if (fs::is_file(path)) continue;
-			if (!save(path, body))
-			{
-				trace_notice = "Trace remains local; could not queue the upload.";
-				return false;
-			}
-			trace_notice = "Detailed trace queued.";
-			wake = true;
-			return true;
-		}
-		trace_notice = "Trace queue full; latest CSV retained locally.";
-		return false;
+		if (!enabled || epoch != pairing_epoch) return false;
+		request_log_locked(id, false);
+		return save_detail_locked(body, false);
 	}
 
-	void retry() { wake = true; }
+	void queue_exit_log()
+	{
+		std::lock_guard lock(queue_mutex);
+		if (!enabled || !paired_at_boot) return;
+		request_log_locked(random_id(), true);
+		seal_logs_locked();
+		paired_at_boot = false;
+	}
+
+	void retry()
+	{
+		pending_details = true;
+		retry_details = true;
+		wake = true;
+	}
 
 	std::string pair(std::string code)
 	{
@@ -590,15 +751,17 @@ namespace uwp_diagnostics
 		if (http != 200 || !hex_string(result, 64)) return "Could not reach the private inbox. Check the connection and try again.";
 		{
 			std::lock_guard lock(queue_mutex);
+			// Do not persist a replacement token until earlier private captures
+			// have been removed, including after a failed prior disconnect.
+			if (!discard_gameplay_locked()) return "Could not clear old diagnostics. Check local storage.";
 			if (!save(folder + "pairing", result)) return "Could not save the pairing. Check local storage.";
-			discard_gameplay_locked();
 			token = result;
 			enabled = true;
 			notice = "Paired.";
 		}
 		if (!enqueue(encode(event::test, random_id(), RPCS3_XBOX_VERSION, 0, 0, detector{})))
 			return "Paired, but the test could not be saved. Check local storage.";
-		return "Paired. A test and any saved diagnostic reports are queued. Refresh the pairing page to confirm delivery.";
+		return "Paired. Private reports include test traces and numeric game-log counters from the next launch. Raw logs stay on this Xbox.";
 	}
 
 	void disconnect()
@@ -616,8 +779,9 @@ namespace uwp_diagnostics
 	{
 		std::lock_guard lock(queue_mutex);
 		if (!started) return "Local storage unavailable.";
-		return std::string(enabled ? "Crash and gameplay reports on. " : "Local reports only. ") + notice +
+		return std::string(enabled ? "Private reports, traces and log counters on. " : "Local only. Pair to share numeric test traces and log counters. ") + notice +
 			(incident_notice.empty() ? std::string{} : "\n" + incident_notice) +
-			(trace_notice.empty() ? std::string{} : " " + trace_notice);
+			(trace_notice.empty() ? std::string{} : " " + trace_notice) +
+			(log_notice.empty() ? std::string{} : " " + log_notice);
 	}
 }

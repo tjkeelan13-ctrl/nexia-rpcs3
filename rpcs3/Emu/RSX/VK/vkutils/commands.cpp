@@ -1,4 +1,7 @@
 #include "commands.h"
+#ifdef RPCS3_UWP
+#include <atomic>
+#endif
 #include "device.h"
 #include "shared.h"
 #include "sync.h"
@@ -108,6 +111,10 @@ namespace vk
 		begin_infos.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 		CHECK_RESULT(vkBeginCommandBuffer(commands, &begin_infos));
 		is_open = true;
+#ifdef RPCS3_UWP
+		static std::atomic<u64> next_recording{1};
+		uwp_recording_id = next_recording.fetch_add(1, std::memory_order_relaxed);
+#endif
 
 		clear_state_cache();
 	}

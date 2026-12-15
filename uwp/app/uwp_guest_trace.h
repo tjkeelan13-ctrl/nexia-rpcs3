@@ -179,7 +179,7 @@ namespace uwp_guest_trace
 		us sampled_at{}, interval{}, ppu_time{}, spu_time{};
 		word ppu_ready{}, ppu_wait{}, spu_ready{}, spu_wait{}, ppu_valid{}, spu_valid{};
 	};
-	// Local file only. Draw counts describe the submission that produced
+	// Local CSV and paired V2. Draw counts describe the submission that produced
 	// the image. Pipeline completions are observed later on the copy thread.
 	struct render_sample
 	{
@@ -270,8 +270,8 @@ namespace uwp_guest_trace
 		}
 	};
 
-	// The paired uploader and its validator use the original fixed schema.
-	// Append columns to the local file without shifting the existing fields.
+	// Keep V1 for pre-upgrade queued tests. V2 matches the local numeric
+	// file exactly, including rendering counts. Writer IDs remain local.
 	enum class csv_format { paired_v1, local };
 	inline std::string csv(const std::vector<frame>& frames, bool truncated, csv_format format = csv_format::paired_v1)
 	{

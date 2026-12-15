@@ -296,6 +296,17 @@ namespace vk
 
 			if (is_graphics_pipe)
 			{
+#ifdef RPCS3_UWP
+				for (auto& table : m_sets)
+				{
+					u32 descriptors = 0;
+					for (const auto& size : table.m_descriptor_pool_sizes)
+						descriptors += size.descriptorCount;
+
+					if (uwp_descriptors::eligible(true, ::size32(table.m_descriptor_slots), descriptors))
+						table.m_descriptor_set.use_small_table();
+				}
+#endif
 				VkGraphicsPipelineCreateInfo create_info = *p_graphics_info;
 				create_info.layout = m_pipeline_layout;
 				CHECK_RESULT(vkCreateGraphicsPipelines(m_device, pipeline_cache, 1, &create_info, nullptr, &m_pipeline));
@@ -451,7 +462,11 @@ namespace vk
 					continue;
 				}
 
+#ifdef RPCS3_UWP
+				bind_sets[count++] = set.m_descriptor_set.is_small_table() ? set.commit_draw(cmd) : set.commit();
+#else
 				bind_sets[count++] = set.commit();   // Commit variable changes and return handle to the new set
+#endif
 			}
 
 			cmd.bind_pipeline(m_pipeline, bind_point);
@@ -629,6 +644,58 @@ namespace vk
 			m_descriptor_set.push(m_descriptor_template, m_descriptor_template_typemask);
 			m_descriptor_template_cache_id = m_descriptor_set.cache_id();
 		}
+
+#ifdef RPCS3_UWP
+		VkDescriptorSet descriptor_table_t::commit_draw(const vk::command_buffer& cmd)
+		{
+			if (!m_any_descriptors_dirty && m_descriptor_set)
+				return m_descriptor_set.value();
+
+			std::array<uwp_descriptors::binding, uwp_descriptors::max_bindings> keys;
+			const auto slots = ::size32(m_descriptor_slots);
+			for (u32 i = 0; i < slots; ++i)
+			{
+				const auto& slot = m_descriptor_slots[i];
+				if (const auto image = std::get_if<VkDescriptorImageInfoEx>(&slot))
+				{
+					keys[i] = { image->resourceId, reinterpret_cast<uptr>(image->imageView),
+						reinterpret_cast<uptr>(image->sampler), static_cast<u64>(image->imageLayout) };
+				}
+				else if (const auto buffer = std::get_if<VkDescriptorBufferInfoEx>(&slot))
+				{
+					keys[i] = { buffer->resourceId, reinterpret_cast<uptr>(buffer->buffer), buffer->offset, buffer->range };
+				}
+				else if (const auto view = std::get_if<VkDescriptorBufferViewEx>(&slot))
+				{
+					keys[i] = { view->resourceId, reinterpret_cast<uptr>(view->view), 0, 0 };
+				}
+				else
+				{
+					return commit();
+				}
+			}
+
+			const std::span<const uwp_descriptors::binding> key{keys.data(), slots};
+			uwp_descriptors::recorded.fetch_add(1, std::memory_order_relaxed);
+			if (m_descriptor_pool)
+			{
+				if (auto hit = m_uwp_recent.find(cmd.uwp_recording_id, m_descriptor_pool->uwp_generation, key))
+				{
+					// Rebind the immutable set. Do not clear per-slot dirtiness here:
+					// the next miss must refresh the last written descriptor template.
+					m_descriptor_set = hit;
+					m_any_descriptors_dirty = false;
+					uwp_descriptors::reused.fetch_add(1, std::memory_order_relaxed);
+					return hit;
+				}
+			}
+
+			const auto set = commit();
+			// Allocation can switch the active pool or flush the command buffer.
+			m_uwp_recent.remember(cmd.uwp_recording_id, m_descriptor_pool->uwp_generation, key, set);
+			return set;
+		}
+#endif
 
 		VkDescriptorSet descriptor_table_t::commit()
 		{

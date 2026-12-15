@@ -1,6 +1,9 @@
 #pragma once
 
 #include "../VulkanAPI.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_descriptor_reuse.h"
+#endif
 #include "Utilities/mutex.h"
 
 #include "commands.h"
@@ -40,6 +43,10 @@ namespace vk
 	public:
 		descriptor_pool() = default;
 		~descriptor_pool() = default;
+#ifdef RPCS3_UWP
+		// Bumped on rollover, even if the same physical pool comes back.
+		u64 uwp_generation = 0;
+#endif
 
 		void create(const vk::render_device& dev, const rsx::simple_array<VkDescriptorPoolSize>& pool_sizes, u32 min_sets = 1024, u32 max_sets = 1024);
 		void destroy();
@@ -102,6 +109,9 @@ namespace vk
 		static constexpr size_t m_pool_size = max_cache_size + max_overflow_size;
 
 		void init(VkDescriptorSet new_set);
+#ifdef RPCS3_UWP
+		bool m_uwp_small_table = false;
+#endif
 
 	public:
 #if defined(__clang__) && (__clang_major__ < 16)
@@ -147,6 +157,10 @@ namespace vk
 		descriptor_set& operator = (VkDescriptorSet set);
 
 		VkDescriptorSet value() const { return m_handle; }
+#ifdef RPCS3_UWP
+		void use_small_table() { m_uwp_small_table = true; }
+		bool is_small_table() const { return m_uwp_small_table; }
+#endif
 		operator bool() const { return m_handle != VK_NULL_HANDLE; }
 
 		VkDescriptorSet* ptr();
@@ -192,10 +206,15 @@ namespace vk
 
 		FORCE_INLINE bool storage_cache_pressure() const
 		{
+#ifdef RPCS3_UWP
+			const size_t limit = m_uwp_small_table ? uwp_descriptors::flush_at : max_cache_size;
+#else
+			constexpr size_t limit = max_cache_size;
+#endif
 			return
-				m_image_info_pool.size() >= max_cache_size ||
-				m_buffer_info_pool.size() >= max_cache_size ||
-				m_buffer_view_pool.size() >= max_cache_size;
+				m_image_info_pool.size() >= limit ||
+				m_buffer_info_pool.size() >= limit ||
+				m_buffer_view_pool.size() >= limit;
 		}
 
 		// Temporary storage accessors

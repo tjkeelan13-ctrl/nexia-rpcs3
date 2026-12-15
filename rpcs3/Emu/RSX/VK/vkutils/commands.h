@@ -96,6 +96,10 @@ namespace vk
 			cb_reload_dynamic_state   = 0x40
 		};
 		u32 flags = 0;
+#ifdef RPCS3_UWP
+		// A VkCommandBuffer handle is recycled between submissions.
+		u64 uwp_recording_id = 0;
+#endif
 
 	public:
 		command_buffer() = default;

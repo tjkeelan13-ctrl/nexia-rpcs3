@@ -2028,8 +2028,8 @@ namespace uwp_frontend
 			menu->header = []()
 			{
 				return uwp_diagnostics::status() + "\n\n"
-					"The Xbox saves freeze and crash reports. A paired Xbox also sends frame timing, audio shortages and compiler counters automatically. "
-					"Pair once to share saved and future counters with the project owner's private Nexia inbox for ChatGPT review. "
+					"Pairing sends crash reports, frame timings and audio counters to the project owner’s private inbox. "
+					"Each test sends a detailed frame trace. Tests and game exits also send numeric game log diagnostics for ChatGPT review. "
 					"No game files, URLs, keys or raw logs.";
 			};
 			menu->build = []()
@@ -2054,7 +2054,7 @@ namespace uwp_frontend
 					items.push_back({"Retry delivery", "Check for queued reports now.", []() { uwp_diagnostics::retry(); }});
 					items.push_back({"Disconnect Xbox", "Stop sharing and keep future reports on this Xbox.", []()
 					{
-						show_modal("Disconnect Xbox?", "Queued reports stay on this console. Any upload already in progress may finish.", "Disconnect", []()
+						show_modal("Disconnect Xbox?", "Pending traces and log counters will be removed. Saved crash reports stay local. An upload in progress may finish.", "Disconnect", []()
 						{
 							uwp_diagnostics::disconnect();
 						});

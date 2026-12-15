@@ -329,8 +329,11 @@ static void test_scene_queue()
 		assert(*q.take() == i);
 	}
 	*signals[28] = 100;
-	*signals[79] = 200; // beyond the scan limit
+	*signals[79] = 200; // outside the old 64-entry scan
 	assert(*q.take() == 0);
+	assert(*q.take() == 79);
+	++*signals[70]; // recently requested beats stale high demand
+	assert(*q.take() == 70);
 	assert(*q.take() == 28);
 	assert(*q.take() == 1);
 	q.clear();
@@ -364,6 +367,76 @@ static void test_scene_queue()
 	for (auto& worker : consumers) worker.join();
 	for (const auto& item : seen) assert(item == 1);
 	assert(!ready && !q.take());
+
+	static_assert(uwp_work::assist(0, 0) && uwp_work::assist(1, 0));
+	static_assert(!uwp_work::assist(2, 959) && uwp_work::assist(2, 960));
+	static_assert(!uwp_work::assist(3, 1151) && uwp_work::assist(3, 1152));
+	static_assert(!uwp_work::assist(uwp_work::private_lane, 4000));
+
+	uwp_work::draw_priority priority;
+	priority.select(1, 100, 100, 120'000, 500'000);
+	assert(!priority.normal);
+	priority.select(0, 15, 100, 120'000, 500'000);
+	assert(!priority.normal);
+	priority.select(0, 16, 3, 120'000, 500'000);
+	assert(!priority.normal);
+	priority.select(0, 16, 4, 99'999, 500'000);
+	assert(!priority.normal);
+	priority.select(0, 16, 4, 100'000, 500'000);
+	assert(priority.normal);
+	priority.finished(1'500'000);
+	priority.select(0, 16, 4, 200'000, 1'500'001);
+	assert(!priority.normal);
+	priority.select(0, 16, 4, 200'000, 2'499'999);
+	assert(!priority.normal);
+	priority.select(0, 16, 4, 200'000, 2'500'000);
+	assert(priority.normal);
+	priority.finished(3'000'000);
+	priority.select(0, 16, 4, 200'000, 6'000'000);
+	assert(!priority.normal); // even a long pause cannot promote two in a row
+
+	// Model the captured 192-job backlog with no further submissions.
+	// No helper was assigned work, but both can claim directly, including
+	// a recently requested job from the end of the queue.
+	auto& shared = uwp_work::shared_draws<unsigned>;
+	std::array<uwp_work::demand, 192> requests;
+	for (unsigned i = 0; i < requests.size(); ++i)
+	{
+		requests[i] = std::make_shared<std::atomic<unsigned>>(0);
+		shared.submit(i % 2, i, requests[i], i);
+	}
+	assert(shared.pending() == 192 && shared.assigned(0) == 96 && shared.assigned(1) == 96);
+	assert(!shared.assigned(2) && !shared.assigned(3));
+	++*requests[191];
+	assert(*shared.take(2, 400) == 191);
+	++*requests[100];
+	assert(*shared.take(3, 500) == 100);
+	assert(shared.assigned(0) == 95 && shared.assigned(1) == 95);
+	std::array<std::atomic<unsigned>, 192> claimed{};
+	++claimed[191];
+	++claimed[100];
+	for (unsigned lane = 0; lane < consumers.size(); ++lane)
+		consumers[lane] = std::thread([&, lane]
+		{
+			while (auto job = shared.take(lane, 1000))
+				++claimed.at(*job);
+		});
+	for (auto& worker : consumers) worker.join();
+	for (const auto& count : claimed) assert(count == 1);
+	for (unsigned i = 0; i < consumers.size(); ++i) assert(!shared.assigned(i));
+	assert(!shared.pending());
+	const auto stats = shared.clear();
+	assert(stats.peak == 192 && stats.claimed == 192 && stats.deep == 2);
+	assert(stats.longest_us == 1000 && stats.helpers >= 2);
+
+	// Bursts above the bounded scan length still see both ends. An
+	// abandoned session cannot leave a ticket or callback for the next.
+	for (unsigned i = 0; i < 400; ++i)
+		shared.submit(1, 0, std::make_shared<std::atomic<unsigned>>(i == 399), i);
+	assert(*shared.take(0, 1) == 399);
+	shared.clear();
+	assert(!shared.take() && !shared.assigned(1) && !shared.pending());
+	assert(!shared.clear().claimed);
 }
 
 static void test_busy_scenes()

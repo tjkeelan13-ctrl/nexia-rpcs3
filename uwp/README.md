@@ -930,3 +930,16 @@ Update in place. Keep your game drive connected and leave the existing caches in
 - The 30-second test appends graphics submission, wait, read, draw and missing-pipeline counters to the local guest-trace.csv. The existing paired report format and fields are unchanged.
 
 For a console comparison, enter a busy area for the first time and watch when level pieces, outfits and characters appear. Repeat the same route with the cache warm. For timing, run the 30-second test during the same tutorial and effects. Quit to Games before copying the game log and trace. Changes in visibility, frame rate and loading times still need Xbox confirmation.
+
+## Xbox beta 0.1.35.78
+
+Install over .77 to keep profiles, saves and warm caches. These changes apply automatically to the Xbox renderer. No per-game setting is required.
+
+- The automatic graphics queue looks for recently requested materials across up to 256 waiting jobs. One in four claims goes to the oldest job. Two spare workers can keep helping after requests stop arriving, with a fresh memory check before each job. One primary worker can run at normal priority for a repeatedly missed material during a sustained backlog.
+- The resident pipeline budget counts completed objects. Requests still being compiled no longer displace ready graphics. Fragment output masks now match across lookup, creation and persistence. Saved variants distinguish target order and vertex jump tables. Existing cache entries can still load.
+- Small graphics descriptor tables reserve less CPU storage. An exact match can reuse a binding within the same command recording and descriptor pool generation. The renderer keeps the existing output resolution, timing, audio, couch co-op and reflection paths.
+- A growing driver cache skips redundant hashing. If a previous save is stuck at shutdown, a separate worker can try to save the latest bounded snapshot locally when the write lock is available. An unavailable drive or quota may still prevent a save.
+- A previously paired console sends 30-second results and detailed frame traces automatically. Tests and normal game exits also send numeric diagnostics extracted from up to the last 4 MiB of the current session log. No raw text, images, usernames, paths or game files are uploaded. Pair before starting the game. To stop sharing or check delivery, open **Settings → Crash reports**.
+- The private inbox keeps 100 reports and 48 detailed records. Traces and test log counters share a random ID. Offline consoles queue up to eight traces and sixteen log extracts and retry while running. A hard shutdown before collection or a full queue can prevent delivery. Use **Quit to Games** after playing for the end-of-session counters.
+
+To compare versions, watch the same busy cutscene on first encounter and on replay. Open Popit twice and run the 30-second test during visible effects. The new queue statistics record actual helper claims, selections beyond the old 64-job search, and maximum time waiting for a worker. A long compilation on a worker differs from a long displayed frame. Compare both rendering completeness and frame times on the console.

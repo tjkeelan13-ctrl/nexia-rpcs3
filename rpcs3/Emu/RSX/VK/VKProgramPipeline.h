@@ -177,6 +177,10 @@ namespace vk
 
 			VkDescriptorSet allocate_descriptor_set();
 			VkDescriptorSet commit();
+#ifdef RPCS3_UWP
+			uwp_descriptors::recent_sets<VkDescriptorSet> m_uwp_recent;
+			VkDescriptorSet commit_draw(const vk::command_buffer& cmd);
+#endif
 
 			template <typename T>
 			inline void notify_descriptor_slot_updated(u32 slot, const T& data)

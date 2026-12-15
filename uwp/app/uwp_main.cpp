@@ -899,6 +899,7 @@ namespace
 			if (const std::string& id = Emu.GetTitleID(); id.size() == 9 && id[0] >= 'A' && id[0] <= 'Z')
 			{
 				logs::listener::sync_all();
+				uwp_diagnostics::queue_exit_log();
 				fs::copy_file(g_android_config_dir + "RPCS3.log", g_android_config_dir + "RPCS3.game.log", true);
 			}
 			log_app_memory("end");
@@ -1739,6 +1740,10 @@ namespace
 	// after the test completes, even if nobody opens its result card.
 	void flush_completed_trace()
 	{
+		// The stop callback also flushes. Finish an in-flight export before
+		// sealing this game's log interval, even on immediate exit.
+		static std::mutex exporter;
+		std::lock_guard export_lock(exporter);
 		std::vector<uwp_guest_trace::frame> rows;
 		bool truncated = false;
 		u64 generation = 0;
@@ -1800,10 +1805,10 @@ namespace
 			sys_log.always()("UWP longest pre-write per frame (30 s): SPU index %u, last PC 0x%05x, %u frames (%u over 50 ms), %u us mean, %u us peak",
 				g.site.worker(), g.site.pc(), g.count, g.slow, g.total / g.count, g.peak);
 		}
-		const bool saved = fs::write_file(folder + "guest-trace.csv", fs::rewrite,
-			uwp_guest_trace::csv(rows, truncated, uwp_guest_trace::csv_format::local));
-		if (saved && uwp_diagnostics::paired())
-			uwp_diagnostics::queue_guest_trace(uwp_guest_trace::csv(rows, truncated));
+		const auto csv = uwp_guest_trace::csv(rows, truncated, uwp_guest_trace::csv_format::local);
+		const bool saved = fs::write_file(folder + "guest-trace.csv", fs::rewrite, csv);
+		if (uwp_diagnostics::paired())
+			uwp_diagnostics::queue_guest_trace(csv);
 		std::lock_guard lock(g_frame_mutex);
 		if (generation == g_trace_generation)
 		{

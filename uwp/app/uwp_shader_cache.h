@@ -57,13 +57,16 @@ namespace uwp_shader
 	struct pipeline_expiry
 	{
 		std::uint64_t next_scan = 0;
+		std::size_t previous_limit = 0;
 
 		template <typename Map, typename Pipeline>
 		auto collect(Map& storage, std::size_t limit, std::uint64_t idle_us, std::uint64_t now,
 			const Pipeline* current, const Pipeline* previous, std::size_t max_retired = 0)
 		{
 			std::vector<typename Map::mapped_type> retired;
-			if (!limit || storage.size() <= limit || now < next_scan) return retired;
+			if (!limit || storage.size() <= limit || (now < next_scan && previous_limit == limit)) return retired;
+			previous_limit = limit;
+			std::size_t ready = 0;
 
 			next_scan = now + idle_us;
 			std::vector<std::pair<std::uint64_t, typename Map::iterator>> idle;
@@ -71,6 +74,7 @@ namespace uwp_shader
 			{
 				const auto* program = it->second.get();
 				if (!program) continue; // Pending, stamped when published.
+				++ready;
 				const std::uint64_t last = program->uwp_last_use.load(std::memory_order_relaxed);
 				if (last + idle_us > now)
 					next_scan = std::min(next_scan, last + idle_us);
@@ -80,7 +84,12 @@ namespace uwp_shader
 					idle.emplace_back(last, it);
 			}
 
-			auto count = std::min(idle.size(), storage.size() - (limit - limit / 8));
+			// Pending entries reserve keys, not resident driver objects. During a
+			// scene burst they could otherwise evict hundreds of preloaded PSOs.
+			// Check again soon as workers publish, even when all entries look cold.
+			if (ready < storage.size()) next_scan = std::min(next_scan, now + 250'000);
+			if (ready <= limit) return retired;
+			auto count = std::min(idle.size(), ready - (limit - limit / 8));
 			if (max_retired && count > max_retired) count = max_retired;
 			if (count < idle.size()) next_scan = 0;
 			std::partial_sort(idle.begin(), idle.begin() + count, idle.end(),
