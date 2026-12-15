@@ -126,39 +126,67 @@ static void test_input_trace()
 	get();
 	assert(!t.binds && !t.reads && !trace.targets[1].reads && !trace.dropped);
 
-	constexpr unsigned base = 0xc0080000u;
-	const auto select = [&] { return trace.writeback(base, 256, 128, 1024, 4, 8); };
-	trace.bind(base, 256, 128, 1024, 4, 8, false);
-	assert(select() && t.protected_binds == 1 && !t.queued);
-	assert(trace.writeback(0xcff80000u, 512, 256, 2048, 4, 8));
-	assert(!trace.writeback(0xcff80001u, 512, 256, 2048, 4, 8));
-	assert(!trace.writeback(0xfff80000u, 512, 256, 2048, 4, 8));
-	assert(!trace.writeback(0x30308000, 256, 128, 1024, 4, 8));
-	assert(!trace.writeback(base, 512, 128, 2048, 4, 8));
-	assert(!trace.writeback(base, 256, 128, 2048, 4, 8));
-	assert(!trace.writeback(base, 256, 128, 1024, 2, 8));
-	assert(!trace.writeback(base, 256, 128, 1024, 4, 9));
-	trace.download(base, 128 * 1024, 1024, false);
-	trace.download(base + 65536, 65536, 1024, true);
-	trace.download(base + 65536, 65537, 1024, true);
+	// Two tightly packed 36 KiB buffers share the first 64 KiB page.
+	constexpr unsigned base = 0x30500000u, bytes = 512 * 72, second = base + bytes;
+	constexpr unsigned local = 0xc0080000u;
+	const auto select = [&] { return trace.writeback(base, 128, 72, 512, 4, 8); };
+	const auto bind_small = [&](unsigned address) { trace.bind(address, 128, 72, 512, 4, 8, false); };
+	const auto& left = trace.targets[32];
+	const auto& right = trace.targets[33];
+	bind_small(base);
+	bind_small(second);
+	assert(select() && left.protected_binds == 1 && !left.queued);
+	assert(trace.writeback(second, 128, 72, 512, 4, 8));
+	assert(trace.writeback(0x40000000u - bytes, 128, 72, 512, 4, 8));
+	assert(!trace.writeback(0x40000001u - bytes, 128, 72, 512, 4, 8));
+	assert(!trace.writeback(0, 128, 72, 512, 4, 8));
+	assert(!trace.writeback(0xffffffffu, 128, 72, 512, 4, 8));
+	assert(!trace.writeback(local, 128, 72, 512, 4, 8));
+	assert(!trace.writeback(local, 256, 128, 1024, 4, 8));
+	assert(!trace.writeback(local, 512, 256, 2048, 4, 8));
+	assert(!trace.writeback(base, 128, 71, 512, 4, 8));
+	assert(!trace.writeback(base, 128, 72, 1024, 4, 8));
+	assert(!trace.writeback(base, 128, 72, 512, 2, 8));
+	assert(!trace.writeback(base, 128, 72, 512, 4, 9));
+	trace.download(base, bytes, 512, false);
+	trace.download(second - 512, 512, 512, true);
+	trace.download(second - 512, 513, 512, true);
 	trace.download(base, 1, 2048, true);
-	trace.download(base, 0, 1024, true);
+	trace.download(base, 0, 512, true);
+	trace.complete(base, bytes, 512);
+	trace.complete(base, bytes + 1, 512);
+	trace.get(base, 256, data.data());
+	trace.get(second, 256, data.data());
 	trace.read_fault(base, true, false);
 	trace.read_fault(base + 1, false, true);
-	trace.read_fault(base + 131071, false, false);
-	trace.read_fault(base + 131072, true, false);
-	trace.bind(base, 256, 128, 1024, 4, 8, true);
+	trace.read_fault(second - 1, false, false);
+	trace.read_fault(second + bytes, true, false);
+	bind_small(base);
+	trace.read_fault(second, false, true);
+	trace.download(second, bytes, 512, false);
+	trace.complete(second, bytes, 512);
+	trace.bind(base, 128, 72, 512, 4, 8, true);
 	trace.read_fault(base, true, false);
-	assert(t.spu_faults == 1 && t.ppu_faults == 1 && t.other_faults == 1);
-	trace.download(base, 1024, 1024, true);
-	assert(t.queued == 2 && t.tiled == 1 && !trace.targets[1].queued);
+	trace.download(base, 512, 512, true);
+	trace.complete(base, 512, 512);
+	assert(left.spu_faults == 1 && left.ppu_faults == 1 && left.other_faults == 1);
+	assert(right.ppu_faults == 1 && !right.spu_faults && !right.other_faults);
+	assert(left.queued == 2 && left.tiled == 1 && left.flushed == 1 && left.reads == 1);
+	assert(right.queued == 1 && !right.tiled && right.flushed == 1 && right.reads == 1);
+	trace.bind(local, 256, 128, 1024, 4, 8, false);
+	trace.transfer(local, 1024, base);
+	trace.transfer(local, 128 * 1024 + 1, base);
+	trace.transfer(local, 4096, local);
+	trace.transfer(base, 4096, second);
+	assert(trace.copies_to_main == 2 && trace.matched_copies == 1 && t.transfer_reads == 1);
 	trace.begin("BCUS98148", true);
-	assert(!select() && trace.enabled && !t.queued && !t.tiled && !t.protected_binds);
-	assert(!t.spu_faults && !t.ppu_faults && !t.other_faults);
+	assert(!select() && trace.enabled && !left.queued && !left.flushed && !left.protected_binds);
+	assert(!left.spu_faults && !left.ppu_faults && !left.other_faults && !trace.copies_to_main && !t.transfer_reads);
 	trace.begin("BCUS98148");
-	assert(select()); // Selection is independent of the diagnostic capacity.
+	assert(select()); // Selection is independent of diagnostic capacity.
 	trace.begin("BCUS98372");
-	assert(!select() && !trace.enabled && !trace.sync_inputs);
+	trace.transfer(local, 1024, base);
+	assert(!select() && !trace.enabled && !trace.sync_inputs && !trace.copies_to_main);
 }
 
 static void test_texture_protection()
@@ -603,4 +631,37 @@ int main()
 	assert(s.current.overlapped && s.current.batches == 1 && !s.pending);
 	draw(1, 0);
 	assert(!s.at_label_wait(120'000));
+
+	// Mark large inline GPU conversions only. The trigger waits for a
+	// completed draw and shares both existing early-submit opportunities.
+	scheduler uploads_in_pass;
+	auto& u = uploads_in_pass;
+	auto issue = [&] { u.drew([] { return 10; }); };
+	u.next_frame(true, false);
+	u.deswizzled((16u << 20) - 1, true);
+	u.deswizzled(16u << 20, false);
+	issue();
+	assert(!u.upload_ready() && !u.large_uploads);
+	u.submitted();
+	u.deswizzled(16u << 20, true);
+	assert(!u.upload_ready() && !u.at_upload_boundary());
+	u.deswizzled(16u << 20, true);
+	issue();
+	assert(!u.active() && u.upload_ready() && u.at_upload_boundary());
+	assert(!u.upload_ready() && !u.at_upload_boundary() && !u.pending);
+	assert(u.current.batches == 1 && u.large_uploads == 2 && u.upload_splits == 1);
+	u.deswizzled(22u << 20, true);
+	issue();
+	assert(u.at_label_wait(15'000) && !u.upload_ready());
+	u.deswizzled(16u << 20, true);
+	issue();
+	assert(!u.at_upload_boundary() && u.current.batches == 2);
+	u.next_frame(true, true);
+	issue();
+	assert(!u.upload_ready() && !u.at_upload_boundary());
+	u.deswizzled(16u << 20, true);
+	assert(u.upload_ready());
+	u.submitted();
+	issue();
+	assert(!u.upload_ready() && u.upload_splits == 1);
 }

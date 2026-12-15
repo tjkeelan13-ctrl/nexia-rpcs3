@@ -20,6 +20,7 @@
 #include "SPUAnalyser.h"
 #include "SPUInterpreter.h"
 #include <algorithm>
+#include <bit>
 #include <thread>
 #include <optional>
 
@@ -151,6 +152,24 @@ namespace
 class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 {
 #if defined(RPCS3_UWP) && defined(ARCH_X64)
+	// Recover the byte address only for the CB*/CH*/CW*/CD* index form
+	// (~address >> log2(stride)) & (lanes - 1). The caller checks the AND.
+	static llvm::Value* spu_insert_address(llvm::Value* value, unsigned stride)
+	{
+		if (stride > 1)
+		{
+			auto* shift = llvm::dyn_cast<llvm::BinaryOperator>(value);
+			if (!shift || shift->getOpcode() != llvm::Instruction::LShr) return nullptr;
+			auto* bits = llvm::dyn_cast<llvm::ConstantInt>(shift->getOperand(1));
+			if (!bits || !bits->equalsInt(std::countr_zero(stride))) return nullptr;
+			value = shift->getOperand(0);
+		}
+		auto* inv = llvm::dyn_cast<llvm::BinaryOperator>(value);
+		if (!inv || inv->getOpcode() != llvm::Instruction::Xor) return nullptr;
+		auto* ones = llvm::dyn_cast<llvm::ConstantInt>(inv->getOperand(1));
+		return ones && ones->equalsInt(0xffffffffu) ? inv->getOperand(0) : nullptr;
+	}
+
 	// Match SHUFB against the original CB*/CH*/CW*/CD* mask first. Only
 	// after translation, lower surviving variable inserts in both the mask
 	// and the data to a register blend. AVX2 otherwise spills the vector,
@@ -179,10 +198,38 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 
 				llvm::IRBuilder<> ir(ins);
 				llvm::SmallVector<llvm::Constant*, 16> order;
-				for (unsigned lane = 0; lane < lanes; ++lane)
-					order.push_back(llvm::ConstantInt::get(element, lane));
+				llvm::Value* selector = index;
+				const unsigned stride = 16 / lanes;
+				if (auto* address = spu_insert_address(index->getOperand(0), stride))
+				{
+					// Compare byte offsets. Reverse the lane numbering in the
+					// constant, saving a NOT and dynamic bit extract. An aligned
+					// displacement can rotate that constant too. Keep unaligned
+					// additions intact since low bits can carry into the lane.
+					unsigned offset = 0;
+					if (auto* add = llvm::dyn_cast<llvm::BinaryOperator>(address);
+						add && add->getOpcode() == llvm::Instruction::Add)
+					{
+						if (auto* imm = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1));
+							imm && !(imm->getZExtValue() & (stride - 1)))
+						{
+							offset = static_cast<unsigned>(imm->getZExtValue()) & 15;
+							address = add->getOperand(0);
+						}
+					}
+					selector = ir.CreateAnd(address, 16 - stride);
+					uwp_spu::byte_selectors.fetch_add(1, std::memory_order_relaxed);
+					if (offset) uwp_spu::rotated_selectors.fetch_add(1, std::memory_order_relaxed);
+					for (unsigned lane = 0; lane < lanes; ++lane)
+						order.push_back(llvm::ConstantInt::get(element, ((lanes - 1 - lane) * stride - offset) & 15));
+				}
+				else
+				{
+					for (unsigned lane = 0; lane < lanes; ++lane)
+						order.push_back(llvm::ConstantInt::get(element, lane));
+				}
 
-				auto* indices = ir.CreateVectorSplat(lanes, ir.CreateZExtOrTrunc(index, element));
+				auto* indices = ir.CreateVectorSplat(lanes, ir.CreateZExtOrTrunc(selector, element));
 				auto* mask = ir.CreateICmpEQ(indices, llvm::ConstantVector::get(order));
 				auto* values = ir.CreateVectorSplat(lanes, ins->getOperand(1));
 				ins->replaceAllUsesWith(ir.CreateSelect(mask, values, ins->getOperand(0)));

@@ -318,6 +318,18 @@ static void check_short_polls()
 	assert(!timer.repeated(1));
 	timer.finish_poll(1, 30, 90);
 	assert(timer.repeated(92) && !timer.allow(92, 30, 500, true, true, true));
+	timer.handoff_start = 92;
+	assert(timer.take_handoff(97, true) == 5 && !timer.take_handoff(99, true));
+	timer.handoff_start = 92;
+	assert(timer.take_handoff(132, true) == 40); // Already due
+	timer.handoff_start = 92;
+	assert(!timer.take_handoff(100, false) && !timer.take_handoff(102, true));
+	timer.handoff_start = 92;
+	assert(!timer.take_handoff(91, true));
+	timer.handoff_start = 92;
+	assert(!timer.take_handoff(92 + 33'334, true));
+	timer.handoff_start = 242;
+	assert(!timer.take_handoff(245, true)); // First call after a gap
 	timer.finish_poll(92, 30, 61);
 	assert(!timer.allow(154, 30, 500, true, true, true));
 	timer.finish_poll(154, 30, 62);
@@ -358,9 +370,13 @@ static void check_short_polls()
 	assert(observer.poll_guest(101, true, acquire, notify));
 	assert(flag.n == 2 && observer.scans == 1 && observer.timed_scans == 2);
 	assert(observer.timed_advanced == 1 && observer.timed_wakes == 1 && observer.wakes == 1);
-	observer.record_timer(30, 62, true, true, false);
-	observer.record_timer(30, 61, true, true, true);
+	observer.record_timer(30, 62, true, true, false, 62);
+	observer.record_timer(30, 61, true, true, true, 3);
 	observer.record_timer(70, 140, false, false, false);
+	observer.sample_zero(true);
+	observer.sample_zero(false);
+	assert(observer.zero_samples == 2 && observer.zero_pending == 1);
+	assert(observer.handoff_us == 33 && observer.handoff_due == 1);
 	assert(observer.timed == 3 && observer.timed_30 == 2 && observer.timed_pending == 2);
 	assert(observer.timed_repeat == 2 && observer.timed_late == 1 && observer.timed_monitor == 1);
 }
@@ -488,8 +504,73 @@ static void check_line_monitor()
 	assert(!run(spurious) && a.line_left == a.line_credits - a.line_turns);
 }
 
+static void check_heap_monitor()
+{
+	using namespace uwp_pacing;
+	using assist = reservation_assist;
+	using status = assist::line_status;
+	using source = assist::line_source;
+	constexpr word line = 0x3000'4000;
+	static_assert(assist::source(0x1fff'ff80) == source::direct);
+	static_assert(assist::source(0x2000'0000) == source::heap);
+	static_assert(assist::source(line) == source::heap);
+	static_assert(assist::source(0xbfff'ff80) == source::heap);
+	static_assert(assist::source(0xc000'0000) == source::none);
+	static_assert(assist::source(0xd000'0000) == source::direct);
+	static_assert(assist::source(0xe000'0000) == source::none);
+	static_assert(assist::source(line + 1) == source::none);
+	assist a;
+	std::atomic<us> slots[2]{};
+	slots[0] = (us{47} << 32) | (line + 2);
+	const auto before = assist_snapshot();
+	word turns = 0, scans = 0;
+	bool pending = true;
+	us now = 100;
+	status result = status::same;
+	const auto run = [&](auto monitor)
+	{
+		turns = 0;
+		result = status::same;
+		return a.observe_line(line, slots, [&] { return now; }, [&](us) { return pending; },
+			[&] { return result; }, [&](word offset)
+			{
+				assert(offset == (turns & 1u) * 64);
+				now += assist::line_slice;
+				++turns;
+				monitor();
+			}, [&] { ++scans; });
+	};
+	const auto idle = [] {};
+	assert(run([&] { result = status::notified; }) && turns == 1);
+	assert(run([&] { if (turns == 8) result = status::metadata; }) && turns == 8);
+	assert(!run(idle) && turns == assist::heap_hot);
+	assert(!run(idle) && turns == assist::heap_cold);
+	assert(scans == 6);
+	// Direct and heap monitors draw from one budget under one owner.
+	assert(a.line_left == assist::line_credits - 25);
+	const auto after = assist_snapshot();
+	assert(after[heap_checks] - before[heap_checks] == 4);
+	assert(after[heap_signals] - before[heap_signals] == 1);
+	assert(after[heap_stamps] - before[heap_stamps] == 1);
+	assert(after[heap_resumes] - before[heap_resumes] == 2);
+	assert(after[heap_elapsed_us] - before[heap_elapsed_us] == 25 * assist::line_slice);
+	assert(after[line_checks] == before[line_checks]);
+	assert(run([&] { result = status::retry; }) && turns == 1);
+	assert(!run([&] { pending = false; }) && turns == 1);
+	assert(!run(idle) && !turns);
+	pending = true;
+	slots[0] = line + 1;
+	assert(!run(idle) && !turns);
+	slots[1] = 129;
+	assert(run([&] { result = status::metadata; }));
+	a.reset();
+	assert(!run(idle) && turns == assist::heap_cold);
+	assert(a.line_left == assist::line_credits - assist::heap_cold);
+}
+
 int main()
 {
+	check_heap_monitor();
 	check_line_monitor();
 	check_yield_observer();
 	check_reservation_pressure();

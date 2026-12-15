@@ -9,6 +9,9 @@
 #include "../Common/texture_cache.h"
 #include "../Common/tiled_dma_copy.hpp"
 #include "../Utils/image_utils.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_inputs.h"
+#endif
 
 #include <memory>
 #include <vector>
@@ -378,6 +381,10 @@ namespace vk
 					rsx_log.error("Unexpected swizzled texture format 0x%x", gcm_format);
 				}
 			}
+#ifdef RPCS3_UWP
+			if (context == rsx::texture_upload_context::framebuffer_storage)
+				uwp_rsx::inputs.complete(range.start, range.length(), rsx_pitch);
+#endif
 		}
 
 		void* map_synchronized(u32, u32)

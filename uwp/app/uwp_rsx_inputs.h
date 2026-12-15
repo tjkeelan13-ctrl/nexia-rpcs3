@@ -8,8 +8,8 @@
 
 namespace uwp_rsx
 {
-	// LBP1 uses three 256 x 128 fluid grids. Their physical layout is unknown.
-	// Correlate recent color bindings and blits with completed SPU GETs.
+	// The simulation grid and the GPU boundary bitmap can differ in size.
+	// Correlate color bindings with guest reads and RSX transfers.
 	// A match is evidence of a shared range, not proof of its purpose.
 	struct input_trace
 	{
@@ -21,6 +21,7 @@ namespace uwp_rsx
 			std::atomic<word> last{}, reads{}, zero_samples{}, uniform_samples{};
 			std::atomic<word> protected_binds{}, queued{}, tiled{};
 			std::atomic<word> spu_faults{}, ppu_faults{}, other_faults{};
+			std::atomic<word> flushed{}, transfer_reads{};
 		};
 
 		// One RSX writer publishes immutable range metadata. SPU readers
@@ -30,6 +31,7 @@ namespace uwp_rsx
 		std::atomic<bool> enabled{};
 		bool sync_inputs{};
 		std::atomic<word> serial{};
+		std::atomic<word> copies_to_main{}, matched_copies{};
 		word dropped{};
 
 		// Called before launching any render or guest workers.
@@ -40,6 +42,7 @@ namespace uwp_rsx
 			if (title != "BCUS98148") return;
 			sync_inputs = !classic;
 			serial = dropped = 0;
+			copies_to_main = matched_copies = 0;
 			for (auto& page : pages) page.store(0, std::memory_order_relaxed);
 			for (auto& t : targets)
 			{
@@ -47,6 +50,7 @@ namespace uwp_rsx
 				t.last = t.reads = t.zero_samples = t.uniform_samples = 0;
 				t.protected_binds = t.queued = t.tiled = 0;
 				t.spu_faults = t.ppu_faults = t.other_faults = 0;
+				t.flushed = t.transfer_reads = 0;
 			}
 			enabled = true;
 		}
@@ -80,7 +84,7 @@ namespace uwp_rsx
 				else if (t.base != base || t.width != w || t.height != h || t.pitch != pitch ||
 					t.bytes != bytes || t.format != format || t.blit != blit) continue;
 				++t.binds;
-				t.last.store(now, std::memory_order_relaxed);
+				t.last.store(now, std::memory_order_release);
 				for (word page = base >> 16; page <= ((base + bytes - 1) >> 16); ++page)
 					pages[page].store(static_cast<std::uint8_t>(i + 1), std::memory_order_release);
 				return;
@@ -88,15 +92,43 @@ namespace uwp_rsx
 			++dropped;
 		}
 
-		// Only the two tightly packed color layouts seen in the US disc trace.
-		// The binding's sample count, scale and exact storage range are checked
-		// separately, before the cache locks the surface. Never force a copy.
+		// Keep the fast page lookup for SPU transfers. Two adjacent 36 KiB
+		// surfaces can share a 64 KiB page. If the newest binding on that
+		// page misses the requested byte, use the most recent covering
+		// range. Read immutable fields only after publication via last.
+		target* owner(word addr)
+		{
+			const auto id = pages[addr >> 16].load(std::memory_order_acquire);
+			if (!id) return nullptr;
+			auto& head = targets[id - 1];
+			if (addr - head.base < head.bytes) return &head;
+			const word now = serial.load(std::memory_order_relaxed);
+			word youngest = ~word{0};
+			target* result = nullptr;
+			for (auto& t : targets)
+			{
+				const word bound = t.last.load(std::memory_order_acquire);
+				if (!bound || now - bound >= youngest || addr - t.base >= t.bytes) continue;
+				youngest = now - bound;
+				result = &t;
+			}
+			return result;
+		}
+
+		// The two small shared color surfaces are rendered directly into
+		// mapped main memory. .73's larger local targets showed no guest
+		// read faults. Leave them on the ordinary GPU path. Sample count,
+		// native scale and storage range are checked by the renderer.
+		static constexpr bool shared_input(word base, word w, word h, word pitch, word bpp, word format)
+		{
+			return w == 128 && h == 72 && pitch == 512 && bpp == 4 && format == 8 &&
+				base >= 0x10000u && base <= 0x40000000u - 512 * 72;
+		}
+
 		bool writeback(word base, word w, word h, word pitch, word bpp, word format)
 		{
 			if (!enabled.load(std::memory_order_relaxed) || !sync_inputs ||
-				!((w == 256 && h == 128) || (w == 512 && h == 256)) ||
-				bpp != 4 || format != 8 || pitch != 4 * w || base < 0xc0000000u ||
-				base > 0xd0000000u - pitch * h) return false;
+				!shared_input(base, w, h, pitch, bpp, format)) return false;
 			if (auto* t = color_range(base, pitch * h, pitch); t && t->base == base && t->bytes == pitch * h)
 				t->protected_binds.fetch_add(1, std::memory_order_relaxed);
 			return true;
@@ -107,12 +139,30 @@ namespace uwp_rsx
 		// mapping. Never use this best-effort lookup to decide what to protect.
 		target* color_range(word addr, word size, word pitch)
 		{
-			const auto id = pages[addr >> 16].load(std::memory_order_acquire);
-			if (!id || !size) return nullptr;
-			auto& t = targets[id - 1];
-			const word offset = addr - t.base;
-			if (t.blit || pitch != t.pitch || offset >= t.bytes || size > t.bytes - offset) return nullptr;
-			return &t;
+			auto* t = owner(addr);
+			if (!t || !size || t->blit || pitch != t->pitch || size > t->bytes - (addr - t->base)) return nullptr;
+			return t;
+		}
+
+		void complete(word addr, word size, word pitch)
+		{
+			if (!enabled.load(std::memory_order_relaxed)) return;
+			if (auto* t = color_range(addr, size, pitch))
+				t->flushed.fetch_add(1, std::memory_order_relaxed);
+		}
+
+		// Count the independent NV0039 path, which can stage GPU inputs in
+		// main memory without a direct SPU read from the original surface.
+		void transfer(word source, word size, word dest)
+		{
+			if (!enabled.load(std::memory_order_relaxed) || source < 0xc0000000u || source >= 0xd0000000u ||
+				dest < 0x10000u || dest >= 0x40000000u || !size || size > 0x100000u) return;
+			copies_to_main.fetch_add(1, std::memory_order_relaxed);
+			if (auto* t = owner(source); t && size <= t->bytes - (source - t->base))
+			{
+				t->transfer_reads.fetch_add(1, std::memory_order_relaxed);
+				matched_copies.fetch_add(1, std::memory_order_relaxed);
+			}
 		}
 
 		void download(word addr, word size, word pitch, bool tiled)
@@ -130,19 +180,17 @@ namespace uwp_rsx
 		// from the exception handler. Repeated reads may no longer fault.
 		void read_fault(word addr, bool spu, bool ppu)
 		{
-			const auto id = pages[addr >> 16].load(std::memory_order_acquire);
-			if (!id) return;
-			auto& t = targets[id - 1];
-			if (t.blit || addr - t.base >= t.bytes || !t.protected_binds.load(std::memory_order_relaxed)) return;
-			(spu ? t.spu_faults : ppu ? t.ppu_faults : t.other_faults).fetch_add(1, std::memory_order_relaxed);
+			auto* t = owner(addr);
+			if (!t || t->blit || !t->protected_binds.load(std::memory_order_relaxed)) return;
+			(spu ? t->spu_faults : ppu ? t->ppu_faults : t->other_faults).fetch_add(1, std::memory_order_relaxed);
 		}
 
 		void get(word addr, word size, const std::uint8_t* local)
 		{
 			if (size < 128 || !enabled.load(std::memory_order_relaxed)) return;
-			const auto id = pages[addr >> 16].load(std::memory_order_acquire);
-			if (!id) return;
-			auto& t = targets[id - 1];
+			auto* bound = owner(addr);
+			if (!bound) return;
+			auto& t = *bound;
 			const word offset = addr - t.base;
 			if (offset >= t.bytes || size > t.bytes - offset ||
 				serial.load(std::memory_order_relaxed) - t.last.load(std::memory_order_relaxed) > 64) return;

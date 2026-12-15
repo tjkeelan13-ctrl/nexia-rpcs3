@@ -3,6 +3,7 @@
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_yield.h"
+#include "uwp/app/uwp_guest_trace.h"
 #include "Emu/Memory/vm_reservation.h"
 #endif
 
@@ -496,9 +497,12 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
 		// Pollers outnumber real timers by orders of magnitude. Retain
 		// the yield on every call, including calls that wake a worker.
 		static thread_local u32 calls = 0;
-		if (!(++calls & 15) && uwp_pacing::signal_pending() && uwp_pacing::reservation_adaptive())
+		if (!(++calls & 15))
 		{
-			uwp_pacing::yielded.poll_guest(get_system_time(), false, vm::reservation_acquire, vm::reservation_notifier_notify);
+			const bool pending = uwp_pacing::signal_pending();
+			if (uwp_guest_trace::active()) uwp_pacing::yielded.sample_zero(pending);
+			if (pending && uwp_pacing::reservation_adaptive())
+				uwp_pacing::yielded.poll_guest(get_system_time(), false, vm::reservation_acquire, vm::reservation_notifier_notify);
 		}
 #endif
 		std::this_thread::yield();

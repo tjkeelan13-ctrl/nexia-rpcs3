@@ -19,6 +19,8 @@ namespace uwp_pacing
 		std::atomic<value> scans{}, advanced{}, wakes{};
 		alignas(64) std::atomic<value> timed_scans{}, timed_advanced{}, timed_wakes{};
 		alignas(64) std::atomic<value> timed{}, timed_30{}, timed_pending{}, timed_repeat{}, timed_late{}, timed_monitor{};
+		std::atomic<value> handoff_us{}, handoff_due{};
+		alignas(64) std::atomic<value> zero_samples{}, zero_pending{};
 
 		// A collision just leaves the normal wait path in charge. The low
 		// 32 stamp bits include both notifier generations. A wrap can at
@@ -82,7 +84,12 @@ namespace uwp_pacing
 				}, positive);
 		}
 
-		void record_timer(tick request, tick elapsed, bool pending, bool repeated, bool monitored)
+		void sample_zero(bool pending)
+		{
+			zero_samples.fetch_add(1, std::memory_order_relaxed);
+			if (pending) zero_pending.fetch_add(1, std::memory_order_relaxed);
+		}
+		void record_timer(tick request, tick elapsed, bool pending, bool repeated, bool monitored, tick handoff = 0)
 		{
 			timed.fetch_add(1, std::memory_order_relaxed);
 			if (request == 30) timed_30.fetch_add(1, std::memory_order_relaxed);
@@ -92,17 +99,23 @@ namespace uwp_pacing
 				timed_repeat.fetch_add(1, std::memory_order_relaxed);
 				if (elapsed >= request + 32) timed_late.fetch_add(1, std::memory_order_relaxed);
 				if (monitored) timed_monitor.fetch_add(1, std::memory_order_relaxed);
+				if (handoff)
+				{
+					handoff_us.fetch_add(static_cast<value>(handoff < request ? handoff : request), std::memory_order_relaxed);
+					if (handoff >= request) handoff_due.fetch_add(1, std::memory_order_relaxed);
+				}
 			}
 		}
 	};
 
 	inline yield_observer yielded;
 
-	inline std::array<std::uint32_t, 12> yield_snapshot()
+	inline std::array<std::uint32_t, 16> yield_snapshot()
 	{
 		return { yielded.scans.load(), yielded.advanced.load(), yielded.wakes.load(),
 			yielded.timed.load(), yielded.timed_30.load(), yielded.timed_pending.load(), yielded.timed_repeat.load(),
 			yielded.timed_late.load(), yielded.timed_monitor.load(),
-			yielded.timed_scans.load(), yielded.timed_advanced.load(), yielded.timed_wakes.load() };
+			yielded.timed_scans.load(), yielded.timed_advanced.load(), yielded.timed_wakes.load(),
+			yielded.handoff_us.load(), yielded.handoff_due.load(), yielded.zero_samples.load(), yielded.zero_pending.load() };
 	}
 }

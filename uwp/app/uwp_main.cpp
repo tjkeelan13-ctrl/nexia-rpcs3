@@ -841,7 +841,7 @@ namespace
 					if (!t.binds) continue;
 					const unsigned gets = t.reads.load();
 					matched += gets != 0;
-					if (!gets && !t.protected_binds.load() && !t.queued.load())
+					if (!gets && !t.protected_binds.load() && !t.queued.load() && !t.transfer_reads.load())
 					{
 						if (t.width % 256 || t.height % 128)
 						{
@@ -849,14 +849,16 @@ namespace
 						}
 						else if (shown++ >= 8) continue;
 					}
-					sys_log.notice("UWP RSX input: %s %ux%u pitch=%u format=0x%x local=%u binds=%u SPU GETs=%u sampled zero=%u uniform nonzero=%u protected=%u downloads queued=%u tiled=%u read faults SPU/PPU/other=%u/%u/%u",
+					sys_log.notice("UWP RSX input: %s %ux%u pitch=%u format=0x%x local=%u binds=%u SPU GETs=%u sampled zero=%u uniform nonzero=%u protected=%u downloads queued=%u tiled=%u read faults SPU/PPU/other=%u/%u/%u flushed=%u M2MF reads=%u",
 						t.blit ? "blit" : "color", t.width, t.height, t.pitch, t.format,
 						static_cast<unsigned>(t.base >= 0xc0000000u), t.binds, gets,
 						t.zero_samples.load(), t.uniform_samples.load(), t.protected_binds.load(), t.queued.load(), t.tiled.load(),
-						t.spu_faults.load(), t.ppu_faults.load(), t.other_faults.load());
+						t.spu_faults.load(), t.ppu_faults.load(), t.other_faults.load(), t.flushed.load(), t.transfer_reads.load());
 				}
 				sys_log.notice("UWP RSX input: ranges with SPU GETs=%u untracked binds at capacity=%u mode=%s",
 					matched, trace.dropped, trace.sync_inputs ? "Synced" : "Classic");
+				sys_log.notice("UWP M2MF: %u small local-to-main transfers, %u from known ranges",
+					trace.copies_to_main.load(), trace.matched_copies.load());
 			}
 			if (auto& watches = uwp_rsx::texture_watches; watches.enabled.exchange(false))
 			{
@@ -885,6 +887,8 @@ namespace
 			uwp_spu::building = false;
 			sys_log.notice("UWP SPU translation sites: %u register blends, %u short GETs, %u with 16-byte tail",
 				uwp_spu::blends.exchange(0), uwp_spu::short_gets.exchange(0), uwp_spu::tail_gets.exchange(0));
+			sys_log.notice("UWP SPU selectors: %u byte comparisons, %u constant offsets folded",
+				uwp_spu::byte_selectors.exchange(0), uwp_spu::rotated_selectors.exchange(0));
 			sys_log.notice("UWP: session retired (SPU workers %u, pipeline jobs %u)", uwp_spu::active.load(), uwp_work::busy.load());
 			if (g_state != shell_state::failed)
 				g_state = shell_state::finished;
@@ -1773,6 +1777,9 @@ namespace
 			sys_log.always()("UWP SPU data (30 s): %u checks, %u resumes, %u data only, %u scans, %u us elapsed, %u budget skips",
 				stats[uwp_pacing::line_checks], stats[uwp_pacing::line_resumes], stats[uwp_pacing::line_data_only],
 				stats[uwp_pacing::line_scans], stats[uwp_pacing::line_elapsed_us], stats[uwp_pacing::line_budget_skips]);
+			sys_log.always()("UWP SPU heap (30 s): %u candidates, %u monitors, %u resumes, %u notifier changes, %u generation changes, %u us elapsed",
+				stats[uwp_pacing::heap_candidates], stats[uwp_pacing::heap_checks], stats[uwp_pacing::heap_resumes],
+				stats[uwp_pacing::heap_signals], stats[uwp_pacing::heap_stamps], stats[uwp_pacing::heap_elapsed_us]);
 			sys_log.always()("UWP SPU LR parks >=1 ms (30 s): %u during label wait, %u us total, %u unchanged notifier, %u other starts",
 				stats[uwp_pacing::label_parks], stats[uwp_pacing::label_park_time], stats[uwp_pacing::label_unchanged],
 				stats[uwp_pacing::other_parks]);
@@ -1780,6 +1787,8 @@ namespace
 				optim.queued, optim.optimized, optim.stalls, optim.waiting);
 			sys_log.always()("UWP short PPU sleeps (30 s): %u at 1-100 us, %u at 30 us, %u adaptive pending, %u repeated (%u late by >=32 us, %u monitored), %u scans, %u changed, %u wakes",
 				poll[3], poll[4], poll[5], poll[6], poll[7], poll[8], poll[9], poll[10], poll[11]);
+			sys_log.always()("UWP PPU poll timing (30 s): %u us inside LV2 sleep handoff, %u deadlines reached in handoff, %u zero yields sampled (1/16), %u pending",
+				poll[12], poll[13], poll[14], poll[15]);
 		}
 		const auto csv = uwp_guest_trace::csv(rows, truncated);
 		const bool saved = fs::write_file(folder + "guest-trace.csv", fs::rewrite, csv);

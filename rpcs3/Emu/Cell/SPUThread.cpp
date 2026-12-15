@@ -2179,11 +2179,14 @@ static inline bool uwp_before_park(u32 addr, u64 stamp, atomic_t<u32>& signal, u
 	// during the last local probe. Return to full validation on a change.
 	if (hit || changed()) return true;
 
-	// Only the registered, pure LR path supplies a worker. Match LV2's
-	// direct-access regions and the dedicated checker's CPU threshold.
-	// Keep other mappings and hosts on the existing atomic wait path.
+	// Only registered, pure LR waits reach here. Many job queues live
+	// on a movable heap where arming MONITORX on guest RAM is unsafe.
+	// In those regions watch the fixed host notifier and stamp instead.
+	using assist = uwp_pacing::reservation_assist;
+	const auto where = assist::source(addr);
 	if (!utils::has_waitx() || utils::get_thread_count() >= 12 || !worker->resrv_mem ||
-		(addr & 127u) || ((addr >> 28) >= 2 && (addr >> 28) != 0xd)) return false;
+		where == assist::line_source::none) return false;
+	const bool heap = where == assist::line_source::heap;
 	const auto label = uwp_pacing::watched_label.load(std::memory_order_relaxed);
 	if (!label || (label >> 32)) return false;
 	const auto cycles = utils::get_wait_cycles(uwp_pacing::reservation_assist::line_slice, utils::get_tsc_freq());
@@ -2194,21 +2197,29 @@ static inline bool uwp_before_park(u32 addr, u64 stamp, atomic_t<u32>& signal, u
 			uwp_pacing::watched_label.load(std::memory_order_relaxed) == label && !uwp_pacing::audio_pending(time) &&
 			!worker->is_stopped() && !worker->is_paused();
 	};
-	const auto meta_changed = [&]
-	{
-		return signal.load() != expected || uwp_pacing::stamp_changed(stamp, reservation.load());
-	};
 	const auto probe = [&]
 	{
-		using status = uwp_pacing::reservation_assist::line_status;
+		using status = assist::line_status;
 		if (worker->raddr != addr || !vm::check_addr(addr)) return status::retry;
-		if (meta_changed()) return status::metadata;
-		if (!data_changed()) return status::same;
-		return meta_changed() ? status::metadata : status::data;
+		if (signal.load() != expected) return heap ? status::notified : status::metadata;
+		if (uwp_pacing::stamp_changed(stamp, reservation.load())) return status::metadata;
+		// Heap data-only changes use LV2's range-locked peer scans.
+		if (heap || !data_changed()) return status::same;
+		if (signal.load() != expected || uwp_pacing::stamp_changed(stamp, reservation.load())) return status::metadata;
+		return status::data;
 	};
 	const auto monitor_line = [&](u32 offset)
 	{
-		__mwaitx<uwp_line_wait>(static_cast<u32>(cycles), 0, *worker->resrv_mem + offset, probe);
+		const void* address;
+		if (!heap)
+			address = *worker->resrv_mem + offset;
+		else if (!offset)
+			address = std::addressof(signal.raw());
+		else
+			address = std::addressof(reservation.raw());
+		// Recheck both metadata values after arming, even when only one
+		// cache line is being monitored. Never advance either value here.
+		__mwaitx<uwp_line_wait>(static_cast<u32>(cycles), 0, address, probe);
 	};
 	// A hint can only return us to the normal LR validation loop.
 	return uwp_pacing::helper.observe_line(addr, spu_thread::g_spu_waiters_by_value,

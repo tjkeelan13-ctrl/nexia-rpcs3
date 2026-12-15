@@ -1456,6 +1456,16 @@ namespace vk
 
 		if (auto rsxthr = static_cast<VKGSRender*>(rsx::get_current_render_backend()))
 		{
+#ifdef RPCS3_UWP
+			// scratch_offset is the size of the uploaded input across mip
+			// levels, excluding temporary output and scratch heap slack.
+			if (opt.require_deswizzle && scratch_offset >= uwp_graphics::scheduler::large_upload &&
+				&cmd2 == &cmd && layer_count == 1 && dst_image->aspect() == VK_IMAGE_ASPECT_COLOR_BIT &&
+				!(image_setup_flags & source_is_gpu_resident) && !rsx::is_compressed_host_format(caps, format))
+			{
+				rsxthr->uwp_note_deswizzle(cmd2, scratch_offset);
+			}
+#endif
 			rsxthr->on_guest_texture_read(cmd2);
 		}
 	}

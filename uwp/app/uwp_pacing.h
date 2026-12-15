@@ -189,6 +189,7 @@ namespace uwp_pacing
 		generation_retries, generation_hits, direct_monitors, direct_changes, budget_skips,
 		reclaimed_slices, relay_checks, relay_wakes, relay_limited,
 		line_checks, line_resumes, line_data_only, line_scans, line_elapsed_us, line_budget_skips,
+		heap_candidates, heap_checks, heap_resumes, heap_signals, heap_stamps, heap_elapsed_us,
 		label_parks, label_park_time, label_unchanged, other_parks,
 		stat_count
 	};
@@ -310,17 +311,34 @@ namespace uwp_pacing
 		// hosts without the dedicated LR checker, one registered waiter can
 		// monitor its *own* two cache lines and check peers before parking.
 		// Never retain a guest pointer, line number or data beyond the call.
-		enum class line_status { same, metadata, data, retry };
+		enum class line_status { same, metadata, data, retry, notified };
+		enum class line_source { none, direct, heap };
+		static constexpr line_source source(word line)
+		{
+			if (!line || (line & 127u)) return line_source::none;
+			if (line < 0x2000'0000u || (line >> 28) == 0xd) return line_source::direct;
+			// The allocator may replace these mappings while we sleep.
+			// Monitor only the permanent VM notifier and stamp for them.
+			return line < 0xc000'0000u ? line_source::heap : line_source::none;
+		}
 		static constexpr word line_slice = 32;
 		static constexpr word line_turns = 64; // up to 2.048 ms per park
+		// Keep the common helper available to peers. A quiet heap can use
+		// 128 us, rising to 384 us only after a productive handoff.
+		static constexpr word heap_cold = 4, heap_hot = 12;
 		static constexpr word line_credits = 12'000 / line_slice; // shared across SPUs
 		us line_refill{};
 		word line_left{}, line_epoch{};
+		std::array<bool, 16> heap_productive{};
 
 		template<typename Slots, typename Clock, typename Pending, typename Probe, typename Monitor, typename Scan>
 		bool observe_line(word line, const Slots& slots, Clock clock, Pending pending, Probe probe, Monitor monitor, Scan scan)
 		{
-			if (!line || (line & 127u) || owned.test(std::memory_order_relaxed) ||
+			const auto where = source(line);
+			if (where == line_source::none) return false;
+			const bool heap = where == line_source::heap;
+			if (heap) assist_counts[heap_candidates].fetch_add(1, std::memory_order_relaxed);
+			if (owned.test(std::memory_order_relaxed) ||
 				owned.test_and_set(std::memory_order_acquire)) return false;
 			release_guard guard{owned};
 			const us start = clock();
@@ -328,6 +346,7 @@ namespace uwp_pacing
 			const word epoch = generation.load(std::memory_order_relaxed);
 			if (epoch != line_epoch || start >= line_refill)
 			{
+				heap_productive = {};
 				line_epoch = epoch;
 				line_left = line_credits;
 				line_refill = start + 33'333;
@@ -349,7 +368,8 @@ namespace uwp_pacing
 			}
 			if (!registered || readers < 2) return false;
 
-			const word limit = std::min(line_left, line_turns);
+			auto& productive = heap_productive[bucket(line)];
+			const word limit = std::min(line_left, heap ? (productive ? heap_hot : heap_cold) : line_turns);
 			const us until = std::min(line_refill, start + limit * line_slice);
 			word turns = 0, passes = 0;
 			auto status = line_status::same;
@@ -360,12 +380,15 @@ namespace uwp_pacing
 				status = probe();
 				if (status != line_status::same) break;
 				// Pay even on a spurious or immediate return. Alternate the
-				// host half being watched, always comparing all 128 bytes.
+				// two host halves on direct RAM or the two VM signals on heaps.
 				--line_left;
 				monitor((turns++ & 1u) * 64u);
 				status = probe();
 				const us after = clock();
-				if ((status == line_status::data || (status == line_status::same && !(turns & 3u))) &&
+				// A full fourth slice can land exactly on the deadline. Scan
+				// halfway through a cold heap wait so we also catch plain stores.
+				const bool check_peers = (turns & 3u) == (heap ? 2u : 0u);
+				if ((status == line_status::data || (status == line_status::same && check_peers)) &&
 					after < until && epoch == generation.load(std::memory_order_relaxed) && pending(after))
 				{
 					scan();
@@ -382,12 +405,26 @@ namespace uwp_pacing
 				const us charged = turns * line_slice;
 				if (elapsed > charged)
 					line_left -= static_cast<word>(std::min<us>(line_left, 1 + (elapsed - charged - 1) / line_slice));
-				assist_counts[line_checks].fetch_add(1, std::memory_order_relaxed);
-				if (status == line_status::data || status == line_status::metadata)
-					assist_counts[line_resumes].fetch_add(1, std::memory_order_relaxed);
-				if (status == line_status::data) assist_counts[line_data_only].fetch_add(1, std::memory_order_relaxed);
-				assist_counts[line_scans].fetch_add(passes, std::memory_order_relaxed);
-				assist_counts[line_elapsed_us].fetch_add(static_cast<word>(elapsed), std::memory_order_relaxed);
+				if (heap)
+				{
+					productive = status == line_status::notified || status == line_status::metadata;
+					assist_counts[heap_checks].fetch_add(1, std::memory_order_relaxed);
+					if (productive)
+					{
+						assist_counts[heap_resumes].fetch_add(1, std::memory_order_relaxed);
+						assist_counts[status == line_status::notified ? heap_signals : heap_stamps].fetch_add(1, std::memory_order_relaxed);
+					}
+					assist_counts[heap_elapsed_us].fetch_add(static_cast<word>(elapsed), std::memory_order_relaxed);
+				}
+				else
+				{
+					assist_counts[line_checks].fetch_add(1, std::memory_order_relaxed);
+					if (status == line_status::data || status == line_status::metadata)
+						assist_counts[line_resumes].fetch_add(1, std::memory_order_relaxed);
+					if (status == line_status::data) assist_counts[line_data_only].fetch_add(1, std::memory_order_relaxed);
+					assist_counts[line_scans].fetch_add(passes, std::memory_order_relaxed);
+					assist_counts[line_elapsed_us].fetch_add(static_cast<word>(elapsed), std::memory_order_relaxed);
+				}
 			}
 			return status != line_status::same;
 		}
@@ -694,11 +731,21 @@ namespace uwp_pacing
 	struct sleep_budget
 	{
 		us refill{}, remaining{}, late_until{};
-		us poll_end{}, poll_late_until{};
+		us poll_end{}, poll_late_until{}, handoff_start{};
 		void late(us now) { late_until = now + 250'000; }
 		bool repeated(us start) const
 		{
 			return poll_end && start >= poll_end && start - poll_end <= 150;
+		}
+		// An accurate usleep normally has no queued timeout. Use exactly
+		// the same clock origin as a queued LV2 sleep during rapid polls.
+		// Consume this thread-local hint once, including on fallback.
+		us take_handoff(us now, bool eligible)
+		{
+			const us begin = handoff_start;
+			handoff_start = 0;
+			if (!eligible || !begin || now < begin || now - begin > 33'333 || !repeated(begin)) return 0;
+			return now - begin;
 		}
 		void finish_poll(us start, us request, us elapsed)
 		{

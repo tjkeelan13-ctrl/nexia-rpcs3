@@ -125,11 +125,15 @@ namespace uwp_graphics
 		pipeline_budget pipelines{};
 		word remaining{}, pending{};
 		us first_draw{};
+		static constexpr word large_upload = 16u << 20;
+		word large_uploads{}, upload_splits{};
+		bool upload_pending{};
 
 		void submitted()
 		{
 			pending = 0;
 			first_draw = 0;
+			upload_pending = false;
 		}
 
 		void next_frame(bool enabled, bool late)
@@ -142,6 +146,30 @@ namespace uwp_graphics
 		}
 
 		bool active() const { return remaining && current.batches < 2; }
+
+		// A host texture upload can fill the primary list with a large
+		// compute conversion without using the RSX blit engine. Never
+		// submit under the texture lock. Coalesce until a pass boundary.
+		void deswizzled(word bytes, bool enabled)
+		{
+			if (!enabled || bytes < large_upload) return;
+			++large_uploads;
+			upload_pending = true;
+		}
+
+		bool upload_ready() const
+		{
+			return upload_pending && pending && current.batches < 2;
+		}
+
+		bool at_upload_boundary()
+		{
+			if (!upload_ready()) return false;
+			++upload_splits;
+			++current.batches;
+			submitted();
+			return true;
+		}
 
 		template<typename Clock>
 		void drew(Clock clock)

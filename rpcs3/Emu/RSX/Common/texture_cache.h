@@ -2056,7 +2056,8 @@ namespace rsx
 			m_uwp_inputs[m_uwp_input_count++] = range;
 		}
 
-		void uwp_retire_inputs()
+		template <typename EndPass>
+		void uwp_retire_inputs(commandbuffer_type* predict_cmd, EndPass end_pass)
 		{
 			if (!m_uwp_input_count) return;
 			std::lock_guard lock(m_cache_mutex);
@@ -2069,6 +2070,20 @@ namespace rsx
 				auto& section = *it->second;
 				update_flush_always_cache(section, false);
 				section.set_memory_read_flags(memory_read_flags::flush_once, false);
+
+				// As in flush_if_cache_miss_likely, stage a recurring read in
+				// the primary command buffer. Stay under the existing exclusive
+				// lock and use the retiring section itself, never a second lookup
+				// by address that could find a recycled image or a blit.
+				if (predict_cmd && m_uwp_inputs[i].start < 0xc0000000u &&
+					!section.is_dirty() && section.is_flushable() && !section.is_synchronized() &&
+					section.should_flush() && section.tracked_by_predictor() &&
+					m_flushes_this_frame + m_speculations_this_frame <= m_predict_max_flushes_per_frame &&
+					m_predictor.predict(section))
+				{
+					end_pass();
+					section.copy_texture(*predict_cmd, false);
+				}
 			}
 			m_uwp_input_count = 0;
 		}

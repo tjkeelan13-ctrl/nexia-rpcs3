@@ -47,13 +47,15 @@ def codegen(ir, triple, kind):
     assert not emit(tm, mod, kind, V(msg), V(memory)), msg.value
     return c.string_at(start(memory),length(memory))
 
-def function(bits, mask, lowered):
+def function(bits, mask, variant, offset):
+    stride = bits // 8
     lanes = 128 // bits
     typ = f'<{lanes} x i{bits}>'
-    name = ('mask' if mask else 'data') + str(bits) + ('_new' if lowered else '_old')
-    offset = {8:12, 16:6, 32:3, 64:1}[bits]
+    name = ('mask' if mask else 'data') + str(bits) + f'_{variant}_{offset}'
+    src_lane = {8:12, 16:6, 32:3, 64:1}[bits]
     body = f"""define void @{name}(ptr %a, ptr %b, i32 %addr, ptr %result) {{
-  %inv = xor i32 %addr, -1
+  %disp = add i32 %addr, {offset}
+  %inv = xor i32 %disp, -1
   %shift = lshr i32 %inv, {(bits // 8).bit_length()-1}
   %idx = and i32 %shift, {lanes - 1}
 """
@@ -63,19 +65,26 @@ def function(bits, mask, lowered):
     else:
         body += f"""  %src = load {typ}, ptr %a, align 1
   %base = load {typ}, ptr %b, align 1
-  %val = extractelement {typ} %src, i32 {offset}
+  %val = extractelement {typ} %src, i32 {src_lane}
 """
         scalar = '%val'
-    if lowered:
+    if variant != 'old':
         index = '%idx'
+        order_values = range(lanes)
+        if variant == 'new':
+            fold = offset if offset % stride == 0 else 0
+            address = '%addr' if fold else '%disp'
+            order_values = [((lanes - 1 - i) * stride - fold) & 15 for i in range(lanes)]
+            body += f'  %selector = and i32 {address}, {16-stride}\n'
+            index = '%selector'
         if bits != 32:
-            body += f"  %lane = {'trunc' if bits < 32 else 'zext'} i32 %idx to i{bits}\n"
+            body += f"  %lane = {'trunc' if bits < 32 else 'zext'} i32 {index} to i{bits}\n"
             index = '%lane'
         for stem, value in [('i',index),('v',scalar)]:
             body += f"""  %{stem}first = insertelement {typ} poison, i{bits} {value}, i32 0
   %{stem}all = shufflevector {typ} %{stem}first, {typ} poison, <{lanes} x i32> zeroinitializer
 """
-        order = ', '.join(f'i{bits} {i}' for i in range(lanes))
+        order = ', '.join(f'i{bits} {i}' for i in order_values)
         body += f"""  %test = icmp eq {typ} %iall, <{order}>
   %out = select <{lanes} x i1> %test, {typ} %vall, {typ} %base
 """
@@ -84,21 +93,25 @@ def function(bits, mask, lowered):
     return body + f'  store {typ} %out, ptr %result, align 1\n  ret void\n}}\n'
 
 widths = [8,16,32,64]
-ir = ''.join(function(bits,mask,new) for bits in widths for mask in [False, True] for new in [False, True])
+offsets = [0, 3, 8, 124]
+variants = ('old', 'indexed', 'new')
+ir = ''.join(function(bits,mask,variant,offset) for bits in widths for mask in [False, True]
+             for variant in variants for offset in offsets)
 
 for target in (b'x86_64-pc-windows-msvc', b'x86_64-unknown-linux-gnu'):
     asm = codegen(ir, target, 0).decode()
-    print(target.decode(), 'znver2 vector stack references before/after')
+    print(target.decode(), 'znver2 stack references and instruction counts (raw, indexed, byte offset)')
     for mode in ('mask','data'):
         for bits in widths:
-            counts = []
-            for variant in ('old','new'):
-                name = f'{mode}{bits}_{variant}'
+            stacks, counts = [], []
+            for variant in variants:
+                name = f'{mode}{bits}_{variant}_8'
                 fn = asm.split(name + ':', 1)[1].split('retq',1)[0]
-                counts.append(len(re.findall(r'\(%r(?:sp|bp)', fn)))
+                stacks.append(len(re.findall(r'\(%r(?:sp|bp)', fn)))
+                counts.append(len(re.findall(r'^\t\w+', fn, flags=re.MULTILINE)))
                 if os.environ.get('DUMP') == name: print(fn)
-            print(mode,bits,*counts)
-            assert counts[1] == 0, fn
+            print(mode,bits,stacks,counts)
+            assert stacks[-1] == 0, fn
 
 with tempfile.TemporaryDirectory() as directory:
     path = pathlib.Path(directory)
@@ -115,21 +128,23 @@ with tempfile.TemporaryDirectory() as directory:
     for bits in widths:
         n = bits//8
         for mode in ('mask','data'):
-            old, new = (function_ptr(f'{mode}{bits}_{kind}') for kind in ('old','new'))
-            for i in range(16384):
-                a, b = rng.randbytes(16), rng.randbytes(16)
-                addr = (rng.getrandbits(32) & ~15) | (i & 15)
-                dst = (~addr & 15) & -n
-                if mode == 'mask':
-                    reference = bytearray(range(31,15,-1))
-                    inserted = bytes(reversed(range(8 if n == 8 else 4)))[:n]
-                else:
-                    reference = bytearray(b)
-                    src = 8 if n == 8 else 12
-                    inserted = a[src:src+n]
-                reference[dst:dst+n] = inserted
-                for fn in old, new:
-                    fn(a,b,addr,out)
-                    assert out.raw == reference, (bits,mode,addr,out.raw.hex(),reference.hex())
-                cases += 1
-    print(cases, 'differential tests passed (each old and new vs scalar reference)')
+            for offset in offsets:
+                fns = [function_ptr(f'{mode}{bits}_{kind}_{offset}') for kind in variants]
+                for i in range(8192):
+                    a, b = rng.randbytes(16), rng.randbytes(16)
+                    high = 0xfffffff0 if i < 16 else rng.getrandbits(32) & ~15
+                    addr = high | (i & 15)
+                    dst = (~(addr + offset) & 15) & -n
+                    if mode == 'mask':
+                        reference = bytearray(range(31,15,-1))
+                        inserted = bytes(reversed(range(8 if n == 8 else 4)))[:n]
+                    else:
+                        reference = bytearray(b)
+                        src = 8 if n == 8 else 12
+                        inserted = a[src:src+n]
+                    reference[dst:dst+n] = inserted
+                    for fn in fns:
+                        fn(a,b,addr,out)
+                        assert out.raw == reference, (bits,mode,addr,offset,out.raw.hex(),reference.hex())
+                    cases += 1
+    print(cases, 'differential tests passed (all variants vs scalar reference)')

@@ -1072,16 +1072,18 @@ bool VKGSRender::on_access_violation(rsx::context* ctx, u32 address, bool is_wri
 		return false;
 	}
 
+#ifdef RPCS3_UWP
+	// Count handled reads even if a predicted download is already staged.
+	if (!is_writing && uwp_rsx::inputs.enabled.load(std::memory_order_relaxed))
+	{
+		const auto* reader = cpu_thread::get_current();
+		uwp_rsx::inputs.read_fault(address, reader && reader->get_class() == thread_class::spu,
+			reader && reader->get_class() == thread_class::ppu);
+	}
+#endif
+
 	if (result.num_flushable > 0)
 	{
-#ifdef RPCS3_UWP
-		if (!is_writing && uwp_rsx::inputs.enabled.load(std::memory_order_relaxed))
-		{
-			const auto* reader = cpu_thread::get_current();
-			uwp_rsx::inputs.read_fault(address, reader && reader->get_class() == thread_class::spu,
-				reader && reader->get_class() == thread_class::ppu);
-		}
-#endif
 		if (g_fxo->get<rsx::dma_manager>().is_current_thread())
 		{
 			// The offloader thread cannot handle flush requests
@@ -1672,6 +1674,9 @@ void VKGSRender::on_release_context_resources(rsx::context* ctx)
 	}
 	if (m_uwp_blits.enabled)
 		rsx_log.notice("UWP blit: %u large upload splits this session", m_uwp_blits.splits);
+	if (m_uwp_graphics.large_uploads)
+		rsx_log.notice("UWP texture: %u large deswizzles, %u early submissions",
+			m_uwp_graphics.large_uploads, m_uwp_graphics.upload_splits);
 #endif
 	resources->texture_cache.destroy(); // NOTE: Always destroy this first because surface cache owns some of the resources.
 	resources->surface_cache.destroy();
@@ -2002,6 +2007,19 @@ bool VKGSRender::release_GCM_label(u32 type, u32 address, u32 args)
 
 	return true;
 }
+
+#ifdef RPCS3_UWP
+void VKGSRender::uwp_note_deswizzle(const vk::command_buffer& cmd, u32 bytes)
+{
+	// Only the RSX owner of the current primary command list can set a
+	// hint. Async and auxiliary transfers must retain their own ordering.
+	if (const auto renderer = rsx::get_current_renderer();
+		renderer && renderer->is_current_thread() && m_current_command_buffer == &cmd)
+	{
+		m_uwp_graphics.deswizzled(bytes, uwp_pacing::active.load(std::memory_order_relaxed));
+	}
+}
+#endif
 
 void VKGSRender::on_guest_texture_read(const vk::command_buffer& cmd)
 {
@@ -2891,16 +2909,24 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 	}
 
 #ifdef RPCS3_UWP
-	// Retire old read policies before a new binding can reuse the same
-	// address. Leave the previous image available for a deferred read.
-	res()->texture_cache.uwp_retire_inputs();
-	// Only split completed draws at a pass boundary. Keep the normal
-	// submission path, including DMA ordering, label releases and fences.
-	if (m_draw_fbo && !layout.ignore_change && m_uwp_graphics.active() &&
+	// Only predict between passes, after all draws to the old attachment
+	// have been recorded and before a new binding can reuse its address.
+	// The normal DMA flag handling below submits any predicted transfers.
+	const bool can_stage_inputs = m_draw_fbo && uwp_rsx::inputs.enabled.load(std::memory_order_relaxed) &&
 		!m_occlusion_query_active && !vk::is_uninterruptible() &&
 		!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
+			vk::command_buffer::cb_has_conditional_render));
+	res()->texture_cache.uwp_retire_inputs(can_stage_inputs ? m_current_command_buffer : nullptr, [&]
+	{
+		if (vk::is_renderpass_open(*m_current_command_buffer)) close_render_pass();
+	});
+	// Only split completed draws at a pass boundary. Keep the normal
+	// submission path, including DMA ordering, label releases and fences.
+	if (m_draw_fbo && !layout.ignore_change && (m_uwp_graphics.active() || m_uwp_graphics.upload_ready()) &&
+		!m_occlusion_query_active && !vk::is_uninterruptible() && !(m_queue_status & flush_queue_state::flushing) &&
+		!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
 			vk::command_buffer::cb_has_conditional_render)) &&
-		m_uwp_graphics.at_target_change(get_system_time()))
+		(m_uwp_graphics.at_upload_boundary() || m_uwp_graphics.at_target_change(get_system_time())))
 	{
 		flush_command_queue();
 	}
@@ -3094,8 +3120,8 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 		{
 			res()->texture_cache.uwp_lock_input(*m_current_command_buffer, surface, surface_range,
 				layout.width, layout.height, m_ctx->fb.surface_info[index].pitch);
-			// Publish the page protection before a CPU or SPU reader runs,
-			// even for local memory. No forced GPU submission or wait.
+			// Publish the page protection before the GPU can signal a
+			// guest reader. This flushes only queued memory protections.
 			const auto range = utils::address_range64::start_length(
 				reinterpret_cast<u64>(vm::base(surface_range.start)), surface_range.length());
 			rsx::mm_flush({ range });

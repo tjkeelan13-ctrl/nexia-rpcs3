@@ -1423,7 +1423,14 @@ bool lv2_obj::sleep(cpu_thread& cpu, const u64 timeout)
 	}
 
 	bool result = false;
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+	// Preserve LV2's exact sleep origin across scheduling and peer
+	// notification. Do not read a PPU's mutable start_time outside g_mutex.
+	const u64 origin = get_system_time();
+	const u64 current_time = get_guest_system_time(origin);
+#else
 	const u64 current_time = get_guest_system_time();
+#endif
 	{
 		std::lock_guard lock{g_mutex};
 		result = sleep_unlocked(cpu, timeout, current_time);
@@ -1443,6 +1450,9 @@ bool lv2_obj::sleep(cpu_thread& cpu, const u64 timeout)
 	}
 
 	g_to_awake.clear();
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+	uwp_pacing::short_sleep.handoff_start = result && !timeout && cpu.get_class() == thread_class::ppu ? origin : 0;
+#endif
 	return result;
 }
 
@@ -2190,7 +2200,7 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 #endif
 	static_assert(u64{umax} / max_timeout >= 100, "max timeout is not valid for scaling");
 
-	const u64 start_time = get_system_time();
+	u64 start_time = get_system_time();
 
 	if (cpu)
 	{
@@ -2237,15 +2247,19 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 	const bool poll_pending = tiny_timer && g_uwp_usleep_spin_us == 500 &&
 		g_cfg.core.clocks_scale == 100 && g_cfg.core.sleep_timers_accuracy >= sleep_timers_accuracy_level::_usleep &&
 		uwp_pacing::reservation_adaptive() && uwp_pacing::signal_pending();
+	const u64 wait_start = start_time;
+	const u64 handoff = uwp_pacing::short_sleep.take_handoff(wait_start, poll_pending && cpu->end_time == umax);
+	start_time -= handoff;
+	passed = handoff;
 	const bool repeat_poll = poll_pending && uwp_pacing::short_sleep.repeated(start_time);
 	// A guest may poll completion with a short positive sleep instead
 	// of usleep(0). Check the same parked generation hints while this
 	// PPU is already off the LV2 run queue. Count the work against the
 	// original deadline and always recheck state before waiting.
-	bool scanned = repeat_poll && !::is_stopped(old_state) &&
+	bool first_pass = true;
+	if (repeat_poll && passed < usec && !::is_stopped(old_state) &&
 		!(old_state & (cpu_flag::notify + cpu_flag::signal)) &&
-		uwp_pacing::yielded.poll_guest(start_time, true, vm::reservation_acquire, vm::reservation_notifier_notify);
-	if (scanned)
+		uwp_pacing::yielded.poll_guest(wait_start, true, vm::reservation_acquire, vm::reservation_notifier_notify))
 	{
 		passed = get_system_time() - start_time;
 		old_state = +state;
@@ -2303,7 +2317,7 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 			// loop, including on interrupts and spurious monitor wakes.
 			// Charge the original duration once. If a monitor wakes early
 			// recheck the CPU flags and only wait out the original deadline.
-			const bool first_wait = std::exchange(scanned, false) || !passed;
+			const bool first_wait = std::exchange(first_pass, false);
 			if (cpu && is_usleep && monitors < 4 &&
 				(uwp_pacing::signal_pending() || uwp_pacing::audio_pending(start_time + passed)) &&
 				(monitors || (first_wait && uwp_pacing::short_sleep.allow(start_time, remaining, host_min_quantum,
@@ -2366,7 +2380,7 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 		if (poll_pending)
 			uwp_pacing::short_sleep.finish_poll(start_time, usec, passed);
 		if (tiny_timer && (trace_epoch & 1u) && uwp_guest_trace::current() == trace_epoch)
-			uwp_pacing::yielded.record_timer(usec, passed, poll_pending, repeat_poll, monitors != 0);
+			uwp_pacing::yielded.record_timer(usec, passed, poll_pending, repeat_poll, monitors != 0, handoff);
 #endif
 		if (passed > usec)
 			uwp_guest_trace::record(uwp_guest_trace::timer_late, trace_epoch, passed - usec);

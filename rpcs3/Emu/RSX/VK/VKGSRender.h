@@ -302,6 +302,7 @@ public:
 #ifdef RPCS3_UWP
 	// Xbox port: evicts unused textures on a frame boundary before the video memory cap is reached
 	void uwp_trim_texture_cache();
+	void uwp_note_deswizzle(const vk::command_buffer& cmd, u32 bytes);
 #endif
 
 	// Handle pool creation failure due to fragmentation
