@@ -31,7 +31,13 @@ static void test_pipeline_expiry()
 	assert(trim(10'000'000).empty() && expiry.next_scan == 10'000'001);
 	map.at(3)->uwp_last_use = 10'000'001; // renewed after the previous scan
 	auto old = trim(10'000'020);
-	assert(old.size() == 5 && map.size() == 7);
+	// Eleven resident pipelines plus one pending compile. Aim for
+	// seven resident entries and keep the placeholder separately.
+	static_assert(uwp_shader::pipeline_expiry::retirement_count(11, 8) == 4);
+	static_assert(uwp_shader::pipeline_expiry::retirement_count(8, 8) == 0);
+	static_assert(uwp_shader::pipeline_expiry::retirement_count(11, 0) == 0);
+	assert(old.size() == 4 && map.size() == 8);
+	assert(map.contains(8) && map.contains(9) && map.contains(10) && map.contains(11));
 	for (unsigned i = 0; i < old.size(); ++i) assert(old[i]->id == i + 4);
 	assert(map.contains(1) && map.contains(2) && map.contains(3) && !map.at(12));
 	assert(expiry.next_scan == 0); // still eligible entries if the cache grows

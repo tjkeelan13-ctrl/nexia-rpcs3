@@ -59,6 +59,12 @@ namespace uwp_shader
 		std::uint64_t next_scan = 0;
 		std::size_t previous_limit = 0;
 
+		static constexpr std::size_t retirement_count(std::size_t resident, std::size_t limit)
+		{
+			if (!limit || resident <= limit) return 0;
+			return resident - (limit - limit / 8);
+		}
+
 		template <typename Map, typename Pipeline>
 		auto collect(Map& storage, std::size_t limit, std::uint64_t idle_us, std::uint64_t now,
 			const Pipeline* current, const Pipeline* previous, std::size_t max_retired = 0)
@@ -88,8 +94,9 @@ namespace uwp_shader
 			// scene burst they could otherwise evict hundreds of preloaded PSOs.
 			// Check again soon as workers publish, even when all entries look cold.
 			if (ready < storage.size()) next_scan = std::min(next_scan, now + 250'000);
-			if (ready <= limit) return retired;
-			auto count = std::min(idle.size(), ready - (limit - limit / 8));
+			const auto excess = retirement_count(ready, limit);
+			if (!excess) return retired;
+			auto count = std::min(idle.size(), excess);
 			if (max_retired && count > max_retired) count = max_retired;
 			if (count < idle.size()) next_scan = 0;
 			std::partial_sort(idle.begin(), idle.begin() + count, idle.end(),
