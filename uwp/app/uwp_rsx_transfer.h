@@ -142,7 +142,7 @@ namespace uwp_rsx
 	// counters. A worker receives its usual job, never a pointer to this state.
 	struct pipeline_burst
 	{
-		unsigned requests{}, spare_jobs{}, peak_outstanding{};
+		unsigned requests{}, spare_jobs{}, peak_outstanding{}, free_mib{};
 		unsigned skipped[4]{}, skipped_other{};
 
 		template<typename Load>
@@ -151,16 +151,28 @@ namespace uwp_rsx
 			++requests;
 			// Automatic on Series X retains the startup workers after reducing
 			// the normal gameplay selection to two. Leave manual limits alone.
-			if (!automatic || active != 2 || pool < 8 || uwp_work::memory_waiters.load(std::memory_order_relaxed))
+			if (!automatic || active != 2 || pool < 8)
 				return uwp_work::least_loaded(start, active, load);
 
 			const unsigned counts[4] = { load(0), load(1), load(2), load(3) };
 			const auto outstanding = counts[0] + counts[1] + counts[2] + counts[3];
 			if (outstanding > peak_outstanding) peak_outstanding = outstanding;
 
-			// Do not touch a spare queue until each normal worker has at least
-			// two jobs including in-flight work. Spare queues drain on their own.
-			const unsigned limit = counts[0] >= 2 && counts[1] >= 2 ? 4u : 2u;
+			// A blocked LLVM worker can outlive an entire level. Keep its
+			// reservation rule, but use the latest app headroom for graphics.
+			// Admit one extra short queue, then a second only with more room.
+			const bool waiting = uwp_work::memory_waiters.load(std::memory_order_relaxed) != 0;
+			const bool primary_busy = counts[0] && counts[1];
+			const bool backlog = counts[0] >= 2 && counts[1] >= 2;
+			unsigned limit = 2;
+			if (!waiting && backlog && (!free_mib || free_mib >= 960))
+				limit = 4;
+			else if (primary_busy && free_mib >= 960)
+			{
+				const unsigned depth = outstanding >= 12 ? 6u : 2u;
+				if (!counts[2] || (backlog && counts[2] < depth)) limit = 3;
+				if (backlog && free_mib >= 1152 && counts[3] < depth) limit = 4;
+			}
 			const auto index = uwp_work::least_loaded(start, limit, [&](unsigned i) { return counts[i]; });
 			spare_jobs += index >= 2;
 			return index;

@@ -21,6 +21,7 @@ namespace uwp_pacing
 		alignas(64) std::atomic<value> timed{}, timed_30{}, timed_pending{}, timed_repeat{}, timed_late{}, timed_monitor{};
 		std::atomic<value> handoff_us{}, handoff_due{};
 		alignas(64) std::atomic<value> zero_samples{}, zero_pending{};
+		std::atomic<value> deferred_checks{}, deferred_wakes{};
 
 		// A collision just leaves the normal wait path in charge. The low
 		// 32 stamp bits include both notifier generations. A wrap can at
@@ -84,6 +85,42 @@ namespace uwp_pacing
 				}, positive);
 		}
 
+		// PPU conditional stores can defer an SPU notification until LV2 sleep.
+		// A zero sleep only yields, so let the owner deliver a matching deferred
+		// notification while polling. Leave unrelated or stale requests to LV2.
+		template<typename Ppu, typename Acquire, typename Notify>
+		bool handoff_deferred(Ppu& ppu, Acquire acquire, Notify notify, bool measure)
+		{
+			const value address = ppu.res_notify;
+			const value line = address & ~value{127};
+			const tick stamp = ppu.res_notify_time;
+			if (!line || line >= 0xc000'0000u || (stamp & 127)) return false;
+			if (measure) deferred_checks.fetch_add(1, std::memory_order_relaxed);
+
+			const tick key = (stamp << 32) | line;
+			for (const auto& s : slots)
+			{
+				if (s.key.load(std::memory_order_acquire) != key) continue;
+				// Only the immediately following, fully committed generation.
+				if (acquire(line).load() != stamp + 128 || s.key.load(std::memory_order_acquire) != key)
+					return false;
+				// VM atomically claims the wake. A competing notifier can win.
+				if (auto* flag = notify(address, stamp, true))
+				{
+					if (ppu.res_notify == address && ppu.res_notify_time == stamp)
+					{
+						ppu.res_notify = 0;
+						ppu.res_notify_postpone_streak = 0;
+					}
+					flag->notify_all();
+					if (measure) deferred_wakes.fetch_add(1, std::memory_order_relaxed);
+					return true;
+				}
+				return false;
+			}
+			return false;
+		}
+
 		void sample_zero(bool pending)
 		{
 			zero_samples.fetch_add(1, std::memory_order_relaxed);
@@ -110,12 +147,13 @@ namespace uwp_pacing
 
 	inline yield_observer yielded;
 
-	inline std::array<std::uint32_t, 16> yield_snapshot()
+	inline std::array<std::uint32_t, 18> yield_snapshot()
 	{
 		return { yielded.scans.load(), yielded.advanced.load(), yielded.wakes.load(),
 			yielded.timed.load(), yielded.timed_30.load(), yielded.timed_pending.load(), yielded.timed_repeat.load(),
 			yielded.timed_late.load(), yielded.timed_monitor.load(),
 			yielded.timed_scans.load(), yielded.timed_advanced.load(), yielded.timed_wakes.load(),
-			yielded.handoff_us.load(), yielded.handoff_due.load(), yielded.zero_samples.load(), yielded.zero_pending.load() };
+			yielded.handoff_us.load(), yielded.handoff_due.load(), yielded.zero_samples.load(), yielded.zero_pending.load(),
+			yielded.deferred_checks.load(), yielded.deferred_wakes.load() };
 	}
 }

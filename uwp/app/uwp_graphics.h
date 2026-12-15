@@ -61,6 +61,7 @@ namespace uwp_graphics
 		bool direct{}, trimmed{};
 		bool overlapped{}, padded{};
 		word fallback{};
+		word skipped_draws{}, pipeline_requests{}, spare_jobs{};
 		bool queued{}, rgba{}, idle_overlay{};
 		us handoff_us{};
 	};
@@ -71,6 +72,7 @@ namespace uwp_graphics
 	struct pipeline_budget
 	{
 		us next_probe{}, evicted{};
+		word free_mib{};
 		bool expanded{};
 
 		template <typename Probe>
@@ -82,6 +84,7 @@ namespace uwp_graphics
 				next_probe = now + 500'000;
 				us cap = 0;
 				const us used = probe(cap);
+				free_mib = used && used < cap && cap >= (5ull << 30) ? static_cast<word>((cap - used) >> 20) : 0;
 				const us reserve = reserve_mib < 1280 ? 1280 : reserve_mib;
 				const us needed = (reserve + (expanded ? 256 : 512)) << 20;
 				expanded = used && cap >= (5ull << 30) && used < cap && cap - used >= needed;
@@ -124,6 +127,22 @@ namespace uwp_graphics
 		optimizer_relief relief{};
 		pipeline_budget pipelines{};
 		word remaining{}, pending{};
+		us previous_submit{}, previous_idle{};
+		word busy_frames{};
+
+		// A fast final readback does not mean recording the scene was fast.
+		// Use submission intervals only to open the existing target-change
+		// path. Ignore long stalls, reset counters, idle waits and thin frames.
+		void observe_submission(us now, us idle)
+		{
+			const us elapsed = now > previous_submit ? now - previous_submit : 0;
+			const bool busy = previous_submit && elapsed >= 43'000 && elapsed <= 125'000 &&
+				idle >= previous_idle && idle - previous_idle < elapsed / 3 && current.draws >= 384;
+			previous_submit = now;
+			previous_idle = idle;
+			busy_frames = busy ? (busy_frames ? 2u : 1u) : 0;
+		}
+
 		us first_draw{};
 		static constexpr word large_upload = 16u << 20;
 		word large_uploads{}, upload_splits{};
@@ -142,6 +161,7 @@ namespace uwp_graphics
 			submitted();
 			if (!enabled) remaining = 0;
 			else if (late) remaining = 8;
+			else if (busy_frames >= 2 && remaining < 3) remaining = 3;
 			else if (remaining) --remaining;
 		}
 

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <utility>
 #include <vector>
+#include <thread>
 
 struct transform_heap
 {
@@ -311,6 +312,85 @@ static void test_hud_streams()
 	assert(cache.find_vertex_range(0x1000, 128));
 }
 
+static void test_scene_queue()
+{
+	static_assert(uwp_work::draw_hash(3, 4, 0, 0, 0, 0, 1) != uwp_work::draw_hash(4, 3, 0, 0, 0, 0, 1));
+	uwp_work::draw_queue<unsigned> q;
+	std::array<uwp_work::demand, 80> signals;
+	for (unsigned i = 0; i < signals.size(); ++i)
+	{
+		signals[i] = std::make_shared<std::atomic<unsigned>>(0);
+		q.push(signals[i], i);
+	}
+	// New requests can raise the priority of work already in line.
+	for (unsigned i : {20u, 56u, 18u})
+	{
+		*signals[i] = 20;
+		assert(*q.take() == i);
+	}
+	*signals[28] = 100;
+	*signals[79] = 200; // beyond the scan limit
+	assert(*q.take() == 0);
+	assert(*q.take() == 28);
+	assert(*q.take() == 1);
+	q.clear();
+	assert(!q.take());
+
+	// One claim per token, including while new work enters the queue.
+	std::array<std::atomic<unsigned>, 512> seen{};
+	std::atomic<unsigned> ready{};
+	std::array<std::thread, 4> consumers;
+	for (auto& worker : consumers)
+	{
+		worker = std::thread([&]
+		{
+			for (unsigned i = 0; i < 128; ++i)
+			{
+				auto tokens = ready.load();
+				while (!tokens || !ready.compare_exchange_weak(tokens, tokens - 1))
+					tokens = ready.load();
+				auto job = q.take();
+				assert(job && *job < seen.size());
+				++seen[*job];
+			}
+		});
+	}
+	for (unsigned i = 0; i < seen.size(); ++i)
+	{
+		q.push(signals[i % signals.size()], i);
+		++*signals[(i + 11) % signals.size()];
+		++ready;
+	}
+	for (auto& worker : consumers) worker.join();
+	for (const auto& item : seen) assert(item == 1);
+	assert(!ready && !q.take());
+}
+
+static void test_busy_scenes()
+{
+	uwp_graphics::scheduler s{};
+	auto frame = [&](unsigned now, unsigned idle, unsigned draws, bool enabled = true)
+	{
+		s.current.draws = draws;
+		s.observe_submission(now, idle);
+		s.next_frame(enabled, false);
+		return s.active();
+	};
+	assert(!frame(1, 0, 900));
+	assert(!frame(50'001, 0, 900)); // isolated slow frame
+	assert(!frame(115'001, 44'000, 900)); // producer idle
+	assert(!frame(175'001, 44'000, 50)); // too few draws
+	assert(!frame(400'001, 44'000, 900)); // pause
+	assert(!frame(460'001, 43'000, 900)); // counter reset
+	assert(!frame(520'001, 44'000, 900));
+	assert(frame(580'001, 45'000, 900));
+	assert(frame(613'334, 45'000, 900));
+	assert(frame(646'667, 45'000, 900));
+	assert(!frame(680'000, 45'000, 900));
+	assert(!frame(730'000, 45'000, 900, false));
+	assert(!frame(780'000, 45'000, 900, false));
+}
+
 static void test_pipeline_burst()
 {
 	uwp_rsx::reflection_sampling r{};
@@ -357,6 +437,25 @@ static void test_pipeline_burst()
 		uwp_work::optimizer_wait pressure;
 		pressure.begin();
 		assert(jobs.select(0, 2, 8, true, load) == 0 && !jobs.spare_jobs);
+		jobs.free_mib = 959;
+		assert(jobs.select(0, 2, 8, true, load) == 0 && jobs.peak_outstanding == 5);
+		jobs.free_mib = 960;
+		queue = {1, 1};
+		assert(jobs.select(0, 2, 8, true, load) == 2);
+		queue = {3, 3, 2, 0};
+		assert(jobs.select(0, 2, 8, true, load) == 0);
+		jobs.free_mib = 1152;
+		assert(jobs.select(0, 2, 8, true, load) == 3);
+		queue = {3, 3, 2, 2};
+		assert(jobs.select(0, 2, 8, true, load) < 2);
+		assert(jobs.select(0, 2, 8, false, load) < 2);
+		queue = {};
+		jobs.free_mib = 1000;
+		for (unsigned i = 0; i < 60; ++i)
+			++queue.at(jobs.select(i, 2, 8, true, load));
+		assert(queue[0] == 27 && queue[1] == 27 && queue[2] == 6 && queue[3] == 0);
+		queue = {2, 3};
+		jobs = {};
 	}
 	assert(jobs.select(0, 2, 8, true, load) == 2 && jobs.spare_jobs == 1);
 }
@@ -478,6 +577,8 @@ int main()
 	test_hud_streams();
 	test_texture_protection();
 	test_pipeline_burst();
+	test_scene_queue();
+	test_busy_scenes();
 	test_sample_pairs();
 	test_color_rebind();
 	using namespace uwp_graphics;

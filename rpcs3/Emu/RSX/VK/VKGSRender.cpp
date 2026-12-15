@@ -2293,6 +2293,10 @@ bool VKGSRender::load_program()
 		const bool allow_async = shadermode != shader_mode::recompiler &&
 			!(fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE);
 
+#ifdef RPCS3_UWP
+		const auto previous_requests = glass.pipelines.requests;
+		const auto previous_spares = glass.pipelines.spare_jobs;
+#endif
 		std::tie(m_program, m_vertex_prog, m_fragment_prog) = m_prog_buffer->get_graphics_pipeline(
 			&m_ctx->program.cache_hint,
 			vertex_program,
@@ -2304,6 +2308,10 @@ bool VKGSRender::load_program()
 #endif
 		);
 
+#ifdef RPCS3_UWP
+		m_uwp_graphics.current.pipeline_requests += glass.pipelines.requests - previous_requests;
+		m_uwp_graphics.current.spare_jobs += glass.pipelines.spare_jobs - previous_spares;
+#endif
 		vk::leave_uninterruptible();
 
 		if (m_prog_buffer->check_cache_missed())
@@ -2371,6 +2379,7 @@ bool VKGSRender::load_program()
 			++glass.pipelines.skipped[uwp_rsx::sample_pair::lanes(pair_ctrl)];
 		else
 			++glass.pipelines.skipped_other;
+		++m_uwp_graphics.current.skipped_draws;
 #endif
 	}
 

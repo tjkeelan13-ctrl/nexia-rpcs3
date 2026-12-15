@@ -60,7 +60,7 @@ namespace vk
 				bool compile_async,
 				std::function<pipeline_type*(pipeline_storage_type&)> callback
 #ifdef RPCS3_UWP
-				, uwp_rsx::pipeline_burst* burst = nullptr
+				, uwp_work::demand misses, uwp_rsx::pipeline_burst* burst = nullptr
 #endif
 			)
 		{
@@ -83,7 +83,7 @@ namespace vk
 					&const_cast<fragment_program_type&>(fragmentProgramData).shader,
 					compiler_flags, callback,
 					vertexProgramData.uniforms,
-					fragmentProgramData.uniforms);
+					fragmentProgramData.uniforms, std::move(misses));
 
 				return callback(result);
 			}
@@ -96,7 +96,11 @@ namespace vk
 				fragmentProgramData.handle,
 				compiler_flags, callback,
 				vertexProgramData.uniforms,
-				fragmentProgramData.uniforms);
+				fragmentProgramData.uniforms
+#ifdef RPCS3_UWP
+				, std::move(misses)
+#endif
+			);
 
 			return callback(result);
 		}

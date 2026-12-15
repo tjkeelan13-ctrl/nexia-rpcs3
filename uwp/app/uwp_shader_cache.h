@@ -6,11 +6,52 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace uwp_shader
 {
+	// The cache path includes the game and the PPU executable. Keep it opaque
+	// here so no component of an external path can escape LocalState.
+	struct driver_cache
+	{
+		static constexpr std::uint64_t max_file = 64u << 20, max_total = 256u << 20;
+		static constexpr std::uint64_t reserve = 256u << 20, legacy_limit = 512u << 20;
+
+		template <typename Hash>
+		static std::string path(const std::string& root, std::string_view source, Hash hash)
+		{
+			std::array<std::uint8_t, 32> key{};
+			if (root.empty() || source.empty() || !hash(source, key)) return {};
+			constexpr char hex[] = "0123456789abcdef";
+			std::string result = root + "driver-cache/";
+			for (auto byte : key)
+			{
+				result += hex[byte >> 4];
+				result += hex[byte & 15];
+			}
+			return result + ".bin";
+		}
+
+		static constexpr bool fits(std::uint64_t size, std::uint64_t used, std::uint64_t available)
+		{
+			// Both the previous file and the new temporary file must fit.
+			if (!size || size > max_file) return false;
+			const std::uint64_t staged = (size + 4095) & ~std::uint64_t{4095};
+			return used <= max_total - staged && available >= reserve + staged;
+		}
+
+		template <typename Load>
+		static bool restore(const std::string& local, const std::string& legacy, bool newer_legacy, Load load)
+		{
+			const auto use_local = [&] { return !local.empty() && load(local, max_file); };
+			const auto use_legacy = [&] { return !legacy.empty() && load(legacy, legacy_limit); };
+			return newer_legacy ? use_legacy() || use_local() : use_local() || use_legacy();
+		}
+	};
+
 	// Runs under the pipeline map lock. Lookups can only postpone expiration,
 	// so while over budget we can skip scans up to the first possible expiry.
 	struct pipeline_expiry

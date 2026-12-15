@@ -1788,6 +1788,7 @@ namespace
 				poll[3], poll[4], poll[5], poll[6], poll[7], poll[8], poll[9], poll[10], poll[11]);
 			sys_log.always()("UWP PPU poll timing (30 s): %u us inside LV2 sleep handoff, %u deadlines reached in handoff, %u zero yields sampled (1/16), %u pending",
 				poll[12], poll[13], poll[14], poll[15]);
+			sys_log.always()("UWP PPU zero yields outside label waits (30 s): %u deferred checks, %u SPU wakes", poll[16], poll[17]);
 		}
 		uwp_guest_trace::writer_report writers;
 		for (const auto& row : rows) writers.add(row);
@@ -1799,9 +1800,10 @@ namespace
 			sys_log.always()("UWP longest pre-write per frame (30 s): SPU index %u, last PC 0x%05x, %u frames (%u over 50 ms), %u us mean, %u us peak",
 				g.site.worker(), g.site.pc(), g.count, g.slow, g.total / g.count, g.peak);
 		}
-		const auto csv = uwp_guest_trace::csv(rows, truncated);
-		const bool saved = fs::write_file(folder + "guest-trace.csv", fs::rewrite, csv);
-		if (saved) uwp_diagnostics::queue_guest_trace(csv);
+		const bool saved = fs::write_file(folder + "guest-trace.csv", fs::rewrite,
+			uwp_guest_trace::csv(rows, truncated, uwp_guest_trace::csv_format::local));
+		if (saved && uwp_diagnostics::paired())
+			uwp_diagnostics::queue_guest_trace(uwp_guest_trace::csv(rows, truncated));
 		std::lock_guard lock(g_frame_mutex);
 		if (generation == g_trace_generation)
 		{
@@ -2747,6 +2749,7 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 				sample.compilers = spu_thread::g_spu_work_count.load();
 				sample.new_spu = counts.spu >= m.last_spu ? counts.spu - m.last_spu : 0;
 				sample.new_pipelines = counts.pipelines >= m.last_pipelines ? counts.pipelines - m.last_pipelines : 0;
+				sample.render = uwp_gameplay::render_interval(m.prior, source);
 				g_guest_trace.add(sample);
 			}
 			else if (tracing)

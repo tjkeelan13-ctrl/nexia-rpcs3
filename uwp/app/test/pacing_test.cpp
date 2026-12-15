@@ -380,6 +380,62 @@ static void check_short_polls()
 	assert(observer.timed_repeat == 2 && observer.timed_late == 1 && observer.timed_monitor == 1);
 }
 
+static void check_deferred_yield()
+{
+	using namespace uwp_pacing;
+	yield_observer observer;
+	constexpr word address = 0x1224, line = 0x1200;
+	constexpr us old = (us{1} << 32) + 128;
+	struct owner
+	{
+		word res_notify;
+		us res_notify_time;
+		word res_notify_postpone_streak;
+	} ppu{address, old, 3};
+	struct wake { unsigned calls{}; void notify_all() { ++calls; } } flag;
+	std::atomic<us> generation{old + 128};
+	unsigned reads = 0, attempts = 0;
+	bool claim = false;
+	auto acquire = [&](word a) -> auto& { assert(a == line); ++reads; return generation; };
+	auto notify = [&](word a, us stamp, bool postponed)
+	{
+		assert(a == address && stamp == old && postponed);
+		++attempts;
+		return claim ? &flag : nullptr;
+	};
+	auto handoff = [&] { return observer.handoff_deferred(ppu, acquire, notify, true); };
+	yield_observer::parked other(observer, 2, line + 128, old, true);
+	yield_observer::parked stale(observer, 3, line, old - 128, true);
+	assert(!handoff() && !reads);
+	yield_observer::parked parked(observer, 5, line, old, true);
+	for (us state : {old, old + 128 + 64, old + 256, us{256}})
+	{
+		generation = state;
+		assert(!handoff() && !attempts);
+	}
+	generation = old + 128;
+	assert(!handoff() && attempts == 1 && !flag.calls); // competing notifier won
+	assert(ppu.res_notify == address && ppu.res_notify_postpone_streak == 3);
+	claim = true;
+	assert(handoff() && !ppu.res_notify && !ppu.res_notify_postpone_streak);
+	assert(!handoff() && flag.calls == 1 && attempts == 2);
+	assert(observer.deferred_checks == 7 && observer.deferred_wakes == 1);
+	ppu = {address, old, 2};
+	assert(observer.handoff_deferred(ppu, acquire, [&](word, us, bool)
+	{
+		ppu.res_notify_time += 128; // don't consume a replacement for the same line
+		return &flag;
+	}, false));
+	assert(ppu.res_notify == address && ppu.res_notify_postpone_streak == 2);
+	ppu.res_notify_time = old;
+	assert(!observer.handoff_deferred(ppu, [&](word) -> auto&
+	{
+		parked.entry->key = 0; // worker left before the second check
+		return generation;
+	}, notify, false));
+	assert(attempts == 2 && flag.calls == 2 && observer.deferred_checks == 7 && observer.deferred_wakes == 1);
+}
+
 static void check_yield_observer()
 {
 	using observer = uwp_pacing::yield_observer;
@@ -572,6 +628,7 @@ int main()
 	check_heap_monitor();
 	check_line_monitor();
 	check_yield_observer();
+	check_deferred_yield();
 	check_reservation_pressure();
 	check_shared_relay();
 	check_reclaimed_time();

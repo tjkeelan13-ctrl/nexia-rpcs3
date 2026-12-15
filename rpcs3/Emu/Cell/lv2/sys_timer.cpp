@@ -500,9 +500,12 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
 		if (!(++calls & 15))
 		{
 			const bool pending = uwp_pacing::signal_pending();
-			if (uwp_guest_trace::active()) uwp_pacing::yielded.sample_zero(pending);
+			const bool measure = uwp_guest_trace::active();
+			if (measure) uwp_pacing::yielded.sample_zero(pending);
 			if (pending && uwp_pacing::reservation_adaptive())
 				uwp_pacing::yielded.poll_guest(get_system_time(), false, vm::reservation_acquire, vm::reservation_notifier_notify);
+			else if (!pending && ppu.res_notify && uwp_pacing::reservation_adaptive())
+				uwp_pacing::yielded.handoff_deferred(ppu, vm::reservation_acquire, vm::reservation_notifier_notify, measure);
 		}
 #endif
 		std::this_thread::yield();

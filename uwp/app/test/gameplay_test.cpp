@@ -85,6 +85,48 @@ int main()
 		assert(first != std::string::npos && second != std::string::npos);
 		assert(std::count(table.begin(), table.begin() + first, ',') == 29 + stages * 4);
 		assert(std::count(table.begin() + first, table.begin() + second, ',') == 29 + stages * 4);
+		// An idle reset contributes only its visible tail. Other clock resets
+		// cannot wrap, and the draw counters are already per submission.
+		uwp_gameplay::submission prior{10'000, 8'000, 800, 900};
+		prior.detail.fifo = 100;
+		prior.detail.jump = 200;
+		prior.graphics.skipped_draws = 99;
+		auto next = prior;
+		next.time += 42'001;
+		next.idle = 502;
+		next.wait += 303;
+		next.submit += 104;
+		next.detail.fifo += 805;
+		next.detail.jump += 606;
+		next.detail.longest_read = 2'707;
+		next.detail.enabled = true;
+		next.graphics.draws = 458;
+		next.graphics.batches = 2;
+		next.graphics.skipped_draws = 31;
+		next.graphics.pipeline_requests = 7;
+		next.graphics.spare_jobs = 3;
+		const auto upload = csv(trace.rows, true);
+		f.render = uwp_gameplay::render_interval(prior, next);
+		const auto local = csv(trace.rows, true, csv_format::local);
+		assert(csv(trace.rows, true) == upload);
+		assert(!uwp_trace_upload::encode(id, "0.1.35.77", upload).empty());
+		assert(uwp_trace_upload::encode(id, "0.1.35.77", local).empty());
+		const auto header = local.find('\n');
+		const auto row = local.find('\n', header + 1);
+		assert(header != std::string::npos && row != std::string::npos);
+		assert(std::count(local.begin(), local.begin() + header, ',') == 29 + stages * 4 + 13);
+		assert(std::count(local.begin() + header, local.begin() + row, ',') == 29 + stages * 4 + 13);
+		assert(local.substr(0, header).ends_with(",submit_gap_us,rsx_idle_us,gpu_wait_us,gpu_submit_us,fifo_us,jump_us,"
+			"file_read_max_us,draws,batches,skipped_draws,pipeline_requests,spare_jobs,pacing_enabled"));
+		assert(local.substr(0, row).ends_with(",42001,502,303,104,805,606,2707,458,2,31,7,3,1"));
+		assert(local.ends_with(",0,0,0,0,0,0,0,0,0,0,0,0,0\n"));
+		const auto initial = uwp_gameplay::render_interval({}, next);
+		assert(!initial.submit_gap && !initial.idle && !initial.gpu_wait && !initial.gpu_submit &&
+			!initial.fifo && !initial.jump && initial.draws == 458);
+		next.idle = prior.idle + 17;
+		next.wait = next.submit = next.detail.fifo = next.detail.jump = 0;
+		const auto reset = uwp_gameplay::render_interval(prior, next);
+		assert(reset.idle == 17 && !reset.gpu_wait && !reset.gpu_submit && !reset.fifo && !reset.jump);
 		for (unsigned i = 0; i < recorder::capacity; ++i) trace.add(frame{});
 		assert(trace.truncated && trace.rows.size() == recorder::capacity);
 		stop();

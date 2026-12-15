@@ -11,6 +11,40 @@
 
 int main()
 {
+	using cache = uwp_shader::driver_cache;
+	const auto hash = [](std::string_view path, auto& digest)
+	{
+		assert(path == "D:/cache/ABCD12345/ppu-x/shaders_cache/dzn_pipeline_cache.bin");
+		digest.fill(0x9a);
+		return true;
+	};
+	const std::string original = "D:/cache/ABCD12345/ppu-x/shaders_cache/dzn_pipeline_cache.bin";
+	const auto local = cache::path("Q:/rpcs3/", original, hash);
+	assert(local == "Q:/rpcs3/driver-cache/9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a.bin");
+	assert(cache::path("", original, hash).empty() && cache::path("Q:/", "", hash).empty());
+	assert(cache::path("Q:/", original, [](auto, auto&) { return false; }).empty());
+	static_assert(cache::fits(cache::max_file, cache::max_total - cache::max_file, cache::reserve + cache::max_file));
+	static_assert(!cache::fits(1, cache::max_total - 4095, UINT64_MAX));
+	static_assert(!cache::fits(1, 0, cache::reserve + 4095));
+	static_assert(!cache::fits(1, UINT64_MAX, UINT64_MAX));
+	static_assert(!cache::fits(0, 0, UINT64_MAX) && !cache::fits(cache::max_file + 1, 0, UINT64_MAX));
+	for (unsigned test = 0; test < 8; ++test)
+	{
+		unsigned attempts = 0;
+		const bool newer = test & 4;
+		const auto restore = [&](const std::string& path, std::uint64_t limit)
+		{
+			const bool legacy = path == original;
+			assert(path == local || legacy);
+			assert(limit == (legacy ? cache::legacy_limit : cache::max_file));
+			assert(legacy == (attempts == 0 ? newer : !newer));
+			++attempts;
+			return test & (legacy ? 2 : 1);
+		};
+		assert(cache::restore(local, original, newer, restore) == bool(test & 3));
+		assert(attempts == ((test & (newer ? 2 : 1)) ? 1u : 2u));
+	}
+
 	// Sustained pressure only, per-renderer budget, and balanced waiters
 	// through success, early stop and nested compiler lifetimes.
 	uwp_graphics::optimizer_relief relief{};

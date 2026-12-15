@@ -15,6 +15,7 @@
 #ifdef RPCS3_UWP
 #include "Emu/Cell/timers.hpp"
 #include "uwp/app/uwp_shader_cache.h"
+#include "uwp/app/uwp_compile_work.h"
 #include <algorithm>
 #include <vector>
 #endif
@@ -189,6 +190,14 @@ class program_state_cache
 	{
 		usz operator()(const pipeline_key &key) const
 		{
+#ifdef RPCS3_UWP
+			if constexpr (requires { key.properties.renderpass_key; key.properties.state.ds.depthCompareOp; })
+			{
+				const auto& state = key.properties.state;
+				return uwp_work::draw_hash(key.vertex_program_id, key.fragment_program_id, key.properties.renderpass_key,
+					state.ia.topology, state.ds.depthCompareOp, state.ds.depthWriteEnable, state.cs.attachmentCount);
+			}
+#endif
 			usz hashValue = 0;
 			hashValue ^= rpcs3::hash_base<unsigned>(key.vertex_program_id);
 			hashValue ^= rpcs3::hash_base<unsigned>(key.fragment_program_id);
@@ -216,6 +225,9 @@ protected:
 	atomic_t<usz> m_next_id = 0;
 #ifdef RPCS3_UWP
 	uwp_shader::pipeline_expiry m_expiry;
+	// Node addresses survive unordered_map rehash. Pending nodes are
+	// excluded from eviction and are removed here on publication.
+	std::unordered_map<const pipeline_storage_type*, uwp_work::demand> m_pending_draws;
 #endif
 	bool m_cache_miss_flag = false; // Set if last lookup did not find any usable cached programs
 
@@ -333,6 +345,19 @@ public:
 		const fragment_program_type& fragment_program = std::get<0>(fp_search);
 		const pipeline_key key = { vertex_program.id, fragment_program.id, pipeline_properties };
 
+#ifdef RPCS3_UWP
+		uwp_work::demand misses;
+		auto observe = [&](const pipeline_storage_type& slot)
+		{
+			if (slot)
+				slot->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
+			else if (allow_notification)
+			{
+				if (auto pending = m_pending_draws.find(&slot); pending != m_pending_draws.end())
+					pending->second->fetch_add(1, std::memory_order_relaxed);
+			}
+		};
+#endif
 		// Parallel preload lookups have no HUD and must not write the render thread's flag.
 		const auto set_miss = [&](bool missed)
 		{
@@ -352,7 +377,7 @@ public:
 			{
 				set_miss(I->second == __null_pipeline_handle);
 #ifdef RPCS3_UWP
-				if (I->second) I->second->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
+				observe(I->second);
 #endif
 				return { I->second.get(), &vertex_program, &fragment_program };
 			}
@@ -366,13 +391,21 @@ public:
 			{
 				set_miss(I->second == __null_pipeline_handle);
 #ifdef RPCS3_UWP
-				if (I->second) I->second->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
+				observe(I->second);
 #endif
 				return { I->second.get(), &vertex_program, &fragment_program };
 			}
 
 			// Insert a placeholder if the key still doesn't exist to avoid re-linking of the same pipeline
-			m_storage[key] = std::move(__null_pipeline_handle);
+			auto& slot = m_storage[key];
+			slot = std::move(__null_pipeline_handle);
+#ifdef RPCS3_UWP
+			if (allow_notification && compile_async)
+			{
+				misses = std::make_shared<std::atomic<std::uint32_t>>(0u);
+				m_pending_draws.emplace(&slot, misses);
+			}
+#endif
 			set_miss(true);
 		}
 
@@ -400,7 +433,11 @@ public:
 #ifdef RPCS3_UWP
 					ready->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
 #endif
-					m_storage[key] = std::move(pipeline);
+					auto& slot = m_storage[key];
+#ifdef RPCS3_UWP
+					m_pending_draws.erase(&slot);
+#endif
+					slot = std::move(pipeline);
 				}
 #ifdef RPCS3_UWP
 				// Let the RSX use the finished pipeline while this worker persists
@@ -435,6 +472,9 @@ public:
 			pipeline_properties,             // Pipeline state
 			compile_async,                  // Allow asynchronous compilation
 			callback,                       // Insertion and notification callback
+#ifdef RPCS3_UWP
+			std::move(misses),
+#endif
 			std::forward<Args>(args)...);   // Other arguments
 
 		return { result, &vertex_program, &fragment_program };
@@ -489,6 +529,7 @@ public:
 		m_vertex_shader_cache.clear();
 		m_storage.clear();
 #ifdef RPCS3_UWP
+		m_pending_draws.clear();
 		m_expiry = {};
 #endif
 	}

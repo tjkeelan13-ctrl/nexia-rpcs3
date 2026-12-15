@@ -179,6 +179,14 @@ namespace uwp_guest_trace
 		us sampled_at{}, interval{}, ppu_time{}, spu_time{};
 		word ppu_ready{}, ppu_wait{}, spu_ready{}, spu_wait{}, ppu_valid{}, spu_valid{};
 	};
+	// Local file only. Draw counts describe the submission that produced
+	// the image. Pipeline completions are observed later on the copy thread.
+	struct render_sample
+	{
+		us submit_gap{}, idle{}, gpu_wait{}, gpu_submit{}, fifo{}, jump{};
+		word file_read_max{}, draws{}, batches{}, skipped_draws{}, pipeline_requests{}, spare_jobs{};
+		bool pacing_enabled{};
+	};
 	struct frame
 	{
 		us at{}, duration{}, sync{}, label_before{}, label_after{}, fence{}, copy{};
@@ -188,6 +196,7 @@ namespace uwp_guest_trace
 		std::array<measurement, stages> waits{};
 		writer_site writer{};
 		us observed{};
+		render_sample render{};
 	};
 
 	struct writer_report
@@ -261,10 +270,13 @@ namespace uwp_guest_trace
 		}
 	};
 
-	inline std::string csv(const std::vector<frame>& frames, bool truncated)
+	// The paired uploader and its validator use the original fixed schema.
+	// Append columns to the local file without shifting the existing fields.
+	enum class csv_format { paired_v1, local };
+	inline std::string csv(const std::vector<frame>& frames, bool truncated, csv_format format = csv_format::paired_v1)
 	{
 		std::string out;
-		out.reserve(frames.size() * 300);
+		out.reserve(frames.size() * (format == csv_format::local ? 375 : 300));
 		out = "active_time_us,frame_us,sync_us,label_before_us,label_after_us,fence_us,copy_us,empty,partial,mixed,pcm_empty,pcm_errors,ring_lost,host_missing_us,queue_mean_us,queue_observations,compilers,new_spu,new_pipelines,cpu_sample_at_us,cpu_sample_us,ppu_cpu_us,spu_cpu_us,ppu_ready,ppu_wait,spu_ready,spu_wait,ppu_cpu_valid,spu_cpu_valid,truncated";
 		for (const char* name : names)
 		{
@@ -275,6 +287,9 @@ namespace uwp_guest_trace
 				out += suffix;
 			}
 		}
+		if (format == csv_format::local)
+			out += ",submit_gap_us,rsx_idle_us,gpu_wait_us,gpu_submit_us,fifo_us,jump_us,file_read_max_us,"
+				"draws,batches,skipped_draws,pipeline_requests,spare_jobs,pacing_enabled";
 		out += '\n';
 		for (const auto& f : frames)
 		{
@@ -292,6 +307,14 @@ namespace uwp_guest_trace
 				field(m.total);
 				field(m.peak);
 				field(m.severe);
+			}
+			if (format == csv_format::local)
+			{
+				const auto& r = f.render;
+				for (us v : {r.submit_gap, r.idle, r.gpu_wait, r.gpu_submit, r.fifo, r.jump,
+					us{r.file_read_max}, us{r.draws}, us{r.batches}, us{r.skipped_draws},
+					us{r.pipeline_requests}, us{r.spare_jobs}, us{r.pacing_enabled}})
+					field(v);
 			}
 			out += '\n';
 		}

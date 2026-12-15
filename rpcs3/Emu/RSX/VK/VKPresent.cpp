@@ -172,7 +172,9 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 #ifdef RPCS3_UWP
 		const auto submit_time = get_system_time();
 		m_uwp_graphics.current.scale = RSX(m_ctx)->resolution_scaling_config.scale_percent;
-		uwp_gameplay::current_submit = {submit_time, RSX(m_ctx)->performance_counters.idle_time.load(),
+		const u64 idle = RSX(m_ctx)->performance_counters.idle_time.load();
+		m_uwp_graphics.observe_submission(submit_time, idle);
+		uwp_gameplay::current_submit = {submit_time, idle,
 			vk::g_uwp_fence_wait_us.load(), vk::g_uwp_submit_us.load(), uwp_pacing::snapshot(submit_time),
 			m_uwp_graphics.current};
 #endif
@@ -502,6 +504,10 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			cap = limit;
 			return usage;
 		});
+		if (auto* resources = res())
+		{
+			resources->texture_cache.uwp_reflections.pipelines.free_mib = adjustable ? budget.free_mib : 0;
+		}
 		const u32 target = m_uwp_graphics.relief.target(waiting && gate::idle(), normal,
 			adaptive ? uwp_diagnostics::spu_optimized.load(std::memory_order_relaxed) : 0, now);
 		// Preserve active, previous and pending pipelines. Limit the two extra

@@ -3,6 +3,7 @@
 #include "uwp_audio.h"
 #include "uwp_diagnostics.h"
 #include "uwp_graphics.h"
+#include "uwp_guest_trace.h"
 #include "uwp_pacing.h"
 #include <array>
 #include <algorithm>
@@ -83,6 +84,31 @@ namespace uwp_gameplay
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
 	inline constexpr wide delta(wide a, wide b) { return a >= b ? a - b : 0; }
+
+	// Both samples travel with their images. A fallback without a timestamp
+	// cannot serve as a baseline for the cumulative renderer counters.
+	inline uwp_guest_trace::render_sample render_interval(const submission& a, const submission& b)
+	{
+		uwp_guest_trace::render_sample r{};
+		if (a.time && b.time > a.time)
+		{
+			r.submit_gap = b.time - a.time;
+			// The RSX load estimator periodically resets idle. Use its visible tail.
+			r.idle = b.idle >= a.idle ? b.idle - a.idle : b.idle;
+			r.gpu_wait = delta(b.wait, a.wait);
+			r.gpu_submit = delta(b.submit, a.submit);
+			r.fifo = delta(b.detail.fifo, a.detail.fifo);
+			r.jump = delta(b.detail.jump, a.detail.jump);
+		}
+		r.file_read_max = b.detail.longest_read;
+		r.draws = b.graphics.draws;
+		r.batches = b.graphics.batches;
+		r.skipped_draws = b.graphics.skipped_draws;
+		r.pipeline_requests = b.graphics.pipeline_requests;
+		r.spare_jobs = b.graphics.spare_jobs;
+		r.pacing_enabled = b.detail.enabled;
+		return r;
+	}
 
 	struct window
 	{

@@ -912,3 +912,21 @@ Update in place to keep your profiles, saves and caches. The graphics and timing
 - The four comparison switches have been removed. Old choices and duplicate manual patches cannot override the built-in fixes. Other SPU programs and save-state restores retain their original handling.
 
 This remains an Xbox beta. LittleBigPlanet 3 and inFAMOUS still need console testing.
+
+## Xbox beta 0.1.35.77
+
+Update in place. Keep your game drive connected and leave the existing caches intact. This build retains the automatic graphics and timing defaults and the 16 saved profiles from .76.
+
+### Loading busy scenes
+
+- Graphics workers share a queue for missing draw pipelines. Repeated requests raise priority while a pipeline is waiting. Workers inspect up to 64 entries and always select the oldest on every fourth turn. Startup preloading and synchronous rendering keep their original paths.
+- Automatic scheduling can bring in a third worker as soon as both main workers are occupied. If the background SPU compiler is waiting for memory, extra queues have a depth limit and require at least 960 MiB of available app memory for a third worker or 1,152 MiB for a fourth. Manual compiler limits and LLVM memory reserves are unchanged.
+- A smaller hash speeds up the search for a live graphics pipeline. Full state comparison still decides every match. The disk shader keys are unchanged.
+- On a game switch, the renderer discards any unfinished queue after the compiler threads stop. The driver cache now prefers LocalState/rpcs3/driver-cache, keyed by the existing game and executable cache path. Each private file is limited to 64 MiB. Staging and saved files share 256 MiB with at least 256 MiB of free space reserved. The original drive cache can still load and receive background updates. Game files and saves stay in place.
+
+### Heavy effects
+
+- Low latency can submit batches earlier after two consecutive busy frames, even if final readback is fast. It reuses safe render target changes, with at most two early batches per frame. Zero-duration PPU sleeps can also deliver an outstanding wake to a waiting SPU after a matching store. The original yield remains in place.
+- The 30-second test appends graphics submission, wait, read, draw and missing-pipeline counters to the local guest-trace.csv. The existing paired report format and fields are unchanged.
+
+For a console comparison, enter a busy area for the first time and watch when level pieces, outfits and characters appear. Repeat the same route with the cache warm. For timing, run the 30-second test during the same tutorial and effects. Quit to Games before copying the game log and trace. Changes in visibility, frame rate and loading times still need Xbox confirmation.

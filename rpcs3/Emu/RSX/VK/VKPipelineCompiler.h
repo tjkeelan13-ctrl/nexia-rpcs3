@@ -41,7 +41,11 @@ namespace vk
 			if (memcmp(&state.ds, &other.state.ds, sizeof(VkPipelineDepthStencilStateCreateInfo)))
 				return false;
 
+#ifndef RPCS3_UWP
 			if (state.ms.rasterizationSamples != VK_SAMPLE_COUNT_1_BIT)
+#endif
+			// The Xbox lookup hash no longer reads multisample state.
+			// Always distinguish its full state and mask in the comparator.
 			{
 				if (memcmp(&state.ms, &other.state.ms, sizeof(VkPipelineMultisampleStateCreateInfo)))
 					return false;
@@ -93,7 +97,11 @@ namespace vk
 			VkShaderModule fs,
 			op_flags flags, callback_t callback = {},
 			const std::vector<glsl::program_input>& vs_inputs = {},
-			const std::vector<glsl::program_input>& fs_inputs = {});
+			const std::vector<glsl::program_input>& fs_inputs = {}
+#ifdef RPCS3_UWP
+			, uwp_work::demand misses = {}
+#endif
+		);
 
 #ifdef RPCS3_UWP
 		// Like the VkShaderModule overload, for shaders whose SPIR-V compile was deferred: the
@@ -104,7 +112,8 @@ namespace vk
 			glsl::shader* fs,
 			op_flags flags, callback_t callback,
 			const std::vector<glsl::program_input>& vs_inputs,
-			const std::vector<glsl::program_input>& fs_inputs);
+			const std::vector<glsl::program_input>& fs_inputs,
+			uwp_work::demand misses = {});
 #endif
 
 		std::unique_ptr<glsl::program> compile(
@@ -114,6 +123,9 @@ namespace vk
 			const std::vector<glsl::program_input>& fs_inputs);
 
 		void operator()();
+#ifdef RPCS3_UWP
+		static void clear_draw_queue();
+#endif
 
 	private:
 		class compute_pipeline_props : public VkComputePipelineCreateInfo
@@ -141,6 +153,9 @@ namespace vk
 			compute_pipeline_props compute_data;
 			VkShaderModule graphics_modules[2];
 #ifdef RPCS3_UWP
+			struct draw_token {};
+			bool queued_draw = false;
+			explicit pipe_compiler_job(draw_token) : is_graphics_job(true), graphics_modules{}, queued_draw(true) {}
 			glsl::shader* deferred_shaders[2] = {};
 			static inline VkShaderModule s_no_modules[2] = {};
 #endif
@@ -224,6 +239,7 @@ namespace vk
 		const vk::render_device* m_device = nullptr;
 		lf_queue<pipe_compiler_job> m_work_queue;
 #ifdef RPCS3_UWP
+		static uwp_work::draw_queue<pipe_compiler_job> s_draws;
 		uwp_work::pipeline_load m_load;
 		friend pipe_compiler* get_pipe_compiler(uwp_rsx::pipeline_burst*);
 #endif
