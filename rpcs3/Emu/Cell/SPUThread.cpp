@@ -2130,6 +2130,16 @@ void spu_thread::push_in_mbox(u32 value)
 
 #ifdef RPCS3_UWP
 #if defined(ARCH_X64)
+struct uwp_line_wait
+{
+	template <typename Probe>
+	static FORCE_INLINE bool needs_wait(const Probe& probe) noexcept
+	{
+		// Recheck after MONITORX is armed to close the check/wait race.
+		return probe() == uwp_pacing::reservation_assist::line_status::same;
+	}
+};
+
 // On Windows the timed park below can occupy a full scheduler tick.
 // Check after notifier registration so a write between the data check
 // and registration cannot go unnoticed. An unchanged counter does not
@@ -2167,7 +2177,42 @@ static inline bool uwp_before_park(u32 addr, u64 stamp, atomic_t<u32>& signal, u
 	}, changed, watch, [] { lv2_obj::notify_all(); }, stamp);
 	// Cover a data-only store while another worker owned the helper or
 	// during the last local probe. Return to full validation on a change.
-	return hit || changed();
+	if (hit || changed()) return true;
+
+	// Only the registered, pure LR path supplies a worker. Match LV2's
+	// direct-access regions and the dedicated checker's CPU threshold.
+	// Keep other mappings and hosts on the existing atomic wait path.
+	if (!utils::has_waitx() || utils::get_thread_count() >= 12 || !worker->resrv_mem ||
+		(addr & 127u) || ((addr >> 28) >= 2 && (addr >> 28) != 0xd)) return false;
+	const auto label = uwp_pacing::watched_label.load(std::memory_order_relaxed);
+	if (!label || (label >> 32)) return false;
+	const auto cycles = utils::get_wait_cycles(uwp_pacing::reservation_assist::line_slice, utils::get_tsc_freq());
+	if (!cycles || cycles > 0xffff'ffffu) return false;
+	const auto pending = [&](u64 time)
+	{
+		return uwp_pacing::reservation_adaptive() && uwp_pacing::active.load(std::memory_order_relaxed) &&
+			uwp_pacing::watched_label.load(std::memory_order_relaxed) == label && !uwp_pacing::audio_pending(time) &&
+			!worker->is_stopped() && !worker->is_paused();
+	};
+	const auto meta_changed = [&]
+	{
+		return signal.load() != expected || uwp_pacing::stamp_changed(stamp, reservation.load());
+	};
+	const auto probe = [&]
+	{
+		using status = uwp_pacing::reservation_assist::line_status;
+		if (worker->raddr != addr || !vm::check_addr(addr)) return status::retry;
+		if (meta_changed()) return status::metadata;
+		if (!data_changed()) return status::same;
+		return meta_changed() ? status::metadata : status::data;
+	};
+	const auto monitor_line = [&](u32 offset)
+	{
+		__mwaitx<uwp_line_wait>(static_cast<u32>(cycles), 0, *worker->resrv_mem + offset, probe);
+	};
+	// A hint can only return us to the normal LR validation loop.
+	return uwp_pacing::helper.observe_line(addr, spu_thread::g_spu_waiters_by_value,
+		[] { return get_system_time(); }, pending, probe, monitor_line, [] { lv2_obj::notify_all(); });
 }
 
 static inline bool uwp_take_worker_probe()
@@ -6465,6 +6510,8 @@ s64 spu_thread::get_ch_value(u32 ch)
 							{
 #ifdef RPCS3_UWP
 								uwp_guest_trace::span trace_wait(uwp_guest_trace::spu_reservation, [] { return get_system_time(); });
+								const bool measure_lr = (trace_wait.generation & 1u) && mask1 == SPU_EVENT_LR;
+								const bool label_at_start = measure_lr && uwp_pacing::signal_pending();
 #endif
 #if defined(RPCS3_UWP) && defined(ARCH_X64)
 								uwp_pacing::yield_observer::parked hint(uwp_pacing::yielded, index, _raddr, rtime,
@@ -6473,6 +6520,8 @@ s64 spu_thread::get_ch_value(u32 ch)
 								atomic_wait_engine::set_one_time_use_wait_callback(wait_cb);
 								signal.wait(flag_val, atomic_wait_timeout{100'000});
 #ifdef RPCS3_UWP
+								if (measure_lr && trace_wait.generation == uwp_guest_trace::current())
+									uwp_pacing::record_lr_park(label_at_start, get_system_time() - trace_wait.started, signal.load() == flag_val);
 								uwp_worker_woke(raddr, rtime, signal, flag_val);
 #endif
 							}

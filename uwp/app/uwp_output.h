@@ -13,6 +13,8 @@ namespace uwp_output
 	// keeps both existing opt-ins and new installs on Normal.
 	inline constexpr char classic_glass_marker[] = "lbp1_classic";
 	inline std::atomic<bool> classic_lbp1{};
+	inline constexpr char classic_effects_marker[] = "lbp1_classic_effects";
+	inline std::atomic<bool> classic_effects{};
 	inline constexpr bool paired_glass(std::string_view title, bool classic)
 	{
 		return !classic && title == "BCUS98148";

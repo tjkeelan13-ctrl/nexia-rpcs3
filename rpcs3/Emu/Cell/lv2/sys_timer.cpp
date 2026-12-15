@@ -498,17 +498,7 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
 		static thread_local u32 calls = 0;
 		if (!(++calls & 15) && uwp_pacing::signal_pending() && uwp_pacing::reservation_adaptive())
 		{
-			uwp_pacing::yielded.poll(get_system_time(),
-				[](u32 line) { return vm::reservation_acquire(line).load(); },
-				[](u32 line, u32 stamp)
-				{
-					if (auto* flag = vm::reservation_notifier_notify(line, stamp, true))
-					{
-						flag->notify_all();
-						return true;
-					}
-					return false;
-				});
+			uwp_pacing::yielded.poll_guest(get_system_time(), false, vm::reservation_acquire, vm::reservation_notifier_notify);
 		}
 #endif
 		std::this_thread::yield();

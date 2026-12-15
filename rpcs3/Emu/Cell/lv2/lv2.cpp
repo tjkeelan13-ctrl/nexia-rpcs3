@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_pacing.h"
+#include "uwp/app/uwp_yield.h"
 #include "uwp/app/uwp_guest_trace.h"
 #include "util/asm.hpp"
 #endif
@@ -2232,6 +2233,23 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 
 #if defined(RPCS3_UWP) && defined(ARCH_X64)
 	unsigned monitors = 0;
+	const bool tiny_timer = cpu && is_usleep && usec && usec <= 100;
+	const bool poll_pending = tiny_timer && g_uwp_usleep_spin_us == 500 &&
+		g_cfg.core.clocks_scale == 100 && g_cfg.core.sleep_timers_accuracy >= sleep_timers_accuracy_level::_usleep &&
+		uwp_pacing::reservation_adaptive() && uwp_pacing::signal_pending();
+	const bool repeat_poll = poll_pending && uwp_pacing::short_sleep.repeated(start_time);
+	// A guest may poll completion with a short positive sleep instead
+	// of usleep(0). Check the same parked generation hints while this
+	// PPU is already off the LV2 run queue. Count the work against the
+	// original deadline and always recheck state before waiting.
+	bool scanned = repeat_poll && !::is_stopped(old_state) &&
+		!(old_state & (cpu_flag::notify + cpu_flag::signal)) &&
+		uwp_pacing::yielded.poll_guest(start_time, true, vm::reservation_acquire, vm::reservation_notifier_notify);
+	if (scanned)
+	{
+		passed = get_system_time() - start_time;
+		old_state = +state;
+	}
 #endif
 	auto wait_for = [&](u64 timeout)
 	{
@@ -2285,9 +2303,11 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 			// loop, including on interrupts and spurious monitor wakes.
 			// Charge the original duration once. If a monitor wakes early
 			// recheck the CPU flags and only wait out the original deadline.
+			const bool first_wait = std::exchange(scanned, false) || !passed;
 			if (cpu && is_usleep && monitors < 4 &&
 				(uwp_pacing::signal_pending() || uwp_pacing::audio_pending(start_time + passed)) &&
-				(monitors || (!passed && uwp_pacing::short_sleep.allow(start_time, remaining, host_min_quantum, utils::has_um_wait(), true))))
+				(monitors || (first_wait && uwp_pacing::short_sleep.allow(start_time, remaining, host_min_quantum,
+					utils::has_um_wait(), true, repeat_poll && uwp_pacing::signal_pending()))))
 			{
 				if (!monitors++) uwp_pacing::short_monitors.fetch_add(1, std::memory_order_relaxed);
 				utils::spin_on_cacheline_once(state, old_state, remaining);
@@ -2342,6 +2362,12 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 		// A timeout can be observed via notify rather than an OS timeout.
 		// Sample the actual return time for either delivery path.
 		passed = get_system_time() - start_time;
+#if defined(ARCH_X64)
+		if (poll_pending)
+			uwp_pacing::short_sleep.finish_poll(start_time, usec, passed);
+		if (tiny_timer && (trace_epoch & 1u) && uwp_guest_trace::current() == trace_epoch)
+			uwp_pacing::yielded.record_timer(usec, passed, poll_pending, repeat_poll, monitors != 0);
+#endif
 		if (passed > usec)
 			uwp_guest_trace::record(uwp_guest_trace::timer_late, trace_epoch, passed - usec);
 	}

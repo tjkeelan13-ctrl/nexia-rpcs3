@@ -18,6 +18,7 @@
 #include "Emu/RSX/rsx_methods.h"
 #ifdef RPCS3_UWP
 #include "Emu/RSX/uwp_rsx_wake.h"
+#include "Emu/CPU/CPUThread.h"
 #include "uwp/app/uwp_rsx_inputs.h"
 #endif
 #include "Emu/RSX/Core/RSXRendererFactory.h"
@@ -1073,6 +1074,14 @@ bool VKGSRender::on_access_violation(rsx::context* ctx, u32 address, bool is_wri
 
 	if (result.num_flushable > 0)
 	{
+#ifdef RPCS3_UWP
+		if (!is_writing && uwp_rsx::inputs.enabled.load(std::memory_order_relaxed))
+		{
+			const auto* reader = cpu_thread::get_current();
+			uwp_rsx::inputs.read_fault(address, reader && reader->get_class() == thread_class::spu,
+				reader && reader->get_class() == thread_class::ppu);
+		}
+#endif
 		if (g_fxo->get<rsx::dma_manager>().is_current_thread())
 		{
 			// The offloader thread cannot handle flush requests
@@ -2882,6 +2891,9 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 	}
 
 #ifdef RPCS3_UWP
+	// Retire old read policies before a new binding can reuse the same
+	// address. Leave the previous image available for a deferred read.
+	res()->texture_cache.uwp_retire_inputs();
 	// Only split completed draws at a pass boundary. Keep the normal
 	// submission path, including DMA ordering, label releases and fences.
 	if (m_draw_fbo && !layout.ignore_change && m_uwp_graphics.active() &&
@@ -3072,6 +3084,23 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 				m_ctx->fb.surface_info[index].width, m_ctx->fb.surface_info[index].height, m_ctx->fb.layout.actual_color_pitch[index],
 				res()->surface_cache.m_bound_render_targets[index].second);
 		}
+#ifdef RPCS3_UWP
+		else if (auto* surface = res()->surface_cache.m_bound_render_targets[index].second;
+			!pair.wide && samples == 1 && surface && surface->get_spp() == 1 &&
+			surface->resolution_scaling_config.scale_percent == 100 &&
+			surface->get_memory_range() == surface_range &&
+			uwp_rsx::inputs.writeback(surface_range.start, layout.width, layout.height,
+				m_ctx->fb.surface_info[index].pitch, color_bpp, static_cast<u32>(layout.color_format)))
+		{
+			res()->texture_cache.uwp_lock_input(*m_current_command_buffer, surface, surface_range,
+				layout.width, layout.height, m_ctx->fb.surface_info[index].pitch);
+			// Publish the page protection before a CPU or SPU reader runs,
+			// even for local memory. No forced GPU submission or wait.
+			const auto range = utils::address_range64::start_length(
+				reinterpret_cast<u64>(vm::base(surface_range.start)), surface_range.length());
+			rsx::mm_flush({ range });
+		}
+#endif
 		else
 		{
 			res()->texture_cache.commit_framebuffer_memory_region(*m_current_command_buffer, surface_range);

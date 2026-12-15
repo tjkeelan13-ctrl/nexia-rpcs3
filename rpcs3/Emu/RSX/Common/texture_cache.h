@@ -680,6 +680,12 @@ namespace rsx
 
 		//Store of all objects in a flush_always state. A lazy readback is attempted every draw call
 		std::unordered_map<address_range32, section_storage_type*> m_flush_always_cache;
+#ifdef RPCS3_UWP
+		// RSX thread only, owned by the same context as the attachment.
+		// Remember exact ranges, never pointers into recycled cache storage.
+		address_range32 m_uwp_inputs[rsx::limits::color_buffers_count]{};
+		u32 m_uwp_input_count = 0;
+#endif
 		u64 m_flush_always_update_timestamp = 0;
 
 		//Memory usage
@@ -2036,6 +2042,37 @@ namespace rsx
 
 			return nullptr;
 		}
+
+#ifdef RPCS3_UWP
+		// Use the ordinary framebuffer path (including format conversion,
+		// tiling and protection), without changing the global WCB policy.
+		template <typename Surface>
+		void uwp_lock_input(commandbuffer_type& cmd, Surface* image, const address_range32& range,
+			u16 width, u16 height, u32 pitch)
+		{
+			ensure(m_uwp_input_count < rsx::limits::color_buffers_count);
+			std::lock_guard lock(m_cache_mutex);
+			lock_memory_region_impl(cmd, image, range, true, width, height, pitch, image);
+			m_uwp_inputs[m_uwp_input_count++] = range;
+		}
+
+		void uwp_retire_inputs()
+		{
+			if (!m_uwp_input_count) return;
+			std::lock_guard lock(m_cache_mutex);
+			for (u32 i = 0; i < m_uwp_input_count; ++i)
+			{
+				// A guest write or a superseding surface may already have
+				// invalidated the section. Only demote live, exact matches.
+				const auto it = m_flush_always_cache.find(m_uwp_inputs[i]);
+				if (it == m_flush_always_cache.end()) continue;
+				auto& section = *it->second;
+				update_flush_always_cache(section, false);
+				section.set_memory_read_flags(memory_read_flags::flush_once, false);
+			}
+			m_uwp_input_count = 0;
+		}
+#endif
 
 		template <typename ...FlushArgs, typename ...Args>
 		void lock_memory_region(commandbuffer_type& cmd, image_storage_type* image, const address_range32& rsx_range, bool is_active_surface, u16 width, u16 height, u32 pitch, Args&&... extras)

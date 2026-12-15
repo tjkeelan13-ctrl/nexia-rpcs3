@@ -2518,6 +2518,8 @@ namespace uwp_frontend
 					"Adaptive helps waiting workers and can release idle shaders under memory pressure on the US Special Edition disc in Low latency. Classic restores .67 scheduling on the next launch."),
 				local_choice("LBP1 glass", uwp_output::classic_lbp1, uwp_output::classic_glass_marker, "Normal", "Classic",
 					"Normal uses the improved Pod and bubble reflections on US disc BCUS98148 at 100% scale. Classic restores the earlier lighting. Applies on the next launch."),
+				local_choice("LBP1 particles", uwp_output::classic_effects, uwp_output::classic_effects_marker, "Synced", "Classic",
+					"Synced lets the game read updated effect buffers on US disc BCUS98148 at 100% scale. Classic restores .72 behavior. Applies on the next launch. Glass stays independent."),
 				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,
 					[] { return std::string(uwp_recovery::label(uwp_recovery::selected.load())); }},
 				{"Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "100 ms absorbs short delays in speech and music. Try 150 ms for persistent cuts or 34 ms for lower latency."},

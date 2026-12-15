@@ -17,6 +17,8 @@ namespace uwp_pacing
 		std::array<slot, 16> slots{};
 		std::atomic<tick> next{};
 		std::atomic<value> scans{}, advanced{}, wakes{};
+		alignas(64) std::atomic<value> timed_scans{}, timed_advanced{}, timed_wakes{};
+		alignas(64) std::atomic<value> timed{}, timed_30{}, timed_pending{}, timed_repeat{}, timed_late{}, timed_monitor{};
 
 		// A collision just leaves the normal wait path in charge. The low
 		// 32 stamp bits include both notifier generations. A wrap can at
@@ -37,14 +39,14 @@ namespace uwp_pacing
 			~parked() { if (entry) entry->key.store(0, std::memory_order_release); }
 		};
 
-		// The caller samples every 16th zero-duration yield. Share one scan
-		// per 50 us across PPUs and stop after the first actual wake.
+		// Repeated short sleeps and every 16th zero-duration yield share
+		// one scan per 50 us across PPUs. Stop at the first actual wake.
 		template<typename Load, typename Notify>
-		void poll(tick now, Load load, Notify notify)
+		bool poll(tick now, Load load, Notify notify, bool positive = false)
 		{
 			tick due = next.load(std::memory_order_relaxed);
-			if (now < due || !next.compare_exchange_strong(due, now + 50, std::memory_order_relaxed)) return;
-			const auto first = scans.fetch_add(1, std::memory_order_relaxed);
+			if (now < due || !next.compare_exchange_strong(due, now + 50, std::memory_order_relaxed)) return false;
+			const auto first = (positive ? timed_scans : scans).fetch_add(1, std::memory_order_relaxed);
 			for (value i = 0; i < slots.size(); ++i)
 			{
 				auto& s = slots[(i + first) % slots.size()];
@@ -55,20 +57,52 @@ namespace uwp_pacing
 				const auto current = static_cast<value>(load(line));
 				if ((current & 127) || !((current ^ stamp) & ~127u) ||
 					s.key.load(std::memory_order_acquire) != key) continue;
-				advanced.fetch_add(1, std::memory_order_relaxed);
+				(positive ? timed_advanced : advanced).fetch_add(1, std::memory_order_relaxed);
 				if (notify(line, stamp))
 				{
-					wakes.fetch_add(1, std::memory_order_relaxed);
+					(positive ? timed_wakes : wakes).fetch_add(1, std::memory_order_relaxed);
 					break;
 				}
+			}
+			return true;
+		}
+
+		template<typename Acquire, typename Notify>
+		bool poll_guest(tick now, bool positive, Acquire acquire, Notify notify)
+		{
+			return poll(now, [&](value line) { return acquire(line).load(); },
+				[&](value line, value stamp)
+				{
+					if (auto* flag = notify(line, stamp, true))
+					{
+						flag->notify_all();
+						return true;
+					}
+					return false;
+				}, positive);
+		}
+
+		void record_timer(tick request, tick elapsed, bool pending, bool repeated, bool monitored)
+		{
+			timed.fetch_add(1, std::memory_order_relaxed);
+			if (request == 30) timed_30.fetch_add(1, std::memory_order_relaxed);
+			if (pending) timed_pending.fetch_add(1, std::memory_order_relaxed);
+			if (repeated)
+			{
+				timed_repeat.fetch_add(1, std::memory_order_relaxed);
+				if (elapsed >= request + 32) timed_late.fetch_add(1, std::memory_order_relaxed);
+				if (monitored) timed_monitor.fetch_add(1, std::memory_order_relaxed);
 			}
 		}
 	};
 
 	inline yield_observer yielded;
 
-	inline std::array<std::uint32_t, 3> yield_snapshot()
+	inline std::array<std::uint32_t, 12> yield_snapshot()
 	{
-		return { yielded.scans.load(), yielded.advanced.load(), yielded.wakes.load() };
+		return { yielded.scans.load(), yielded.advanced.load(), yielded.wakes.load(),
+			yielded.timed.load(), yielded.timed_30.load(), yielded.timed_pending.load(), yielded.timed_repeat.load(),
+			yielded.timed_late.load(), yielded.timed_monitor.load(),
+			yielded.timed_scans.load(), yielded.timed_advanced.load(), yielded.timed_wakes.load() };
 	}
 }

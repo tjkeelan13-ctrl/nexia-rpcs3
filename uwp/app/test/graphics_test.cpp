@@ -125,6 +125,40 @@ static void test_input_trace()
 	trace.begin("BCUS98148");
 	get();
 	assert(!t.binds && !t.reads && !trace.targets[1].reads && !trace.dropped);
+
+	constexpr unsigned base = 0xc0080000u;
+	const auto select = [&] { return trace.writeback(base, 256, 128, 1024, 4, 8); };
+	trace.bind(base, 256, 128, 1024, 4, 8, false);
+	assert(select() && t.protected_binds == 1 && !t.queued);
+	assert(trace.writeback(0xcff80000u, 512, 256, 2048, 4, 8));
+	assert(!trace.writeback(0xcff80001u, 512, 256, 2048, 4, 8));
+	assert(!trace.writeback(0xfff80000u, 512, 256, 2048, 4, 8));
+	assert(!trace.writeback(0x30308000, 256, 128, 1024, 4, 8));
+	assert(!trace.writeback(base, 512, 128, 2048, 4, 8));
+	assert(!trace.writeback(base, 256, 128, 2048, 4, 8));
+	assert(!trace.writeback(base, 256, 128, 1024, 2, 8));
+	assert(!trace.writeback(base, 256, 128, 1024, 4, 9));
+	trace.download(base, 128 * 1024, 1024, false);
+	trace.download(base + 65536, 65536, 1024, true);
+	trace.download(base + 65536, 65537, 1024, true);
+	trace.download(base, 1, 2048, true);
+	trace.download(base, 0, 1024, true);
+	trace.read_fault(base, true, false);
+	trace.read_fault(base + 1, false, true);
+	trace.read_fault(base + 131071, false, false);
+	trace.read_fault(base + 131072, true, false);
+	trace.bind(base, 256, 128, 1024, 4, 8, true);
+	trace.read_fault(base, true, false);
+	assert(t.spu_faults == 1 && t.ppu_faults == 1 && t.other_faults == 1);
+	trace.download(base, 1024, 1024, true);
+	assert(t.queued == 2 && t.tiled == 1 && !trace.targets[1].queued);
+	trace.begin("BCUS98148", true);
+	assert(!select() && trace.enabled && !t.queued && !t.tiled && !t.protected_binds);
+	assert(!t.spu_faults && !t.ppu_faults && !t.other_faults);
+	trace.begin("BCUS98148");
+	assert(select()); // Selection is independent of the diagnostic capacity.
+	trace.begin("BCUS98372");
+	assert(!select() && !trace.enabled && !trace.sync_inputs);
 }
 
 static void test_texture_protection()

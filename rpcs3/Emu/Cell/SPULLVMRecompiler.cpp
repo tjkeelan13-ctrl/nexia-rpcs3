@@ -51,6 +51,7 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
 #include <llvm/Target/TargetMachine.h>
 #endif
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/PostDominators.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Verifier.h>
@@ -149,6 +150,49 @@ namespace
 
 class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 {
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+	// Match SHUFB against the original CB*/CH*/CW*/CD* mask first. Only
+	// after translation, lower surviving variable inserts in both the mask
+	// and the data to a register blend. AVX2 otherwise spills the vector,
+	// writes a narrow lane and immediately reloads the entire stack slot.
+	static void lower_spu_dynamic_inserts(llvm::Function& function)
+	{
+		for (auto& block : function)
+		{
+			for (auto it = block.begin(); it != block.end();)
+			{
+				auto* ins = llvm::dyn_cast<llvm::InsertElementInst>(&*it++);
+				if (!ins || ins->use_empty()) continue;
+
+				auto* type = llvm::dyn_cast<llvm::FixedVectorType>(ins->getType());
+				if (!type) continue;
+				const auto lanes = type->getNumElements();
+				auto* element = type->getElementType();
+				if ((lanes != 2 && lanes != 4 && lanes != 8 && lanes != 16) || !element->isIntegerTy(128 / lanes)) continue;
+
+				// Only touch a known, in-range SPU lane. Keep immediates and
+				// unrecognized index expressions on the ordinary LLVM path.
+				auto* index = llvm::dyn_cast<llvm::BinaryOperator>(ins->getOperand(2));
+				if (!index || index->getOpcode() != llvm::Instruction::And || !index->getType()->isIntegerTy(32)) continue;
+				auto* limit = llvm::dyn_cast<llvm::ConstantInt>(index->getOperand(1));
+				if (!limit || !limit->equalsInt(lanes - 1)) continue;
+
+				llvm::IRBuilder<> ir(ins);
+				llvm::SmallVector<llvm::Constant*, 16> order;
+				for (unsigned lane = 0; lane < lanes; ++lane)
+					order.push_back(llvm::ConstantInt::get(element, lane));
+
+				auto* indices = ir.CreateVectorSplat(lanes, ir.CreateZExtOrTrunc(index, element));
+				auto* mask = ir.CreateICmpEQ(indices, llvm::ConstantVector::get(order));
+				auto* values = ir.CreateVectorSplat(lanes, ins->getOperand(1));
+				ins->replaceAllUsesWith(ir.CreateSelect(mask, values, ins->getOperand(0)));
+				ins->eraseFromParent();
+				uwp_spu::blends.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	}
+#endif
+
 	struct optimization_passes
 	{
 		// Analysis managers must be destroyed in reverse proxy order.
@@ -4262,6 +4306,10 @@ public:
 		for (const auto& func : m_functions)
 		{
 			const auto f = func.second.fn ? func.second.fn : func.second.chunk;
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+			if (m_use_avx && !m_use_avx512 && utils::has_avx2())
+				lower_spu_dynamic_inserts(*f);
+#endif
 			passes.fpm.run(*f, passes.fam);
 		}
 #ifdef RPCS3_UWP
@@ -5820,6 +5868,21 @@ public:
 
 					u32 stride = 16;
 
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+					// Use unaligned AVX loads and stores for short, constant-size GETs
+					// even if LLVM cannot prove the local-store address is aligned.
+					const bool fixed_get = m_use_avx && !must_use_cpp_functions &&
+						(cmd == MFC_GET_CMD || cmd == MFC_GETB_CMD || cmd == MFC_GETF_CMD) &&
+						csize >= 32 && csize <= 512 && !(csize % 16);
+					if (fixed_get)
+					{
+						uwp_spu::short_gets.fetch_add(1, std::memory_order_relaxed);
+						if (csize % 32) uwp_spu::tail_gets.fetch_add(1, std::memory_order_relaxed);
+					}
+#else
+					constexpr bool fixed_get = false;
+#endif
+
 #ifdef ARCH_X64
 					// Check if the LS address is constant and 256 bit aligned
 					u64 clsa = umax;
@@ -5829,7 +5892,7 @@ public:
 						clsa = ci->getZExtValue();
 					}
 
-					if (m_use_avx && csize >= 32 && !(clsa % 32))
+					if (fixed_get || (m_use_avx && csize >= 32 && !(clsa % 32)))
 					{
 						vtype = get_type<u8[32]>();
 						stride = 32;
@@ -5841,21 +5904,17 @@ public:
 						// Generate single copy operation
 						m_ir->CreateStore(m_ir->CreateLoad(vtype, src), dst);
 					}
-					else if (csize <= stride * 16 && !(csize % 32))
+					else if (fixed_get || (csize <= stride * 16 && !(csize % 32)))
 					{
+						const llvm::MaybeAlign alignment{fixed_get ? 1u : 16u};
 						// Generate fixed sequence of copy operations
 						for (u32 i = 0; i < csize; i += stride)
 						{
 							const auto _src = _ptr(src, i);
 							const auto _dst = _ptr(dst, i);
-							if (csize - i < stride)
-							{
-								m_ir->CreateStore(m_ir->CreateLoad(get_type<u8[16]>(), _src), _dst);
-							}
-							else
-							{
-								m_ir->CreateAlignedStore(m_ir->CreateAlignedLoad(vtype, _src, llvm::MaybeAlign{16}), _dst, llvm::MaybeAlign{16});
-							}
+							// A final quadword must not touch bytes beyond the guest buffer.
+							const auto chunk = csize - i < stride ? get_type<u8[16]>() : vtype;
+							m_ir->CreateAlignedStore(m_ir->CreateAlignedLoad(chunk, _src, alignment), _dst, alignment);
 						}
 					}
 					else if (csize)

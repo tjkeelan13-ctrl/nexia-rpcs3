@@ -70,6 +70,9 @@ namespace uwp_spu
 	inline std::atomic<mode> selected{mode::gameplay}, last_mode{mode::gameplay};
 	inline std::atomic<bool> building{false}, measured{false};
 	inline std::atomic<std::uint32_t> built{}, cached{}, elapsed_ms{}, peak{}, active{};
+	// Translation sites, counted once while emitting IR, never in the
+	// generated machine code. Replaying a cached object still builds IR.
+	inline std::atomic<std::uint32_t> blends{}, short_gets{}, tail_gets{};
 
 	// Nexia has historically saved Automatic as six (the XMB/PPU ceiling).
 	// A newly selected manual limit is distinguishable via this preference.

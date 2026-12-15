@@ -6,6 +6,15 @@
 static void check_reservation_pressure()
 {
 	using namespace uwp_pacing;
+	const auto before = assist_snapshot();
+	record_lr_park(true, 999, true);
+	record_lr_park(true, 1'000, true);
+	record_lr_park(true, 2'010, false);
+	record_lr_park(false, 4'000, true);
+	record_lr_park(true, static_cast<us>(-1), true);
+	const auto after = assist_snapshot();
+	assert(after[label_parks] - before[label_parks] == 2 && after[other_parks] - before[other_parks] == 1);
+	assert(after[label_unchanged] - before[label_unchanged] == 1 && after[label_park_time] - before[label_park_time] == 3'010);
 	standard = true;
 	begin("ANOTHER", "");
 	for (word i = 0; i < 8; ++i) label_pressure.observe(50'000);
@@ -302,6 +311,60 @@ static void check_lbp2_assist()
 	assert(!assist_lbp2 && !signal_pending() && !active);
 }
 
+static void check_short_polls()
+{
+	using namespace uwp_pacing;
+	sleep_budget timer;
+	assert(!timer.repeated(1));
+	timer.finish_poll(1, 30, 90);
+	assert(timer.repeated(92) && !timer.allow(92, 30, 500, true, true, true));
+	timer.finish_poll(92, 30, 61);
+	assert(!timer.allow(154, 30, 500, true, true, true));
+	timer.finish_poll(154, 30, 62);
+	assert(!timer.allow(217, 30, 500, true, true));
+	assert(!timer.allow(217, 30, 500, false, true, true));
+	assert(!timer.allow(217, 30, 500, true, false, true));
+	assert(!timer.allow(217, 30, 600, true, true, true));
+	assert(!timer.allow(217, 101, 500, true, true, true));
+	assert(!timer.repeated(215) && timer.repeated(366) && !timer.repeated(367));
+	for (us now = 217; now < 217 + 33 * 31; now += 31)
+	{
+		assert(timer.allow(now, 30, 500, true, true, true));
+		timer.finish_poll(now, 30, 30);
+	}
+	assert(!timer.allow(1240, 30, 500, true, true, true));
+	assert(timer.remaining == 1010 && timer.allow(1240, 1000, 500, true, true));
+	timer.finish_poll(2000, 30, 30);
+	assert(!timer.poll_late_until);
+	timer.finish_poll(2031, 30, 62);
+	timer.poll_end = 2093 + 33'333;
+	assert(!timer.allow(timer.poll_end, 30, 500, true, true, true));
+
+	yield_observer observer;
+	yield_observer::parked parked(observer, 0, 128, 256, true);
+	std::atomic<us> stamp{384};
+	struct flag_t { unsigned n{}; void notify_all() { ++n; } } flag;
+	auto acquire = [&](word a) -> auto& { assert(a == 128); return stamp; };
+	auto notify = [&](word a, us old, bool delayed)
+	{
+		assert(a == 128 && old == 256 && delayed);
+		return &flag;
+	};
+	assert(observer.poll_guest(1, false, acquire, notify));
+	assert(!observer.poll_guest(50, true, acquire, notify));
+	assert(observer.poll_guest(51, true, acquire, notify));
+	assert(!observer.poll_guest(100, false, acquire, notify));
+	stamp = 256;
+	assert(observer.poll_guest(101, true, acquire, notify));
+	assert(flag.n == 2 && observer.scans == 1 && observer.timed_scans == 2);
+	assert(observer.timed_advanced == 1 && observer.timed_wakes == 1 && observer.wakes == 1);
+	observer.record_timer(30, 62, true, true, false);
+	observer.record_timer(30, 61, true, true, true);
+	observer.record_timer(70, 140, false, false, false);
+	assert(observer.timed == 3 && observer.timed_30 == 2 && observer.timed_pending == 2);
+	assert(observer.timed_repeat == 2 && observer.timed_late == 1 && observer.timed_monitor == 1);
+}
+
 static void check_yield_observer()
 {
 	using observer = uwp_pacing::yield_observer;
@@ -349,13 +412,91 @@ static void check_yield_observer()
 	assert(test.scans == 5 && test.advanced == 1);
 }
 
+static void check_line_monitor()
+{
+	using namespace uwp_pacing;
+	using status = reservation_assist::line_status;
+	reservation_assist a;
+	std::atomic<us> slots[4]{};
+	us now = 100;
+	word turns = 0, passes = 0;
+	bool pressure = true;
+	status result = status::same;
+	const auto sample = [] { return assist_snapshot(); };
+	const auto initial = sample();
+	const auto timer = [&] { return now; };
+	const auto pending = [&](us) { return pressure; };
+	const auto probe = [&] { return result; };
+	const auto scan = [&] { ++passes; };
+	const auto run = [&](auto monitor, word line = 128)
+	{
+		return a.observe_line(line, slots, timer, pending, probe, monitor, scan);
+	};
+	const auto unexpected = [](word) { assert(false); };
+	slots[0] = 129;
+	slots[1] = 4; // LV2 cleared the address, readers still deregistering
+	assert(!run(unexpected));
+	slots[1] = 257;
+	assert(!run(unexpected, 0) && !run(unexpected, 129) && !run(unexpected, 384));
+	pressure = false;
+	assert(!run(unexpected));
+	pressure = true;
+	a.owned.test_and_set();
+	assert(!run(unexpected));
+	a.owned.clear();
+	// A plain write to the second half well past one timer tick, with
+	// no generation or notifier change. Peer checks remain bounded.
+	assert(run([&](word offset)
+	{
+		assert(!run(unexpected));
+		assert(offset == (turns & 1u) * 64u);
+		now += a.line_slice;
+		if (++turns == 56) result = status::data;
+	}));
+	assert(turns == 56 && passes == 14);
+	assert(sample()[line_data_only] == initial[line_data_only] + 1);
+	assert(sample()[line_elapsed_us] == initial[line_elapsed_us] + 1792);
+	result = status::same;
+	assert(run([&](word offset) { assert(!offset); result = status::metadata; }));
+	assert(sample()[line_data_only] == initial[line_data_only] + 1);
+	assert(sample()[line_resumes] == initial[line_resumes] + 2);
+	// An invalid mapping routes to validation without arming a monitor.
+	result = status::retry;
+	assert(run(unexpected));
+	assert(sample()[line_checks] == initial[line_checks] + 2);
+	result = status::same;
+	turns = 0;
+	assert(!run([&](word) { ++turns; pressure = false; }));
+	assert(turns == 1 && passes == 14);
+	pressure = true;
+	assert(!run([&](word) { ++turns; a.reset(); }));
+	assert(turns == 2);
+	// Frozen clock and immediate returns cannot exhaust the host. A
+	// shared line with two readers also qualifies without other slots.
+	slots[0] = (1ull << 32) | 130;
+	slots[1] = 0;
+	turns = passes = 0;
+	const auto spurious = [&](word) { ++turns; };
+	assert(!run(spurious) && turns == a.line_turns);
+	for (word i = 1; i <= a.line_credits / a.line_turns; ++i) assert(!run(spurious));
+	assert(turns == a.line_credits && !a.line_left);
+	assert(!run(unexpected) && sample()[line_budget_skips] == initial[line_budget_skips] + 1);
+	now += 33'333;
+	assert(!run([&](word) { now += 13'000; }));
+	assert(!a.line_left);
+	a.reset();
+	assert(!run(spurious) && a.line_left == a.line_credits - a.line_turns);
+}
+
 int main()
 {
+	check_line_monitor();
 	check_yield_observer();
 	check_reservation_pressure();
 	check_shared_relay();
 	check_reclaimed_time();
 	check_lbp2_waiters();
+	check_short_polls();
 	check_lbp2_progress();
 	check_lbp2_assist();
 	{

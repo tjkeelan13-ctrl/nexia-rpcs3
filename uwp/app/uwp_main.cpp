@@ -784,7 +784,7 @@ namespace
 		{
 			uwp_rsx::lbp1_glass = uwp_output::paired_glass(Emu.GetTitleID(), uwp_output::classic_lbp1.load());
 			uwp_rsx::texture_watches.begin(Emu.GetTitleID());
-			uwp_rsx::inputs.begin(Emu.GetTitleID());
+			uwp_rsx::inputs.begin(Emu.GetTitleID(), uwp_output::classic_effects.load());
 			rsx::create_render_thread(ar);
 		};
 		g_emu_callbacks.close_gs_frame = []() {};
@@ -835,19 +835,28 @@ namespace
 			// The core has joined the guest threads and destroyed the renderer.
 			if (auto& trace = uwp_rsx::inputs; trace.enabled.exchange(false))
 			{
-				unsigned matched = 0, shown = 0;
+				unsigned matched = 0, shown = 0, other = 0;
 				for (const auto& t : trace.targets)
 				{
 					if (!t.binds) continue;
 					const unsigned gets = t.reads.load();
 					matched += gets != 0;
-					if (!gets && (t.width % 256 || t.height % 128 || shown++ >= 8)) continue;
-					sys_log.notice("UWP RSX input: %s %ux%u pitch=%u format=0x%x local=%u binds=%u SPU GETs=%u sampled zero=%u uniform nonzero=%u",
+					if (!gets && !t.protected_binds.load() && !t.queued.load())
+					{
+						if (t.width % 256 || t.height % 128)
+						{
+							if (t.base >= 0xc0000000u || t.binds < 8 || other++ >= 8) continue;
+						}
+						else if (shown++ >= 8) continue;
+					}
+					sys_log.notice("UWP RSX input: %s %ux%u pitch=%u format=0x%x local=%u binds=%u SPU GETs=%u sampled zero=%u uniform nonzero=%u protected=%u downloads queued=%u tiled=%u read faults SPU/PPU/other=%u/%u/%u",
 						t.blit ? "blit" : "color", t.width, t.height, t.pitch, t.format,
 						static_cast<unsigned>(t.base >= 0xc0000000u), t.binds, gets,
-						t.zero_samples.load(), t.uniform_samples.load());
+						t.zero_samples.load(), t.uniform_samples.load(), t.protected_binds.load(), t.queued.load(), t.tiled.load(),
+						t.spu_faults.load(), t.ppu_faults.load(), t.other_faults.load());
 				}
-				sys_log.notice("UWP RSX input: ranges with SPU GETs=%u untracked binds at capacity=%u", matched, trace.dropped);
+				sys_log.notice("UWP RSX input: ranges with SPU GETs=%u untracked binds at capacity=%u mode=%s",
+					matched, trace.dropped, trace.sync_inputs ? "Synced" : "Classic");
 			}
 			if (auto& watches = uwp_rsx::texture_watches; watches.enabled.exchange(false))
 			{
@@ -874,6 +883,8 @@ namespace
 			g_frame_ready.notify_all();
 			uwp_graphics::slow_readback = false;
 			uwp_spu::building = false;
+			sys_log.notice("UWP SPU translation sites: %u register blends, %u short GETs, %u with 16-byte tail",
+				uwp_spu::blends.exchange(0), uwp_spu::short_gets.exchange(0), uwp_spu::tail_gets.exchange(0));
 			sys_log.notice("UWP: session retired (SPU workers %u, pipeline jobs %u)", uwp_spu::active.load(), uwp_work::busy.load());
 			if (g_state != shell_state::failed)
 				g_state = shell_state::finished;
@@ -1242,6 +1253,7 @@ namespace
 			uwp_pacing::standard = fs::is_file(g_local_dir + "lbp_standard_pacing");
 			uwp_pacing::classic_lbp2 = fs::is_file(g_local_dir + "lbp2_classic");
 			uwp_output::classic_lbp1 = fs::is_file(g_local_dir + uwp_output::classic_glass_marker);
+			uwp_output::classic_effects = fs::is_file(g_local_dir + uwp_output::classic_effects_marker);
 			{
 				fs::file setting{g_local_dir + "audio_recovery"};
 				uwp_recovery::selected = uwp_recovery::parse(setting && setting.size() <= 16 ? setting.to_string() : "");
@@ -1758,8 +1770,16 @@ namespace
 			sys_log.always()("UWP SPU relay (30 s): %u reclaimed slices, %u peer checks, %u peer wakes, %u throttled, %u yield scans, %u changed, %u yield wakes",
 				stats[uwp_pacing::reclaimed_slices], stats[uwp_pacing::relay_checks], stats[uwp_pacing::relay_wakes],
 				stats[uwp_pacing::relay_limited], poll[0], poll[1], poll[2]);
+			sys_log.always()("UWP SPU data (30 s): %u checks, %u resumes, %u data only, %u scans, %u us elapsed, %u budget skips",
+				stats[uwp_pacing::line_checks], stats[uwp_pacing::line_resumes], stats[uwp_pacing::line_data_only],
+				stats[uwp_pacing::line_scans], stats[uwp_pacing::line_elapsed_us], stats[uwp_pacing::line_budget_skips]);
+			sys_log.always()("UWP SPU LR parks >=1 ms (30 s): %u during label wait, %u us total, %u unchanged notifier, %u other starts",
+				stats[uwp_pacing::label_parks], stats[uwp_pacing::label_park_time], stats[uwp_pacing::label_unchanged],
+				stats[uwp_pacing::other_parks]);
 			sys_log.always()("UWP optimizer (30 s): %u queued, %u optimized, %u new memory waits, %u still waiting",
 				optim.queued, optim.optimized, optim.stalls, optim.waiting);
+			sys_log.always()("UWP short PPU sleeps (30 s): %u at 1-100 us, %u at 30 us, %u adaptive pending, %u repeated (%u late by >=32 us, %u monitored), %u scans, %u changed, %u wakes",
+				poll[3], poll[4], poll[5], poll[6], poll[7], poll[8], poll[9], poll[10], poll[11]);
 		}
 		const auto csv = uwp_guest_trace::csv(rows, truncated);
 		const bool saved = fs::write_file(folder + "guest-trace.csv", fs::rewrite, csv);

@@ -188,10 +188,23 @@ namespace uwp_pacing
 		cooldown_skips, redirected_checks, redirected_hits, registry_retries, registry_recovered,
 		generation_retries, generation_hits, direct_monitors, direct_changes, budget_skips,
 		reclaimed_slices, relay_checks, relay_wakes, relay_limited,
+		line_checks, line_resumes, line_data_only, line_scans, line_elapsed_us, line_budget_skips,
+		label_parks, label_park_time, label_unchanged, other_parks,
 		stat_count
 	};
 	using assist_sample = std::array<word, stat_count>;
 	inline std::array<std::atomic<word>, stat_count> assist_counts{};
+	// Charge each long pure LR park to the phase where it started.
+	// Wall time can overlap across workers. A missing notifier change is
+	// only a hint, since callbacks can return early on a data-only write.
+	inline void record_lr_park(bool pending, us elapsed, bool unchanged)
+	{
+		if (elapsed < 1'000 || elapsed > 30'000'000) return;
+		assist_counts[pending ? label_parks : other_parks].fetch_add(1, std::memory_order_relaxed);
+		if (!pending) return;
+		assist_counts[label_park_time].fetch_add(static_cast<word>(elapsed), std::memory_order_relaxed);
+		if (unchanged) assist_counts[label_unchanged].fetch_add(1, std::memory_order_relaxed);
+	}
 	inline assist_sample assist_snapshot()
 	{
 		assist_sample out{};
@@ -247,6 +260,11 @@ namespace uwp_pacing
 		std::atomic<us> next_prompt{}, next_relay{};
 		std::atomic<word> generation{};
 		word observed{};
+		struct release_guard
+		{
+			std::atomic_flag& flag;
+			~release_guard() { flag.clear(std::memory_order_release); }
+		};
 
 		// The worker owning the flag resets its budget on the next use.
 		void reset()
@@ -288,16 +306,98 @@ namespace uwp_pacing
 				assist_counts[relay_wakes].fetch_add(1, std::memory_order_relaxed);
 		}
 
+		// A plain store may leave the generation and notifier unchanged. On
+		// hosts without the dedicated LR checker, one registered waiter can
+		// monitor its *own* two cache lines and check peers before parking.
+		// Never retain a guest pointer, line number or data beyond the call.
+		enum class line_status { same, metadata, data, retry };
+		static constexpr word line_slice = 32;
+		static constexpr word line_turns = 64; // up to 2.048 ms per park
+		static constexpr word line_credits = 12'000 / line_slice; // shared across SPUs
+		us line_refill{};
+		word line_left{}, line_epoch{};
+
+		template<typename Slots, typename Clock, typename Pending, typename Probe, typename Monitor, typename Scan>
+		bool observe_line(word line, const Slots& slots, Clock clock, Pending pending, Probe probe, Monitor monitor, Scan scan)
+		{
+			if (!line || (line & 127u) || owned.test(std::memory_order_relaxed) ||
+				owned.test_and_set(std::memory_order_acquire)) return false;
+			release_guard guard{owned};
+			const us start = clock();
+			if (!pending(start)) return false;
+			const word epoch = generation.load(std::memory_order_relaxed);
+			if (epoch != line_epoch || start >= line_refill)
+			{
+				line_epoch = epoch;
+				line_left = line_credits;
+				line_refill = start + 33'333;
+			}
+			if (!line_left)
+			{
+				assist_counts[line_budget_skips].fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
+			bool registered = false;
+			word readers = 0;
+			for (const auto& slot : slots)
+			{
+				const word entry = static_cast<word>(slot.load());
+				if (!(entry & ~127u) || !(entry & 127u)) continue;
+				registered |= (entry & ~127u) == line;
+				readers += entry & 127u;
+				if (registered && readers >= 2) break;
+			}
+			if (!registered || readers < 2) return false;
+
+			const word limit = std::min(line_left, line_turns);
+			const us until = std::min(line_refill, start + limit * line_slice);
+			word turns = 0, passes = 0;
+			auto status = line_status::same;
+			for (; turns < limit; )
+			{
+				const us now = clock();
+				if (now + line_slice > until || epoch != generation.load(std::memory_order_relaxed) || !pending(now)) break;
+				status = probe();
+				if (status != line_status::same) break;
+				// Pay even on a spurious or immediate return. Alternate the
+				// host half being watched, always comparing all 128 bytes.
+				--line_left;
+				monitor((turns++ & 1u) * 64u);
+				status = probe();
+				const us after = clock();
+				if ((status == line_status::data || (status == line_status::same && !(turns & 3u))) &&
+					after < until && epoch == generation.load(std::memory_order_relaxed) && pending(after))
+				{
+					scan();
+					++passes;
+					if (status == line_status::same) status = probe();
+				}
+				if (status != line_status::same) break;
+			}
+			if (turns)
+			{
+				const us elapsed = clock() - start;
+				// Scheduler delays and peer checks can cost more than the
+				// requested waits. Debit any overrun from this window too.
+				const us charged = turns * line_slice;
+				if (elapsed > charged)
+					line_left -= static_cast<word>(std::min<us>(line_left, 1 + (elapsed - charged - 1) / line_slice));
+				assist_counts[line_checks].fetch_add(1, std::memory_order_relaxed);
+				if (status == line_status::data || status == line_status::metadata)
+					assist_counts[line_resumes].fetch_add(1, std::memory_order_relaxed);
+				if (status == line_status::data) assist_counts[line_data_only].fetch_add(1, std::memory_order_relaxed);
+				assist_counts[line_scans].fetch_add(passes, std::memory_order_relaxed);
+				assist_counts[line_elapsed_us].fetch_add(static_cast<word>(elapsed), std::memory_order_relaxed);
+			}
+			return status != line_status::same;
+		}
+
 		template<typename Clock, typename Pending, typename Changed, typename Monitor, typename Scan>
 		bool check(word line, Clock clock, Pending pending, Changed changed, Monitor monitor, Scan scan, us stamp = 0)
 		{
 			if (!line || !pending() || owned.test(std::memory_order_relaxed) ||
 				owned.test_and_set(std::memory_order_acquire)) return false;
-			struct release_guard
-			{
-				std::atomic_flag& flag;
-				~release_guard() { flag.clear(std::memory_order_release); }
-			} guard{owned};
+			release_guard guard{owned};
 			const word epoch = generation.load(std::memory_order_relaxed);
 			if (epoch != observed)
 			{
@@ -594,18 +694,33 @@ namespace uwp_pacing
 	struct sleep_budget
 	{
 		us refill{}, remaining{}, late_until{};
+		us poll_end{}, poll_late_until{};
 		void late(us now) { late_until = now + 250'000; }
-		bool allow(us now, us request, us quantum, bool hardware, bool pending)
+		bool repeated(us start) const
 		{
-			if (!pending || !hardware || quantum != 500 || !request || request > 1'000 ||
-				(request <= quantum && now >= late_until))
-				return false;
+			return poll_end && start >= poll_end && start - poll_end <= 150;
+		}
+		void finish_poll(us start, us request, us elapsed)
+		{
+			// Forget previous bursts after a gap. A single ordinary sleep
+			// cannot arm the monitor for a different burst.
+			if (!repeated(start)) poll_late_until = 0;
+			else if (elapsed >= request + 32) poll_late_until = start + elapsed + 33'333;
+			poll_end = start + elapsed;
+		}
+		bool allow(us now, us request, us quantum, bool hardware, bool pending, bool polling = false)
+		{
+			if (!pending || !hardware || quantum != 500 || !request || request > 1'000) return false;
+			const bool short_poll = request <= quantum && now >= late_until;
+			if (short_poll && (!polling || request > 100 || now >= poll_late_until || !repeated(now))) return false;
 			if (now >= refill)
 			{
 				refill = now + 33'333;
 				remaining = now < late_until ? 4'000 : 2'000;
 			}
-			if (remaining < request) return false;
+			// Share the original budget. Keep at least 1 ms available to
+			// longer sleeps when only a short polling burst was late.
+			if (remaining < request + (short_poll ? 1'000 : 0)) return false;
 			remaining -= request;
 			return true;
 		}

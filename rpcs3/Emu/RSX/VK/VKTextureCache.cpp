@@ -8,6 +8,7 @@
 #include "util/asm.hpp"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_rsx_transfer.h"
+#include "uwp/app/uwp_rsx_inputs.h"
 #endif
 
 namespace vk
@@ -430,6 +431,10 @@ namespace vk
 
 		// Set cb flag for queued dma operations
 		cmd.set_flag(vk::command_buffer::cb_has_dma_transfer);
+#ifdef RPCS3_UWP
+		if (get_context() == rsx::texture_upload_context::framebuffer_storage)
+			uwp_rsx::inputs.download(valid_range.start, valid_range.length(), pitch, require_tiling);
+#endif
 
 		if (get_context() == rsx::texture_upload_context::dma)
 		{
