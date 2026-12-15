@@ -2,14 +2,21 @@
 
 #include <atomic>
 #include <cstdint>
+#include <string_view>
 
 namespace uwp_output
 {
 	// Set once before starting either shell. Changing the saved preference
 	// must never resize the Vulkan and XAML swapchains independently.
 	inline std::atomic<bool> prefer_1080p{};
-	// Sampled before the render thread starts, never mid-frame.
-	inline std::atomic<bool> try_lbp1_glass{};
+	// .68 and .69 stored only a positive opt-in. A separate opt-out
+	// keeps both existing opt-ins and new installs on Normal.
+	inline constexpr char classic_glass_marker[] = "lbp1_classic";
+	inline std::atomic<bool> classic_lbp1{};
+	inline constexpr bool paired_glass(std::string_view title, bool classic)
+	{
+		return !classic && title == "BCUS98148";
+	}
 	struct dimensions
 	{
 		std::uint32_t width, height;

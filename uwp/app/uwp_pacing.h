@@ -147,7 +147,12 @@ namespace uwp_pacing
 	// single already waiting SPU recheck registered lines between short
 	// hardware waits. The original notification and LR checks remain final.
 	inline std::atomic<bool> classic_lbp2{}, assist_lbp2{};
-	enum assist_stat : unsigned { attempts, ready, scans, elapsed_us, stamp_wakes, stat_count };
+	enum assist_stat : unsigned
+	{
+		attempts, ready, scans, elapsed_us, stamp_wakes,
+		cooldown_skips, redirected_checks, redirected_hits, registry_retries, registry_recovered,
+		stat_count
+	};
 	using assist_sample = std::array<word, stat_count>;
 	inline std::array<std::atomic<word>, stat_count> assist_counts{};
 	inline assist_sample assist_snapshot()
@@ -161,10 +166,27 @@ namespace uwp_pacing
 	{
 		static constexpr word slice = 50;
 		static constexpr word credits = 100; // at most 5 ms requested per 33.33 ms, shared
+		// A miss used to silence all six workers for up to 2 ms. Keep a
+		// cooldown per bucket instead. Aliases only share scheduling hints.
+		// No guest address or reservation value is retained.
+		struct history
+		{
+			us next{};
+			word misses{};
+			bool productive{};
+		};
+		static constexpr word bucket(word line)
+		{
+			const word x = line >> 7;
+			return (x ^ (x >> 4) ^ (x >> 9) ^ (x >> 15) ^ (x >> 21)) & 15u;
+		}
+		std::array<history, 16> lines{};
+		// Another bucket may use at most 1.2 ms *of* the shared budget
+		// while the preceding miss is cooling down, even on rotating lines.
+		static constexpr word redirect_limit = 24;
 		std::atomic_flag owned = ATOMIC_FLAG_INIT;
-		us refill{}, next{};
-		word remaining{}, misses{};
-		bool productive{};
+		us refill{}, redirect_until{};
+		word remaining{}, redirects_left{};
 		std::atomic<us> next_prompt{};
 		std::atomic<word> generation{};
 		word observed{};
@@ -185,9 +207,10 @@ namespace uwp_pacing
 		}
 
 		template<typename Clock, typename Pending, typename Changed, typename Monitor, typename Scan>
-		bool check(Clock clock, Pending pending, Changed changed, Monitor monitor, Scan scan)
+		bool check(word line, Clock clock, Pending pending, Changed changed, Monitor monitor, Scan scan)
 		{
-			if (!pending() || owned.test_and_set(std::memory_order_acquire)) return false;
+			if (!line || !pending() || owned.test(std::memory_order_relaxed) ||
+				owned.test_and_set(std::memory_order_acquire)) return false;
 			struct release_guard
 			{
 				std::atomic_flag& flag;
@@ -197,21 +220,30 @@ namespace uwp_pacing
 			if (epoch != observed)
 			{
 				observed = epoch;
-				refill = next = remaining = misses = 0;
-				productive = false;
+				refill = redirect_until = remaining = redirects_left = 0;
+				lines = {};
 			}
 			const us start = clock();
-			if (start < next) return false;
+			auto& h = lines[bucket(line)];
+			if (start < h.next)
+			{
+				assist_counts[cooldown_skips].fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
 			if (start >= refill)
 			{
 				refill = start + 33'333;
 				remaining = credits;
+				redirects_left = redirect_limit;
 			}
 			// Charge the full requested slice even on a spurious early wake.
-			const word count = std::min(remaining, productive ? 8u : 4u);
+			const bool redirected = start < redirect_until;
+			const word available = redirected ? std::min(remaining, redirects_left) : remaining;
+			const word count = std::min(available, h.productive ? 8u : 4u);
 			if (!count) return false;
 			const us until = std::min(refill, start + count * slice);
 			word passes = 0;
+			const word initial = remaining;
 			bool hit = changed();
 			for (word i = 0; !hit && i < count && pending() && clock() < until; ++i)
 			{
@@ -228,9 +260,16 @@ namespace uwp_pacing
 				}
 			}
 			const us end = clock();
-			productive = hit;
-			misses = hit ? 0u : std::min(4u, misses + 1);
-			next = end + (hit ? 0u : 125u << misses);
+			h.productive = hit;
+			h.misses = hit ? 0u : std::min(4u, h.misses + 1);
+			h.next = end + (hit ? 0u : 125u << h.misses);
+			redirect_until = hit ? 0 : h.next;
+			if (redirected && initial != remaining)
+			{
+				redirects_left -= initial - remaining;
+				assist_counts[redirected_checks].fetch_add(1, std::memory_order_relaxed);
+				if (hit) assist_counts[redirected_hits].fetch_add(1, std::memory_order_relaxed);
+			}
 			assist_counts[attempts].fetch_add(1, std::memory_order_relaxed);
 			if (hit) assist_counts[ready].fetch_add(1, std::memory_order_relaxed);
 			assist_counts[scans].fetch_add(passes, std::memory_order_relaxed);
@@ -239,6 +278,30 @@ namespace uwp_pacing
 		}
 	};
 	alignas(64) inline reservation_assist helper;
+
+	// Several SPUs can lose both attempts to claim the first free slot.
+	// Make one last bounded pass from the opposite end. Join only the
+	// exact address + data hash, never a stale slot or saturated count.
+	template<typename Slot, std::size_t N>
+	inline std::size_t retry_waiter_registration(us key, Slot (&slots)[N])
+	{
+		if (!key || (key & 127u)) return N;
+		std::size_t empty = N;
+		for (std::size_t i = N; i-- > 0;)
+		{
+			auto& slot = slots[i];
+			const us old = slot.load();
+			if (!old && empty == N) empty = i;
+			if ((old & ~us{127}) != key) continue;
+			// A racing acquire/release can change only the reference count.
+			if (!(old & 127u) || (old & 127u) == 127u) return N;
+			if (slot.compare_and_swap_test(old, old + 1)) return i;
+			const us fresh = slot.load();
+			return (fresh & ~us{127}) == key && (fresh & 127u) && (fresh & 127u) != 127u &&
+				slot.compare_and_swap_test(fresh, fresh + 1) ? i : N;
+		}
+		return empty != N && slots[empty].compare_and_swap_test(0, key + 1) ? empty : N;
+	}
 
 	// A confirmed producer handoff can be urgent even when the renderer
 	// has no outstanding semaphore. Use the same short-lived credit and

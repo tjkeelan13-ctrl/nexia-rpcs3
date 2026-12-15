@@ -33,6 +33,13 @@ int main()
 				(n == 6 && policy != mode::standard ? 8 : n));
 		}
 	}
+	for (const auto id : {"BCUS98148", "BCUS98372"})
+	{
+		assert(startup_workers(mode::gameplay, false, 3733, 6, 8, 1500 * mb, 5120 * mb, 1280, 128, id) == 6);
+		assert(startup_workers(mode::quick, false, 3908, 6, 8, 1500 * mb, 5120 * mb, 1280, 128, id) == 8);
+		assert(startup_workers(mode::gameplay, true, 3908, 4, 8, 1500 * mb, 5120 * mb, 1280, 128, id) == 4);
+	}
+	static_assert(startup_workers(mode::gameplay, false, 3908, 6, 8, 1500 * mb, 5120 * mb, 1280, 128, "OTHER") == 8);
 	assert(!startup_batch::batched());
 	for (const auto policy : {mode::gameplay, mode::quick, mode::standard})
 	{

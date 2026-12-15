@@ -1033,7 +1033,7 @@ void spu_cache::initialize(bool build_existing_cache)
 			// restart. Apply the same baseline as uwp_main in that case.
 			const u32 normal = g_cfg.core.llvm_threads == 0 ? std::min(6u, worker_count) : worker_count;
 			worker_count = uwp_spu::startup_workers(startup_mode, limited, func_list.size(), normal,
-				::utils::get_thread_count(), usage, limit, gate::headroom_mb, gate::job_mb);
+				::utils::get_thread_count(), usage, limit, gate::headroom_mb, gate::job_mb, Emu.GetTitleID());
 			spu_log.always()("UWP SPU startup: %s, %s, %u -> %u workers, memory %u/%u MiB",
 				uwp_spu::name(startup_mode), limited ? "LLVM limit" : "adaptive", normal, worker_count,
 				static_cast<u32>(usage >> 20), static_cast<u32>(limit >> 20));
@@ -9458,7 +9458,9 @@ struct spu_llvm
 				// Keep sampling as the queue drains, without polling the console
 				// at 50 kHz while all workers are occupied.
 #ifdef RPCS3_UWP
-				thread_ctrl::wait_for(200, false);
+				const bool blocked = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed) &&
+					uwp_work::memory_waiters.load(std::memory_order_relaxed) != 0;
+				thread_ctrl::wait_for(blocked ? 1'000 : 200, false);
 #else
 				thread_ctrl::wait_for(20, false);
 #endif
@@ -9559,9 +9561,11 @@ struct spu_llvm
 				[&](u32 index) { return (workers.begin() + index)->outstanding.load(); });
 			if (available == worker_count)
 			{
-				// UWP wakes an idle worker on dispatch, so no pending wake is
-				// needed to make progress here. Recheck incoming work and abort.
-				thread_ctrl::wait_for(200, false);
+				// If every worker is sleeping on the 20 ms memory gate,
+				// polling the optimizer queue at 5 kHz cannot advance work.
+				const bool blocked = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed) &&
+					uwp_work::memory_waiters.load(std::memory_order_relaxed) >= worker_count;
+				thread_ctrl::wait_for(blocked ? 2'000 : 200, false);
 				continue;
 			}
 			worker_index = available;

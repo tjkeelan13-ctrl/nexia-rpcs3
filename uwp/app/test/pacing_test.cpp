@@ -2,6 +2,39 @@
 #include <cassert>
 #include <thread>
 
+static void check_lbp2_waiters()
+{
+	using namespace uwp_pacing;
+	struct slot
+	{
+		us value{}, race{};
+		us load() const { return value; }
+		bool compare_and_swap_test(us expected, us replacement)
+		{
+			if (race) { value = race; race = 0; }
+			if (value != expected) return false;
+			value = replacement;
+			return true;
+		}
+	};
+	constexpr us key = (us{0x1234} << 32) | 128;
+	constexpr us other = (us{0x5678} << 32) | 128;
+	slot entries[3]{};
+	entries[0].value = other + 1;
+	assert(retry_waiter_registration(key, entries) == 2 && entries[2].value == key + 1);
+	assert(entries[0].value == other + 1 && !entries[1].value);
+	entries[2].race = key + 2; // another reader joined during the attempt
+	assert(retry_waiter_registration(key, entries) == 2 && entries[2].value == key + 3);
+	entries[2].race = other + 3;
+	assert(retry_waiter_registration(key, entries) == 3 && entries[2].value == other + 3);
+	entries[1].value = key + 127;
+	assert(retry_waiter_registration(key, entries) == 3 && entries[1].value == key + 127);
+	entries[1].value = 0;
+	entries[1].race = other + 1; // last free entry lost
+	assert(retry_waiter_registration(key, entries) == 3 && entries[1].value == other + 1);
+	assert(retry_waiter_registration(key, entries) == 3); // genuinely full
+}
+
 static void check_lbp2_assist()
 {
 	using namespace uwp_pacing;
@@ -27,19 +60,19 @@ static void check_lbp2_assist()
 	auto changed = [&] { return hit; };
 	auto wait = [&](word duration) { now += duration; ++monitors; };
 	auto scan = [&] { ++checked; };
-	auto run = [&] { return a.check(clock, pending, changed, wait, scan); };
+	auto run = [&] { return a.check(128, clock, pending, changed, wait, scan); };
 	need_audio(now);
 	assert(!run() && !monitors); // audio alone never uses the new budget
 	watched_label = 128;
 	assert(!run() && monitors == 4 && checked == 1);
 	assert(!run() && monitors == 4); // back off on a miss
 	now += 250;
-	assert(a.check(clock, pending, changed, wait, [&] { hit = true; }));
-	assert(monitors == 6 && a.productive && a.remaining == a.credits - 6);
+	assert(a.check(128, clock, pending, changed, wait, [&] { hit = true; }));
+	assert(monitors == 6 && a.lines[a.bucket(128)].productive && a.remaining == a.credits - 6);
 	hit = false;
 	assert(!run() && monitors == 14);
 	now = 50'000;
-	assert(!a.check(clock, pending, changed, [&](word)
+	assert(!a.check(128, clock, pending, changed, [&](word)
 	{
 		// A second SPU cannot queue behind the helper.
 		std::thread contender([&] { assert(!run()); });
@@ -49,24 +82,56 @@ static void check_lbp2_assist()
 	assert(monitors == 14 && a.remaining == a.credits - 1);
 	watched_label = 128;
 	now = 100'000;
-	assert(!a.check(clock, pending, changed, [&](word) { now += 5'000; }, scan));
+	assert(!a.check(128, clock, pending, changed, [&](word) { now += 5'000; }, scan));
 	assert(a.remaining == a.credits - 1); // preemption does not extend a check
 	a.reset();
 	for (unsigned i = 0; i < a.credits; ++i)
 	{
 		hit = false;
-		assert(a.check(clock, pending, changed, [&](word) { hit = true; }, scan));
+		assert(a.check(128, clock, pending, changed, [&](word) { hit = true; }, scan));
 	}
 	assert(!run() && !a.remaining); // early wakes are charged in full
 	assert(a.prompt(now) && !a.prompt(now) && !a.prompt(now + 124) && a.prompt(now + 125));
 	a.reset();
 	assert(a.prompt(now) && run());
+
+	a.reset();
+	hit = false;
+	const auto before = assist_snapshot();
+	assert(!run()); // miss on line 128
+	assert(!run()); // same line still backs off
+	assert(a.check(256, clock, pending, changed, [&](word duration)
+	{
+		wait(duration);
+		hit = true;
+	}, scan));
+	assert(!run()); // another line's success does not clear the first cooldown
+	const auto after = assist_snapshot();
+	assert(after[cooldown_skips] == before[cooldown_skips] + 2);
+	assert(after[redirected_checks] == before[redirected_checks] + 1);
+	assert(after[redirected_hits] == before[redirected_hits] + 1);
+	assert(a.remaining == a.credits - 5 && a.redirects_left == a.redirect_limit - 1);
+
+	// Rotating cold misses cannot consume the rest of the shared window.
+	a.reset();
+	hit = false;
+	for (word i = 1; i <= 8; ++i)
+		assert(!a.check(i * 128, clock, pending, changed, wait, scan));
+	assert(!a.redirects_left && a.remaining == a.credits - 4 - a.redirect_limit);
+	now += 250;
+	assert(!a.check(8 * 128, clock, pending, changed, wait, scan));
+	assert(a.remaining == a.credits - 8 - a.redirect_limit);
+	now += 33'333;
+	assert(!run() && a.remaining == a.credits - 4 && a.redirects_left == a.redirect_limit);
+	a.reset(); // no cooldown or successful line survives a title change
+	assert(!run() && a.remaining == a.credits - 4);
 	end_session();
 	assert(!assist_lbp2 && !signal_pending() && !active);
 }
 
 int main()
 {
+	check_lbp2_waiters();
 	check_lbp2_assist();
 	{
 		using namespace uwp_pacing;

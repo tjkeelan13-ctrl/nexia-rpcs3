@@ -1643,6 +1643,10 @@ void VKGSRender::on_release_context_resources(rsx::context* ctx)
 		const auto& p = r.pair;
 		rsx_log.notice("UWP glass: paired lighting=%u 720p 2x targets=%u mask draws none=%u even=%u odd=%u both=%u alpha coverage=%u",
 			static_cast<u32>(p.requested), p.targets, p.masks[0], p.masks[1], p.masks[2], p.masks[3], p.alpha_coverage);
+		const auto& jobs = r.pipelines;
+		rsx_log.notice("UWP glass: paired async requests=%u spare jobs=%u peak outstanding before dispatch=%u skipped draws none=%u even=%u odd=%u both=%u other=%u",
+			jobs.requests, jobs.spare_jobs, jobs.peak_outstanding,
+			jobs.skipped[0], jobs.skipped[1], jobs.skipped[2], jobs.skipped[3], jobs.skipped_other);
 	}
 	if (m_uwp_blits.enabled)
 		rsx_log.notice("UWP blit: %u large upload splits this session", m_uwp_blits.splits);
@@ -2117,7 +2121,8 @@ bool VKGSRender::load_program()
 #ifdef RPCS3_UWP
 	// Use the guest mask: the host multisample state is disabled. Shader
 	// variants use ctrl, part of both the resident and disk pipeline keys.
-	auto& pair = res()->texture_cache.uwp_reflections.pair;
+	auto& glass = res()->texture_cache.uwp_reflections;
+	auto& pair = glass.pair;
 	auto& fp = m_ctx->program.fragment_program;
 	const u32 pair_ctrl = pair.candidate
 		? pair.draw(REGS(m_ctx)->msaa_sample_mask(), REGS(m_ctx)->msaa_alpha_to_coverage_enabled()) : 0;
@@ -2244,7 +2249,11 @@ bool VKGSRender::load_program()
 			vertex_program,
 			fragment_program,
 			m_pipeline_properties,
-			allow_async, true);
+			allow_async, true
+#ifdef RPCS3_UWP
+			, pair.wide ? &glass.pipelines : nullptr
+#endif
+		);
 
 		vk::leave_uninterruptible();
 
@@ -2306,6 +2315,13 @@ bool VKGSRender::load_program()
 	{
 		m_vs_binding_table = nullptr;
 		m_fs_binding_table = nullptr;
+#ifdef RPCS3_UWP
+		// No pipeline or interpreter is ready. end_draw skips this draw.
+		if (pair.wide)
+			++glass.pipelines.skipped[uwp_rsx::sample_pair::lanes(pair_ctrl)];
+		else if (glass.enabled)
+			++glass.pipelines.skipped_other;
+#endif
 	}
 
 	return m_program != nullptr;

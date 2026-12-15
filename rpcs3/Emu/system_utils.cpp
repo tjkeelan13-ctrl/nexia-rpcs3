@@ -2,6 +2,7 @@
 #include "system_utils.hpp"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_profiles.h"
+#include "uwp/app/uwp_compile_work.h"
 #endif
 #include "system_config.h"
 #include "vfs_config.h"
@@ -43,6 +44,7 @@ namespace rpcs3::utils
 
 	uwp_compile_gate::uwp_compile_gate(bool background)
 	{
+		uwp_work::optimizer_wait pressure;
 		u64 wait_start = 0;
 		bool reserved = false;
 
@@ -67,6 +69,7 @@ namespace rpcs3::utils
 
 			if (!wait_start)
 			{
+				if (background) pressure.begin();
 				wait_start = get_system_time();
 				sys_log.warning("UWP: compile waits for memory (%.2f GB of %.2f GB in use, %u jobs running)", usage / 1073741824., limit / 1073741824., +s_uwp_compiles);
 			}

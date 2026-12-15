@@ -58,7 +58,11 @@ namespace vk
 				const fragment_program_type& fragmentProgramData,
 				const vk::pipeline_props& pipelineProperties,
 				bool compile_async,
-				std::function<pipeline_type*(pipeline_storage_type&)> callback)
+				std::function<pipeline_type*(pipeline_storage_type&)> callback
+#ifdef RPCS3_UWP
+				, uwp_rsx::pipeline_burst* burst = nullptr
+#endif
+			)
 		{
 			vk::pipe_compiler::op_flags compiler_flags = compile_async ? vk::pipe_compiler::COMPILE_DEFERRED : vk::pipe_compiler::COMPILE_INLINE;
 			compiler_flags |= vk::pipe_compiler::SEPARATE_SHADER_OBJECTS;
@@ -68,8 +72,8 @@ namespace vk
 				compiler_flags |= vk::pipe_compiler::USE_LAST_PROVOKING_VERTEX;
 			}
 
-			auto compiler = vk::get_pipe_compiler();
 #ifdef RPCS3_UWP
+			auto compiler = vk::get_pipe_compiler(compile_async ? burst : nullptr);
 			if (!vertexProgramData.handle || !fragmentProgramData.handle)
 			{
 				// Deferred SPIR-V compile; the program objects live in the program cache.
@@ -83,6 +87,8 @@ namespace vk
 
 				return callback(result);
 			}
+#else
+			auto compiler = vk::get_pipe_compiler();
 #endif
 			auto result = compiler->compile(
 				pipelineProperties,

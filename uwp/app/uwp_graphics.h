@@ -65,9 +65,33 @@ namespace uwp_graphics
 		us handoff_us{};
 	};
 
+	// Owned by the renderer. Request at most two cold pipeline collections
+	// per boot, and only after sustained contention on the optimizer gate.
+	// Never shrink a manually sized cache or change the normal frame budget.
+	struct optimizer_relief
+	{
+		us since{}, next{};
+		word passes{};
+
+		word target(bool adaptive, word limit, word waiting, us now)
+		{
+			if (!adaptive || limit != 512 || !waiting || now < next || passes >= 2)
+			{
+				since = 0;
+				return 0;
+			}
+			if (!since || now < since) since = now;
+			if (now - since < 250'000) return 0;
+			since = 0;
+			next = now + 5'000'000;
+			return ++passes == 1 ? 256 : 192;
+		}
+	};
+
 	struct scheduler
 	{
 		frame current{};
+		optimizer_relief relief{};
 		word remaining{}, pending{};
 		us first_draw{};
 

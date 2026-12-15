@@ -13,6 +13,7 @@
 #include <thread>
 
 #ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_transfer.h"
 // Stencil masks and depth bias are baked into the pipelines instead of being dynamic state
 // (LocalState/dynamic_stencil_bias turns it off, uwp_main.cpp). Dozen on the Xbox's D3D12
 // (no IndependentFrontAndBackStencilRefMask, no DynamicDepthBias) can't make those dynamic: it
@@ -664,16 +665,25 @@ namespace vk
 		}
 	}
 
+#ifdef RPCS3_UWP
+	pipe_compiler* get_pipe_compiler(uwp_rsx::pipeline_burst* burst)
+#else
 	pipe_compiler* get_pipe_compiler()
+#endif
 	{
 		ensure(g_pipe_compilers);
 #ifdef RPCS3_UWP
 		auto* const workers = g_pipe_compilers->begin();
-		const auto index = uwp_work::least_loaded(static_cast<u32>(g_compiler_index++),
-			static_cast<u32>(g_num_pipe_compilers), [workers](u32 i)
-			{
-				return (workers + i)->m_load.count.load(std::memory_order_relaxed);
-			});
+		const auto start = static_cast<u32>(g_compiler_index++);
+		const auto active = static_cast<u32>(g_num_pipe_compilers);
+		const auto load = [workers](u32 i)
+		{
+			return (workers + i)->m_load.count.load(std::memory_order_relaxed);
+		};
+		const auto index = burst
+			? burst->select(start, active, static_cast<u32>(g_pipe_compilers->size()),
+				!g_cfg.video.shader_compiler_threads_count, load)
+			: uwp_work::least_loaded(start, active, load);
 		return workers + index;
 #else
 		int thread_index = g_compiler_index++;

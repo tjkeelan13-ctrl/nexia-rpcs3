@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string_view>
+#include "uwp_compile_work.h"
 
 namespace uwp_rsx
 {
@@ -47,6 +48,35 @@ namespace uwp_rsx
 	// Set by the shell before boot. Each texture cache takes its own snapshot.
 	inline bool lbp1_glass = false;
 
+	// Per renderer context. Only the submitting RSX thread touches these
+	// counters. A worker receives its usual job, never a pointer to this state.
+	struct pipeline_burst
+	{
+		unsigned requests{}, spare_jobs{}, peak_outstanding{};
+		unsigned skipped[4]{}, skipped_other{};
+
+		template<typename Load>
+		unsigned select(unsigned start, unsigned active, unsigned pool, bool automatic, Load load)
+		{
+			++requests;
+			// Automatic on Series X retains the startup workers after reducing
+			// the normal gameplay selection to two. Leave manual limits alone.
+			if (!automatic || active != 2 || pool < 8)
+				return uwp_work::least_loaded(start, active, load);
+
+			const unsigned counts[4] = { load(0), load(1), load(2), load(3) };
+			const auto outstanding = counts[0] + counts[1] + counts[2] + counts[3];
+			if (outstanding > peak_outstanding) peak_outstanding = outstanding;
+
+			// Do not touch a spare queue until each normal worker has at least
+			// two jobs including in-flight work. Spare queues drain on their own.
+			const unsigned limit = counts[0] >= 2 && counts[1] >= 2 ? 4u : 2u;
+			const auto index = uwp_work::least_loaded(start, limit, [&](unsigned i) { return counts[i]; });
+			spare_jobs += index >= 2;
+			return index;
+		}
+	};
+
 	// BCUS98148 stores two lighting samples in adjacent words. A nearest
 	// expansion after shading cannot recover a write to only one sample.
 	// Reserve unused fragment control bits 12..14 (gcm_enums.h) so ordinary
@@ -82,6 +112,7 @@ namespace uwp_rsx
 	struct reflection_sampling
 	{
 		sample_pair pair{};
+		pipeline_burst pipelines{};
 		std::uint32_t color_aliases{};
 		bool enabled{};
 		std::uint32_t feedback{}, expanded{}, cubes{}, unnormalized{}, direct{}, stale{};

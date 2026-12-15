@@ -134,6 +134,16 @@ namespace
 	uwp_guest_trace::recorder g_guest_trace; // same mutex; no file I/O while held
 	u64 g_trace_generation = 0;
 	uwp_pacing::assist_sample g_assist_start{}, g_assist_delta{}; // same mutex
+	struct optimizer_sample
+	{
+		u32 queued{}, optimized{}, stalls{}, waiting{};
+	};
+	optimizer_sample g_optimizer_start{}, g_optimizer_delta{};
+	optimizer_sample read_optimizer()
+	{
+		return {uwp_diagnostics::spu_queued.load(), uwp_diagnostics::spu_optimized.load(),
+			uwp_work::memory_stalls.load(), uwp_work::memory_waiters.load()};
+	}
 	std::condition_variable g_frame_ready;
 	// First fatal log line since the last boot, shown on the error screen (guarded by g_frame_mutex).
 	std::string g_fatal_text;
@@ -768,7 +778,7 @@ namespace
 		// The RSX thread picks the backend (Vulkan or Null) from g_cfg.video.renderer itself.
 		g_emu_callbacks.init_gs_render = [](utils::serial* ar)
 		{
-			uwp_rsx::lbp1_glass = uwp_output::try_lbp1_glass.load() && Emu.GetTitleID() == "BCUS98148";
+			uwp_rsx::lbp1_glass = uwp_output::paired_glass(Emu.GetTitleID(), uwp_output::classic_lbp1.load());
 			rsx::create_render_thread(ar);
 		};
 		g_emu_callbacks.close_gs_frame = []() {};
@@ -1199,7 +1209,7 @@ namespace
 			uwp_couch::classic_sticks = fs::is_file(g_local_dir + "classic_sticks");
 			uwp_pacing::standard = fs::is_file(g_local_dir + "lbp_standard_pacing");
 			uwp_pacing::classic_lbp2 = fs::is_file(g_local_dir + "lbp2_classic");
-			uwp_output::try_lbp1_glass = fs::is_file(g_local_dir + "lbp1_glass");
+			uwp_output::classic_lbp1 = fs::is_file(g_local_dir + uwp_output::classic_glass_marker);
 			{
 				fs::file setting{g_local_dir + "audio_recovery"};
 				uwp_recovery::selected = uwp_recovery::parse(setting && setting.size() <= 16 ? setting.to_string() : "");
@@ -1245,6 +1255,7 @@ namespace
 			// Live graphics pipelines kept before idle ones are evicted (0 = keep all, as upstream).
 			if (fs::file f{g_local_dir + "pipeline_limit"})
 			{
+				uwp_work::custom_pipeline_limit = true;
 				g_uwp_pipeline_limit = static_cast<u32>(std::strtoul(f.to_string().c_str(), nullptr, 10));
 			}
 			sys_log.always()("UWP: pipeline limit: %u", g_uwp_pipeline_limit);
@@ -1685,6 +1696,7 @@ namespace
 		bool truncated = false;
 		u64 generation = 0;
 		uwp_pacing::assist_sample stats{};
+		optimizer_sample optim{};
 		{
 			std::lock_guard lock(g_frame_mutex);
 			if (g_frame_timing.trial.time < 30'000'000 || g_guest_trace.saved ||
@@ -1693,6 +1705,7 @@ namespace
 			truncated = g_guest_trace.truncated;
 			generation = g_trace_generation;
 			stats = g_assist_delta;
+			optim = g_optimizer_delta;
 			g_guest_trace.failed = true; // one exporter owns this generation
 		}
 		const auto folder = get_local_state_dir() + "diagnostics/";
@@ -1702,6 +1715,11 @@ namespace
 			sys_log.always()("UWP SPU assist (30 s): %u checks, %u changes, %u scans, %u us elapsed, %u stamp wakes",
 				stats[uwp_pacing::attempts], stats[uwp_pacing::ready], stats[uwp_pacing::scans],
 				stats[uwp_pacing::elapsed_us], stats[uwp_pacing::stamp_wakes]);
+			sys_log.always()("UWP SPU routing (30 s): %u cooldown skips, %u redirected checks, %u changes, %u registration retries, %u recovered",
+				stats[uwp_pacing::cooldown_skips], stats[uwp_pacing::redirected_checks], stats[uwp_pacing::redirected_hits],
+				stats[uwp_pacing::registry_retries], stats[uwp_pacing::registry_recovered]);
+			sys_log.always()("UWP optimizer (30 s): %u queued, %u optimized, %u new memory waits, %u still waiting",
+				optim.queued, optim.optimized, optim.stalls, optim.waiting);
 		}
 		const auto csv = uwp_guest_trace::csv(rows, truncated);
 		const bool saved = fs::write_file(folder + "guest-trace.csv", fs::rewrite, csv);
@@ -2513,6 +2531,7 @@ void uwp_timing::start_test()
 	++g_trace_generation;
 	g_guest_trace.begin();
 	g_assist_start = uwp_pacing::assist_snapshot();
+	g_optimizer_start = read_optimizer();
 	uwp_guest_trace::start();
 	if (uwp_diagnostics::paired()) uwp_gameplay::reports.start_test();
 }
@@ -2655,6 +2674,10 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 			{
 				uwp_guest_trace::stop();
 				g_guest_trace.capturing = false;
+				g_optimizer_delta = read_optimizer();
+				g_optimizer_delta.queued -= g_optimizer_start.queued;
+				g_optimizer_delta.optimized -= g_optimizer_start.optimized;
+				g_optimizer_delta.stalls -= g_optimizer_start.stalls;
 				g_assist_delta = uwp_pacing::assist_snapshot();
 				for (usz i = 0; i < g_assist_delta.size(); ++i) g_assist_delta[i] -= g_assist_start[i];
 			}

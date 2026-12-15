@@ -2442,8 +2442,8 @@ namespace uwp_frontend
 				add(mode::standard, "Full optimization with the original startup path. Try this if a game has trouble starting.");
 				const bool limited = uwp_spu::use_llvm_limit.load();
 				items.push_back({limited ? "Enable adaptive workers" : "Use LLVM thread limit",
-					limited ? "Currently limited. Allow up to eight workers for large saved caches if memory permits. Limits below six still apply." :
-						"Adaptive workers are on for Gameplay and Quick. Switch to the LLVM limit to use less memory during startup.",
+					limited ? "Currently limited. Allow up to eight workers when useful. Gameplay uses the normal limit for LBP1 and LBP2 on eight-thread consoles." :
+						"Adaptive workers are on. Gameplay keeps the normal limit for LBP1 and LBP2 on eight-thread consoles.",
 					[limited]() { set_local_option(uwp_spu::use_llvm_limit, "spu_use_llvm_limit", !limited); }});
 				return items;
 			};
@@ -2515,9 +2515,9 @@ namespace uwp_frontend
 				local_choice("Game frame pacing", uwp_pacing::standard, "lbp_standard_pacing", "Low latency", "Standard",
 					"Low latency helps SPUs wake the renderer, runs graphics work during waits and overlaps frame copies. Applies on the next launch."),
 				local_choice("LBP2 SPU wakeups", uwp_pacing::classic_lbp2, "lbp2_classic", "Adaptive", "Classic",
-					"Adaptive helps waiting workers during graphics stalls on the US Special Edition disc in Low latency. Classic restores .67 scheduling. Applies on the next launch."),
-				local_choice("LBP1 glass", uwp_output::try_lbp1_glass, "lbp1_glass", "Classic", "Experimental",
-					"Choose Experimental to test Pod lighting on US disc BCUS98148 at 100% scale. May reduce performance. Applies the next time you launch LBP1."),
+					"Adaptive helps waiting workers and can release idle shaders under memory pressure on the US Special Edition disc in Low latency. Classic restores .67 scheduling on the next launch."),
+				local_choice("LBP1 glass", uwp_output::classic_lbp1, uwp_output::classic_glass_marker, "Normal", "Classic",
+					"Normal uses the improved Pod and bubble reflections on US disc BCUS98148 at 100% scale. Classic restores the earlier lighting. Applies on the next launch."),
 				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,
 					[] { return std::string(uwp_recovery::label(uwp_recovery::selected.load())); }},
 				{"Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "100 ms absorbs short delays in speech and music. Try 150 ms for persistent cuts or 34 ms for lower latency."},

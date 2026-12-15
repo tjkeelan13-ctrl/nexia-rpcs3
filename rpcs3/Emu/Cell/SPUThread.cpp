@@ -2150,7 +2150,7 @@ static inline bool uwp_before_park(u32 addr, u64 stamp, atomic_t<u32>& signal, u
 
 	// Only a pure LR wait can help. Never defer a timed event, an audio-only
 	// request or a stop. No atomic_wait callbacks have been installed yet.
-	return uwp_pacing::helper.check([] { return get_system_time(); }, [&]
+	return uwp_pacing::helper.check(addr, [] { return get_system_time(); }, [&]
 	{
 		return uwp_pacing::signal_pending() && !worker->is_stopped() && !worker->is_paused();
 	}, changed, monitor, [] { lv2_obj::notify_all(); });
@@ -5569,6 +5569,16 @@ usz spu_thread::register_cache_line_waiter(u32 addr)
 	}
 
 #ifdef RPCS3_UWP
+	if (uwp_pacing::assist_lbp2.load(std::memory_order_relaxed) && uwp_pacing::signal_pending())
+	{
+		uwp_pacing::assist_counts[uwp_pacing::registry_retries].fetch_add(1, std::memory_order_relaxed);
+		const auto recovered = uwp_pacing::retry_waiter_registration(value, g_spu_waiters_by_value);
+		if (recovered < std::size(g_spu_waiters_by_value))
+		{
+			uwp_pacing::assist_counts[uwp_pacing::registry_recovered].fetch_add(1, std::memory_order_relaxed);
+			return recovered;
+		}
+	}
 	uwp_guest_trace::record(uwp_guest_trace::registration_full, uwp_guest_trace::current(), 0);
 #endif
 	return umax;

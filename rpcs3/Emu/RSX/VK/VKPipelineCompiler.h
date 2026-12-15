@@ -1,6 +1,7 @@
 #pragma once
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_compile_work.h"
+namespace uwp_rsx { struct pipeline_burst; }
 #endif
 #include "Utilities/lockless.h"
 #include "VKProgramPipeline.h"
@@ -224,7 +225,7 @@ namespace vk
 		lf_queue<pipe_compiler_job> m_work_queue;
 #ifdef RPCS3_UWP
 		uwp_work::pipeline_load m_load;
-		friend pipe_compiler* get_pipe_compiler();
+		friend pipe_compiler* get_pipe_compiler(uwp_rsx::pipeline_burst*);
 #endif
 		VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
 
@@ -256,7 +257,11 @@ namespace vk
 	void initialize_pipe_compiler(int num_worker_threads = 0, VkPipelineCache pipe_cache = VK_NULL_HANDLE);
 	void resize_pipe_compiler(int num_worker_threads = 0);
 	void destroy_pipe_compiler();
+#ifdef RPCS3_UWP
+	pipe_compiler* get_pipe_compiler(uwp_rsx::pipeline_burst* burst = nullptr);
+#else
 	pipe_compiler* get_pipe_compiler();
+#endif
 }
 
 #ifdef RPCS3_UWP

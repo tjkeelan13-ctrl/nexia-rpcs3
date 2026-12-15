@@ -78,9 +78,14 @@ namespace uwp_spu
 	// batches, cold starts, manual caps and Standard on the original path.
 	inline constexpr std::uint32_t startup_workers(mode policy, bool limited, std::size_t saved,
 		std::uint32_t normal, std::uint32_t hardware, std::uint64_t usage, std::uint64_t limit,
-		std::uint32_t headroom_mb, std::uint32_t job_mb)
+		std::uint32_t headroom_mb, std::uint32_t job_mb, std::string_view title = {})
 	{
 		constexpr unsigned target = 8;
+		// For the two measured Gameplay caches the full LLVM passes took
+		// longer with eight than six workers on an eight-thread Series X.
+		if (policy == mode::gameplay && hardware == target &&
+			(title == "BCUS98148" || title == "BCUS98372"))
+			return normal;
 		if (limited || policy == mode::standard || saved < 256 || normal != 6 || hardware < target)
 			return normal;
 

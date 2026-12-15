@@ -45,6 +45,49 @@ static void test_color_rebind()
 	assert(!uwp_rsx::color_alias_units(slots, 100));
 }
 
+static void test_pipeline_burst()
+{
+	uwp_rsx::reflection_sampling r{};
+	r.begin("BCUS98148", true, 100);
+	auto& jobs = r.pipelines;
+	std::array<unsigned, 8> queue{};
+	const auto load = [&](unsigned i) { return queue.at(i); };
+
+	// A quiet scene, a manual limit or a smaller pool cannot recruit spares.
+	queue = {3, 1};
+	assert(jobs.select(0, 2, 8, true, load) == 1);
+	queue = {2, 3};
+	assert(jobs.select(0, 2, 8, false, load) == 0);
+	assert(jobs.select(0, 2, 7, true, load) == 0);
+	assert(jobs.select(0, 1, 8, true, load) == 0);
+	assert(!jobs.spare_jobs);
+	assert(jobs.select(0, 2, 8, true, load) == 2);
+	queue[2] = 1;
+	assert(jobs.select(0, 2, 8, true, load) == 3);
+	assert(jobs.spare_jobs == 2 && jobs.peak_outstanding == 6);
+
+	// Model the 89-job first scene with no completions between submissions.
+	queue = {};
+	r.begin("BCUS98148", true, 100);
+	for (unsigned n = 0; n < 89; ++n)
+	{
+		const unsigned index = jobs.select(n, 2, 8, true, load);
+		assert(index < (n < 4 ? 2u : 4u));
+		++queue.at(index);
+	}
+	assert(jobs.requests == 89 && jobs.peak_outstanding == 88);
+	for (unsigned i = 0; i < 4; ++i)
+		assert(queue[i] >= 22 && queue[i] <= 23);
+	queue = {0, 1, 4, 3};
+	assert(jobs.select(3, 2, 8, true, load) == 0);
+
+	// A new title must not inherit either the mode or its counters.
+	jobs.skipped[1] = jobs.skipped_other = 17;
+	r.begin("BCUS98372", true, 100);
+	assert(!r.enabled && !r.pair.wide && !jobs.requests && !jobs.spare_jobs &&
+		!jobs.peak_outstanding && !jobs.skipped[1] && !jobs.skipped_other);
+}
+
 static void test_sample_pairs()
 {
 	using pair = uwp_rsx::sample_pair;
@@ -92,6 +135,7 @@ static void test_sample_pairs()
 
 int main()
 {
+	test_pipeline_burst();
 	test_sample_pairs();
 	test_color_rebind();
 	using namespace uwp_graphics;

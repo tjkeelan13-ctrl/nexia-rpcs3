@@ -26,6 +26,25 @@ namespace uwp_work
 	}
 
 	inline std::atomic<std::uint32_t> pipeline_builds{}, busy{};
+	// Background LLVM workers publish pressure only while blocked by the
+	// existing memory gate. Never reset a live gauge on a game change.
+	inline std::atomic<std::uint32_t> memory_waiters{}, memory_stalls{};
+	inline bool custom_pipeline_limit = false; // Read once before Vulkan startup.
+	struct optimizer_wait
+	{
+		bool waiting = false;
+		void begin()
+		{
+			if (waiting) return;
+			waiting = true;
+			++memory_waiters;
+			++memory_stalls;
+		}
+		~optimizer_wait() { if (waiting) --memory_waiters; }
+		optimizer_wait() = default;
+		optimizer_wait(const optimizer_wait&) = delete;
+		optimizer_wait& operator=(const optimizer_wait&) = delete;
+	};
 
 	// The reservation covers waiting in the mailbox, the worker's private
 	// batch, compilation and its callback. Inline work is never queued.

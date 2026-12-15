@@ -1,5 +1,7 @@
 #include "uwp_retirement.h"
 #include "uwp_output.h"
+#include "uwp_graphics.h"
+#include "uwp_compile_work.h"
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -7,7 +9,46 @@
 
 int main()
 {
+	// Sustained pressure only, per-renderer budget, and balanced waiters
+	// through success, early stop and nested compiler lifetimes.
+	uwp_graphics::optimizer_relief relief{};
+	{
+		uwp_work::optimizer_wait a;
+		a.begin();
+		a.begin();
+		assert(uwp_work::memory_waiters == 1 && uwp_work::memory_stalls == 1);
+		{
+			uwp_work::optimizer_wait b;
+			b.begin();
+			assert(uwp_work::memory_waiters == 2);
+		}
+		assert(uwp_work::memory_waiters == 1);
+	}
+	assert(uwp_work::memory_waiters == 0 && uwp_work::memory_stalls == 2);
+	assert(!relief.target(false, 512, 4, 10));
+	assert(!relief.target(true, 512, 4, 400'000));
+	assert(!relief.target(true, 512, 0, 800'000));
+	assert(!relief.target(true, 512, 4, 900'000));
+	assert(!relief.target(true, 512, 4, 1'149'999));
+	assert(relief.target(true, 512, 4, 1'150'000) == 256);
+	assert(!relief.target(true, 512, 4, 5'999'999));
+	assert(!relief.target(true, 512, 4, 6'150'000));
+	assert(relief.target(true, 512, 4, 6'400'000) == 192);
+	assert(!relief.target(true, 512, 4, 20'000'000));
+	assert(!relief.target(true, 512, 4, 21'000'000));
+	uwp_graphics::optimizer_relief fresh{};
+	assert(!fresh.target(true, 0, 1, 1));
+	assert(!fresh.target(true, 256, 1, 900'000));
+	assert(!fresh.target(true, 512, 1, 1'000'000));
+	assert(fresh.target(true, 512, 1, 1'250'000) == 256);
 	using uwp_output::choose;
+	using uwp_output::paired_glass;
+	static_assert(paired_glass("BCUS98148", false));
+	static_assert(!paired_glass("BCUS98148", true));
+	static_assert(!paired_glass("BCUS98372", false));
+	static_assert(!paired_glass("", false));
+	static_assert(std::string_view(uwp_output::classic_glass_marker) != "lbp1_glass");
+	assert(!uwp_output::classic_lbp1.load());
 	static_assert(choose(false,false).height == 1080 && !choose(false,false).direct);
 	static_assert(choose(true,true).width == 1920 && !choose(true,true).direct);
 	static_assert(choose(true,false).width == 1280 && choose(true,false).direct);

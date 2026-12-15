@@ -15,6 +15,7 @@
 
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_gameplay.h"
+#include "uwp/app/uwp_compile_work.h"
 #include "Emu/RSX/Overlays/overlay_cursor.h"
 #include "Emu/RSX/Overlays/overlay_message.h"
 namespace vk { extern atomic_t<u64> g_uwp_fence_wait_us, g_uwp_submit_us; }
@@ -484,8 +485,19 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	// evict ones unused for 10 s once more than g_uwp_pipeline_limit exist.
 	static u64 s_evicted_pipelines = 0;
 	if (m_prog_buffer)
-		s_evicted_pipelines += m_prog_buffer->evict_idle_pipelines(g_uwp_pipeline_limit, 10'000'000, m_program, m_prev_program,
+	{
+		const bool adaptive = !uwp_work::custom_pipeline_limit && uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+		const u32 waiting = adaptive ? uwp_work::memory_waiters.load(std::memory_order_relaxed) : 0;
+		const u32 target = m_uwp_graphics.relief.target(adaptive, g_uwp_pipeline_limit, waiting, waiting ? get_system_time() : 0);
+		// Keep active, previous and pending pipelines. Reuse deferred Vulkan
+		// destruction without a fence wait or any change to the disk cache.
+		const auto retired = m_prog_buffer->evict_idle_pipelines(target ? target : g_uwp_pipeline_limit,
+			target ? 30'000'000 : 10'000'000, m_program, m_prev_program,
 			[](std::unique_ptr<vk::glsl::program>& prog) { vk::get_gc()->dispose(prog); });
+		s_evicted_pipelines += retired;
+		if (target)
+			rsx_log.notice("UWP optimizer: %u waiting, target %u, retired %llu cold pipelines", waiting, target, static_cast<u64>(retired));
+	}
 
 	// Video memory by use every 10 s (it comes out of the app's 5 GB on the Xbox).
 	// The context resources do not exist yet while the shader cache loads (its progress dialog flips during on_init).
