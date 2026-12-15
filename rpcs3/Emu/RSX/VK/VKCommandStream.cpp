@@ -8,6 +8,9 @@
 #include "Emu/RSX/RSXOffload.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/system_config.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_transfer.h"
+#endif
 
 namespace vk
 {
@@ -38,6 +41,7 @@ namespace vk
 		ensure(submit_info.pfence);
 #ifdef RPCS3_UWP
 		const u64 uwp_start = get_system_time();
+		uwp_rsx::activity submitting(uwp_rsx::queue_submits);
 #endif
 		acquire_global_submit_lock();
 		VkSubmitInfo info

@@ -5,6 +5,7 @@
 #include "util/logs.hpp"
 
 #include "uwp/app/uwp_present.h"
+#include "uwp/app/uwp_rsx_transfer.h"
 #include <optional>
 
 LOG_CHANNEL(uwp_present_log, "UWPPRESENT");
@@ -48,6 +49,7 @@ namespace vk
 				return uwp_present::wait_for_readback([&]
 				{
 					++waits;
+					uwp_rsx::activity waiting(uwp_rsx::readback_waits);
 					return vkWaitForFences(dev, 1, &m_fences[job.image], VK_TRUE, 1'000'000'000ull);
 				}, VK_TIMEOUT);
 			}, [&]

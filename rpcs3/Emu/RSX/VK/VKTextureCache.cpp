@@ -352,11 +352,23 @@ namespace vk
 			.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR,
 			.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,      // Finish all transfer...
 			.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+#ifdef RPCS3_UWP
+			// flush_dma reads this mapped memory on the CPU. Cover the full
+			// tile-aligned transfer, including any leading partial rows.
+			.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR | VK_PIPELINE_STAGE_2_HOST_BIT_KHR,
+			.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT_KHR,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.buffer = dma_mapping.second->value,
+			.offset = dma_mapping.first,
+			.size = dma_sync_region.length()
+#else
 			.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR,  // ...before proceeding with any command
 			.dstAccessMask = 0,
 			.buffer = dma_mapping.second->value,
 			.offset = dma_mapping.first,
 			.size = valid_range.length()
+#endif
 		};
 
 		// Create event object for this transfer and queue signal op
@@ -410,6 +422,29 @@ namespace vk
 		m_cached_images.clear();
 		m_cached_memory_size = 0;
 	}
+
+#ifdef RPCS3_UWP
+	bool cached_texture_section::wait_for_dma_readback()
+	{
+		if (m_device->is_lost()) return false;
+
+		const auto status = uwp_rsx::await_dma(VK_TIMEOUT, [&]
+		{
+			uwp_rsx::activity waiting(uwp_rsx::dma_waits);
+			return vk::wait_for_event(dma_fence.get(), GENERAL_WAIT_TIMEOUT);
+		}, [&](unsigned n, VkResult result)
+		{
+			rsx_log.notice("UWP DMA: event wait %u result=%d, range=%u bytes, image=%ux%u, pitch=%u",
+				n, static_cast<s32>(result), get_confirmed_range().length(), width, height, rsx_pitch);
+		});
+
+		if (status == VK_SUCCESS) return true;
+		// Non-timeout errors already went through die_with_error in wait_for_event.
+		if (status == VK_TIMEOUT)
+			vk::die_with_error(status, "UWP DMA event did not signal. Skipping host copy and requesting renderer recovery.");
+		return false;
+	}
+#endif
 
 	void texture_cache::copy_transfer_regions_impl(vk::command_buffer& cmd, vk::image* dst, const rsx::simple_array<copy_region_descriptor>& sections_to_transfer) const
 	{
@@ -1426,6 +1461,9 @@ namespace vk
 
 	void texture_cache::cleanup_after_dma_transfers(vk::command_buffer& cmd)
 	{
+#ifdef RPCS3_UWP
+		if (m_failed_dma_fence || m_device->is_lost()) return;
+#endif
 		bool occlusion_query_active = !!(cmd.flags & vk::command_buffer::cb_has_open_query);
 		if (occlusion_query_active)
 		{
@@ -1457,8 +1495,13 @@ namespace vk
 			}
 
 			// Primary access command queue, must restart it after
+#ifdef RPCS3_UWP
+			auto submit_fence = std::make_unique<vk::fence>(*m_device);
+			vk::queue_submit_t submit_info{ m_submit_queue, submit_fence.get() };
+#else
 			vk::fence submit_fence(*m_device);
 			vk::queue_submit_t submit_info{ m_submit_queue, &submit_fence };
+#endif
 
 			if (async_sema)
 			{
@@ -1470,7 +1513,24 @@ namespace vk
 			}
 
 			cmd.submit(submit_info, VK_TRUE);
+#ifdef RPCS3_UWP
+			const auto status = uwp_rsx::await_dma(VK_TIMEOUT, [&]
+			{
+				uwp_rsx::activity waiting(uwp_rsx::dma_waits);
+				return vk::wait_for_fence(submit_fence.get(), GENERAL_WAIT_TIMEOUT);
+			}, [](unsigned n, VkResult result)
+			{
+				rsx_log.notice("UWP DMA: submit wait %u result=%d", n, static_cast<s32>(result));
+			});
+			if (status != VK_SUCCESS)
+			{
+				m_failed_dma_fence = std::move(submit_fence);
+				vk::die_with_error(status, "UWP DMA submit failed. Command buffer not reset.");
+				return;
+			}
+#else
 			vk::wait_for_fence(&submit_fence, GENERAL_WAIT_TIMEOUT);
+#endif
 
 			cmd.reset();
 			cmd.begin();
@@ -1502,6 +1562,9 @@ namespace vk
 
 	void texture_cache::destroy()
 	{
+#ifdef RPCS3_UWP
+		m_failed_dma_fence.reset();
+#endif
 		clear();
 	}
 

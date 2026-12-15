@@ -18,6 +18,7 @@
 #include "VKFramebuffer.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_graphics.h"
+#include "uwp/app/uwp_rsx_transfer.h"
 #endif
 #include "VKShaderInterpreter.h"
 #include "VKQueryPool.h"
@@ -108,6 +109,8 @@ private:
 	std::unique_ptr<vk::swapchain_base> m_swapchain;
 #ifdef RPCS3_UWP
 	uwp_graphics::scheduler m_uwp_graphics;
+	uwp_rsx::blit_batch m_uwp_blits;
+	u64 m_uwp_next_trim_check = 0;
 #endif
 	vk::instance m_instance;
 	vk::render_device *m_device;

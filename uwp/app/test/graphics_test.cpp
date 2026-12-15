@@ -1,10 +1,72 @@
 #include "uwp_graphics.h"
+#include "uwp_rsx_transfer.h"
 #include <cassert>
 #include <vector>
 
 int main()
 {
 	using namespace uwp_graphics;
+
+	// Half-sample offsets would be truncated by a blit. Leave those,
+	// real hardware MSAA and scaled renderers on their original paths.
+	uwp_rsx::reflection_sampling glass;
+	glass.begin("BCUS98148", true, 100);
+	assert(glass.copy_color(true, 1, 1, 4, 0, 0, 1280, 720));
+	assert(!glass.copy_color(false, 1, 1, 4, 0, 0, 1280, 720));
+	assert(glass.copy_color(false, 1, 2, 4, 0, 1, 2560, 719));
+	assert(glass.copy_color(false, 1, 4, 4, 2, 4, 2560, 1440));
+	assert(!glass.copy_color(true, 1, 4, 4, 1, 0, 2560, 1440));
+	assert(!glass.copy_color(false, 1, 4, 4, 0, 0, 2560, 719));
+	assert(!glass.copy_color(true, 1, 4, 4, 0, 0, 4096, 4096));
+	assert(!glass.copy_color(true, 4, 4, 4, 0, 0, 1280, 720));
+	glass.begin("BCUS98148", true, 150);
+	assert(!glass.enabled);
+	glass.begin("BCUS98148", false, 100);
+	assert(!glass.enabled);
+	glass.begin("BCUS98148", true, 100);
+	++glass.feedback;
+	glass.begin("BCUS98372", true, 100);
+	assert(!glass.enabled && !glass.feedback);
+	assert(!glass.copy_color(true, 1, 1, 4, 0, 0, 1280, 720));
+
+	uwp_rsx::blit_batch uploads;
+	uploads.begin("BCUS98372");
+	assert(!uploads.record(2048, 1024, 4, true));
+	assert(!uploads.record(2048, 1024, 4, false));
+	assert(uploads.record(32, 1, 4, true));
+	uploads.submitted();
+	assert(!uploads.bytes && uploads.splits == 1);
+	assert(!uploads.record(1024, 1024, 4, true));
+	uploads.submitted();
+	assert(!uploads.record(2048, 1024, 4, true));
+	uploads.begin("BCUS98148");
+	assert(!uploads.bytes && !uploads.splits && !uploads.record(4096, 4096, 4, true));
+
+	{
+		uwp_rsx::activity first(uwp_rsx::dma_waits);
+		assert(uwp_rsx::dma_waits.load() == 1);
+		uwp_rsx::activity other(uwp_rsx::dma_waits);
+		assert(uwp_rsx::dma_waits.load() == 2);
+	}
+	assert(uwp_rsx::dma_waits.load() == 0);
+
+	constexpr int timeout = 2;
+	unsigned calls = 0, reports = 0, copies = 0;
+	auto run_dma = [&](int result, unsigned delay)
+	{
+		calls = reports = 0;
+		const int status = uwp_rsx::await_dma(timeout,
+			[&] { return ++calls <= delay ? timeout : result; },
+			[&](unsigned n, int) { assert(n == calls); ++reports; });
+		if (!status) ++copies;
+		return status;
+	};
+	assert(run_dma(0, 0) == 0 && calls == 1 && !reports && copies == 1);
+	assert(run_dma(0, 1) == 0 && calls == 2 && reports == 2 && copies == 2);
+	assert(run_dma(-4, 0) == -4 && calls == 1 && copies == 2);
+	assert(run_dma(-4, 1) == -4 && calls == 2 && copies == 2);
+	assert(run_dma(0, 20) == timeout && calls == uwp_rsx::dma_attempts && copies == 2);
+
 	struct overlay { word type_index; std::atomic<bool> visible; word status_flags; };
 	overlay message{3, false, 0}, cursor{7, false, 0}, dialog{9, false, 0};
 	std::vector<overlay*> views;

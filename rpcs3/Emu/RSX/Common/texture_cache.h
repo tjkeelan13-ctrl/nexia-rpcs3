@@ -9,6 +9,10 @@
 #include "texture_cache_helpers.h"
 #include "texture_cache_blit_helpers.h"
 
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_transfer.h"
+#endif
+
 #include <unordered_map>
 
 #define RSX_GCM_FORMAT_IGNORED 0
@@ -22,6 +26,9 @@ namespace rsx
 	{
 	public:
 		using traits = _traits;
+#ifdef RPCS3_UWP
+		uwp_rsx::reflection_sampling uwp_reflections{};
+#endif
 
 		using commandbuffer_type   = typename traits::commandbuffer_type;
 		using section_storage_type = typename traits::section_storage_type;
@@ -2538,13 +2545,41 @@ namespace rsx
 				return {};
 			}
 
+#ifdef RPCS3_UWP
+			// Keep this on the normal deferred-copy path. It carries the guest
+			// remap and offsets and refreshes active targets on each bind.
+			auto snapshot_color = [&](auto* target, bool bound, u32 x, u32 y)
+			{
+				if (!uwp_reflections.enabled || !target || target->is_depth_surface() ||
+					extended_dimension != texture_dimension_extended::texture_dimension_2d ||
+					attr.mipmaps != 1 || attr.bpp != target->get_bpp() ||
+					helpers::is_gcm_depth_format(attr.gcm_format) ||
+					!uwp_reflections.copy_color(bound, target->samples(), target->get_spp(), attr.bpp,
+						x, y, attr.width, attr.height))
+				{
+					return false;
+				}
+
+				auto& count = bound ? uwp_reflections.feedback : uwp_reflections.expanded;
+				if (++count == 1)
+				{
+					rsx_log.notice("UWP glass: first color snapshot %ux%u at %u,%u, guest spp=%u, bound=%u",
+						attr.width, attr.height, x, y, target->get_spp(), static_cast<u32>(bound));
+				}
+				return true;
+			};
+#endif
+
 			// Fast lookup for cyclic reference
 			if (m_rtts.address_is_bound(attr.address)) [[unlikely]]
 			{
 				if (auto texptr = m_rtts.get_surface_at(attr.address);
 					helpers::check_framebuffer_resource(texptr, attr, extended_dimension))
 				{
-					const bool force_convert = !render_target_format_is_compatible(texptr, attr.gcm_format);
+					bool force_convert = !render_target_format_is_compatible(texptr, attr.gcm_format);
+#ifdef RPCS3_UWP
+					force_convert = force_convert || snapshot_color(texptr, true, 0, 0);
+#endif
 
 					auto result = helpers::process_framebuffer_resource_fast<sampled_image_descriptor>(
 						cmd, texptr, attr, {}, scale, extended_dimension, remap, true, force_convert);
@@ -2569,10 +2604,13 @@ namespace rsx
 
 				if (!last.is_clipped) //<- A non-clipped hit fully contains the requested box. We're good to go with the framebuffer processing.
 				{
-					const bool force_convert = !render_target_format_is_compatible(last.surface, attr.gcm_format);
+					bool force_convert = !render_target_format_is_compatible(last.surface, attr.gcm_format);
 
 					// Need to check for cyclic ref since we now allow offsets.
 					const bool surface_is_rop_target = m_rtts.address_is_bound(last.base_address);
+#ifdef RPCS3_UWP
+					force_convert = force_convert || snapshot_color(last.surface, surface_is_rop_target, last.src_area.x, last.src_area.y);
+#endif
 
 					auto result = helpers::process_framebuffer_resource_fast<sampled_image_descriptor>(
 						cmd, last.surface, attr, position2u(last.src_area.x, last.src_area.y), scale, extended_dimension, remap, surface_is_rop_target, force_convert);
@@ -2760,10 +2798,20 @@ namespace rsx
 					(result.external_subresource_desc.op == deferred_request_command::copy_image_dynamic) ||
 					(result.external_subresource_desc.op == deferred_request_command::blit_image_static);
 
-				if (attr.edge_clamped &&
-					!g_cfg.video.strict_rendering_mode &&
+				bool can_clip = attr.edge_clamped && !g_cfg.video.strict_rendering_mode &&
 					is_simple_subresource_copy &&
-					render_target_format_is_compatible(result.external_subresource_desc.src0(), attr.gcm_format))
+					render_target_format_is_compatible(result.external_subresource_desc.src0(), attr.gcm_format);
+#ifdef RPCS3_UWP
+				// A merged subregion must not be folded back into a live attachment
+				// or clipped using host pixel counts for guest sample coordinates.
+				if (can_clip && uwp_reflections.enabled)
+				{
+					const auto& section = result.external_subresource_desc.sections_to_copy[0];
+					if (auto* target = dynamic_cast<typename SurfaceStoreType::surface_type>(section.src))
+						can_clip = !snapshot_color(target, m_rtts.address_is_bound(target->base_addr), section.src_x, section.src_y);
+				}
+#endif
+				if (can_clip)
 				{
 					helpers::convert_image_transfer_to_clip_descriptor(result, remap, false);
 
@@ -2883,6 +2931,17 @@ namespace rsx
 			auto result = descriptor->is_expired(surface_cache);
 			if (result.second && descriptor->is_cyclic_reference)
 			{
+#ifdef RPCS3_UWP
+				if (uwp_reflections.enabled && !result.second->is_depth_surface() && result.second->samples() == 1)
+				{
+					// A previously read-only view can become bound without a sampler
+					// change. Re-run lookup to preserve clip, remap and sample layout.
+					// A deferred copy is already marked dynamic by is_expired().
+					if (descriptor->image_handle) return true;
+					if (descriptor->external_subresource_desc.op == deferred_request_command::copy_image_dynamic)
+						return result.first;
+				}
+#endif
 				/* NOTE: All cyclic descriptors updated via fast update must have a barrier check
 				 * It is possible for the following sequence of events to break common-sense tests
 				 * 1. Cyclic ref occurs normally in upload_texture
@@ -3132,6 +3191,16 @@ namespace rsx
 				break;
 			case rsx::texture_dimension_extended::texture_dimension_cubemap:
 				attributes.depth = 6;
+#ifdef RPCS3_UWP
+				if (uwp_reflections.enabled)
+				{
+					// Cubemap coordinates are directions. Pitch normalization and
+					// per-axis texel scaling must not rotate them toward one face.
+					scale = { 1.f, 1.f, 1.f };
+					++uwp_reflections.cubes;
+					if (is_unnormalized) ++uwp_reflections.unnormalized;
+				}
+#endif
 				subsurface_count = 1;
 				tex_size = static_cast<u32>(get_texture_size(tex));
 				required_surface_height = tex_size / attributes.pitch;                                   //<- Cubemap mipmaps are laid inline with their respective faces.
@@ -3162,8 +3231,8 @@ namespace rsx
 				{
 				case rsx::texture_dimension_extended::texture_dimension_cubemap:
 #ifdef RPCS3_UWP
-					// Cube samplers use direction vectors. Preserve the Xbox fallback
-					// for this unsupported combination without dividing by the face count.
+					if (uwp_reflections.enabled) break;
+					// Preserve the existing fallback for other games.
 					scale.width /= decoded_width;
 					scale.height /= attributes.height;
 					break;

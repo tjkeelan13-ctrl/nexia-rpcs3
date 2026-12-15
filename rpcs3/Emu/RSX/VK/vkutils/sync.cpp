@@ -9,6 +9,11 @@
 #include "Emu/Cell/timers.hpp"
 #include "Emu/RSX/uwp_rsx_sampler.h"
 
+#ifdef RPCS3_UWP
+#include <chrono>
+#include <thread>
+#endif
+
 #include "util/sysinfo.hpp"
 #include "util/asm.hpp"
 #include "util/logs.hpp"
@@ -641,9 +646,20 @@ namespace vk
 				if ((now > start) &&
 					(now - start) > timeout)
 				{
+#ifndef RPCS3_UWP
 					rsx_log.error("[vulkan] vk::wait_for_event has timed out!");
+#endif
 					return VK_TIMEOUT;
 				}
+#ifdef RPCS3_UWP
+				// Keep the fast poll for normal transfers. A large upload can
+				// sit behind seconds of GPU work, so let the driver run too.
+				if (now > start && now - start > (freq ? freq / 250 : 4'000))
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					continue;
+				}
+#endif
 			}
 
 			utils::pause();

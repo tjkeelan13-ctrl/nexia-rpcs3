@@ -15,6 +15,7 @@
 #include "uwp_frontend.h"
 #include "uwp_firmware.h"
 #include "uwp_diagnostics.h"
+#include "uwp_rsx_transfer.h"
 #include "uwp_heap_guard.h"
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
@@ -1751,6 +1752,10 @@ namespace
 			fmt::append(out, "\n  RSX: get=0x%x put=0x%x last semaphore 0x%x (cmd at 0x%x)", +render->ctrl->get, +render->ctrl->put,
 				render->last_sema_addr, render->last_sema_cmd);
 		}
+		fmt::append(out, "\n  GPU waits: DMA=%u submit=%u readback=%u shell-copy=%u Present=%u",
+			uwp_rsx::dma_waits.load(std::memory_order_relaxed), uwp_rsx::queue_submits.load(std::memory_order_relaxed),
+			uwp_rsx::readback_waits.load(std::memory_order_relaxed), uwp_rsx::shell_copies.load(std::memory_order_relaxed),
+			uwp_rsx::shell_presents.load(std::memory_order_relaxed));
 		sys_log.always()("%s", out);
 	}
 
@@ -2275,6 +2280,7 @@ namespace
 
 			if (game.have_frame)
 			{
+				uwp_rsx::activity copying(uwp_rsx::shell_copies);
 				ID3D11Resource* target = nullptr;
 				g.rtv->GetResource(&target);
 				// In 720p mode upload directly to the current flip buffer. The
@@ -2289,7 +2295,11 @@ namespace
 			{
 				g.ctx->ClearRenderTargetView(g.rtv, dark);
 			}
-			const HRESULT hr_present = g.sc->Present(1, 0);
+			HRESULT hr_present;
+			{
+				uwp_rsx::activity presenting(uwp_rsx::shell_presents);
+				hr_present = g.sc->Present(1, 0);
+			}
 			if (hr_present == S_OK)
 			{
 				++uwp_diagnostics::presents;

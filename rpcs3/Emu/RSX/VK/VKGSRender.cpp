@@ -734,9 +734,7 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	}
 
 #ifdef RPCS3_UWP
-	// LBP's Pod glass relies on the RSX multisample/deferred lighting path.
-	// Record the actual configuration once; do not enable costly strict
-	// resolve or change sampling automatically without console evidence.
+	m_uwp_blits.begin(Emu.GetTitleID());
 	rsx_log.notice("UWP transparency diagnostics: MSAA mode=%u alpha-to-one=%u hardware MSAA resolve=%u color writeback=%u resolution scale=%u",
 		static_cast<u32>(g_cfg.video.antialiasing_level.get()), static_cast<u32>(m_device->get_alpha_to_one_support()),
 		static_cast<u32>(!!g_cfg.video.force_hw_MSAA_resolve), static_cast<u32>(!!g_cfg.video.write_color_buffers),
@@ -1333,9 +1331,8 @@ void VKGSRender::uwp_trim_texture_cache()
 		return;
 	}
 
-	static u64 s_next_check = 0;
 	const u64 now = get_system_time();
-	if (now < s_next_check)
+	if (now < m_uwp_next_trim_check)
 	{
 		return;
 	}
@@ -1352,7 +1349,7 @@ void VKGSRender::uwp_trim_texture_cache()
 	if (!resources->texture_cache.is_overallocated())
 	{
 		// Something else fills the memory; look again in a second
-		s_next_check = now + 1'000'000;
+		m_uwp_next_trim_check = now + 1'000'000;
 		return;
 	}
 
@@ -1396,7 +1393,7 @@ void VKGSRender::uwp_trim_texture_cache()
 		used >> 20, mem_info.device_local_total_bytes >> 20, relieved ? "textures evicted" : "nothing to evict");
 
 	// Evicting costs a hard sync and re-uploads. Don't repeat it every frame if it doesn't help.
-	s_next_check = now + (relieved ? 1'000'000 : 10'000'000);
+	m_uwp_next_trim_check = now + (relieved ? 1'000'000 : 10'000'000);
 }
 #endif
 
@@ -1576,6 +1573,12 @@ std::unique_ptr<rsx::context_resources> VKGSRender::create_context_resources(rsx
 	resources->surface_cache.set_context(ctx);
 	resources->texture_cache.set_context(ctx);
 	resources->texture_cache.initialize(*m_device, m_device->get_graphics_queue(), m_texture_upload_buffer_ring_info);
+#ifdef RPCS3_UWP
+	resources->texture_cache.uwp_reflections.begin(Emu.GetTitleID(),
+		g_cfg.video.antialiasing_level == msaa_level::none, g_cfg.video.resolution_scale_percent.get());
+	if (resources->texture_cache.uwp_reflections.enabled)
+		rsx_log.notice("UWP glass: single-sample color snapshots and cube direction correction enabled");
+#endif
 
 	return resources;
 }
@@ -1612,6 +1615,12 @@ void VKGSRender::on_release_context_resources(rsx::context* ctx)
 	vkDeviceWaitIdle(*m_device);
 
 	const auto resources = res(ctx);
+#ifdef RPCS3_UWP
+	if (const auto& r = resources->texture_cache.uwp_reflections; r.enabled)
+		rsx_log.notice("UWP glass: feedback=%u expanded=%u cubes=%u unnormalized=%u", r.feedback, r.expanded, r.cubes, r.unnormalized);
+	if (m_uwp_blits.enabled)
+		rsx_log.notice("UWP blit: %u large upload splits this session", m_uwp_blits.splits);
+#endif
 	resources->texture_cache.destroy(); // NOTE: Always destroy this first because surface cache owns some of the resources.
 	resources->surface_cache.destroy();
 
@@ -2758,6 +2767,7 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore 
 	m_current_command_buffer->submit(primary_submit_info, force_flush);
 #ifdef RPCS3_UWP
 	m_uwp_graphics.submitted();
+	m_uwp_blits.submitted();
 #endif
 
 	m_queue_status.clear(flush_queue_state::flushing);
@@ -3021,6 +3031,20 @@ bool VKGSRender::scaled_image_from_memory(const rsx::blit_src_info& src, const r
 			// This likely means that we're done with the tranfers to the target (writes_likely_completed=1)
 			flush_command_queue();
 		}
+#ifdef RPCS3_UWP
+		else if (m_uwp_blits.enabled && m_uwp_blits.record(dst.clip_width, dst.clip_height, dst.bpp,
+			!m_ctx->in_begin_end && !m_occlusion_query_active && !vk::is_uninterruptible() &&
+			!(m_queue_status & flush_queue_state::flushing) &&
+			!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
+				vk::command_buffer::cb_has_conditional_render))))
+		{
+			// Submit at a completed blit, outside the texture cache lock.
+			// Preserve FIFO order without waiting for the GPU or discarding textures.
+			if (m_uwp_blits.splits <= 3)
+				rsx_log.notice("UWP blit: split upload after %llu KiB", static_cast<u64>(m_uwp_blits.bytes >> 10));
+			flush_command_queue();
+		}
+#endif
 		return true;
 	}
 

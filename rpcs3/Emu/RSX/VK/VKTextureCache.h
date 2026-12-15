@@ -40,6 +40,9 @@ namespace vk
 
 		// DMA relevant data
 		std::unique_ptr<vk::event> dma_fence;
+#ifdef RPCS3_UWP
+		bool wait_for_dma_readback();
+#endif
 		vk::render_device* m_device = nullptr;
 		vk::viewable_image* vram_texture = nullptr;
 
@@ -300,8 +303,12 @@ namespace vk
 		{
 			AUDIT(synchronized);
 
-			// Synchronize, reset dma_fence after waiting
+#ifdef RPCS3_UWP
+			// Never copy a partially written staging range into guest memory.
+			if (!wait_for_dma_readback()) return;
+#else
 			vk::wait_for_event(dma_fence.get(), GENERAL_WAIT_TIMEOUT);
+#endif
 
 			// Calculate smallest range to flush - for framebuffers, the raster region is enough
 			const auto range = (context == rsx::texture_upload_context::framebuffer_storage) ? get_section_range() : get_confirmed_range();
@@ -452,6 +459,10 @@ namespace vk
 		vk::memory_type_mapping m_memory_types;
 		vk::gpu_formats_support m_formats_support;
 		VkQueue m_submit_queue;
+#ifdef RPCS3_UWP
+		// A timed-out submit can still own its fence until device teardown.
+		std::unique_ptr<vk::fence> m_failed_dma_fence;
+#endif
 		vk::data_heap* m_texture_upload_heap;
 
 		// Stuff that has been dereferenced by the GPU goes into these
