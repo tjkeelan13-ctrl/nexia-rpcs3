@@ -38,6 +38,18 @@ int main(int argc, char** argv)
 	assert(read_sidecar(addons[4].license_url).empty());
 	progress only_licenses;
 	assert(!browse(base + "/licenses", only_licenses, addons).empty() && addons.empty());
+	progress selected;
+	assert(browse(base + "/selected", selected, addons).empty() && addons.size() == 5);
+	assert(addons[0].name == "First.pkg" && addons[0].content_id.empty() && addons[0].license_url.empty());
+	assert(addons[1].name == "Paired.pkg" && addons[1].content_id.ends_with("4") && !addons[1].license_url.empty());
+	assert(addons[2].name == "Second.pkg" && addons[2].content_id.empty() && addons[2].license_url.empty());
+	assert(addons[3].content_id.ends_with("1") && addons[3].url.empty() && !addons[3].license_url.empty());
+	assert(addons[4].content_id.ends_with("7") && addons[4].url.empty() && !addons[4].license_url.empty());
+	assert(read_sidecar(addons[4].license_url, true).empty()); // No license redirects.
+	progress collection;
+	assert(browse(base + "/collection", collection, addons).empty() && addons.size() == 512);
+	assert(addons.front().content_id == "UP9000-BCUS12345_00-0000000000000000");
+	assert(addons.back().content_id == "UP9000-BCUS12345_00-0000000000000511");
 	progress large;
 	std::vector<entry> bad;
 	assert(!browse(base + "/too-large", large, bad).empty() && bad.empty());

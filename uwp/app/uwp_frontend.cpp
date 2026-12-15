@@ -24,6 +24,8 @@
 #include "uwp_game_download.h"
 #include "uwp_title_fetch.h"
 #include "uwp_addon_catalog.h"
+#include "uwp_addon_fetch.h"
+#include "uwp_disc_install.h"
 #include "uwp_addon_scan.h"
 #include "uwp_link_inbox.h"
 #include "uwp_lbp_online.h"
@@ -669,12 +671,15 @@ namespace uwp_frontend
 			std::mutex mutex;
 			std::string title;
 			std::shared_ptr<uwp_game_download::progress> transfer;
+			bool automatic = false; // set once before handing this job to a worker
+			std::atomic<bool> stop{false};
 
 			void step(std::string label, std::shared_ptr<uwp_game_download::progress> progress = {})
 			{
 				std::lock_guard lock(mutex);
 				title = std::move(label);
 				transfer = std::move(progress);
+				if (transfer && stop.load()) transfer->cancel();
 			}
 		};
 		std::shared_ptr<addon_job> g_addon_job; // UI thread owns this pointer
@@ -2188,7 +2193,7 @@ namespace uwp_frontend
 		bool set_local_option(std::atomic<bool>& flag, const char* name, bool value)
 		{
 			const auto path = g_host.local_dir + name;
-			const bool saved = value ? fs::write_file(path, fs::rewrite, std::string_view{"1"}) : (!fs::is_file(path) || fs::remove_file(path));
+			const bool saved = value ? fs::write_file(path, fs::rewrite, std::string{"1"}) : (!fs::is_file(path) || fs::remove_file(path));
 			if (saved)
 				flag = value;
 			else
@@ -2813,7 +2818,8 @@ namespace uwp_frontend
 			}
 		}
 
-		void start_game_entry(const game_entry& game);
+		void start_game_entry(const game_entry& game, bool checked = false);
+		bool offer_pending_update(const game_entry& game);
 
 		// Offer the same verified firmware sources as Install. A new deployment
 		// can lose LocalState/dev_flash while the game and its caches survive on USB.
@@ -2851,7 +2857,7 @@ namespace uwp_frontend
 		}
 
 		// Boots a Games-tab entry the way the menu does and remembers it as the last played game.
-		void start_game_entry(const game_entry& game)
+		void start_game_entry(const game_entry& game, bool checked)
 		{
 			if (g_installing)
 				return;
@@ -2861,6 +2867,7 @@ namespace uwp_frontend
 				offer_firmware_repair(0, game);
 				return;
 			}
+			if (!checked && !g_in_game && offer_pending_update(game)) return;
 			// A second press while the first boot is still queued would boot again over the running game.
 			if (g_in_game.exchange(true))
 			{
@@ -3138,6 +3145,7 @@ namespace uwp_frontend
 				}});
 				for (const auto& game : *g_library_items)
 				{
+					if (game.url.empty()) continue; // License-only entries belong in DLC & Updates.
 					rows.push_back({game.name, "Choose storage", [game]()
 					{
 						show_modal("Download game?", game.name + (game.key_url.empty()
@@ -3176,7 +3184,7 @@ namespace uwp_frontend
 		// filename, overwrite an existing game, or publish a half-written file.
 		struct game_result
 		{
-			std::string title, id, path, error;
+			std::string title, id, path, error, version;
 			std::shared_ptr<staged_game> package;
 			bool waiting = false, key_installed = false;
 		};
@@ -3240,6 +3248,7 @@ namespace uwp_frontend
 					}
 					const auto sfo = archive.open_psf("PS3_GAME/PARAM.SFO");
 					result.id = std::string(psf::get_string(sfo, "TITLE_ID"));
+					result.version = std::string(psf::get_string(sfo, "APP_VER"));
 					result.title = std::string(psf::get_string(sfo, "TITLE"));
 				}
 			}
@@ -3520,7 +3529,7 @@ namespace uwp_frontend
 					}
 					show_modal("Game added", result.title + "  " + result.id + (result.key_installed ? "\n\nDisc key verified and saved. Start playing now?" : "\n\nReady in Games. Start playing now?"), "Play now", [result]()
 					{
-						start_game_entry({result.title, result.id + "  ·  ISO", result.path, nullptr, result.id, {}, "Disc image (ISO)", "game drive"});
+						start_game_entry({result.title, result.id + "  ·  ISO", result.path, nullptr, result.id, result.version, "Disc image (ISO)", "game drive"});
 					});
 				});
 			}).detach();
@@ -4490,7 +4499,10 @@ namespace uwp_frontend
 			uwp_diagnostics::stop();
 			ui_log.error("UWP: boot failed: %s", result);
 			set_status(fmt::format("Couldn't start it: %s", result), col_err);
-			post_modal("Couldn't start the game", fmt::format("RPCS3 reported: %s\n\nDetails are in RPCS3.log (LocalState/rpcs3).", result));
+			if (result == game_boot_result::install_failed)
+				post_modal("Disc installation stopped", std::string(uwp_disc_install::failure_text()));
+			else
+				post_modal("Couldn't start the game", fmt::format("RPCS3 reported: %s\n\nDetails are in RPCS3.log (LocalState/rpcs3).", result));
 			return false;
 		}
 
@@ -4866,6 +4878,12 @@ namespace uwp_frontend
 				if (size) v.detail += " of " + std::to_string((size + 1048575) >> 20) + " MB";
 			}
 			else v.detail = "Keep the drive connected.";
+			v.automatic = g_addon_job->automatic;
+			if (v.automatic)
+			{
+				v.can_cancel = !g_addon_job->stop.load();
+				if (!v.can_cancel) v.detail = "Stopping safely after the current operation.";
+			}
 		}
 		else if (g_installing && g_link_prompt)
 		{
@@ -4931,6 +4949,7 @@ namespace uwp_frontend
 		if (g_installing && g_addon_job)
 		{
 			std::lock_guard lock(g_addon_job->mutex);
+			if (g_addon_job->automatic) g_addon_job->stop = true;
 			if (g_addon_job->transfer) g_addon_job->transfer->cancel();
 			return;
 		}
@@ -5185,7 +5204,8 @@ namespace uwp_frontend
 		std::string effective_app_version(const std::string& title_id, const std::string& version)
 		{
 			const psf::registry sfo = psf::load_object(rpcs3::utils::get_hdd0_dir() + "game/" + title_id + "/PARAM.SFO");
-			if (psf::get_string(sfo, "CATEGORY") == "GD")
+			const auto category = psf::get_string(sfo, "CATEGORY");
+			if ((category == "GD" || category == "HG") && psf::get_string(sfo, "TITLE_ID") == title_id)
 			{
 				if (const std::string_view update = psf::get_string(sfo, "APP_VER"); !update.empty())
 				{
@@ -5197,6 +5217,7 @@ namespace uwp_frontend
 		}
 
 #include "uwp_addon_manager.inc"
+#include "uwp_automatic_updates.inc"
 
 		bool game_uses_rpcn()
 		{
@@ -5670,6 +5691,13 @@ namespace uwp_frontend
 		auto& items = xaml_settings();
 		if (index < items.size() && !items[index].node && items[index].on_open && !g_in_game)
 			items[index].on_open();
+	}
+
+	void pump_game_updates()
+	{
+		if (g_ready && g_ui && !g_ui->dialog && !g_ui->menu && !g_ui->osk && !g_game_settings &&
+			!g_in_game && !g_installing && !g_scanning && !g_rpcn_busy)
+			addons::run_queued_update();
 	}
 
 	void pump()

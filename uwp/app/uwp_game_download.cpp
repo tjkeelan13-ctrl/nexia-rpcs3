@@ -21,6 +21,7 @@ namespace uwp_game_download
 		using namespace std::literals;
 		using uwp_game_location::reserve;
 		constexpr std::size_t max_listing = 512 * 1024;
+		constexpr std::size_t max_licenses = 512;
 		constexpr std::size_t batch = 256 * 1024;
 		constexpr auto invalid_file = "Use a direct file link to a PS3 ISO, PKG or ZIP containing one ISO. Web pages and split files cannot be installed.";
 		constexpr auto invalid_url = "Enter an HTTPS link or a private address like 192.168.1.8:8000. Leave out any username or password.";
@@ -89,8 +90,13 @@ namespace uwp_game_download
 		// follow an index's external links, or use a remote filename for local storage.
 		void read_index(std::string_view page, const std::string& base, std::vector<entry>& games)
 		{
+			struct license_hint
+			{
+				std::string url;
+				bool standalone;
+			};
 			std::vector<entry> keys;
-			std::map<std::string, std::string> licenses;
+			std::map<std::string, license_hint> licenses;
 			while (!page.empty())
 			{
 				const auto pos = page.find("href="sv);
@@ -136,13 +142,19 @@ namespace uwp_game_download
 					if (ext == ".rap")
 					{
 						const auto id = uwp_addon::license_id(name);
-						if (id.empty()) continue;
+						if (id.empty() || name != link) continue;
+						// A private Game Share session can offer specifically selected
+						// licenses without a package. Never enumerate unrelated RAPs
+						// from ordinary web indexes. Browsing fetches no file contents.
+						const bool selected = base.starts_with("http://") &&
+							page.starts_with(" data-ps3-license=\"" + id + "\"");
 						if (auto it = licenses.find(id); it != licenses.end())
 						{
-							if (it->second != url) it->second.clear(); // Ambiguous matches stay disabled.
+							if (it->second.url != url) it->second.url.clear(); // Ambiguous matches stay disabled.
+							it->second.standalone &= selected;
 						}
-						else if (licenses.size() < 128)
-							licenses.emplace(id, std::move(url));
+						else if (licenses.size() < max_licenses)
+							licenses.emplace(id, license_hint{std::move(url), selected});
 						continue;
 					}
 					auto& dest = key ? keys : games;
@@ -165,11 +177,18 @@ namespace uwp_game_download
 					}
 				}
 			}
+			std::map<std::string, unsigned> packages;
+			for (const auto& game : games)
+				if (!game.content_id.empty()) ++packages[game.content_id];
 			for (auto& game : games)
 			{
 				if (extension(game.name) == ".pkg")
 				{
-					if (auto it = licenses.find(game.content_id); it != licenses.end()) game.license_url = it->second;
+					if (game.content_id.empty()) continue;
+					// Keep both selectable files in the ordinary list. Do not
+					// pick one arbitrarily for a catalog install or license import.
+					if (packages.at(game.content_id) != 1) game.content_id.clear();
+					else if (auto it = licenses.find(game.content_id); it != licenses.end()) game.license_url = it->second.url;
 					continue;
 				}
 				const auto stem = game.name.substr(0, game.name.rfind('.'));
@@ -182,6 +201,9 @@ namespace uwp_game_download
 					}
 				}
 			}
+			for (const auto& [id, hint] : licenses)
+				if (hint.standalone && !hint.url.empty() && !packages.contains(id))
+					games.push_back(entry{id, {}, {}, id, hint.url});
 			std::sort(games.begin(), games.end(), [](const entry& a, const entry& b) { return a.name < b.name; });
 		}
 
@@ -405,7 +427,7 @@ namespace uwp_game_download
 		if (auto error = fetch(url, t); !error.empty())
 			return error;
 		read_index(t.buffer, url, games);
-		return games.empty() ? "No games found. Use a folder with a web file listing that links directly to .iso, .pkg or .zip files." : std::string{};
+		return games.empty() ? "No matching files. Choose games, packages or personal licenses in Nexia Game Share." : std::string{};
 	}
 
 	std::string download(std::string url, progress& prog, std::uint64_t free_bytes, const sink& write, format& type,

@@ -74,6 +74,30 @@ class Files(BaseHTTPRequestHandler):
                 <a href="Demo.iso" data-ps3-content="{cid}1">disc</a>""".encode()
         elif path == "/licenses/":
             payload = b'<a href="UP9000-BCUS12345_00-TESTCONTENT00001.rap">license only</a>'
+        elif path == "/selected/":
+            cid = "UP9000-BCUS12345_00-TESTCONTENT0000"
+            payload = f"""<a href="{cid}1.rap" data-ps3-license="{cid}1">valid</a>
+                <a href="{cid}1.rap" data-ps3-license="{cid}1">repeat</a>
+                <a href="{cid}2.rap" data-ps3-license="{cid}2">duplicate</a>
+                <a href="{cid}2.RAP" data-ps3-license="{cid}2">second</a>
+                <a href="{cid}3.rap" data-ps3-license="{cid}4">mismatch</a>
+                <a href="{cid}4.rap" data-ps3-license="{cid}4">matches package</a>
+                <a href="Paired.pkg" data-ps3-content="{cid}4">paired</a>
+                <a href="{cid}5.rap" data-ps3-license="{cid}5">ambiguous package</a>
+                <a href="First.pkg" data-ps3-content="{cid}5">ambiguous</a>
+                <a href="Second.pkg" data-ps3-content="{cid}5">ambiguous</a>
+                <a href="//elsewhere.invalid/{cid}6.rap" data-ps3-license="{cid}6">offsite</a>
+                <a href="http://10.0.0.1/{cid}6.rap" data-ps3-license="{cid}6">other host</a>
+                <a href="..%2F{cid}6.rap" data-ps3-license="{cid}6">escape</a>
+                <a href="{cid}6%2Erap" data-ps3-license="{cid}6">encoded</a>
+                <a href="{cid}7.rap" data-ps3-license="{cid}7">redirect</a>""".encode()
+        elif path == "/collection/":
+            ids = [f"UP9000-BCUS12345_00-{i:016d}" for i in range(513)]
+            payload = "".join(f'<a href="{cid}.rap" data-ps3-license="{cid}">x</a>' for cid in ids).encode()
+        elif path.startswith("/selected/") and path.endswith("7.rap"):
+            code = 302
+        elif path.startswith("/selected/") and path.endswith("1.rap"):
+            payload = bytes(16)
         elif path.endswith(".RAP"):
             payload = b"0" * 32
         elif path == "/short.rap":
@@ -116,7 +140,9 @@ class Files(BaseHTTPRequestHandler):
         elif path == "/redirect":
             code = 302
         self.send_response(code)
-        if path == "/redirect":
+        if path.startswith("/selected/") and code == 302:
+            self.send_header("Location", "/selected/UP9000-BCUS12345_00-TESTCONTENT00001.rap")
+        elif path == "/redirect":
             self.send_header("Location", "/Update.pkg")
         if path != "/no-size":
             self.send_header("Content-Length", str(6 << 30 if path == "/large" else len(payload)))
@@ -136,5 +162,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Files) as server:
         subprocess.run([sys.argv[1], f"127.0.0.1:{server.server_port}"], check=True, timeout=30)
         assert Files.attempts["/first%20file.pkg"] == Files.attempts["/permanent"] == 2
         assert Files.attempts["/forbidden"] == Files.attempts["/denied.rap"] == Files.attempts["/truncated"] == 1
+        assert Files.attempts["/selected/UP9000-BCUS12345_00-TESTCONTENT00007.rap"] == 1
+        assert sum(v for k, v in Files.attempts.items() if k.startswith(("/collection/", "/selected/")) and k.endswith(".rap")) == 1
     finally:
         server.shutdown()

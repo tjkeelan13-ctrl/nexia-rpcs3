@@ -13,6 +13,7 @@
 #include <winsock2.h>
 #include "winrt_min.h"
 #include "uwp_frontend.h"
+#include "uwp_disc_install.h"
 #include "uwp_firmware.h"
 #include "uwp_diagnostics.h"
 #include "uwp_rsx_transfer.h"
@@ -37,6 +38,8 @@
 #include "uwp_xaml.h"
 
 #include "Emu/System.h"
+#include "Crypto/unpkg.h"
+#include "Loader/ISO.h"
 #include "Emu/system_config.h"
 #include "Emu/system_utils.hpp"
 #include "Emu/vfs_config.h"
@@ -717,6 +720,88 @@ namespace
 		return get_package_dir() + "test/gs_gcm_basic_triangle.elf";
 	}
 
+	// BootGame runs on the emulator thread, separate from the XAML
+	// dispatcher. Keep the mounted disc alive until each reader has joined.
+	atomic_t<u32> g_disc_package{0}, g_disc_package_total{0}, g_disc_package_progress{0};
+
+	bool install_disc_packages(const std::vector<std::string>& paths, bool optical)
+	{
+		using uwp_disc_install::decision;
+		using uwp_disc_install::fail;
+		using uwp_disc_install::failure;
+		uwp_disc_install::last_failure.store(failure::none);
+		const std::string disc = Emu.GetTitleID();
+		const std::string hdd = rpcs3::utils::get_hdd0_dir();
+		if (hdd.empty()) return fail(failure::storage);
+		if (paths.empty()) return fail(failure::read);
+
+		struct dismiss_progress
+		{
+			~dismiss_progress() { g_disc_package = 0; }
+		} guard;
+		g_disc_package_total = ::size32(paths);
+		for (u32 i = 0; i < ::size32(paths); ++i)
+		{
+			g_disc_package_progress = 0;
+			g_disc_package = i + 1;
+			const std::string& path = paths[i];
+			fs::stat_t st{};
+			if (!fs::get_stat(path, st) || st.is_directory || st.is_symlink)
+				return fail(failure::read);
+			fs::file source(path);
+			if (!source || source.size() != st.size) return fail(failure::read);
+			std::deque<package_reader> readers;
+			auto& reader = readers.emplace_back(path, std::move(source));
+			const auto& header = reader.get_header();
+			if (!reader.is_valid() || header.pkg_size != st.size || !header.file_count ||
+				header.pkg_platform != PKG_PLATFORM_TYPE_PS3)
+				return fail(failure::invalid);
+			const auto id = uwp_addon::content_id({reinterpret_cast<const char*>(&header), sizeof(header)});
+			if (!uwp_addon::compatible(disc, id)) return fail(failure::mismatch);
+			const auto& meta = reader.get_metadata();
+			const auto& sfo = reader.get_psf();
+			const uwp_disc_install::package info{
+				id, meta.install_dir, psf::get_string(sfo, "TITLE_ID"), psf::get_string(sfo, "CATEGORY"),
+				psf::get_string(sfo, "APP_VER"), psf::get_string(sfo, "TARGET_APP_VER"),
+				meta.content_type == PKG_CONTENT_TYPE_GAME_DATA, (meta.package_type & PKG_FLAG_PATCH) != 0};
+
+			// Re-read this after each step in the chain. A newer PS3 update
+			// already installed on the HDD must not be rolled back by a disc.
+			const auto current = psf::load_object(hdd + "game/" + disc + "/PARAM.SFO");
+			const std::string_view version = psf::get_string(current, "TITLE_ID") == disc &&
+				psf::get_string(current, "CATEGORY") == "GD" ? psf::get_string(current, "APP_VER") : std::string_view{};
+			switch (uwp_disc_install::inspect(disc, info, version))
+			{
+			case decision::mismatch: return fail(failure::mismatch);
+			case decision::bad_version: return fail(failure::version);
+			case decision::current: continue;
+			case decision::install: break;
+			}
+
+			fs::device_stat space{};
+			if (!fs::statfs(hdd, space)) return fail(failure::storage);
+			if (!uwp_disc_install::enough_space(st.size, space.avail_free)) return fail(failure::full);
+			const bool serialize = optical || path.starts_with(iso_device::virtual_device_name);
+			sys_log.notice("UWP: installing disc data %u of %u for %s", i + 1, paths.size(), disc);
+			package_install_result result{};
+			named_thread worker("PKG Installer", [&]
+			{
+				std::deque<std::string> bootables;
+				result = package_reader::extract_data(readers, bootables, serialize);
+			});
+			while (worker <= thread_state::aborting)
+			{
+				g_disc_package_progress = static_cast<u32>(reader.get_progress(1000));
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			}
+			worker();
+			if (result.error == package_install_result::error_type::app_version) return fail(failure::version);
+			if (result.error != package_install_result::error_type::no_error || reader.get_result() != package_reader::success)
+				return fail(failure::extract);
+		}
+		return true;
+	}
+
 	void create_callbacks()
 	{
 		g_emu_callbacks.update_emu_settings = []() {};
@@ -941,7 +1026,7 @@ namespace
 		g_emu_callbacks.get_image_info = [](const std::string&, std::string&, s32&, s32&, s32&) { return false; };
 		g_emu_callbacks.get_scaled_image = [](const std::string&, s32, s32, s32&, s32&, u8*, bool) { return false; };
 		g_emu_callbacks.get_font_dirs = []() { return std::vector<std::string>{get_package_dir() + "fonts/"}; };
-		g_emu_callbacks.on_install_pkgs = [](const std::vector<std::string>&, bool) { return false; };
+		g_emu_callbacks.on_install_pkgs = install_disc_packages;
 		g_emu_callbacks.add_breakpoint = [](u32) {};
 		g_emu_callbacks.display_sleep_control_supported = []() { return false; };
 		g_emu_callbacks.enable_display_sleep = [](bool) {};
@@ -2489,6 +2574,16 @@ namespace
 	// rules as show_loading_screen() of the software-drawn menu). UI thread, every tick.
 	void fill_overlay_state(uwp_xaml::overlay_state& ov)
 	{
+		if (const u32 item = g_disc_package.load())
+		{
+			ov.loading = true;
+			ov.loading_over_game = false;
+			ov.loading_title = "Installing game data from disc";
+			ov.loading_detail = fmt::format("Package %u of %u. Keep both drives connected.", item, g_disc_package_total.load());
+			ov.loading_done = g_disc_package_progress.load();
+			ov.loading_total = 1000;
+			return;
+		}
 		if (g_hdd_moving)
 		{
 			ov.loading = true;

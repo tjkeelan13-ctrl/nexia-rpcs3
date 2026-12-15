@@ -108,6 +108,7 @@ namespace uwp_frontend
 		bool receiving_link = false;
 		std::shared_ptr<const icon_data> code;
 		bool can_cancel = false;
+		bool automatic = false;
 		bool server = false; // an RPCN server call, not an install
 	};
 
@@ -183,6 +184,7 @@ namespace uwp_frontend
 
 	// Runs work that worker threads (RPCN server calls) handed to the UI thread. Every tick.
 	void pump();
+	void pump_game_updates();
 
 	// A list of actions with a status text above it.
 	struct screen_view

@@ -23,11 +23,14 @@ namespace uwp_title_updates
 		std::uint64_t size{};
 	};
 
+	enum class source { live, bundled, archive };
+
 	struct result
 	{
 		std::string error;
 		std::vector<package> packages;
 		std::string latest;
+		source origin = source::live;
 	};
 
 	inline constexpr std::size_t manifest_limit = 512 * 1024;

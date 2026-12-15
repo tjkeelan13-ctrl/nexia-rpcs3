@@ -30,6 +30,9 @@ namespace uwp_game_download
 		std::string name, url;
 		std::string key_url{};
 		// Index hints only. Recheck the downloaded PKG before using a matching license.
+		// A license-only Game Share entry has no game URL. Its name is the
+		// content ID. Read license_url only on a confirmed matching install
+		// or import, and only when a local license is missing.
 		std::string content_id{}, license_url{};
 	};
 

@@ -13,7 +13,11 @@ namespace addons
 	// These maps share g_data_mutex with the game snapshot. One low-priority
 	// queue serves both scan passes, including USB and newly installed games.
 	std::map<version_key, check_state> checks;
-	std::deque<version_key> pending;
+	std::deque<version_key> pending, ready_updates;
+	std::set<std::string> handled; // one automatic attempt or launch choice per serial per session
+	bool paused = false; // UI thread, for the remainder of this app session
+	bool automatic_enabled(const std::string& id);
+
 	bool checking = false;
 
 	void check_worker()
@@ -39,6 +43,7 @@ namespace addons
 				const auto it = checks.find(key);
 				if (it != checks.end() && !it->second.result)
 				{
+					if (result->error.empty() && !result->packages.empty() && !handled.contains(key.first)) ready_updates.push_back(key);
 					it->second = {version, std::move(result)};
 					++g_data_serial;
 				}
@@ -101,15 +106,23 @@ namespace addons
 		std::string path, url, license, license_url;
 		bool licensed = false;
 		bool needs_license = false;
+		const uwp_addon::source* remote = nullptr;
+
+		bool with_license() const { return licensed || !license.empty() || !license_url.empty(); }
+		bool direct() const { return remote && path.empty() && url.empty() && !included && !installed; }
 		bool ready() const
 		{
-			return !included && !installed && (!path.empty() || !url.empty()) &&
-				(!needs_license || licensed || !license.empty() || !license_url.empty());
+			// Never queue the entire online catalog. Bulk selection is limited to
+			// supplied packages or add-ons with a matching personal license.
+			return !included && !installed && ((!path.empty() || !url.empty()) ? (!needs_license || with_license()) :
+				(remote && with_license()));
 		}
 		std::string status() const
 		{
-			if (installed) return installed->disabled ? "Disabled" : "Installed";
+			if (installed) return installed->disabled ? "Disabled" :
+				(!licensed && needs_license ? "Installed  ·  Check license" : "Installed");
 			if (included) return "Included on disc";
+			if (direct()) return with_license() ? "Download with license" : "Download";
 			if (ready()) return path.empty() ? "Game Share" : "Ready to install";
 			if (!path.empty() || !url.empty()) return "License needed";
 			return "Catalog only";
@@ -125,6 +138,7 @@ namespace addons
 	using action = std::function<void()>;
 
 	void home(view data);
+	void update_preferences(view data);
 	void load(std::string id, std::string version, std::string message = {});
 	void page(std::string title, std::string header, std::vector<menu_item> items, action back = {})
 	{
@@ -210,6 +224,8 @@ namespace addons
 			p.name = row.name;
 			p.type = row.type;
 			p.hint = row.version;
+			p.remote = uwp_addon::find_source(row.id);
+			if (p.remote) p.needs_license = p.remote->separate_license_listed;
 			p.included = serial == "BCUS98372" && row.bundled_se;
 		}
 		for (auto& item : uwp_addon::scan_installed(data.hdd, serial))
@@ -246,7 +262,7 @@ namespace addons
 			{
 				if (!uwp_addon::compatible(serial, file.content_id)) continue;
 				auto& p = index[file.content_id];
-				if (p.path.empty()) p.url = file.url;
+				if (p.path.empty() && !file.url.empty()) p.url = file.url;
 				if (p.name.empty()) p.name = file.name;
 				p.license_url = file.license_url;
 			}
@@ -258,7 +274,7 @@ namespace addons
 			if (p.name.empty()) p.name = id.substr(20);
 			if (p.type.empty()) p.type = "Add-on";
 			if (const auto it = licenses.find(id); it != licenses.end()) p.license = it->second;
-			if (!p.path.empty() || !p.url.empty() || p.installed)
+			if (!p.included)
 				p.licensed = !exdata.empty() && license_present(exdata + id + ".rap");
 			data.packs.push_back(std::move(p));
 		}
@@ -340,11 +356,13 @@ namespace addons
 			stage.path = path;
 			const auto sink = [&](const char* bytes, std::size_t size) { return uwp_storage::write_all(out, bytes, size); };
 			games_net::format type{};
+			const bool catalog = item && item->direct();
 			auto error = update ? uwp_title_updates::download(*update, *progress, space.avail_free, sink) :
-				games_net::download(item->url, *progress, space.avail_free, sink, type);
+				catalog ? uwp_addon::download(*item->remote, *progress, space.avail_free, sink) :
+					games_net::download(item->url, *progress, space.avail_free, sink, type);
 			out.close();
 			if (!error.empty()) return error;
-			if (!update && type != games_net::format::pkg) return "Game Share did not send a PS3 package.";
+			if (!update && !catalog && type != games_net::format::pkg) return "Game Share did not send a PS3 package.";
 		}
 
 		job.step("Verifying " + label);
@@ -360,9 +378,22 @@ namespace addons
 		{
 			const auto& sfo = reader.get_psf();
 			const auto current = effective_app_version(data.id, data.version);
-			if (update->title_id != data.id || update->size != file.size ||
-				reader.get_metadata().content_type != PKG_CONTENT_TYPE_GAME_DATA ||
-				psf::get_string(sfo, "TITLE_ID") != data.id || psf::get_string(sfo, "CATEGORY") != "GD" ||
+			const auto& meta = reader.get_metadata();
+			const auto& header = reader.get_header();
+			const auto category = psf::get_string(sfo, "CATEGORY");
+			const bool disc_patch = category == "GD" && meta.content_type == PKG_CONTENT_TYPE_GAME_DATA;
+			bool digital_patch = false;
+			if (category == "HG" && meta.content_type == PKG_CONTENT_TYPE_GAME_EXEC && (meta.package_type & PKG_FLAG_PATCH))
+			{
+				const auto original = psf::load_object(data.hdd + "game/" + data.id + "/PARAM.SFO");
+				const auto target = psf::get_string(sfo, "TARGET_APP_VER");
+				digital_patch = psf::get_string(original, "CATEGORY") == "HG" &&
+					psf::get_string(original, "TITLE_ID") == data.id && (target.empty() ||
+						uwp_title_updates::version_number(target) == uwp_title_updates::version_number(current));
+			}
+			if (update->title_id != data.id || update->size != file.size || (!disc_patch && !digital_patch) ||
+				std::string_view(header.title_id + 7, 9) != data.id || (!meta.install_dir.empty() && meta.install_dir != data.id) ||
+				psf::get_string(sfo, "TITLE_ID") != data.id ||
 				uwp_title_updates::version_number(psf::get_string(sfo, "APP_VER")) != uwp_title_updates::version_number(update->version) ||
 				!uwp_title_updates::version_number(current) || uwp_title_updates::version_number(current) >= uwp_title_updates::version_number(update->version))
 				return "The ID or version does not match this game. Check for updates again.";
@@ -371,8 +402,17 @@ namespace addons
 		{
 			if (!uwp_addon::compatible(data.id, item->id) || !matches_dlc(reader, item->id))
 				return "This is not a matching add-on. Check the region and package type.";
-			const bool required = (reader.get_metadata().package_type & PKG_FLAG_REQUIRE_LICENSE) != 0;
-			if (auto error = prepare_license(*item, required, license_path, license_bytes); !error.empty()) return error;
+			if (item->direct())
+			{
+				const auto& dest = reader.get_metadata().install_dir;
+				const auto serial = item->id.substr(7, 9);
+				if (file.size != item->remote->size || (!dest.empty() && dest != serial && dest != serial + "DLC0"))
+					return "Add-on package has an unexpected installation directory or size.";
+			}
+			// As with a manually selected PKG, extraction does not create an
+			// entitlement. Let RPCS3 check the EDAT at use. If a matching user
+			// file was selected, validate it before starting the extraction.
+			if (auto error = prepare_license(*item, false, license_path, license_bytes); !error.empty()) return error;
 		}
 		job.step("Installing " + label);
 		package_install_result result{};
@@ -389,9 +429,15 @@ namespace addons
 		return {};
 	}
 
-	void install_selection(view data, std::vector<std::size_t> chosen, std::vector<update_package> updates = {})
+	void install_selection(view data, std::vector<std::size_t> chosen, std::vector<update_package> updates = {},
+		uwp_title_updates::source origin = uwp_title_updates::source::live)
 	{
-		run(data->id, "Preparing packages", [data, chosen = std::move(chosen), updates = std::move(updates)](addon_job& job)
+		if (!updates.empty())
+		{
+			std::lock_guard lock(g_data_mutex);
+			handled.insert(data->id);
+		}
+		run(data->id, "Preparing packages", [data, chosen = std::move(chosen), updates = std::move(updates), origin](addon_job& job)
 		{
 			const auto count = chosen.size() + updates.size();
 			std::size_t done = 0;
@@ -414,6 +460,7 @@ namespace addons
 			{
 				auto remaining = std::make_shared<update_result>();
 				remaining->latest = updates.back().version;
+				remaining->origin = origin;
 				for (const auto& p : updates)
 					if (uwp_title_updates::version_number(p.version) > uwp_title_updates::version_number(version)) remaining->packages.push_back(p);
 				publish(data->id, version, remaining);
@@ -440,20 +487,31 @@ namespace addons
 		if (result->packages.empty())
 		{
 			show_modal("PS3 game updates", data->id + "  ·  " + data->version + "\n" +
-				(result->latest.empty() ? "No update is listed for this edition." : "This version is up to date."));
+				(result->latest.empty() ? "No update is listed for this edition." :
+					result->origin == uwp_title_updates::source::live ? "This version is up to date." :
+						"No newer update is in the backup list. Retry the live check later."));
 			return;
 		}
 		u64 bytes = 0;
 		for (const auto& p : result->packages) bytes += p.size;
 		show_modal("Update to " + result->latest + "?", data->id + "  ·  Currently " + data->version + "\n" +
 			std::to_string(result->packages.size()) + " PlayStation package(s), " + std::to_string((bytes + 1048575) >> 20) +
-			" MB. Nexia will verify and install each in order.\n\nVersion-specific community patches may stop applying. Completed updates remain installed if interrupted.",
-			"Download and install", [data, result] { install_selection(data, {}, result->packages); });
+			" MB. " + (result->origin == uwp_title_updates::source::live ? "" : "Using a backup list. ") +
+			"Nexia will verify and install each in order.\n\nVersion-specific community patches may stop applying. Completed updates remain installed if interrupted.",
+			"Download and install", [data, result] { install_selection(data, {}, result->packages, result->origin); });
 	}
 
-	void check_updates_for(view data)
+	std::shared_ptr<const update_result> available(view data)
 	{
-		if (auto result = cached(data->id, data->version); result && result->error.empty() && !result->packages.empty())
+		if (auto result = cached(data->id, data->version); result && result->error.empty()) return result;
+		if (!uwp_title_updates::snapshot_xml(data->id).empty() && uwp_title_updates::version_number(data->version))
+			return std::make_shared<update_result>(uwp_title_updates::bundled(data->id, data->version));
+		return cached(data->id, data->version);
+	}
+
+	void check_updates_for(view data, bool force = false)
+	{
+		if (auto result = available(data); !force && result && result->error.empty() && !result->packages.empty())
 		{
 			review_updates(data, result);
 			return;
@@ -470,8 +528,16 @@ namespace addons
 	{
 		if (chosen.empty()) return;
 		const std::string names = chosen.size() == 1 ? data->packs[chosen.front()].name : std::to_string(chosen.size()) + " ready add-ons";
-		show_modal("Install DLC?", names + "\n\nOnly use packages you own and trust. Nexia will import matching .rap files for Player 1 if supplied. Existing licenses are kept. Installation stops at the first error.",
-			"Install", [data, chosen = std::move(chosen)] { install_selection(data, chosen); });
+		const auto& item = data->packs[chosen.front()];
+		const std::string note = chosen.size() != 1 ? "Matching .rap files will be imported for Player 1. Installation stops at the first error." :
+			item.licensed ? "Your installed license will be kept." :
+			item.with_license() ? "Nexia will also import your matching .rap for Player 1." :
+			"Package only. This add-on may stay locked in the game until a matching license is present.";
+		const bool direct = chosen.size() == 1 && item.direct();
+		const std::string transfer = direct ?
+			"\nDownload from PlayStation using a community listing. Nexia checks the file before installing." : "";
+		show_modal("Install DLC?", names + transfer + "\n\n" + note,
+			direct ? "Download and install" : "Install", [data, chosen = std::move(chosen)] { install_selection(data, chosen); });
 	}
 
 	void details(view data, std::size_t index, action back)
@@ -502,12 +568,20 @@ namespace addons
 		}
 		else if (p.installed) text += "\nThis installation cannot be safely switched off as a single file.";
 		else if (p.included) text += "\nIncluded with the US Special Edition. No separate download needed.";
-		else if (p.ready())
+		else if (p.direct())
+		{
+			const auto kib = std::to_string((p.remote->size + 1023) / 1024) + " KB";
+			rows.push_back({"Download and install", "PlayStation  ·  " + kib +
+				(p.with_license() ? "  ·  License file found" : "  ·  Package only"),
+				[data, index] { confirm_packs(data, {index}); }});
+		}
+		else if (p.ready() || !p.path.empty() || !p.url.empty())
 		{
 			rows.push_back({"Install add-on", p.path.empty() ? "Verify and install from Game Share" : basename_of(p.path),
 				[data, index] { confirm_packs(data, {index}); }});
 		}
 		else text += "\nProvide your own matching package and any required license on USB or in Game Share. The catalog does not grant access.";
+		if (!p.included && !p.with_license()) text += "\nSome packs need a separate license before they appear in the game.";
 		if (p.installed && !p.licensed && (!p.license.empty() || !p.license_url.empty()))
 		{
 			rows.push_back({"Import matching license", "For the selected Player 1 profile", [data, index]
@@ -534,7 +608,18 @@ namespace addons
 		return s;
 	}
 
-	enum class filter { all, ready, installed, included };
+	enum class filter { all, ready, installed, included, online };
+
+	void browse(view data, filter which, std::string query, std::size_t offset);
+	menu_item search_row(view data, std::string initial = {})
+	{
+		return {"Search DLC", initial.empty() ? "Search all pages by name, type or content ID" : "Change or clear “" + initial + "”", [data, initial]
+		{
+			ask_text(text_entry::kind::search, "Find DLC", "Search all add-ons. Leave blank to show everything.", initial,
+				[data](std::string query) { browse(data, filter::all, std::move(query), 0); }, true);
+		}};
+	}
+
 	void browse(view data, filter which, std::string query = {}, std::size_t offset = 0)
 	{
 		constexpr std::size_t per_page = 12;
@@ -544,12 +629,13 @@ namespace addons
 		{
 			const auto& p = data->packs[i];
 			if ((which == filter::ready && !p.ready()) || (which == filter::installed && !p.installed) ||
-				(which == filter::included && !p.included)) continue;
+				(which == filter::included && !p.included) || (which == filter::online && !p.direct())) continue;
 			if (needle.empty() || fold(p.name + " " + p.type + " " + p.id).find(needle) != std::string::npos)
 				matches.push_back(i);
 		}
 		const auto again = [data, which, query, offset] { browse(data, which, query, offset); };
 		std::vector<menu_item> rows;
+		rows.push_back(search_row(data, query));
 		const auto end = std::min(offset + per_page, matches.size());
 		if (offset) rows.push_back({"Previous page", {}, [data, which, query, offset] { browse(data, which, query, offset - per_page); }});
 		for (auto i = offset; i < end; ++i)
@@ -565,7 +651,7 @@ namespace addons
 		std::string summary = matches.empty() ? "No matching add-ons" :
 			std::to_string(offset + 1) + "–" + std::to_string(end) + " of " + std::to_string(matches.size());
 		if (!query.empty()) summary += "  ·  " + query;
-		page("Add-ons  ·  " + summary, data->id + "  ·  Catalog listings require your own files.", std::move(rows), [data] { home(data); });
+		page("Add-ons  ·  " + summary, data->id + "  ·  Select an add-on to review the download and license status.", std::move(rows), [data] { home(data); });
 	}
 
 	void connect_share(view data)
@@ -597,42 +683,48 @@ namespace addons
 
 	void home(view data)
 	{
-		std::size_t ready = 0, installed = 0, included = 0;
+		std::size_t ready = 0, installed = 0, included = 0, online = 0;
 		for (const auto& p : data->packs)
 		{
 			ready += p.ready();
+			online += p.direct();
 			installed += p.installed.has_value();
 			included += p.included;
 		}
 		std::vector<menu_item> rows;
 		std::string label = "Check for game updates";
 		std::string detail = "Review official updates before installing";
-		if (const auto result = cached(data->id, data->version))
+		bool review = false;
+		if (const auto result = available(data))
 		{
 			if (!result->error.empty()) detail = "Startup check unavailable  ·  Select to retry";
 			else if (!result->packages.empty())
 			{
+				review = true;
 				label = "Review update " + result->latest;
-				detail = std::to_string(result->packages.size()) + " PS3 package(s) available";
+				detail = std::to_string(result->packages.size()) + " PS3 package(s) available" +
+					(result->origin == uwp_title_updates::source::live ? "" : "  ·  Backup list");
 			}
-			else detail = result->latest.empty() ? "No update listed for this edition" : "Up to date  ·  Select to check again";
+			else detail = result->latest.empty() ? "No update listed for this edition" :
+				result->origin == uwp_title_updates::source::live ? "Up to date  ·  Select to check again" : "No newer version in the backup list";
 		}
 		rows.push_back({label, detail, [data] { check_updates_for(data); }});
+		if (review) rows.push_back({"Check for game updates", "Refresh from PlayStation now", [data] { check_updates_for(data, true); }});
+		rows.push_back({"Automatic game updates", paused ? "Paused  ·  Review settings" :
+			automatic_enabled(data->id) ? "On  ·  Updates at startup" : "Off  ·  Manual checks available", [data] { update_preferences(data); }});
+		if (!data->packs.empty()) rows.push_back(search_row(data));
+		if (online) rows.push_back({"Download DLC  ·  " + std::to_string(online), "Browse PlayStation packages", [data] { browse(data, filter::online); }});
 		if (ready) rows.push_back({"Ready to install  ·  " + std::to_string(ready), "Review matching packages", [data] { browse(data, filter::ready); }});
 		if (installed) rows.push_back({"Installed  ·  " + std::to_string(installed), "Detected add-on files, including disabled items", [data] { browse(data, filter::installed); }});
 		if (included) rows.push_back({"Included on disc  ·  " + std::to_string(included), "Special Edition packs and individual items", [data] { browse(data, filter::included); }});
 		if (!data->packs.empty())
 		{
-			rows.push_back({"Search DLC", "Search by name, type or content ID", [data]
-			{
-				ask_text(text_entry::kind::search, "Find DLC", "Enter part of a name, type or content ID.", {}, [data](std::string query) { browse(data, filter::all, query); }, true);
-			}});
 			rows.push_back({"All add-ons  ·  " + std::to_string(data->packs.size()), "A to Z  ·  Includes catalog listings", [data] { browse(data, filter::all); }});
 		}
 		rows.push_back({g_library_items ? "Refresh or change Game Share" : "Connect Game Share", "Match your shared packages to this game", [data] { connect_share(data); }});
 		rows.push_back({"Find my DLC", "USB, local packages and matching licenses", []
 		{
-			show_modal("Find my DLC", "Nexia matches package IDs to your game. Put your .pkg files in PKG on USB and matching .rap files in exdata, or connect Nexia Game Share. Press Y on Games after plugging in a drive.\n\nTo send your own direct link by QR, use Install > Send from phone or PC.");
+			show_modal("Find my DLC", "Use Download DLC or Search DLC to install from the catalog. A package may still need a license to work. Nexia automatically matches personal .rap files from exdata on USB or Nexia Game Share. Press Y on Games after connecting a drive.");
 		}});
 		page("DLC & Updates", data->id + "  ·  Game version " + (data->version.empty() ? "unknown" : data->version) +
 			"\nNexia checks for PS3 updates at startup. Community patches are in Patches.", std::move(rows));

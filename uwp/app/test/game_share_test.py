@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "share"))
-from NexiaGameShare import Disc, File, Library, Node, EXTENT, SECTOR, matching_licenses, records
+from NexiaGameShare import Disc, File, Library, Node, EXTENT, SECTOR, matching_licenses, selected_licenses, records
 
 
 def add_on(directory):
@@ -58,6 +58,64 @@ def add_on(directory):
     licenses = matching_licenses([package, package])
     assert len(licenses) == 1 and licenses[0].path == rap
     return [package, *licenses]
+
+
+def personal_collection(client, directory):
+    cid = "UP9000-BCUS12345_00-TESTCONTENT0000"
+    first, second = directory / (cid + "1.rap"), directory / (cid + "2.RAP")
+    first.write_bytes(bytes(range(16)))
+    second.write_bytes(bytes(16))
+    unselected = directory / (cid + "3.rap")
+    unselected.write_bytes(bytes(16))
+    short = directory / (cid + "4.rap")
+    short.write_bytes(bytes(15))
+    unrecognized = directory / "malformed.rap"
+    unrecognized.write_bytes(bytes(16))
+    disc_key = directory / "sample.dkey"
+    disc_key.write_bytes(bytes(16))
+    duplicate = directory / "copy" / (cid + "1.RAP")
+    duplicate.write_bytes(bytes(16))
+    link = directory / (cid + "5.rap")
+    link.symlink_to(first)
+    warnings = []
+
+    def confirm(title, message, default):
+        assert default == "no" and "unencrypted HTTP" in message and "selected RAP" in message
+        warnings.append(title)
+        return len(warnings) > 1
+
+    assert not selected_licenses([], confirm)
+    for names in ([first, duplicate], [first, short], [unrecognized], [link], [disc_key], [first] * 513):
+        try:
+            selected_licenses(names, confirm)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted invalid or ambiguous collection")
+    assert not warnings and not selected_licenses([first, second], confirm)
+    items = selected_licenses([first, second], confirm)
+    assert len(warnings) == 2 and len(items) == 2
+    try:
+        with Library("127.0.0.1", [*items, File(duplicate, sidecar=True)]):
+            raise AssertionError("Shared a duplicate license")
+    except ValueError:
+        pass
+    reads = []
+    for item in items:
+        def counted(out, item=item, send=item.send):
+            reads.append(item.name)
+            send(out)
+        item.send = counted
+    with Library("127.0.0.1", items) as server:
+        assert unselected.name.encode() not in server.index and len(server.sources) == 2
+        assert server.index.count(b"data-ps3-license=") == 2
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            address = f"127.0.0.1:{server.server_port}" + server.prefix.rstrip("/")
+            subprocess.run([client, address, "--licenses"], check=True, timeout=15)
+        finally:
+            server.shutdown()
+    assert reads == [first.name, first.name]
 
 
 def read_iso(path):
@@ -156,6 +214,7 @@ def run(client):
         actual = read_iso(received)
         assert actual.keys() == expected.keys(), actual.keys() ^ expected.keys()
         assert actual == expected
+        personal_collection(client, Path(tmp))
         # A large file uses a multi-extent record with sector-aligned continuation.
         node = Node(Path("file.bin"), b"file.bin", 1, False, lba=1024, size=EXTENT + 9)
         first, last = records(node, node.name)

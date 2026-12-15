@@ -16,6 +16,7 @@ import struct
 SECTOR = 2048
 EXTENT = 0xFFFFF800
 LIMIT = 64 << 30
+MAX_LICENSES = 512
 PRIVATE = tuple(map(ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 CONTENT_ID = re.compile(rb"[A-Z]{2}[0-9]{4}-[A-Z]{4}[0-9]{5}_[0-9]{2}-[A-Z0-9]{16}")
 
@@ -119,6 +120,30 @@ def matching_licenses(items):
                 continue
             matches.setdefault(item.content_id, {})[path] = candidate
     return [next(iter(group.values())) for group in matches.values() if len(group) == 1]
+
+
+def selected_licenses(names, confirm):
+    """Offer only individually selected license files for this temporary session."""
+    if not names:
+        return []
+    if len(names) > MAX_LICENSES:
+        raise ValueError(f"Choose up to {MAX_LICENSES} licenses at a time.")
+    licenses = {}
+    for name in names:
+        path = Path(name)
+        if path.suffix.lower() != ".rap":
+            raise ValueError("Select only your own PS3 .rap files.")
+        if path.stem in licenses:
+            raise ValueError("Choose only one license for each PS3 content ID.")
+        licenses[path.stem] = File(path, sidecar=True)
+    if not confirm("Share personal licenses?",
+                   f"Share {len(licenses)} selected RAP file(s) until this window closes? "
+                   "Anyone with the address on this network can read these licenses over unencrypted HTTP. "
+                   "Share only your own licenses on a trusted private network. "
+                   "Nexia will request a matching file only when you confirm an install or import.",
+                   default="no"):
+        return []
+    return list(licenses.values())
 
 
 def both(number, width=4):
@@ -310,15 +335,30 @@ class Library(ThreadingHTTPServer):
         self.prefix = f"/{secrets.randbelow(10**8):08d}/"
         links = []
         file_count = 0
+        licenses = set()
+        packages = set()
         for source in sources:
             name = quote(source.name, safe="")
+            cid = getattr(source, "content_id", "")
+            hint = ""
+            if source.name.lower().endswith(".rap"):
+                rid = source.name[:-4]
+                if (not CONTENT_ID.fullmatch(rid.encode()) or source.size != 16 or rid in licenses or
+                        len(licenses) >= MAX_LICENSES):
+                    raise ValueError("Select distinct, valid personal RAP files.")
+                licenses.add(rid)
+                hint = f' data-ps3-license="{rid}"'
+            elif cid:
+                if cid in packages:
+                    raise ValueError("Choose only one package for each PS3 content ID.")
+                packages.add(cid)
+                hint = f' data-ps3-content="{cid}"'
             if not source.name.lower().endswith((".rap", ".key", ".dkey")):
                 file_count += 1
-            if (self.prefix + name in self.sources or len(name) > 512 or file_count > 128 or len(links) >= 256):
+            if (self.prefix + name in self.sources or len(name) > 512 or file_count > 128 or
+                    len(links) >= 256 + MAX_LICENSES):
                 raise ValueError("Select up to 128 games or packages with distinct, shorter names.")
             self.sources[self.prefix + name] = source
-            cid = getattr(source, "content_id", "")
-            hint = f' data-ps3-content="{cid}"' if cid else ""
             links.append(f'<a href="{name}"{hint}>{escape(source.name)}</a>')
         self.index = "\n".join(links).encode()
         super().__init__((host, 0), Handler)
@@ -338,7 +378,7 @@ def main():
     root.resizable(False, False)
     card = ttk.Frame(root, padding=24)
     card.grid()
-    ttk.Label(card, text="Send a game to your Xbox", font=("Segoe UI", 17, "bold")).grid(sticky="w")
+    ttk.Label(card, text="Share with your Xbox", font=("Segoe UI", 17, "bold")).grid(sticky="w")
     ttk.Label(card, text="Keep both devices on the same trusted private network.", padding=(0, 6, 0, 18)).grid(sticky="w")
     addresses = sorted({a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
                         if any(ip_address(a[4][0]) in net for net in PRIVATE)})
@@ -348,7 +388,7 @@ def main():
     network.grid(sticky="ew", pady=(4, 14))
     buttons = ttk.Frame(card)
     buttons.grid(sticky="ew")
-    label = tk.StringVar(value="Select the folder containing PS3_GAME and PS3_DISC.SFB,\nor choose individual ISO, ZIP or PKG files.")
+    label = tk.StringVar(value="Choose a PS3 game folder or individual game files. For DLC from the catalog, you can share your own matching licenses separately.")
     ttk.Label(card, textvariable=label, justify="left", wraplength=440).grid(sticky="w", pady=(18, 8))
     code = tk.StringVar()
     ttk.Label(card, textvariable=code, font=("Consolas", 18, "bold")).grid(sticky="w")
@@ -366,13 +406,18 @@ def main():
             server = None
         root.destroy()
 
-    def start(folder):
+    def start(mode):
         nonlocal server
         try:
             host = address.get().strip()
             if not any(ip_address(host) in net for net in PRIVATE):
                 raise ValueError("Enter this computer's private IPv4 address.")
-            if folder:
+            if mode == "licenses":
+                names = filedialog.askopenfilenames(title="Choose your PS3 licenses", filetypes=[("PS3 licenses", "*.rap *.RAP")])
+                items = selected_licenses(names, messagebox.askyesno)
+                if not items:
+                    return
+            elif mode == "folder":
                 selected = filedialog.askdirectory(title="Choose a PS3 game folder")
                 if not selected:
                     return
@@ -383,7 +428,7 @@ def main():
                     return
                 items = [File(Path(name)) for name in names]
             keys = []
-            if not folder:
+            if mode == "files":
                 for item in items:
                     if item.path.suffix.lower() not in {".iso", ".zip"}:
                         continue
@@ -394,7 +439,7 @@ def main():
                             break
             if keys and messagebox.askyesno("Include your disc keys?", f"Found {len(keys)} same-name key file(s). Share these too? Anyone with the address on this network could read them. Choose No for decrypted games.", default="no"):
                 items.extend(keys)
-            licenses = [] if folder else matching_licenses(items)
+            licenses = matching_licenses(items) if mode == "files" else []
             if licenses and messagebox.askyesno(
                     "Share matching licenses?",
                     f"Found {len(licenses)} RAP license(s) matching the selected packages. "
@@ -407,15 +452,21 @@ def main():
             Thread(target=server.serve_forever, daemon=True).start()
             network.configure(state="disabled")
             buttons.grid_remove()
-            label.set("On Xbox open Install → Browse a shared folder.\nEnter this address to browse the files. "
-                      "For DLC, press Menu on the game and choose DLC & Updates.")
+            if mode == "licenses":
+                label.set("On Xbox, select a game and press Menu → DLC & Updates → Connect Game Share. "
+                          "Enter this address. Close this window when your installs finish.")
+            else:
+                label.set("On Xbox open Install → Browse a shared folder.\nEnter this address to browse the files. "
+                          "For DLC, press Menu on the game and choose DLC & Updates.")
             code.set(f"{host}:{server.server_port}{server.prefix.rstrip('/')}")
             close.configure(text="Stop sharing and close")
         except (OSError, ValueError) as exc:
-            messagebox.showerror("Could not share games", str(exc))
+            messagebox.showerror("Could not start sharing", str(exc))
 
-    ttk.Button(buttons, text="Choose a game folder", command=lambda: start(True)).pack(side="left")
-    ttk.Button(buttons, text="Choose ISO, ZIP or PKG files", command=lambda: start(False)).pack(side="left", padx=10)
+    ttk.Button(buttons, text="Choose a game folder", command=lambda: start("folder")).grid(row=0, column=0)
+    ttk.Button(buttons, text="Choose ISO, ZIP or PKG files", command=lambda: start("files")).grid(row=0, column=1, padx=10)
+    ttk.Button(buttons, text="Share my DLC licenses (.rap)", command=lambda: start("licenses")).grid(
+        row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
     close = ttk.Button(card, text="Close", command=stop)
     close.grid(sticky="e")
     root.protocol("WM_DELETE_WINDOW", stop)

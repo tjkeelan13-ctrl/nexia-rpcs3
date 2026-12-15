@@ -58,15 +58,27 @@
               <ColumnDefinition Width="3*"/>
               <ColumnDefinition Width="2*"/>
             </Grid.ColumnDefinitions>
-            <ListView x:Name="GamesList" SelectionMode="Single" IsItemClickEnabled="True"
-                      SingleSelectionFollowsFocus="True" Margin="0,8,12,0"/>
-            <!-- Visible from the start: the app is still starting until the first sync sets it. -->
-            <StackPanel x:Name="GamesBusy" Grid.ColumnSpan="2" Orientation="Horizontal" Margin="0,16,0,0">
-              <ProgressRing IsActive="True" Width="28" Height="28" Margin="0,0,14,0" VerticalAlignment="Center"/>
-              <TextBlock FontSize="15" Opacity="0.7" VerticalAlignment="Center">Looking for games...</TextBlock>
-            </StackPanel>
-            <TextBlock x:Name="GamesEmpty" Grid.ColumnSpan="2" Margin="0,16,0,0" FontSize="15" Opacity="0.7"
-                       TextWrapping="Wrap" Visibility="Collapsed"/>
+            <Grid Margin="0,8,12,0">
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+              </Grid.RowDefinitions>
+              <Grid x:Name="GamesSearchBar" Margin="0,0,0,8">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="GamesSearch" MaxLength="64" PlaceholderText="Search games, title IDs or drives" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False" Padding="36,7,12,7"/>
+                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE721;" IsHitTestVisible="False" HorizontalAlignment="Left" Margin="10,0,0,0" FontSize="16"/>
+                <TextBlock x:Name="GamesSearchCount" Grid.Column="1" FontSize="13" Opacity="0.75" VerticalAlignment="Center" Margin="10,0,0,0"/>
+              </Grid>
+              <ListView x:Name="GamesList" SelectionMode="Single" IsItemClickEnabled="True" SingleSelectionFollowsFocus="True" Grid.Row="1"/>
+              <StackPanel x:Name="GamesBusy" Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Top" Margin="0,16,0,0">
+                <ProgressRing IsActive="True" Width="28" Height="28" Margin="0,0,14,0" VerticalAlignment="Center"/>
+                <TextBlock FontSize="15" Opacity="0.7" VerticalAlignment="Center">Looking for games...</TextBlock>
+              </StackPanel>
+              <TextBlock x:Name="GamesEmpty" Grid.Row="1" Margin="0,16,0,0" FontSize="15" Opacity="0.7" TextWrapping="Wrap" Visibility="Collapsed"/>
+            </Grid>
             <Border x:Name="DetailsPanel" Grid.Column="1" Background="#FF2B2B2B" BorderBrush="#FF1C1C1C" BorderThickness="1"
                     CornerRadius="8" Padding="16" Margin="0,8,0,0" VerticalAlignment="Top" Visibility="Collapsed">
               <StackPanel>
@@ -109,31 +121,56 @@
           <Grid>
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
               <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
             <Border Background="#FF1C303A" BorderBrush="#FF3C5964" BorderThickness="1" CornerRadius="8" Padding="16,12" Margin="0,8,0,10">
               <TextBlock FontSize="15" TextWrapping="Wrap">Send a link from your phone, browse Nexia Game Share or select files from USB. Install firmware directly from PlayStation.</TextBlock>
             </Border>
-            <StackPanel x:Name="InstallBusy" Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Top">
+            <Grid x:Name="InstallSearchBar" Grid.Row="1" Margin="0,0,0,8">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <TextBox x:Name="InstallSearch" MaxLength="64" PlaceholderText="Search files, packages or install options" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False" Padding="36,7,12,7"/>
+              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE721;" IsHitTestVisible="False" HorizontalAlignment="Left" Margin="10,0,0,0" FontSize="16"/>
+              <TextBlock x:Name="InstallSearchCount" Grid.Column="1" FontSize="13" Opacity="0.75" VerticalAlignment="Center" Margin="10,0,0,0"/>
+            </Grid>
+            <StackPanel x:Name="InstallBusy" Grid.Row="2" Orientation="Horizontal" VerticalAlignment="Top">
               <ProgressRing IsActive="True" Width="28" Height="28" Margin="0,0,14,0" VerticalAlignment="Center"/>
               <TextBlock FontSize="15" Opacity="0.7" VerticalAlignment="Center">Looking for files...</TextBlock>
             </StackPanel>
-            <TextBlock x:Name="InstallEmpty" Grid.Row="1" FontSize="15" Foreground="#FFE8B04D" Visibility="Collapsed"/>
-            <ListView x:Name="InstallList" Grid.Row="1" SelectionMode="Single" IsItemClickEnabled="True"
+            <TextBlock x:Name="InstallEmpty" Grid.Row="2" FontSize="15" Foreground="#FFE8B04D" Visibility="Collapsed"/>
+            <ListView x:Name="InstallList" Grid.Row="2" SelectionMode="Single" IsItemClickEnabled="True"
                       SingleSelectionFollowsFocus="True"/>
           </Grid>
         </PivotItem>
 
         <PivotItem Header="Settings" Margin="0">
-          <ScrollViewer VerticalScrollBarVisibility="Auto">
-            <StackPanel x:Name="SettingsStack" Margin="0,8,12,0"/>
-          </ScrollViewer>
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+            <Grid x:Name="SettingsSearchBar" Margin="0,8,12,8">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <TextBox x:Name="SettingsSearch" MaxLength="64" PlaceholderText="Search settings" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False" Padding="36,7,12,7"/>
+              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE721;" IsHitTestVisible="False" HorizontalAlignment="Left" Margin="10,0,0,0" FontSize="16"/>
+              <TextBlock x:Name="SettingsSearchCount" Grid.Column="1" FontSize="13" Opacity="0.75" VerticalAlignment="Center" Margin="10,0,0,0"/>
+            </Grid>
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="SettingsStack" Margin="0,0,12,0"/>
+            </ScrollViewer>
+          </Grid>
         </PivotItem>
       </Pivot>
 
       <StackPanel Grid.Row="2" Margin="0,6,0,0">
         <TextBlock x:Name="StatusText" FontSize="14" TextTrimming="CharacterEllipsis" Margin="0,0,0,4"/>
-        <TextBlock FontSize="13" Opacity="0.6">A  Select      Menu  Game settings      Y  Refresh      LB / RB  Tabs      In a game: View + Menu for the pause menu</TextBlock>
+        <TextBlock FontSize="13" Opacity="0.6">A  Select      Menu  Game options      LS  Search      B  Clear search      Y  Refresh      LB / RB  Tabs      View + Menu  Pause</TextBlock>
       </StackPanel>
     </Grid>
   </Grid>
@@ -335,15 +372,31 @@
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto"/>
         <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
         <RowDefinition Height="*"/>
         <RowDefinition Height="Auto"/>
       </Grid.RowDefinitions>
       <TextBlock x:Name="ScreenTitle" Grid.Row="0" FontSize="28" FontWeight="SemiBold"/>
       <TextBlock x:Name="ScreenHeader" Grid.Row="1" FontSize="15" Opacity="0.75" TextWrapping="Wrap" Margin="0,12,0,16" MaxWidth="1100" HorizontalAlignment="Left"/>
-      <ScrollViewer x:Name="ScreenScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto">
+      <Grid x:Name="ListSearchBar" Grid.Row="2" Visibility="Collapsed" Margin="0,0,12,12" MaxWidth="900">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+        <TextBox x:Name="ListSearch" MaxLength="64" PlaceholderText="Search this list" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False" Padding="36,7,12,7"/>
+        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE721;" IsHitTestVisible="False" HorizontalAlignment="Left" Margin="10,0,0,0" FontSize="16"/>
+        <TextBlock x:Name="ListSearchCount" Grid.Column="1" FontSize="13" Opacity="0.75" VerticalAlignment="Center" Margin="10,0,0,0"/>
+      </Grid>
+      <Button x:Name="DlcSearch" Grid.Row="2" Visibility="Collapsed" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Margin="0,0,12,12" Padding="12,9">
+        <StackPanel Orientation="Horizontal">
+          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE721;" FontSize="16" Margin="0,0,12,0"/>
+          <TextBlock FontSize="15">Search DLC by name, type or content ID</TextBlock>
+        </StackPanel>
+      </Button>
+      <ScrollViewer x:Name="ScreenScroll" Grid.Row="3" VerticalScrollBarVisibility="Auto">
         <StackPanel x:Name="ScreenItems" MaxWidth="900" HorizontalAlignment="Left" Margin="0,0,12,0"/>
       </ScrollViewer>
-      <TextBlock Grid.Row="3" FontSize="13" Opacity="0.55" Margin="0,6,0,0">A  Select      B  Back</TextBlock>
+      <TextBlock Grid.Row="4" FontSize="13" Opacity="0.55" Margin="0,6,0,0">A  Select      B  Clear search or go back</TextBlock>
     </Grid>
   </Grid>
 

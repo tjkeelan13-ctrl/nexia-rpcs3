@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_title_updates.h"
+#include "uwp_title_fallback.h"
 #include "uwp_game_download.h"
 #include "uwp_game_location.h"
 #include "uwp_tls.h"
@@ -97,11 +98,12 @@ namespace uwp_title_updates
 			const bool secure = url.starts_with("https://");
 			if (!secure && !progress) return "An authenticated PS3 update list is required.";
 			std::string roots;
+			const bool playstation = url.starts_with("https://a0.ww.np.dl.playstation.net/");
 			if (secure)
 			{
-				roots = firmware_roots();
-				if (roots.empty()) return "PS3 firmware certificates are missing. Repair firmware in Install and try again.";
+				if (playstation) roots = firmware_roots();
 				roots += uwp_tls::roots();
+				if (roots.empty()) return "No trusted server certificates are available.";
 			}
 			curl_blob blob{roots.data(), roots.size(), CURL_BLOB_NOCOPY};
 			std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
@@ -120,8 +122,8 @@ namespace uwp_title_updates
 			curl_easy_setopt(c, CURLOPT_USERAGENT, "NexiaRPCS3/Xbox");
 			curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
 			curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-			curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
-			curl_easy_setopt(c, CURLOPT_TIMEOUT, progress ? 0L : 30L);
+			curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, progress ? 15L : 5L);
+			curl_easy_setopt(c, CURLOPT_TIMEOUT, progress ? 0L : 9L);
 			curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
 			curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 45L);
 			if (progress)
@@ -135,27 +137,24 @@ namespace uwp_title_updates
 			long status = 0;
 			curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
 			if (rc == CURLE_PEER_FAILED_VERIFICATION || rc == CURLE_SSL_CONNECT_ERROR || rc == CURLE_SSL_CACERT_BADFILE)
-				return "Could not verify the PlayStation server. Check the console clock and firmware or use a local PKG.";
+				return "Secure connection failed (" + std::to_string(static_cast<int>(rc)) + ").";
 			if (status && status != 200) return "PlayStation update server returned HTTP " + std::to_string(status) + ".";
-			if (rc != CURLE_OK || status != 200) return "PlayStation update transfer failed. Retry or use Install for a local PKG.";
+			if (rc != CURLE_OK || status != 200) return "Transfer interrupted. Retry from DLC & Updates.";
 			return {};
 		}
 	}
 
 	inline result check(std::string_view title_id, std::string_view installed)
 	{
-		const auto url = manifest_url(title_id);
-		if (url.empty() || !version_number(installed))
-			return {"Check the game ID and installed version before updating.", {}, {}};
-		std::string xml;
-		const auto error = detail::fetch(url, [&](const char* data, std::size_t count)
+		return lookup(title_id, installed, [](const std::string& url, std::string& xml)
 		{
-			if (count > manifest_limit - xml.size()) return false;
-			xml.append(data, count);
-			return true;
+			return detail::fetch(url, [&](const char* data, std::size_t count)
+			{
+				if (count > manifest_limit - xml.size()) return false;
+				xml.append(data, count);
+				return true;
+			});
 		});
-		if (!error.empty()) return {error, {}, {}};
-		return parse(xml, title_id, installed);
 	}
 
 	// The sink must be a temporary file discarded on any error. Do not
