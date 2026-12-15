@@ -546,6 +546,7 @@ namespace uwp_xaml
 			bool pause_open = false;
 			// The pause pane, opened from the Games tab with Menu, showing one game's own settings (no game runs).
 			bool game_cfg_open = false;
+			std::string game_cfg_path; // The exact copy for which the Menu button was pressed.
 			u64 game_cfg_serial = 0; // uwp_frontend::game_settings_serial() the page was built at
 			std::optional<u32> game_cfg_row; // the row last used on the game's page, focused again when it is rebuilt
 			bool game_cfg_rebuild = false;   // show_pause_page() builds the same page again
@@ -1032,9 +1033,16 @@ namespace uwp_xaml
 
 			static int index_of(const std::vector<com<IInspectable>>& items, IInspectable* clicked)
 			{
+				if (!clicked) return -1;
 				for (usz i = 0; i < items.size(); i++)
 				{
 					if (same_object(items[i].get(), clicked))
+						return static_cast<int>(i);
+					// With explicit ListViewItems, XAML can report the row's Content
+					// (Grid or StackPanel). Only accept content from a live row.
+					const auto row = items[i].as<IContentControl>();
+					com<IInspectable> content;
+					if (row && SUCCEEDED(row->get_Content(content.put())) && same_object(content.get(), clicked))
 						return static_cast<int>(i);
 				}
 				return -1;
@@ -1100,6 +1108,10 @@ namespace uwp_xaml
 				if (sig != games_sig)
 				{
 					games_sig = std::move(sig);
+					// An update badge can replace the focused row during navigation.
+					const bool active = active_search() == &games_search;
+					const auto focus = focused_element();
+					const bool restore = active && (same_object(focus.get(), games_list_el.get()) || index_of(game_items, focus.get()) >= 0);
 					rebuilding = true;
 					const auto items = items_of(games_items);
 					if (items)
@@ -1160,7 +1172,7 @@ namespace uwp_xaml
 						if (games_lv && game_items[idx])
 							games_lv->ScrollIntoView(game_items[idx].get());
 						on_game_selected();
-						if (first_selection && menu_visible && !modal_open() && !editing_search())
+						if (restore || (active && first_selection && games_search.query.value.empty()))
 							focus_menu();
 					}
 				}
@@ -1210,6 +1222,9 @@ namespace uwp_xaml
 				if (sig != installs_sig)
 				{
 					installs_sig = std::move(sig);
+					const auto focus = focused_element();
+					const bool restore = active_search() == &install_search &&
+						(same_object(focus.get(), install_list_el.get()) || index_of(install_items_v, focus.get()) >= 0);
 					// A late USB result may insert a firmware row above the install actions.
 					int32_t selected = -1;
 					install_sel->get_SelectedIndex(&selected);
@@ -1234,6 +1249,7 @@ namespace uwp_xaml
 					{
 						const auto it = std::find(install_paths.begin(), install_paths.end(), previous);
 						install_sel->put_SelectedIndex(it == install_paths.end() ? 0 : static_cast<int32_t>(it - install_paths.begin()));
+						if (restore) focus_menu();
 					}
 				}
 
@@ -1750,6 +1766,7 @@ namespace uwp_xaml
 				std::vector<std::string> groups;
 				if (game_cfg_open)
 				{
+					groups.emplace_back("Start game");
 					groups.emplace_back("DLC & Updates");
 					if (uwp_frontend::has_lbp_online()) groups.emplace_back("LittleBigPlanet Online");
 				}
@@ -1764,7 +1781,7 @@ namespace uwp_xaml
 					std::wstring markup = k_xaml_pause_entry;
 					replace_all(markup, L"$LABEL$", xml_text(g));
 					// Segoe MDL2 Assets glyphs, as Windows' own Settings app uses them.
-					const wchar_t* glyph = g == "DLC & Updates" ? L"&#xE896;" : g == "Video" ? L"&#xE7F4;" : g == "Audio" ? L"&#xE767;" : g == "Stats overlay" ? L"&#xE9D9;"
+					const wchar_t* glyph = g == "Start game" ? L"&#xE768;" : g == "DLC & Updates" ? L"&#xE896;" : g == "Video" ? L"&#xE7F4;" : g == "Audio" ? L"&#xE767;" : g == "Stats overlay" ? L"&#xE9D9;"
 						: g == "Notifications" ? L"&#xEA8F;" : g == "Input" ? L"&#xE7FC;" : g == "Debug" ? L"&#xEBE8;" : g.starts_with("Advanced") ? L"&#xE950;"
 						: g == "CPU" ? L"&#xE964;" : (g == "Network" || g == "LittleBigPlanet Online") ? L"&#xE968;" : g == "Patches" ? L"&#xE90F;" : L"&#xE713;";
 					replace_all(markup, L"$GLYPH$", glyph);
@@ -1776,7 +1793,14 @@ namespace uwp_xaml
 					int64_t token = 0;
 					button->add_Click(make_handler<routed_handler>([this, g](IInspectable*, IRoutedEventArgs*)
 					{
-						if (game_cfg_open && g == "DLC & Updates")
+						if (game_cfg_open && g == "Start game")
+						{
+							if (dialog || job_visible || screen_open || text_open() || !accept_activation()) return;
+							const auto path = game_cfg_path;
+							close_game_cfg();
+							uwp_frontend::start_game(path);
+						}
+						else if (game_cfg_open && g == "DLC & Updates")
 						{
 							screen_last = 0;
 							uwp_frontend::open_game_addons();
@@ -1831,6 +1855,7 @@ namespace uwp_xaml
 					show_dialog({"No settings for this entry", "Only games have settings of their own. The PS3 system menu and programs use the settings of the Settings tab.", {}, {}});
 					return;
 				}
+				game_cfg_path = game_rows[idx].path;
 				game_cfg_open = true;
 				show_pause_page(pause_page::groups);
 				set_visible(pause_layer, true);
@@ -1843,6 +1868,7 @@ namespace uwp_xaml
 				if (!game_cfg_open)
 					return;
 				game_cfg_open = false;
+				game_cfg_path.clear();
 				set_visible(pause_layer, false);
 				if (const auto children = children_of(pause_settings_panel))
 					children->Clear();

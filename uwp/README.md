@@ -1032,3 +1032,14 @@ Install over your current beta. Includes .82 and .83 changes.
 - Select a game and choose **Pause and play** to interrupt the queue. The current download can stop. An installation already writing files must finish before the game starts. Updates resume after returning to Nexia. Completed packages are kept. An interrupted download restarts from the beginning of that package.
 - Under **Games → Menu → DLC & Updates → Automatic game updates**, toggle **Run startup updates in background**. The library and per-game switches still control automatic installs. **Resume automatic updates** restarts the queue after a manual pause.
 - Keep Nexia open and the USB drive connected. Other installation and drive-management operations wait for the active job. Manual installs and **Update and play** keep their progress screen. The app does not perform installs during gameplay or while suspended by the Xbox dashboard.
+
+## Xbox beta 0.1.35.85
+
+Install this update over your current Nexia beta on the same drive. Keep your games, profiles and saves in place.
+
+- Fixes an issue introduced in .82 where pressing **A** played the click sound and animation without launching the game or opening an Install entry. Nexia now accepts a click on the row or its content and ignores clicks on rows removed by a search or scan.
+- **Menu → Start game** is a second way to launch the highlighted copy. A game update check or USB scan can refresh the list without dropping controller focus from the selected entry.
+- Includes background startup game updates, enabled by default while browsing Nexia. Press **Y** to view progress, **A** to return to browsing or **B** to pause. Select a game and choose **Pause and play** to resume updates after gameplay. An active extraction finishes first. Interrupted downloads restart just the current package.
+- Change this under **Menu → DLC & Updates → Automatic game updates → Run startup updates in background**. Keep Nexia open and the drive connected. Installs pause during gameplay. Xbox suspension stops background work.
+
+The first console check is to launch an existing game with A, then try Menu → Start game. Also try a filtered result once the automatic update check finishes.
