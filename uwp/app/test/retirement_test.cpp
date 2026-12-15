@@ -88,12 +88,10 @@ int main()
 	assert(expiry.collect(pipelines, 512, 10'000'000, 60'000'000, current, previous).size() == 675 - 448);
 	using uwp_output::choose;
 	using uwp_output::paired_glass;
-	static_assert(paired_glass("BCUS98148", false));
-	static_assert(!paired_glass("BCUS98148", true));
-	static_assert(!paired_glass("BCUS98372", false));
-	static_assert(!paired_glass("", false));
-	static_assert(std::string_view(uwp_output::classic_glass_marker) != "lbp1_glass");
-	assert(!uwp_output::classic_lbp1.load());
+	static_assert(paired_glass("BCUS98148"));
+	static_assert(!paired_glass("BCUS98372"));
+	static_assert(!paired_glass("BCUS98362"));
+	static_assert(!paired_glass(""));
 	static_assert(choose(false,false).height == 1080 && !choose(false,false).direct);
 	static_assert(choose(true,true).width == 1920 && !choose(true,true).direct);
 	static_assert(choose(true,false).width == 1280 && choose(true,false).direct);

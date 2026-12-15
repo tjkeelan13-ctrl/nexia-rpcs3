@@ -20,7 +20,6 @@
 #include "uwp_recovery.h"
 #include "uwp_pacing.h"
 #include "uwp_output.h"
-#include "uwp_spu_images.h"
 #include "uwp_firmware.h"
 #include "uwp_game_download.h"
 #include "uwp_link_inbox.h"
@@ -2514,15 +2513,7 @@ namespace uwp_frontend
 			return {
 				{"Profiles", nullptr, {}, "Create, rename or switch local PS3 profiles and swap controllers.", [] { show_profiles(); }, [] { return std::string("Players 1 to 4"); }},
 				local_choice("Game frame pacing", uwp_pacing::standard, "lbp_standard_pacing", "Low latency", "Standard",
-					"Low latency helps SPUs wake the renderer, runs graphics work during waits and overlaps frame copies. Applies on the next launch."),
-				local_choice("SPU MLAA", uwp_spu_images::original, uwp_spu_images::original_marker, "Fast", "Original",
-					"Fast skips edge smoothing on the matching LBP2 SPU program. Edges may look sharper or jagged. Original keeps the game effect. Manual patches take priority. Relaunch the game to apply."),
-				local_choice("LBP2 SPU wakeups", uwp_pacing::classic_lbp2, "lbp2_classic", "Adaptive", "Classic",
-					"Adaptive helps waiting workers and can release idle shaders under memory pressure on the US Special Edition disc in Low latency. Classic restores .67 scheduling on the next launch."),
-				local_choice("LBP1 glass", uwp_output::classic_lbp1, uwp_output::classic_glass_marker, "Normal", "Classic",
-					"Normal uses the improved Pod and bubble reflections on US disc BCUS98148 at 100% scale. Classic restores the earlier lighting. Applies on the next launch."),
-				local_choice("LBP1 particles", uwp_output::classic_effects, uwp_output::classic_effects_marker, "Synced", "Classic",
-					"Synced updates the small shared color buffers on US disc BCUS98148 at 100% scale. Classic disables this on the next launch. Glass stays independent."),
+					"Low latency overlaps rendering and frame copies. The tested US discs of LittleBigPlanet and LittleBigPlanet 2 Special Edition always use Low latency. Relaunch to apply to other games."),
 				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,
 					[] { return std::string(uwp_recovery::label(uwp_recovery::selected.load())); }},
 				{"Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "100 ms absorbs short delays in speech and music. Try 150 ms for persistent cuts or 34 ms for lower latency."},
@@ -4803,7 +4794,7 @@ namespace uwp_frontend
 				note += text;
 			};
 			if (!row.shared_hash.empty())
-				add("Shared switch for every game using this exact SPU program. Enabling a manual patch overrides the built-in optimization.");
+				add("Shared switch for every game using this exact SPU program.");
 			if (!row.author.empty())
 				add("By " + row.author + ".");
 			if (row.app_version != patch_key::all && g_game_settings && g_game_settings->app_version.empty())

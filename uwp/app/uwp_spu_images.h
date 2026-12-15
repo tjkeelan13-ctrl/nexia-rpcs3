@@ -51,9 +51,7 @@ namespace uwp_spu_images
 	};
 	inline catalog discovered;
 
-	inline constexpr char original_marker[] = "spu_mlaa_original";
-	inline std::atomic<bool> original{};
-	enum class result : unsigned { absent, fast, native, external, restored, rejected, mixed };
+	enum class result : unsigned { absent, fast, restored, rejected, mixed };
 	inline std::atomic<result> current{result::absent};
 
 	inline const char* label(result state)
@@ -61,8 +59,6 @@ namespace uwp_spu_images
 		switch (state)
 		{
 		case result::fast: return "Fast";
-		case result::native: return "Original";
-		case result::external: return "External";
 		case result::restored: return "Restored";
 		case result::rejected: return "Skipped";
 		case result::mixed: return "Mixed";
@@ -84,14 +80,19 @@ namespace uwp_spu_images
 	// pre-patch SPU program digest, never a disc name or version string.
 	inline constexpr std::string_view mlaa_hash = "SPU-a129a01a270246c85df18eee0e959ef4263b6510";
 
+	// Both ordinary and serial-prefixed patch keys address this one program.
+	// Do not expose a second switch that competes with the built-in path.
+	inline constexpr bool managed_key(std::string_view name, std::string_view serial)
+	{
+		return name == mlaa_hash || (!serial.empty() && name.size() == serial.size() + 1 + mlaa_hash.size() &&
+			name.starts_with(serial) && name[serial.size()] == '-' && name.ends_with(mlaa_hash));
+	}
+
 	template <typename Programs>
-	result apply(std::string_view hash, std::span<std::uint8_t> image, const Programs& programs,
-		bool keep_original, bool other_patch, bool restoring)
+	result apply(std::string_view hash, std::span<std::uint8_t> image, const Programs& programs, bool restoring)
 	{
 		if (hash != mlaa_hash) return result::absent;
 		if (restoring) return result::restored;
-		if (other_patch) return result::external;
-		if (keep_original) return result::native;
 
 		// The digest covers the loaded data and addresses, not file offsets.
 		// Require both instructions in the exact observed file-backed LOAD

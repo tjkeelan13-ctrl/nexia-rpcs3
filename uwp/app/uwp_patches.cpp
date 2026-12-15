@@ -110,6 +110,8 @@ namespace uwp_patches
 			const std::string local;
 			for (auto& [hash, container] : g_map)
 			{
+				if (uwp_spu_images::managed_key(hash, serial))
+					continue;
 				const bool observed = seen.contains(hash);
 				for (auto& [description, info] : container.patch_info_map)
 				{

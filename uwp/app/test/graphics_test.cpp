@@ -185,14 +185,16 @@ static void test_input_trace()
 	trace.transfer(local, 4096, local);
 	trace.transfer(base, 4096, second);
 	assert(trace.copies_to_main == 2 && trace.matched_copies == 1 && t.transfer_reads == 1);
-	trace.begin("BCUS98148", true);
-	assert(!select() && trace.enabled && !left.queued && !left.flushed && !left.protected_binds);
+	trace.begin("BCUS98372");
+	assert(!select() && !trace.enabled);
+	trace.begin("BCUS98148");
+	assert(select() && trace.enabled && !left.queued && !left.flushed && !left.protected_binds);
 	assert(!left.spu_faults && !left.ppu_faults && !left.other_faults && !trace.copies_to_main && !t.transfer_reads);
 	trace.begin("BCUS98148");
 	assert(select()); // Selection is independent of diagnostic capacity.
 	trace.begin("BCUS98372");
 	trace.transfer(local, 1024, base);
-	assert(!select() && !trace.enabled && !trace.sync_inputs && !trace.copies_to_main);
+	assert(!select() && !trace.enabled && !trace.copies_to_main);
 }
 
 static void test_texture_protection()
@@ -434,22 +436,26 @@ static void test_spu_images()
 	auto image = untouched;
 	auto wrong = id;
 	wrong.back() = '1';
-	assert(uwp_spu_images::apply(wrong, image, table, false, false, false) == result::absent);
-	assert(uwp_spu_images::apply(id, image, table, true, false, false) == result::native);
-	assert(uwp_spu_images::apply(id, image, table, false, true, false) == result::external);
-	assert(uwp_spu_images::apply(id, image, table, false, false, true) == result::restored);
-	assert(uwp_spu_images::apply(id, std::span(image).first(0x8b9f), table, false, false, false) == result::rejected);
+	assert(managed_key(id, a.first));
+	assert(managed_key(a.first + "-" + id, a.first));
+	assert(!managed_key(b.first + "-" + id, a.first));
+	assert(!managed_key(a.first + "-" + wrong, a.first));
+	assert(!managed_key(id + "0", a.first));
+	assert(!managed_key("PPU-" + id.substr(4), a.first));
+	assert(uwp_spu_images::apply(wrong, image, table, false) == result::absent);
+	assert(uwp_spu_images::apply(id, image, table, true) == result::restored);
+	assert(uwp_spu_images::apply(id, std::span(image).first(0x8b9f), table, false) == result::rejected);
 	for (unsigned segment::*field : {&segment::p_type, &segment::p_offset, &segment::p_vaddr, &segment::p_filesz, &segment::p_memsz})
 	{
 		auto malformed = table;
 		++(malformed[0].*field);
-		assert(uwp_spu_images::apply(id, image, malformed, false, false, false) == result::rejected);
+		assert(uwp_spu_images::apply(id, image, malformed, false) == result::rejected);
 	}
 	auto duplicate = table;
 	duplicate[1] = table[0];
-	assert(uwp_spu_images::apply(id, image, duplicate, false, false, false) == result::rejected);
+	assert(uwp_spu_images::apply(id, image, duplicate, false) == result::rejected);
 	assert(image == untouched);
-	assert(uwp_spu_images::apply(id, image, table, false, false, false) == result::fast);
+	assert(uwp_spu_images::apply(id, image, table, false) == result::fast);
 	auto expected = untouched;
 	const std::uint8_t r30[]{0x40, 0x80, 0, 0x1e}, r6[]{0x40, 0x80, 0, 6};
 	std::copy_n(r30, 4, expected.begin() + 0x844);
@@ -459,7 +465,7 @@ static void test_spu_images()
 	record(result::fast);
 	record(result::absent);
 	assert(current == result::fast);
-	record(result::external);
+	record(result::rejected);
 	assert(current == result::mixed);
 	current = result::absent;
 }

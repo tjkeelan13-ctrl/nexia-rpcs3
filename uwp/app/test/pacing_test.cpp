@@ -19,15 +19,11 @@ static void check_reservation_pressure()
 	begin("ANOTHER", "");
 	for (word i = 0; i < 8; ++i) label_pressure.observe(50'000);
 	assert(!reservation_adaptive());
-	standard = false;
-	classic_lbp2 = true;
-	begin("BCUS98372", "");
-	for (word i = 0; i < 8; ++i) label_pressure.observe(50'000);
-	assert(!reservation_adaptive());
-	classic_lbp2 = false;
+	// Older installs may have saved Standard. The tested discs ignore it.
 	begin("BCUS98372", "");
 	for (word i = 0; i < 8; ++i) label_pressure.observe(100);
-	assert(reservation_adaptive());
+	assert(reservation_adaptive() && standard);
+	standard = false;
 	begin("ANOTHER", "");
 	assert(!reservation_adaptive());
 	label_pressure.observe(21'000);
@@ -221,15 +217,18 @@ static void check_lbp2_assist()
 {
 	using namespace uwp_pacing;
 	standard = true;
-	begin("BCUS98372", "");
-	assert(!assist_lbp2);
+	for (unsigned pass = 0; pass < 2; ++pass)
+	{
+		begin("BCUS98372", "");
+		assert(active && assist_lbp2 && reservation_adaptive());
+		begin("BCUS98148", "");
+		assert(active && !assist_lbp2 && !reservation_adaptive());
+		begin("BCUS98362", "LittleBigPlanet 3");
+		assert(!active && !assist_lbp2 && standard);
+		begin("", "");
+		assert(!active && !assist_lbp2);
+	}
 	standard = false;
-	classic_lbp2 = true;
-	begin("BCUS98372", "");
-	assert(active && !assist_lbp2);
-	classic_lbp2 = false;
-	begin("BCUS98148", "");
-	assert(active && !assist_lbp2);
 	begin("BCUS98372", "");
 	assert(active && assist_lbp2 && !signal_pending());
 
@@ -688,6 +687,8 @@ int main()
 	assert(active);
 	standard = true;
 	begin("BCUS98148", "LittleBigPlanet");
+	assert(active && standard);
+	begin("ANOTHER", "LittleBigPlanet");
 	assert(!active);
 	need_audio(200);
 	assert(!audio_pending(201));

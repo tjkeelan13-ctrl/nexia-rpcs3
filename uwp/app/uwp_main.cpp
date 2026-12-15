@@ -783,9 +783,9 @@ namespace
 		// The RSX thread picks the backend (Vulkan or Null) from g_cfg.video.renderer itself.
 		g_emu_callbacks.init_gs_render = [](utils::serial* ar)
 		{
-			uwp_rsx::lbp1_glass = uwp_output::paired_glass(Emu.GetTitleID(), uwp_output::classic_lbp1.load());
+			uwp_rsx::lbp1_glass = uwp_output::paired_glass(Emu.GetTitleID());
 			uwp_rsx::texture_watches.begin(Emu.GetTitleID());
-			uwp_rsx::inputs.begin(Emu.GetTitleID(), uwp_output::classic_effects.load());
+			uwp_rsx::inputs.begin(Emu.GetTitleID());
 			rsx::create_render_thread(ar);
 		};
 		g_emu_callbacks.close_gs_frame = []() {};
@@ -856,8 +856,8 @@ namespace
 						t.zero_samples.load(), t.uniform_samples.load(), t.protected_binds.load(), t.queued.load(), t.tiled.load(),
 						t.spu_faults.load(), t.ppu_faults.load(), t.other_faults.load(), t.flushed.load(), t.transfer_reads.load());
 				}
-				sys_log.notice("UWP RSX input: ranges with SPU GETs=%u untracked binds at capacity=%u mode=%s",
-					matched, trace.dropped, trace.sync_inputs ? "Synced" : "Classic");
+				sys_log.notice("UWP RSX input: ranges with SPU GETs=%u untracked binds at capacity=%u mode=Synced",
+					matched, trace.dropped);
 				sys_log.notice("UWP M2MF: %u small local-to-main transfers, %u from known ranges",
 					trace.copies_to_main.load(), trace.matched_copies.load());
 			}
@@ -1257,10 +1257,6 @@ namespace
 			g_cfg.core.llvm_precompilation.set(fs::is_file(g_local_dir + "precompile"));
 			uwp_couch::classic_sticks = fs::is_file(g_local_dir + "classic_sticks");
 			uwp_pacing::standard = fs::is_file(g_local_dir + "lbp_standard_pacing");
-			uwp_pacing::classic_lbp2 = fs::is_file(g_local_dir + "lbp2_classic");
-			uwp_spu_images::original = fs::is_file(g_local_dir + uwp_spu_images::original_marker);
-			uwp_output::classic_lbp1 = fs::is_file(g_local_dir + uwp_output::classic_glass_marker);
-			uwp_output::classic_effects = fs::is_file(g_local_dir + uwp_output::classic_effects_marker);
 			{
 				fs::file setting{g_local_dir + "audio_recovery"};
 				uwp_recovery::selected = uwp_recovery::parse(setting && setting.size() <= 16 ? setting.to_string() : "");

@@ -1475,49 +1475,48 @@ static void ppu_check_patch_spu_images(const ppu_module<lv2_obj>& mod, const ppu
 			}
 		}
 
-		// Try to patch each segment, will only succeed if the address exists in SPU local storage
-		for (const auto& prog : obj.progs)
-		{
-			if (Emu.DeserialManager())
-			{
-				break;
-			}
-
-			// Apply the patch
-			g_fxo->get<patch_engine>().apply(applied, hash, [&](u32 addr, u32 /*size*/) { return addr + elf_header + prog.p_offset; }, prog.p_filesz, prog.p_vaddr);
-
-			if (!Emu.GetTitleID().empty())
-			{
-				// Alternative patch
-				g_fxo->get<patch_engine>().apply(applied, Emu.GetTitleID() + '-' + hash, [&](u32 addr, u32 /*size*/) { return addr + elf_header + prog.p_offset; }, prog.p_filesz, prog.p_vaddr);
-			}
-		}
-
 #ifdef RPCS3_UWP
 		if (!is_firmware)
 		{
 			uwp_spu_images::discovered.observe({Emu.GetTitleID(), Emu.GetAppVersion()}, hash);
-			const auto state = uwp_spu_images::apply(hash, {elf_header, seg.size - prefix_addr}, obj.progs,
-				uwp_spu_images::original.load(), !applied.empty(), !!Emu.DeserialManager());
+			const auto state = uwp_spu_images::apply(hash, {elf_header, seg.size - prefix_addr}, obj.progs, !!Emu.DeserialManager());
 			if (state != uwp_spu_images::result::absent)
 			{
 				uwp_spu_images::record(state);
-				ppu_loader.notice("UWP SPU MLAA: %s, %s, existing patch entries=%u", uwp_spu_images::label(state), hash, applied.size());
+				ppu_loader.notice("UWP SPU MLAA: %s, %s", uwp_spu_images::label(state), hash);
 				if (state == uwp_spu_images::result::fast)
 				{
 					applied.push_back(0x3744);
 					applied.push_back(0x3430);
 				}
 			}
-			// Xbox warmup copies the image. Take the copy only after the regular
-			// patch engine and the optional built-in optimization have finished.
-			if (_main == &mod)
+		}
+#endif
+		// Only a successful built-in match claims the image. Preserve both
+		// standard patch keys for every other program and never patch a restore.
+		if (applied.empty() && !Emu.DeserialManager())
+		{
+			for (const auto& prog : obj.progs)
 			{
-				for (const auto& prog : obj.progs)
+				// Apply the patch
+				g_fxo->get<patch_engine>().apply(applied, hash, [&](u32 addr, u32 /*size*/) { return addr + elf_header + prog.p_offset; }, prog.p_filesz, prog.p_vaddr);
+
+				if (!Emu.GetTitleID().empty())
 				{
-					if (prog.p_type == 1u && prog.p_vaddr && prog.p_filesz)
-						utilize_spu_data_segment(prog.p_vaddr, elf_header + prog.p_offset, prog.p_filesz);
+					// Alternative patch
+					g_fxo->get<patch_engine>().apply(applied, Emu.GetTitleID() + '-' + hash, [&](u32 addr, u32 /*size*/) { return addr + elf_header + prog.p_offset; }, prog.p_filesz, prog.p_vaddr);
 				}
+			}
+		}
+
+#ifdef RPCS3_UWP
+		if (!is_firmware && _main == &mod)
+		{
+			// Warmup must see the same bytes that the game will execute.
+			for (const auto& prog : obj.progs)
+			{
+				if (prog.p_type == 1u && prog.p_vaddr && prog.p_filesz)
+					utilize_spu_data_segment(prog.p_vaddr, elf_header + prog.p_offset, prog.p_filesz);
 			}
 		}
 #endif

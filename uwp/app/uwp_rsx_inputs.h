@@ -29,18 +29,15 @@ namespace uwp_rsx
 		std::array<target, 64> targets{};
 		std::array<std::atomic<std::uint8_t>, 65536> pages{};
 		std::atomic<bool> enabled{};
-		bool sync_inputs{};
 		std::atomic<word> serial{};
 		std::atomic<word> copies_to_main{}, matched_copies{};
 		word dropped{};
 
 		// Called before launching any render or guest workers.
-		void begin(std::string_view title, bool classic = false)
+		void begin(std::string_view title)
 		{
 			enabled = false;
-			sync_inputs = false;
 			if (title != "BCUS98148") return;
-			sync_inputs = !classic;
 			serial = dropped = 0;
 			copies_to_main = matched_copies = 0;
 			for (auto& page : pages) page.store(0, std::memory_order_relaxed);
@@ -129,7 +126,7 @@ namespace uwp_rsx
 
 		bool writeback(word base, word w, word h, word pitch, word bpp, word format)
 		{
-			if (!enabled.load(std::memory_order_relaxed) || !sync_inputs ||
+			if (!enabled.load(std::memory_order_relaxed) ||
 				!shared_input(base, w, h, pitch, bpp, format)) return false;
 			if (auto* t = color_range(base, pitch * h, pitch); t && t->base == base && t->bytes == pitch * h)
 				t->protected_binds.fetch_add(1, std::memory_order_relaxed);

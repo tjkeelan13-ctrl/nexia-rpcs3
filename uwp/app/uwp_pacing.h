@@ -155,7 +155,7 @@ namespace uwp_pacing
 	// the first producer. Never give all six SPUs a busy-wait loop. Let a
 	// single already waiting SPU recheck registered lines between short
 	// hardware waits. The original notification and LR checks remain final.
-	inline std::atomic<bool> classic_lbp2{}, assist_lbp2{};
+	inline std::atomic<bool> assist_lbp2{};
 	// Use the same scheduler for other games when repeated SPU writes
 	// actually hold up the renderer. Only the RSX thread samples history.
 	// Keep the launch policy and recent history in a single atomic word.
@@ -904,12 +904,14 @@ namespace uwp_pacing
 		// Use the conservative pre-.55 behavior automatically. The
 		// previous experiment is not a requirement for playing a game.
 		session_assist = assist_mode::legacy;
-		// Use the same dependency-checked, bounded wake paths for every game.
-		// Titleless firmware sessions retain standard scheduling.
+		// Keep the verified timing policy even on an upgrade from Standard.
+		// Leave the preference intact for the next game, including other discs.
 		helper.reset();
-		active = !standard.load() && !id.empty();
-		assist_lbp2 = active.load() && id == "BCUS98372" && !classic_lbp2.load();
-		label_pressure.reset(assist_lbp2.load(), active.load() && id != "BCUS98372");
+		const bool adaptive = id == "BCUS98372";
+		const bool low_latency = adaptive || id == "BCUS98148" || (!id.empty() && !standard.load());
+		active = low_latency;
+		assist_lbp2 = adaptive;
+		label_pressure.reset(adaptive, low_latency && !adaptive);
 	}
 
 	// The renderer can complete the flip (and clear the label) synchronously.

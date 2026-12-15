@@ -193,15 +193,18 @@ Per-game settings: Menu on a game in the Games tab opens the pause menu's settin
 size, SPU loop detection, write color buffers and network, for that game only. They are saved to
 `LocalState/rpcs3/config/custom_configs/config_<serial>.yml` with only the settings that differ from
 the app's (the file can also be written by hand, as any subset of config.yml). It overrides everything.
-The app has no built-in settings for single games: the ones some games need are listed in
-[GAME_SETTINGS.md](GAME_SETTINGS.md).
+For suggested per-game settings, see [GAME_SETTINGS.md](GAME_SETTINGS.md).
+Starting in .76, the tested US discs BCUS98148 and BCUS98372 always use low-latency pacing.
+BCUS98148 uses the built-in glass and particle fixes with compatible rendering settings at 100% scale.
+BCUS98372 uses adaptive SPU wakeups. Nexia handles the verified SPU MLAA program automatically
+wherever its full digest and segment layout match. The MLAA label in the pause menu is informational.
 "Use the app's settings" in that menu removes the file. Its Patches section holds RPCS3's community
 patches (as the desktop Patch Manager): "Download patches" fetches `patch.yml` from rpcs3.net into
 `LocalState/rpcs3/config/patches/` (checked against its SHA-256 and by the patch engine first; later
 the menu checks for a newer list once per app start), and each patch listed for the game's serial and
 version (a disc game's installed update counts) has a switch. Switches are saved to
 `patch_config.yml` and apply from the game's next start; turning one on turns off the others of its
-patch group. Shared SPU patches for programs discovered in that game version appear after launching it in this app session. A shared toggle applies to that exact binary in every game. Adjustable values keep their defaults. The menu also lists entries from `imported_patch.yml` and `<serial>_patch.yml` in that folder. A setting changed in the pause menu goes to the
+patch group. Shared SPU patches appear after launching that game version in this app session. The menu excludes the SPU program managed by the built-in MLAA fix. A shared toggle applies to that exact binary in every game. Adjustable values keep their defaults. The menu also lists entries from `imported_patch.yml` and `<serial>_patch.yml` in that folder. A setting changed in the pause menu goes to the
 game's file when the game has that setting of its own, otherwise to config.yml.
 
 Logs: `LocalState/rpcs3/RPCS3.log` and `LocalState/mesa.log`; the previous run's are kept as
@@ -888,3 +891,14 @@ For comparison, keep the same cache drive, scene and 720p output. Break a score 
 - The pause screen reports **MLAA Fast** only after application. For a comparison, exit the game, select **Original**, relaunch and look for **MLAA Original**. Check the same warmed-up scene in each mode with the 30-second test. **External** means a manually enabled patch touched this program and takes priority in either mode. **Restored** and **Skipped** mean no automatic change. If there is no match, there is no MLAA badge. No patch download is required for this test.
 - All games use the same SPU discovery path. Shared catalog entries appear in the title's Patches menu after its version has been launched in this Nexia session. The eight visible hash digits identify the program. Changes to these switches apply to all titles with that exact full program hash. Xbox warmup now receives the code after patching.
 - The local game log groups the longest observed pre-write wait per frame by SPU worker index and last saved code offset during the 30-second test. A queued transfer can finish later than the recorded instruction. The report alone cannot identify all work on the critical path. No extra fields are uploaded.
+
+## Xbox beta 0.1.35.76
+
+The graphics and timing fixes tested in .75 now apply automatically. Update in place and keep your saves, profiles and caches.
+
+- **LittleBigPlanet** on BCUS98148 keeps the paired reflections and synchronized particle buffers. The existing graphics compatibility checks still apply. Use 100% resolution scale for the tested path.
+- **LittleBigPlanet 2 Special Edition** on BCUS98372 keeps adaptive SPU wakeups. The exact MLAA program tested on version 01.06 uses the built-in optimization before SPU warmup. The pause screen reports **MLAA Fast** when the optimization applies. This skips edge smoothing and can make edges appear more jagged.
+- Both tested discs use low-latency pacing even if an earlier installation selected Standard. Other games retain the saved pacing preference.
+- The four comparison switches have been removed. Old choices and duplicate manual patches cannot override the built-in fixes. Other SPU programs and save-state restores retain their original handling.
+
+This remains an Xbox beta. LittleBigPlanet 3 and inFAMOUS still need console testing.
