@@ -132,16 +132,34 @@ void write_tiled(const in uint offset, const in uvec4 value)
 	case 2:
 	{
 		const uint word_offset = offset >> 1;
-		const uint word = tiled_data[word_offset];
 		const int shift = int(offset & 1) << 4;
+#ifdef UWP_TILE_WINDOW
+		if (((tile_address_offset - tile_rw_offset) & 3u) != 0u)
+		{
+			// Adjacent invocations can share a word on an unaligned row.
+			atomicAnd(tiled_data[word_offset], ~(0xffffu << shift));
+			atomicOr(tiled_data[word_offset], (value.x & 0xffffu) << shift);
+			break;
+		}
+#endif
+		const uint word = tiled_data[word_offset];
 		tiled_data[word_offset] = bitfieldInsert(word, value.x, shift, 16);
 		break;
 	}
 	case 1:
 	{
 		const uint word_offset = offset >> 2;
-		const uint word = tiled_data[word_offset];
 		const int shift = int(offset & 3) << 3;
+#ifdef UWP_TILE_WINDOW
+		if (((tile_address_offset - tile_rw_offset) & 3u) != 0u)
+		{
+			// Adjacent invocations can share a word on an unaligned row.
+			atomicAnd(tiled_data[word_offset], ~(0xffu << shift));
+			atomicOr(tiled_data[word_offset], (value.x & 0xffu) << shift);
+			break;
+		}
+#endif
+		const uint word = tiled_data[word_offset];
 		tiled_data[word_offset] = bitfieldInsert(word, value.x, shift, 8);
 		break;
 	}
@@ -219,16 +237,34 @@ void write_linear(const in uint offset, const in uvec4 value)
 	case 2:
 	{
 		const uint word_offset = offset >> 1;
-		const uint word = linear_data[word_offset];
 		const int shift = int(offset & 1) << 4;
+#ifdef UWP_TILE_WINDOW
+		if ((image_pitch & 3u) != 0u)
+		{
+			// Adjacent invocations can share a word on an unaligned row.
+			atomicAnd(linear_data[word_offset], ~(0xffffu << shift));
+			atomicOr(linear_data[word_offset], (value.x & 0xffffu) << shift);
+			break;
+		}
+#endif
+		const uint word = linear_data[word_offset];
 		linear_data[word_offset] = bitfieldInsert(word, value.x, shift, 16);
 		break;
 	}
 	case 1:
 	{
 		const uint word_offset = offset >> 2;
-		const uint word = linear_data[word_offset];
 		const int shift = int(offset & 3) << 3;
+#ifdef UWP_TILE_WINDOW
+		if ((image_pitch & 3u) != 0u)
+		{
+			// Adjacent invocations can share a word on an unaligned row.
+			atomicAnd(linear_data[word_offset], ~(0xffu << shift));
+			atomicOr(linear_data[word_offset], (value.x & 0xffu) << shift);
+			break;
+		}
+#endif
+		const uint word = linear_data[word_offset];
 		linear_data[word_offset] = bitfieldInsert(word, value.x, shift, 8);
 		break;
 	}

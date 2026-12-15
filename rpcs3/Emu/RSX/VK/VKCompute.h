@@ -655,18 +655,25 @@ namespace vk
 			params.tile_rw_offset = config.tile_rw_offset;
 			params.tile_size = config.tile_size;
 #ifdef RPCS3_UWP
-			// The tile mapping itself is unchanged. Limit stores to the
-			// same half-open byte interval as the storage-buffer descriptor.
-			if constexpr (Op == RSX_detiler_op::encode)
-			{
-				if (config.encode_window) params.tile_size = config.tile_rw_offset + config.encode_window;
-			}
+			// SSBO accesses are word-sized, even on R8 and R16. Include
+			// the last linear word and exclude any partial tiled word.
+			auto& linear_bytes = (Op == RSX_detiler_op::encode) ? in_block_length : out_block_length;
+			auto& tiled_bytes = (Op == RSX_detiler_op::encode) ? out_block_length : in_block_length;
+			linear_bytes = utils::align(linear_bytes, 4u);
+			if (config.tile_rw_offset >= config.tile_size) return;
+			tiled_bytes = std::min(tiled_bytes, config.tile_size - config.tile_rw_offset) & ~3u;
+			if (!tiled_bytes) return;
+			params.tile_size = config.tile_rw_offset + tiled_bytes;
 #endif
 			params.tile_address_offset = config.tile_base_offset;
 			params.tile_pitch = config.tile_pitch;
 			params.tile_bank = config.bank;
 			params.image_width = config.image_width;
+#ifdef RPCS3_UWP
+			params.image_height = config.image_height;
+#else
 			params.image_height = (Op == RSX_detiler_op::decode) ? tile_aligned_height : config.image_height;
+#endif
 			params.image_pitch = config.image_pitch;
 			params.image_bpp = config.image_bpp;
 

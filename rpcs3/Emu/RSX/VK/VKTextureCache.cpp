@@ -128,17 +128,28 @@ namespace vk
 #if !DEBUG_DMA_TILING
 #ifdef RPCS3_UWP
 			u32 encode_window = 0;
+			const u32 encode_offset = utils::align(static_cast<u32>(task_length), 256u);
+#else
+			const auto encode_offset = task_length;
 #endif
 			if (require_tiling)
 			{
 				dma_sync_region = tiled_region.tile_align(dma_sync_region);
 				const u32 tile_bytes = tiled_region.tile->size;
 #if defined(RPCS3_UWP) && !VISUALIZE_GPU_TILING
+				const u32 tile_offset = dma_sync_region.start - tiled_region.base_address;
+				if (tile_offset < tile_bytes && pitch == tiled_region.tile->pitch &&
+					dma_sync_region.length() > tile_bytes - tile_offset &&
+					valid_range.end - tiled_region.base_address < tile_bytes)
+				{
+					dma_sync_region = utils::address_range32::start_length(dma_sync_region.start, tile_bytes - tile_offset);
+				}
 				// Reserve only the bytes actually loaded and copied back. Keep the
 				// original allocation for scatter copies or unusual tile geometry.
 				encode_window = uwp_rsx::tile_window(tile_bytes, dma_sync_region.start - tiled_region.base_address,
 					dma_sync_region.length(), pitch == tiled_region.tile->pitch);
-				working_buffer_length += encode_window ? encode_window : tile_bytes;
+				working_buffer_length += encode_offset - task_length;
+				working_buffer_length += encode_window ? encode_window : std::max<u64>(tile_bytes, dma_sync_region.length());
 				if (encode_window && tile_bytes - encode_window >= (16u << 20))
 				{
 					static std::atomic<unsigned> reports{};
@@ -146,6 +157,7 @@ namespace vk
 						rsx_log.notice("UWP DMA: using %u KiB window of %u KiB tile", encode_window >> 10, tile_bytes >> 10);
 				}
 #else
+				working_buffer_length += encode_offset - task_length;
 				working_buffer_length += tile_bytes;
 #endif
 			}
@@ -208,10 +220,12 @@ namespace vk
 			if (require_tiling)
 			{
 #if !DEBUG_DMA_TILING
-				// Compute -> Compute barrier
+				// Input can come from a plain image copy or a conversion kernel.
+				// Complete both before encoding or repurposing conversion scratch.
 				vk::insert_buffer_memory_barrier(cmd, working_buffer->value, 0, task_length,
-					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-					VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
 
 				// We don't need to calibrate write if two conditions are met:
 				// 1. The start offset of our 2D region is a multiple of 64 lines
@@ -221,7 +235,13 @@ namespace vk
 				// FIXME: There is a 3rd condition - write onto already-persisted range. e.g One transfer copies half the image then the other half is copied later.
 				// We don't need to load again for the second copy in that scenario.
 
-				if (valid_range.start != dma_sync_region.start || real_pitch != tiled_region.tile->pitch)
+				bool partial_tile = valid_range.start != dma_sync_region.start || real_pitch != tiled_region.tile->pitch;
+#ifdef RPCS3_UWP
+				// A full-width read can stop inside the final 64-line tile.
+				// Preserve untouched texels, e.g. 720 visible rows in a 768-row window.
+				partial_tile |= valid_range.end != dma_sync_region.end || task_length != dma_sync_region.length();
+#endif
+				if (partial_tile)
 				{
 					// Tile indices run to the end of the row (full pitch).
 					// Tiles address outside their 64x64 area too, so we need to actually load the whole thing and "fill in" missing blocks.
@@ -231,7 +251,7 @@ namespace vk
 					ensure(dma_mapping.second);
 
 					// Upload memory to the working buffer
-					const auto dst_offset = task_length; // Append to the end of the input
+					const auto dst_offset = encode_offset; // Append after the linear input
 					VkBufferCopy mem_load{};
 					mem_load.srcOffset = dma_mapping.first;
 					mem_load.dstOffset = dst_offset;
@@ -258,7 +278,7 @@ namespace vk
 					.bank = tiled_region.tile->bank,
 
 					.dst = working_buffer,
-					.dst_offset = task_length,
+					.dst_offset = encode_offset,
 					.src = working_buffer,
 					.src_offset = 0,
 
@@ -274,7 +294,7 @@ namespace vk
 				job->run(cmd, config);
 
 				// Update internal variables
-				result_offset = task_length;
+				result_offset = encode_offset;
 				real_pitch = tiled_region.tile->pitch; // We're always copying the full image. In case of partials we're "filling in" blocks, not doing partial 2D copies.
 				require_rw_barrier = true;
 

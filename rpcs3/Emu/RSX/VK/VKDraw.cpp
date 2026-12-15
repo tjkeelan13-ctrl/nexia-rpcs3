@@ -356,11 +356,26 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			continue;
 		}
 
+#ifdef RPCS3_UWP
+		const float previous_grid_x = sampler_state->image_handle ? sampler_state->texcoord_xform.scale[2] : 0.f;
+		const float previous_grid_y = sampler_state->image_handle ? sampler_state->texcoord_xform.bias[2] : 0.f;
+#endif
 		*sampler_state = res()->texture_cache.upload_texture(*m_current_command_buffer, tex, res()->surface_cache);
 		if (!sampler_state->validate())
 		{
 			continue;
 		}
+
+#ifdef RPCS3_UWP
+		// Binding a former source as a target can swap a direct view for
+		// a snapshot without changing the guest format or sampler registers.
+		const auto& transform = sampler_state->texcoord_xform;
+		if ((previous_grid_x < 0.f || transform.scale[2] < 0.f) &&
+			(previous_grid_x != transform.scale[2] || previous_grid_y != transform.bias[2]))
+		{
+			invalidated_programs |= rsx::fragment_program_state_dirty;
+		}
+#endif
 
 		if (sampler_state->is_cyclic_reference)
 		{
