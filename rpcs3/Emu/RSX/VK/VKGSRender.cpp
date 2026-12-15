@@ -18,6 +18,7 @@
 #include "Emu/RSX/rsx_methods.h"
 #ifdef RPCS3_UWP
 #include "Emu/RSX/uwp_rsx_wake.h"
+#include "uwp/app/uwp_rsx_inputs.h"
 #endif
 #include "Emu/RSX/Core/RSXRendererFactory.h"
 #include "Emu/RSX/Host/MM.h"
@@ -1653,8 +1654,10 @@ void VKGSRender::on_release_context_resources(rsx::context* ctx)
 		const auto& p = r.pair;
 		rsx_log.notice("UWP glass: paired lighting=%u 720p 2x targets=%u mask draws none=%u even=%u odd=%u both=%u alpha coverage=%u",
 			static_cast<u32>(p.requested), p.targets, p.masks[0], p.masks[1], p.masks[2], p.masks[3], p.alpha_coverage);
-		const auto& jobs = r.pipelines;
-		rsx_log.notice("UWP glass: paired async requests=%u spare jobs=%u peak outstanding before dispatch=%u skipped draws none=%u even=%u odd=%u both=%u other=%u",
+	}
+	if (const auto& jobs = resources->texture_cache.uwp_reflections.pipelines; jobs.requests || jobs.skipped_other)
+	{
+		rsx_log.notice("UWP pipelines: async requests=%u spare jobs=%u peak outstanding before dispatch=%u skipped draws none=%u even=%u odd=%u both=%u other=%u",
 			jobs.requests, jobs.spare_jobs, jobs.peak_outstanding,
 			jobs.skipped[0], jobs.skipped[1], jobs.skipped[2], jobs.skipped[3], jobs.skipped_other);
 	}
@@ -2270,7 +2273,7 @@ bool VKGSRender::load_program()
 			m_pipeline_properties,
 			allow_async, true
 #ifdef RPCS3_UWP
-			, pair.wide ? &glass.pipelines : nullptr
+			, &glass.pipelines
 #endif
 		);
 
@@ -2339,7 +2342,7 @@ bool VKGSRender::load_program()
 		glass.hud.skipped += glass.hud.candidate;
 		if (pair.wide)
 			++glass.pipelines.skipped[uwp_rsx::sample_pair::lanes(pair_ctrl)];
-		else if (glass.enabled)
+		else
 			++glass.pipelines.skipped_other;
 #endif
 	}
@@ -2725,8 +2728,14 @@ void VKGSRender::patch_transform_constants(rsx::context* /*ctx*/, u32 index, u32
 	// Buffer updates mid-pass violate the spec and destroy performance on NVIDIA
 	auto allocate_mem = [&](usz size) -> std::pair<void*, usz>
 	{
+#ifdef RPCS3_UWP
+		// Share the normal allocator so a subdraw cannot split a 64 KiB
+		// Dozen uniform window or misalign the next bulk allocation.
+		m_xform_constants_dynamic_offset = m_transform_constants_allocator->alloc_bytes(size);
+#else
 		const usz alignment = m_device->gpu().get_limits().minStorageBufferOffsetAlignment;
 		m_xform_constants_dynamic_offset = m_transform_constants_ring_info.alloc<1>(utils::align(size, alignment));
+#endif
 		return std::make_pair(m_transform_constants_ring_info.map(m_xform_constants_dynamic_offset, size), size);
 	};
 
@@ -2736,6 +2745,16 @@ void VKGSRender::patch_transform_constants(rsx::context* /*ctx*/, u32 index, u32
 	if (!iobuf.empty())
 	{
 		m_transform_constants_ring_info.unmap();
+#ifdef RPCS3_UWP
+		// VKDraw commits changed descriptors before each subdraw. The shader
+		// indexes vec4s relative to that descriptor, never to the whole ring.
+		uwp_rsx::select_transform_window(m_transform_constants_ring_info, m_vertex_constants_buffer_info,
+			m_xform_constants_dynamic_offset, iobuf.size(), m_device->gpu().get_limits().maxUniformBufferRange);
+		if (m_vs_binding_table && m_vs_binding_table->cbuf_location != umax)
+		{
+			m_program->bind_uniform(m_vertex_constants_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cbuf_location);
+		}
+#endif
 	}
 }
 
@@ -2967,6 +2986,10 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 			m_ctx->fb.surface_info[index].address = m_ctx->fb.layout.color_addresses[index];
 			m_ctx->fb.surface_info[index].pitch = m_ctx->fb.layout.actual_color_pitch[index];
 			ensure(surface->rsx_pitch == m_ctx->fb.layout.actual_color_pitch[index]);
+#ifdef RPCS3_UWP
+			uwp_rsx::inputs.bind(m_ctx->fb.surface_info[index].address, layout.width, layout.height,
+				m_ctx->fb.surface_info[index].pitch, color_bpp, static_cast<u32>(layout.color_format), false);
+#endif
 
 			res()->texture_cache.notify_surface_changed(m_ctx->fb.surface_info[index].get_memory_range(m_ctx->fb.layout.aa_factors));
 			m_draw_buffers.push_back(index);
@@ -3132,6 +3155,10 @@ bool VKGSRender::scaled_image_from_memory(const rsx::blit_src_info& src, const r
 	{
 		m_samplers_dirty.store(true);
 		m_current_command_buffer->set_flag(vk::command_buffer::cb_has_blit_transfer);
+#ifdef RPCS3_UWP
+		uwp_rsx::inputs.bind(dst.rsx_address + dst.offset_y * dst.pitch + dst.offset_x * dst.bpp,
+			dst.clip_width, dst.clip_height, dst.pitch, dst.bpp, static_cast<u32>(dst.format), true);
+#endif
 
 		if (m_current_command_buffer->flags & vk::command_buffer::cb_has_dma_transfer)
 		{

@@ -17,6 +17,7 @@
 #include "uwp_diagnostics.h"
 #include "uwp_rsx_transfer.h"
 #include "uwp_rsx_protection.h"
+#include "uwp_rsx_inputs.h"
 #include "uwp_heap_guard.h"
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
@@ -29,6 +30,7 @@
 #include "uwp_audio.h"
 #include "uwp_recovery.h"
 #include "uwp_pacing.h"
+#include "uwp_yield.h"
 #include "uwp_localized.h"
 #include "uwp_storage.h"
 #include "uwp_xaml.h"
@@ -134,6 +136,7 @@ namespace
 	uwp_timing::meter g_frame_timing; // protected by g_frame_mutex
 	uwp_guest_trace::recorder g_guest_trace; // same mutex; no file I/O while held
 	u64 g_trace_generation = 0;
+	decltype(uwp_pacing::yield_snapshot()) g_yield_start{}, g_yield_delta{};
 	uwp_pacing::assist_sample g_assist_start{}, g_assist_delta{}; // same mutex
 	struct optimizer_sample
 	{
@@ -781,6 +784,7 @@ namespace
 		{
 			uwp_rsx::lbp1_glass = uwp_output::paired_glass(Emu.GetTitleID(), uwp_output::classic_lbp1.load());
 			uwp_rsx::texture_watches.begin(Emu.GetTitleID());
+			uwp_rsx::inputs.begin(Emu.GetTitleID());
 			rsx::create_render_thread(ar);
 		};
 		g_emu_callbacks.close_gs_frame = []() {};
@@ -829,6 +833,22 @@ namespace
 		g_emu_callbacks.on_stop = []()
 		{
 			// The core has joined the guest threads and destroyed the renderer.
+			if (auto& trace = uwp_rsx::inputs; trace.enabled.exchange(false))
+			{
+				unsigned matched = 0, shown = 0;
+				for (const auto& t : trace.targets)
+				{
+					if (!t.binds) continue;
+					const unsigned gets = t.reads.load();
+					matched += gets != 0;
+					if (!gets && (t.width % 256 || t.height % 128 || shown++ >= 8)) continue;
+					sys_log.notice("UWP RSX input: %s %ux%u pitch=%u format=0x%x local=%u binds=%u SPU GETs=%u sampled zero=%u uniform nonzero=%u",
+						t.blit ? "blit" : "color", t.width, t.height, t.pitch, t.format,
+						static_cast<unsigned>(t.base >= 0xc0000000u), t.binds, gets,
+						t.zero_samples.load(), t.uniform_samples.load());
+				}
+				sys_log.notice("UWP RSX input: ranges with SPU GETs=%u untracked binds at capacity=%u", matched, trace.dropped);
+			}
 			if (auto& watches = uwp_rsx::texture_watches; watches.enabled.exchange(false))
 			{
 				sys_log.notice("UWP LBP2: immediate read-only protections=%u overlapping flushes=%u",
@@ -1707,6 +1727,7 @@ namespace
 		std::vector<uwp_guest_trace::frame> rows;
 		bool truncated = false;
 		u64 generation = 0;
+		decltype(uwp_pacing::yield_snapshot()) poll{};
 		uwp_pacing::assist_sample stats{};
 		optimizer_sample optim{};
 		{
@@ -1716,13 +1737,14 @@ namespace
 			rows = g_guest_trace.rows;
 			truncated = g_guest_trace.truncated;
 			generation = g_trace_generation;
+			poll = g_yield_delta;
 			stats = g_assist_delta;
 			optim = g_optimizer_delta;
 			g_guest_trace.failed = true; // one exporter owns this generation
 		}
 		const auto folder = get_local_state_dir() + "diagnostics/";
 		fs::create_path(folder);
-		if (uwp_pacing::assist_lbp2.load())
+		if (uwp_pacing::active.load())
 		{
 			sys_log.always()("UWP SPU assist (30 s): %u checks, %u changes, %u scans, %u us elapsed, %u stamp wakes",
 				stats[uwp_pacing::attempts], stats[uwp_pacing::ready], stats[uwp_pacing::scans],
@@ -1733,6 +1755,9 @@ namespace
 			sys_log.always()("UWP SPU progress (30 s): %u generation retries, %u changes, %u direct monitors, %u direct generation changes, %u budget skips",
 				stats[uwp_pacing::generation_retries], stats[uwp_pacing::generation_hits], stats[uwp_pacing::direct_monitors],
 				stats[uwp_pacing::direct_changes], stats[uwp_pacing::budget_skips]);
+			sys_log.always()("UWP SPU relay (30 s): %u reclaimed slices, %u peer checks, %u peer wakes, %u throttled, %u yield scans, %u changed, %u yield wakes",
+				stats[uwp_pacing::reclaimed_slices], stats[uwp_pacing::relay_checks], stats[uwp_pacing::relay_wakes],
+				stats[uwp_pacing::relay_limited], poll[0], poll[1], poll[2]);
 			sys_log.always()("UWP optimizer (30 s): %u queued, %u optimized, %u new memory waits, %u still waiting",
 				optim.queued, optim.optimized, optim.stalls, optim.waiting);
 		}
@@ -2545,6 +2570,7 @@ void uwp_timing::start_test()
 	g_frame_timing.start_test();
 	++g_trace_generation;
 	g_guest_trace.begin();
+	g_yield_start = uwp_pacing::yield_snapshot();
 	g_assist_start = uwp_pacing::assist_snapshot();
 	g_optimizer_start = read_optimizer();
 	uwp_guest_trace::start();
@@ -2693,6 +2719,8 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 				g_optimizer_delta.queued -= g_optimizer_start.queued;
 				g_optimizer_delta.optimized -= g_optimizer_start.optimized;
 				g_optimizer_delta.stalls -= g_optimizer_start.stalls;
+				g_yield_delta = uwp_pacing::yield_snapshot();
+				for (usz i = 0; i < g_yield_delta.size(); ++i) g_yield_delta[i] -= g_yield_start[i];
 				g_assist_delta = uwp_pacing::assist_snapshot();
 				for (usz i = 0; i < g_assist_delta.size(); ++i) g_assist_delta[i] -= g_assist_start[i];
 			}

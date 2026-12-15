@@ -65,7 +65,7 @@ namespace uwp_graphics
 		us handoff_us{};
 	};
 
-	// The paired lighting path preloads more than 700 pipelines. Keep these
+	// Several hundred preloaded pipelines can sit idle while SPUs start. Keep them
 	// through a long boot if the app has room, without growing the cache on
 	// small devices. A 256 MiB hysteresis avoids cycling at the boundary.
 	struct pipeline_budget
@@ -74,9 +74,9 @@ namespace uwp_graphics
 		bool expanded{};
 
 		template <typename Probe>
-		word normal(bool paired, word limit, us now, word reserve_mib, Probe probe)
+		word normal(bool automatic, word limit, us now, word reserve_mib, Probe probe)
 		{
-			if (!paired || limit != 512) return limit;
+			if (!automatic || limit != 512) return limit;
 			if (!next_probe || now >= next_probe)
 			{
 				next_probe = now + 500'000;

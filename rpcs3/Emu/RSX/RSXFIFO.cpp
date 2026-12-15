@@ -120,7 +120,10 @@ namespace rsx
 			const auto observed = m_ctrl->put.load();
 			const auto expected = m_fifo_pos + (m_remaining_commands ? 4u : 0u);
 			const bool waiting = (static_cast<u32>(observed) & ~3u) == expected;
-			if (!uwp_pacing::fifo_probe.take(now, true, true, sleep_us, waiting)) return false;
+			// PUT advanced between read() and this last check. Retry the FIFO
+			// immediately, even if the hardware monitor budget is exhausted.
+			if (!waiting) return true;
+			if (!uwp_pacing::fifo_probe.take(now, true, true, sleep_us, true)) return false;
 			// The monitor rechecks the value after arming. Return to the
 			// ordinary FIFO read after a write, spurious wake or timeout.
 			utils::spin_on_cacheline_once(m_ctrl->put, observed, uwp_pacing::fifo_probe_budget::probe);
@@ -432,6 +435,21 @@ namespace rsx
 			fmt::throw_exception("Unreachable");
 		}
 
+		// The Xbox default is Atomic. Keep the frequent cached reads in the
+		// packet parser, away from the out-of-line reservation and retry logic.
+		// The cache boundary already reflects PUT, page and jump truncation.
+		FORCE_INLINE std::pair<bool, u32> FIFO_control::packet_word(u32 addr)
+		{
+#ifdef RPCS3_UWP
+			const u32 offset = addr - m_cache_addr;
+			if (offset < m_cache_size && addr < m_cache_addr + m_cache_size) [[likely]]
+			{
+				return {true, read_from_ptr_unsafe<be_t<u32>>(+m_cache[0], offset)};
+			}
+#endif
+			return fetch_u32(addr);
+		}
+
 		bool FIFO_control::read_unsafe(register_pair& data)
 		{
 			// Fast read with no processing, only safe inside a PACKET_BEGIN+count block
@@ -442,9 +460,9 @@ namespace rsx
 
 				m_fifo_pos += 4;
 
-				if (g_cfg.core.rsx_fifo_accuracy) [[ unlikely ]]
+				if (g_cfg.core.rsx_fifo_accuracy)
 				{
-					std::tie(ok, arg) = fetch_u32(m_fifo_pos);
+					std::tie(ok, arg) = packet_word(m_fifo_pos);
 
 					if (!ok)
 					{
@@ -540,7 +558,7 @@ namespace rsx
 				m_memwatch_cmp = 0;
 			}
 
-			if (!g_cfg.core.rsx_fifo_accuracy) [[ likely ]]
+			if (!g_cfg.core.rsx_fifo_accuracy)
 			{
 				const u32 put = read_put();
 
@@ -563,7 +581,7 @@ namespace rsx
 			}
 			else
 			{
-				if (auto [ok, arg] = fetch_u32(m_fifo_pos); ok)
+				if (auto [ok, arg] = packet_word(m_fifo_pos); ok)
 				{
 					m_cmd = arg;
 				}
@@ -618,7 +636,7 @@ namespace rsx
 			{
 				m_fifo_pos += 4;
 
-				auto [ok, arg] = fetch_u32(m_fifo_pos);
+				auto [ok, arg] = packet_word(m_fifo_pos);
 
 				if (!ok)
 				{

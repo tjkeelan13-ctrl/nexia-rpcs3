@@ -5,6 +5,7 @@
 #include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_pacing.h"
 #include "Crypto/sha256.h"
+#include <zstd.h>
 #endif
 
 #include "Emu/System.h"
@@ -1054,7 +1055,21 @@ void spu_cache::initialize(bool build_existing_cache)
 
 #ifdef RPCS3_UWP
 	const uwp_spu::section_index<spu_cache::precompile_data_t> sections(data_list);
-	uwp_spu::object_pack objects;
+	// Small independent frames let workers inflate just the matching
+	// objects. The packed file stays bounded even on very large caches.
+	uwp_spu::object_pack objects(
+		[](std::string_view source)
+		{
+			std::string packed(ZSTD_compressBound(source.size()), '\0');
+			const auto size = ZSTD_compress(packed.data(), packed.size(), source.data(), source.size(), 1);
+			if (ZSTD_isError(size) || size >= source.size()) return std::string{};
+			return packed.substr(0, size);
+		},
+		[](std::string_view packed, std::string& output)
+		{
+			if (ZSTD_getFrameContentSize(packed.data(), packed.size()) != output.size()) return false;
+			return ZSTD_decompress(output.data(), output.size(), packed.data(), packed.size()) == output.size();
+		});
 	std::string archive;
 	const auto checksum = [](std::string_view bytes)
 	{
@@ -1078,7 +1093,9 @@ void spu_cache::initialize(bool build_existing_cache)
 				if (size && size <= uwp_spu::object_pack::max_file)
 				{
 					std::string bytes(static_cast<usz>(size), 0);
-					if (input.read(bytes.data(), size) != size || !objects.load(bytes, checksum))
+					if (input.read(bytes.data(), size) != size)
+						spu_log.warning("UWP SPU objects: incomplete read, rebuilding");
+					else if (!bytes.starts_with("NSPUOBJ1") && !objects.load(bytes, checksum))
 						spu_log.warning("UWP SPU objects: invalid archive, rebuilding");
 				}
 			}
@@ -1514,15 +1531,28 @@ void spu_cache::initialize(bool build_existing_cache)
 	{
 		bool saved = false;
 		fs::device_stat st{};
+		// Bound all private packs together without deleting another title.
+		// Reserve the free-space margin even while staging a replacement.
+		u32 packed_kib = 0;
 		if (objects.added && fs::statfs(uwp_spu::private_root, st) && st.avail_free >= (256ull << 20))
 		{
 			const auto bytes = objects.save(checksum);
+			packed_kib = static_cast<u32>(bytes.size() >> 10);
+			fs::dir root{uwp_spu::private_root};
+			u64 remaining = root ? uwp_spu::object_pack::max_total : 0;
+			for (auto&& entry : root)
+			{
+				if (entry.is_directory || !entry.name.starts_with("spu-") || !entry.name.ends_with(".objects") ||
+					uwp_spu::private_root + entry.name == archive) continue;
+				remaining -= std::min<u64>(remaining, entry.size);
+			}
 			fs::pending_file output;
-			if (!bytes.empty() && output.open(archive) && output.file.write(bytes.data(), bytes.size()) == bytes.size())
+			if (!bytes.empty() && bytes.size() <= remaining && st.avail_free - (256ull << 20) >= bytes.size() &&
+				output.open(archive) && output.file.write(bytes.data(), bytes.size()) == bytes.size())
 				saved = output.commit();
 		}
-		spu_log.always()("UWP SPU objects: %u hits, %u misses, %u new, %u skipped, replaced=%u in %.3fs",
-			objects.hits, objects.misses, objects.added, objects.skipped, static_cast<u32>(saved),
+		spu_log.always()("UWP SPU objects: %u hits, %u misses, %u new, %u skipped, %u invalid, %u KiB packed, replaced=%u in %.3fs",
+			objects.hits, objects.misses, objects.added, objects.skipped, objects.invalid, packed_kib, static_cast<u32>(saved),
 			std::chrono::duration<double>(std::chrono::steady_clock::now() - dispatch_end).count());
 	}
 	if (game_start)
@@ -9466,6 +9496,12 @@ struct spu_llvm
 		}
 
 #ifdef RPCS3_UWP
+		// The same compile gate protects every game. Always keep at least
+		// one worker. Respect Standard pacing and the existing Classic switch.
+		const auto adapt_workers = [lbp2 = Emu.GetTitleID() == "BCUS98372"]
+		{
+			return (lbp2 ? uwp_pacing::assist_lbp2 : uwp_pacing::active).load(std::memory_order_relaxed);
+		};
 		uwp_spu::hot_queue<spu_item, atomic_t<u64>> enqueued;
 		std::atomic<bool> constrained{};
 		std::chrono::steady_clock::time_point next_probe{};
@@ -9516,7 +9552,7 @@ struct spu_llvm
 				// Keep sampling as the queue drains, without polling the console
 				// at 50 kHz while all workers are occupied.
 #ifdef RPCS3_UWP
-				const bool blocked = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed) &&
+				const bool blocked = adapt_workers() &&
 					(constrained.load(std::memory_order_relaxed) || uwp_work::memory_waiters.load(std::memory_order_relaxed) != 0);
 				thread_ctrl::wait_for(blocked ? 1'000 : 200, false);
 #else
@@ -9616,7 +9652,7 @@ struct spu_llvm
 			// Leave hot candidates in the profiler instead of binding them to
 			// workers that will wait on the memory gate. Use a stable prefix
 			// to avoid constructing a different LLVM context for every slot.
-			const bool adaptive = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+			const bool adaptive = adapt_workers();
 			if (adaptive)
 			{
 				const auto now = std::chrono::steady_clock::now();

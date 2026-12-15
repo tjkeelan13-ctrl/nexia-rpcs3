@@ -1,6 +1,110 @@
 #include "uwp_pacing.h"
+#include "uwp_yield.h"
 #include <cassert>
 #include <thread>
+
+static void check_reservation_pressure()
+{
+	using namespace uwp_pacing;
+	standard = true;
+	begin("ANOTHER", "");
+	for (word i = 0; i < 8; ++i) label_pressure.observe(50'000);
+	assert(!reservation_adaptive());
+	standard = false;
+	classic_lbp2 = true;
+	begin("BCUS98372", "");
+	for (word i = 0; i < 8; ++i) label_pressure.observe(50'000);
+	assert(!reservation_adaptive());
+	classic_lbp2 = false;
+	begin("BCUS98372", "");
+	for (word i = 0; i < 8; ++i) label_pressure.observe(100);
+	assert(reservation_adaptive());
+	begin("ANOTHER", "");
+	assert(!reservation_adaptive());
+	label_pressure.observe(21'000);
+	label_pressure.observe(20'000);
+	label_pressure.observe(21'000);
+	label_pressure.observe(21'000);
+	assert(!reservation_adaptive());
+	label_pressure.observe(21'000);
+	assert(reservation_adaptive());
+	for (word i = 0; i < 3; ++i) label_pressure.observe(100);
+	assert(reservation_adaptive());
+	label_pressure.observe(100);
+	assert(!reservation_adaptive());
+	for (word i = 0; i < 4; ++i) label_pressure.observe(50'000);
+	assert(reservation_adaptive());
+	end_session();
+	assert(!reservation_adaptive());
+}
+
+static void check_shared_relay()
+{
+	using namespace uwp_pacing;
+	reservation_assist a;
+	constexpr word line = 128;
+	std::atomic<us> slots[4]{};
+	slots[0] = line + 1;
+	slots[1] = (us{32} << 32) | 256 | 3;
+	slots[2] = 2; // cleared registration
+	us now = 100;
+	std::atomic<word> notifications{};
+	const auto before = assist_snapshot();
+	auto relay = [&](us stamp)
+	{
+		a.relay(line, 128, stamp, slots, [&] { return now; }, [&] { ++notifications; return true; });
+	};
+	relay(256); // no other waiter on the exact line
+	slots[3] = (us{15} << 32) | line | 1;
+	relay(128 | 64); // a lock is not a generation advance
+	assert(!notifications);
+	std::array<std::thread, 6> readers;
+	for (auto& t : readers) t = std::thread([&] { relay(256); });
+	for (auto& t : readers) t.join();
+	assert(notifications == 1 && a.prompt(now)); // producer allowance is independent
+	now += 124;
+	relay(384);
+	assert(notifications == 1);
+	++now;
+	slots[3] = 0;
+	slots[0] = line + 2;
+	relay(0);
+	assert(notifications == 2);
+	a.reset();
+	relay(256);
+	const auto after = assist_snapshot();
+	assert(notifications == 3 && after[relay_wakes] - before[relay_wakes] == 3);
+	assert(after[relay_checks] - before[relay_checks] == 9);
+	assert(after[relay_limited] - before[relay_limited] == 6);
+}
+
+static void check_reclaimed_time()
+{
+	using namespace uwp_pacing;
+	for (word duration : {0u, 1u, 10u, 18u, 25u, 41u, 50u, 55u})
+	{
+		reservation_assist a;
+		const auto before = assist_snapshot();
+		us now = 10;
+		word probes = 0;
+		bool hit = false;
+		while (a.check(128, [&] { return now; }, [] { return true; }, [&] { return hit; },
+			[&](word) { ++probes; now += duration; hit = true; }, [] {}))
+		{
+			assert(probes <= 2 * a.credits);
+			hit = false;
+		}
+		const auto after = assist_snapshot();
+		assert(!a.remaining && probes == a.credits + after[reclaimed_slices] - before[reclaimed_slices]);
+		if (duration <= a.slice) assert(probes * duration <= a.credits * a.slice);
+		if (duration >= a.slice) assert(probes == a.credits);
+		if (duration <= 25) assert(probes >= 199);
+		now += 33'333;
+		assert(a.check(128, [&] { return now; }, [] { return true; }, [&] { return hit; },
+			[&](word slice) { now += slice; hit = true; }, [] {}));
+		assert(a.remaining == a.credits - 1 && a.reclaim_left == a.credits && !a.spare_us);
+	}
+}
 
 static void check_lbp2_waiters()
 {
@@ -157,9 +261,9 @@ static void check_lbp2_assist()
 	for (unsigned i = 0; i < a.credits; ++i)
 	{
 		hit = false;
-		assert(a.check(128, clock, pending, changed, [&](word) { hit = true; }, scan));
+		assert(a.check(128, clock, pending, changed, [&](word duration) { now += duration; hit = true; }, scan));
 	}
-	assert(!run() && !a.remaining); // early wakes are charged in full
+	assert(!run() && !a.remaining); // full waits still exhaust the original allowance
 	assert(a.prompt(now) && !a.prompt(now) && !a.prompt(now + 124) && a.prompt(now + 125));
 	a.reset();
 	assert(a.prompt(now) && run());
@@ -198,8 +302,59 @@ static void check_lbp2_assist()
 	assert(!assist_lbp2 && !signal_pending() && !active);
 }
 
+static void check_yield_observer()
+{
+	using observer = uwp_pacing::yield_observer;
+	observer test;
+	unsigned now = 10, count = 0, loads = 0;
+	const auto poll = [&](std::uint64_t current)
+	{
+		test.poll(now, [&](unsigned line)
+		{
+			assert(line == 256);
+			++loads;
+			return current;
+		}, [&](unsigned line, unsigned stamp)
+		{
+			assert(line == 256 && stamp == 128);
+			++count;
+			return true;
+		});
+	};
+	{
+		observer::parked a(test, 2, 256, (1ull << 32) + 128, true);
+		observer::parked alias(test, 18, 384, 128, true);
+		observer::parked disabled(test, 4, 512, 128, false);
+		observer::parked misaligned(test, 7, 513, 128, true);
+		assert(a.entry && !alias.entry && !disabled.entry && !misaligned.entry);
+		poll(128);
+		now += 50;
+		poll(256 | 64); // reservation is still locked
+		now += 49;
+		poll(256);
+		assert(!count && loads == 2);
+		++now;
+		poll(256);
+		assert(count == 1 && test.wakes == 1);
+	}
+	now += 100;
+	poll(384);
+	assert(count == 1 && loads == 3);
+	// The worker can finish between sampling the ticket and the stamp.
+	{
+		observer::parked a(test, 2, 256, 128, true);
+		test.poll(now + 50, [&](unsigned) { a.entry->key = 0; return 256; },
+			[](unsigned, unsigned) { assert(false); return true; });
+	}
+	assert(test.scans == 5 && test.advanced == 1);
+}
+
 int main()
 {
+	check_yield_observer();
+	check_reservation_pressure();
+	check_shared_relay();
+	check_reclaimed_time();
 	check_lbp2_waiters();
 	check_lbp2_progress();
 	check_lbp2_assist();

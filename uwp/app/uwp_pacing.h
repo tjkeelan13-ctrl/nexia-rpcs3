@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 
 namespace uwp_pacing
@@ -154,11 +155,39 @@ namespace uwp_pacing
 	// single already waiting SPU recheck registered lines between short
 	// hardware waits. The original notification and LR checks remain final.
 	inline std::atomic<bool> classic_lbp2{}, assist_lbp2{};
+	// Use the same scheduler for other games when repeated SPU writes
+	// actually hold up the renderer. Only the RSX thread samples history.
+	// Keep the launch policy and recent history in a single atomic word.
+	struct reservation_pressure
+	{
+		static constexpr word learn = 64, enabled = 32, history_mask = 31;
+		std::atomic<word> state{};
+		void reset(bool initial, bool automatic)
+		{
+			state.store((initial ? enabled : 0u) | (automatic ? learn : 0u), std::memory_order_relaxed);
+		}
+		void observe(us before)
+		{
+			word old = state.load(std::memory_order_relaxed);
+			if (!(old & learn)) return;
+			const word history = ((old << 1) | (before > 20'000)) & history_mask;
+			const auto delayed = std::popcount(history);
+			const bool on = delayed >= 4 || (delayed >= 2 && (old & enabled));
+			const word next = learn | history | (on ? enabled : 0u);
+			if (old != next) state.compare_exchange_strong(old, next, std::memory_order_relaxed);
+		}
+	};
+	alignas(64) inline reservation_pressure label_pressure;
+	inline bool reservation_adaptive()
+	{
+		return (label_pressure.state.load(std::memory_order_relaxed) & reservation_pressure::enabled) != 0;
+	}
 	enum assist_stat : unsigned
 	{
 		attempts, ready, scans, elapsed_us, stamp_wakes,
 		cooldown_skips, redirected_checks, redirected_hits, registry_retries, registry_recovered,
 		generation_retries, generation_hits, direct_monitors, direct_changes, budget_skips,
+		reclaimed_slices, relay_checks, relay_wakes, relay_limited,
 		stat_count
 	};
 	using assist_sample = std::array<word, stat_count>;
@@ -193,7 +222,7 @@ namespace uwp_pacing
 	struct reservation_assist
 	{
 		static constexpr word slice = 50;
-		static constexpr word credits = 100; // at most 5 ms requested per 33.33 ms, shared
+		static constexpr word credits = 100; // 5 ms shared per 33.33 ms
 		// A miss used to silence all six workers for up to 2 ms. Keep a
 		// cooldown per bucket instead. Aliases only share scheduling hints.
 		// Keep only a generation hint. No guest address or data is retained.
@@ -214,8 +243,8 @@ namespace uwp_pacing
 		static constexpr word redirect_limit = 24;
 		std::atomic_flag owned = ATOMIC_FLAG_INIT;
 		us refill{}, redirect_until{};
-		word remaining{}, redirects_left{};
-		std::atomic<us> next_prompt{};
+		word remaining{}, redirects_left{}, spare_us{}, reclaim_left{};
+		std::atomic<us> next_prompt{}, next_relay{};
 		std::atomic<word> generation{};
 		word observed{};
 
@@ -224,6 +253,7 @@ namespace uwp_pacing
 		{
 			generation.fetch_add(1, std::memory_order_relaxed);
 			next_prompt.store(0, std::memory_order_relaxed);
+			next_relay.store(0, std::memory_order_relaxed);
 		}
 
 		// Even an unchanged PUTLLC may advance the reservation generation.
@@ -232,6 +262,30 @@ namespace uwp_pacing
 		{
 			us due = next_prompt.load(std::memory_order_relaxed);
 			return now >= due && next_prompt.compare_exchange_strong(due, now + 125, std::memory_order_relaxed);
+		}
+
+		// Only relay an observed generation change to other registered
+		// readers of this line. A notification is just a reason to retry.
+		// Keep this cap independent of the producer's prompt budget.
+		template<typename Slots, typename Clock, typename Notify>
+		void relay(word line, us stamp, us observed_stamp, const Slots& slots, Clock clock, Notify notify)
+		{
+			if (!line || !stamp_changed(stamp, observed_stamp)) return;
+			word readers = 0;
+			for (const auto& slot : slots)
+			{
+				const word entry = static_cast<word>(slot.load());
+				if ((entry & ~127u) == line) readers += entry & 127u;
+				if (readers >= 2) break;
+			}
+			if (readers < 2) return;
+			assist_counts[relay_checks].fetch_add(1, std::memory_order_relaxed);
+			const us now = clock();
+			us due = next_relay.load(std::memory_order_relaxed);
+			if (now < due || !next_relay.compare_exchange_strong(due, now + 125, std::memory_order_relaxed))
+				assist_counts[relay_limited].fetch_add(1, std::memory_order_relaxed);
+			else if (notify())
+				assist_counts[relay_wakes].fetch_add(1, std::memory_order_relaxed);
 		}
 
 		template<typename Clock, typename Pending, typename Changed, typename Monitor, typename Scan>
@@ -266,9 +320,11 @@ namespace uwp_pacing
 			{
 				refill = start + 33'333;
 				remaining = credits;
+				spare_us = 0;
+				reclaim_left = credits;
 				redirects_left = redirect_limit;
 			}
-			// Charge the full requested slice even on a spurious early wake.
+			// Reserve each complete slice before waiting.
 			const bool redirected = !retry && start < redirect_until;
 			const word available = (redirected || retry) ? std::min(remaining, redirects_left) : remaining;
 			const word count = std::min(available, retry ? 2u : (h.productive ? 8u : 4u));
@@ -306,6 +362,24 @@ namespace uwp_pacing
 				redirects_left -= initial - remaining;
 				assist_counts[retry ? generation_retries : redirected_checks].fetch_add(1, std::memory_order_relaxed);
 				if (hit) assist_counts[retry ? generation_hits : redirected_hits].fetch_add(1, std::memory_order_relaxed);
+			}
+			// A successful handoff often uses a fraction of a slice. Bank
+			// unused time only after a hit, charging elapsed time including
+			// scans and at least 10 us per probe. At most 100 extra slices,
+			// even on immediate wakes. Never restore the redirect allowance.
+			const word spent = initial - remaining;
+			if (hit && reclaim_left && end - start < spent * slice)
+			{
+				const word used = std::max(spent * 10u, static_cast<word>(end - start));
+				spare_us += spent * slice - used;
+				const word refund = std::min(reclaim_left, spare_us / slice);
+				if (refund)
+				{
+					spare_us -= refund * slice;
+					reclaim_left -= refund;
+					remaining += refund;
+					assist_counts[reclaimed_slices].fetch_add(refund, std::memory_order_relaxed);
+				}
 			}
 			assist_counts[attempts].fetch_add(1, std::memory_order_relaxed);
 			if (hit) assist_counts[ready].fetch_add(1, std::memory_order_relaxed);
@@ -647,6 +721,7 @@ namespace uwp_pacing
 	// carry a guest address or an audio wake deadline into another title.
 	inline void end_session()
 	{
+		label_pressure.reset(false, false);
 		active = false;
 		assist_lbp2 = false;
 		watched_label = 0;
@@ -670,6 +745,7 @@ namespace uwp_pacing
 		helper.reset();
 		active = !standard.load() && !id.empty();
 		assist_lbp2 = active.load() && id == "BCUS98372" && !classic_lbp2.load();
+		label_pressure.reset(assist_lbp2.load(), active.load() && id != "BCUS98372");
 	}
 
 	// The renderer can complete the flip (and clear the label) synchronously.
@@ -791,6 +867,7 @@ namespace uwp_pacing
 			if (seen)
 			{
 				const us before = now - start - after;
+				label_pressure.observe(before);
 				auto& w = result.waits;
 				++w.observed;
 				w.before_max = std::max(w.before_max, before);

@@ -7,6 +7,51 @@
 
 namespace uwp_rsx
 {
+	// The 16 MiB transform ring is larger than a Dozen uniform descriptor.
+	// Use the same window and byte offset convention for all subdraws.
+	template<typename Heap, typename Descriptor, typename Offset>
+	void select_transform_window(Heap& heap, Descriptor& descriptor, Offset& offset,
+		std::uint64_t bytes, std::uint64_t limit)
+	{
+		descriptor = heap.template window<16>(offset, bytes, limit);
+		offset -= descriptor.offset;
+	}
+
+	// Keep the ordinary single-write path. Later writes can be disjoint or
+	// overlap, so remember precisely which other vec4s need copying.
+	template<typename Config>
+	void record_transform_write(Config& state, unsigned first, unsigned count)
+	{
+		const auto capacity = static_cast<unsigned>(state.additional_constants.size());
+		if (!count || first >= capacity) return;
+		if (count > capacity - first) count = capacity - first;
+		if (!state.transform_constants_data_changed)
+		{
+			state.transform_constants_data_changed = true;
+			state.patch_load_offset = first;
+			state.patch_load_count = count;
+			return;
+		}
+
+		for (unsigned i = 0; i < count; ++i)
+			state.additional_constants[first + i] = true;
+	}
+
+	template<typename Config, typename Ids, typename Copy>
+	void visit_transform_writes(const Config& state, unsigned slots, const Ids& ids, Copy copy)
+	{
+		for (unsigned i = 0; i < slots; ++i)
+		{
+			const unsigned reg = ids.empty() ? i : ids[i];
+			if (reg >= state.additional_constants.size()) continue;
+			if ((reg >= state.patch_load_offset && reg - state.patch_load_offset < state.patch_load_count) ||
+				state.additional_constants[reg])
+			{
+				copy(i, reg);
+			}
+		}
+	}
+
 	// Counts are local to the stall log. Never acquire a driver or queue
 	// lock to find out which thread is blocked during a frame gap.
 	inline std::atomic<unsigned> dma_waits{}, readback_waits{}, queue_submits{}, shell_copies{}, shell_presents{};
@@ -106,7 +151,7 @@ namespace uwp_rsx
 			++requests;
 			// Automatic on Series X retains the startup workers after reducing
 			// the normal gameplay selection to two. Leave manual limits alone.
-			if (!automatic || active != 2 || pool < 8)
+			if (!automatic || active != 2 || pool < 8 || uwp_work::memory_waiters.load(std::memory_order_relaxed))
 				return uwp_work::least_loaded(start, active, load);
 
 			const unsigned counts[4] = { load(0), load(1), load(2), load(3) };

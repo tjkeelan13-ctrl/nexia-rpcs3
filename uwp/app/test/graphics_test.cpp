@@ -1,12 +1,131 @@
 #include "uwp_graphics.h"
 #include "uwp_rsx_transfer.h"
 #include "uwp_rsx_protection.h"
+#include "uwp_rsx_inputs.h"
 #include <array>
 #include <cassert>
+#include <bitset>
 #include <cmath>
 #include <algorithm>
 #include <utility>
 #include <vector>
+
+struct transform_heap
+{
+	struct window_info
+	{
+		std::uint64_t offset{}, range{};
+	};
+	template<unsigned Alignment>
+	window_info window(std::uint64_t offset, std::uint64_t bytes, std::uint64_t limit) const
+	{
+		static_assert(Alignment == 16);
+		if (limit > (16u << 20)) return {0, ~std::uint64_t{}};
+		const auto base = (offset / limit) * limit;
+		if (offset + bytes > base + limit) return {offset, bytes};
+		return {base, limit};
+	}
+};
+
+static void test_transform_updates()
+{
+	// A descriptor can stay in place, advance, wrap, or cover an exact
+	// allocation that straddles two windows. The shader adds vec4 indices.
+	transform_heap heap;
+	transform_heap::window_info desc{};
+	const auto check = [&](std::uint64_t addr, unsigned size, std::uint64_t expected, unsigned limit = 65536)
+	{
+		auto offset = addr;
+		uwp_rsx::select_transform_window(heap, desc, offset, size, limit);
+		assert(desc.offset == expected && offset + size <= desc.range);
+		assert(desc.offset + (offset / 16) * 16 == addr);
+	};
+	check(65536 - 64, 64, 0);
+	check(65536, 8192, 65536);
+	check(65536 + 336, 80, 65536);
+	check(131072 - 256, 512, 131072 - 256);
+	check((16u << 20) - 8192, 8192, (16u << 20) - 65536);
+	check(0, 128, 0);
+	check(131072 + 16, 64, 0, 32u << 20);
+
+	struct updates
+	{
+		bool transform_constants_data_changed{};
+		unsigned patch_load_offset{}, patch_load_count{};
+		std::bitset<468> additional_constants;
+	} state{};
+	uwp_rsx::record_transform_write(state, 20, 4);
+	assert(state.transform_constants_data_changed && state.patch_load_offset == 20 &&
+		state.patch_load_count == 4 && !state.additional_constants.any());
+	uwp_rsx::record_transform_write(state, 467, 1);
+	uwp_rsx::record_transform_write(state, 19, 3);
+	uwp_rsx::record_transform_write(state, 0, 1);
+	uwp_rsx::record_transform_write(state, 20, 2);
+
+	// Full register files and shaders with a compact constant lookup table
+	// must retain all earlier writes without duplicating overlaps or gaps.
+	std::array<unsigned, 468> full{};
+	uwp_rsx::visit_transform_writes(state, 468, std::array<unsigned, 0>{},
+		[&](unsigned dst, unsigned src) { assert(dst == src); ++full[dst]; });
+	for (unsigned i = 0; i < full.size(); ++i)
+		assert(full[i] == unsigned(i == 0 || i == 467 || (i >= 19 && i <= 23)));
+
+	const std::array<unsigned, 6> ids{2, 19, 20, 23, 24, 467};
+	std::array<unsigned, 6> compact{};
+	uwp_rsx::visit_transform_writes(state, 6, ids,
+		[&](unsigned dst, unsigned src) { compact[dst] += src; });
+	assert((compact == std::array<unsigned, 6>{0, 19, 20, 23, 0, 467}));
+	state = {};
+	uwp_rsx::record_transform_write(state, 468, 1);
+	uwp_rsx::record_transform_write(state, 10, 0);
+	assert(!state.transform_constants_data_changed && !state.additional_constants.any());
+	uwp_rsx::record_transform_write(state, 466, 4);
+	assert(state.patch_load_count == 2);
+	uwp_rsx::record_transform_write(state, 467, ~0u);
+	assert(state.additional_constants.count() == 1 && state.additional_constants[467]);
+}
+
+static void test_input_trace()
+{
+	uwp_rsx::input_trace trace;
+	std::array<std::uint8_t, 256> data{};
+	const auto bind = [&] { trace.bind(0x30308000, 256, 128, 1024, 4, 8, false); };
+	const auto get = [&] { trace.get(0x30310000, 256, data.data()); };
+	const auto& t = trace.targets[0];
+	trace.begin("BCUS98372");
+	bind();
+	assert(!trace.enabled && !t.binds);
+	trace.begin("BCUS98148");
+	trace.bind(0x30300000, 1280, 720, 5120, 4, 8, false);
+	trace.bind(0xffff8000, 256, 128, 1024, 4, 8, false);
+	trace.bind(0x30300000, 256, 128, 64, 4, 8, false);
+	assert(!t.binds);
+	bind();
+	get();
+	data.fill(32);
+	get();
+	data[0] = 255;
+	get();
+	assert(t.binds == 1 && t.reads == 3 && t.zero_samples == 1 && t.uniform_samples == 1);
+	trace.get(0x30307f80, 256, data.data());
+	trace.get(0x30327f80, 256, data.data());
+	trace.get(0x30310000, 64, data.data());
+	assert(t.reads == 3 && data[0] == 255);
+	for (unsigned i = 0; i < 65; ++i) trace.bind(0x10000000, 1280, 720, 5120, 4, 8, false);
+	get();
+	assert(t.reads == 3);
+	bind();
+	get();
+	assert(t.binds == 2 && t.reads == 4);
+	trace.bind(0x30308000, 256, 128, 1024, 4, 8, true);
+	get();
+	assert(trace.targets[1].reads == 1 && trace.targets[1].blit && t.reads == 4);
+	for (unsigned i = 0; i < 33; ++i) trace.bind(0x40000000 + i * 65536, 96, 64, 384, 4, 8, false);
+	assert(trace.dropped == 1);
+	trace.begin("BCUS98148");
+	get();
+	assert(!t.binds && !t.reads && !trace.targets[1].reads && !trace.dropped);
+}
 
 static void test_texture_protection()
 {
@@ -163,6 +282,13 @@ static void test_pipeline_burst()
 	r.begin("BCUS98372", true, 100);
 	assert(!r.enabled && !r.pair.wide && !jobs.requests && !jobs.spare_jobs &&
 		!jobs.peak_outstanding && !jobs.skipped[1] && !jobs.skipped_other);
+	queue = {2, 3};
+	{
+		uwp_work::optimizer_wait pressure;
+		pressure.begin();
+		assert(jobs.select(0, 2, 8, true, load) == 0 && !jobs.spare_jobs);
+	}
+	assert(jobs.select(0, 2, 8, true, load) == 2 && jobs.spare_jobs == 1);
 }
 
 static void test_sample_pairs()
@@ -212,6 +338,8 @@ static void test_sample_pairs()
 
 int main()
 {
+	test_transform_updates();
+	test_input_trace();
 	test_hud_streams();
 	test_texture_protection();
 	test_pipeline_burst();

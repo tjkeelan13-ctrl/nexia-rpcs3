@@ -167,6 +167,8 @@ namespace rsx
 			u32 m_cache_size = 0;
 			alignas(64) std::byte m_cache[8][128];
 
+			FORCE_INLINE std::pair<bool, u32> packet_word(u32 addr);
+
 		public:
 			FIFO_control(rsx::thread* pctrl);
 			~FIFO_control() = default;

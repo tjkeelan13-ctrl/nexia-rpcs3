@@ -63,6 +63,9 @@ int main()
 	assert(object_path("/private/", "BCUS98148") == "/private/spu-BCUS98148.objects");
 	assert(object_path("/private/", "BCUS98372") == "/private/spu-BCUS98372.objects");
 	assert(object_path("/private/", "../game").empty() && object_path("", "BCUS98372").empty());
+	assert(object_path("/private/", "NPUA12345") == "/private/spu-NPUA12345.objects");
+	for (auto id : {"BCUS1234", "NPUA123456", "ABC123456", "BCU/98148", "BCUS98:48", "BCUS1234.", "bcus98148"})
+		assert(object_path("/private/", id).empty());
 	object_pack pack;
 	{
 		startup_batch primary(mode::gameplay, &pack);
@@ -114,6 +117,46 @@ int main()
 	object_pack updated;
 	assert(updated.load(replay.save(hash), hash));
 	assert(updated.lookup(a) == bytes && updated.lookup(b) == "other");
+
+	// Stand-in codec to exercise packed, raw and failed records.
+	const auto encode = +[](std::string_view data)
+	{
+		return data.find_first_not_of(data.front()) == data.npos ? std::string(1, data.front()) : std::string{};
+	};
+	const auto decode = +[](std::string_view packed, std::string& output)
+	{
+		if (packed.size() != 1) return false;
+		output.assign(output.size(), packed.front());
+		return true;
+	};
+	object_pack compressed(encode, decode), warm(encode, decode);
+	const std::string runs(32768, 'x');
+	compressed.insert(a, runs);
+	compressed.insert(b, bytes);
+	const auto image = compressed.save(hash);
+	assert(image.size() < 200 && warm.load(image, hash));
+	assert(warm.lookup(a) == runs && warm.lookup(b) == bytes);
+	object_pack unusable(encode, [](std::string_view, std::string&) { return false; });
+	assert(unusable.load(image, hash));
+	assert(unusable.lookup(a).empty() && unusable.invalid == 1 && unusable.misses == 1);
+	assert(unusable.lookup(b) == bytes);
+	object_pack plain;
+	assert(!plain.load(image, hash));
+
+	// Fill all slots before a verified warm hit arrives. Replaying it
+	// must keep that hit even after the archive has been rewritten.
+	object_pack crowded, again;
+	assert(crowded.load(saved, hash));
+	for (unsigned i = 0; i < object_pack::max_records; ++i)
+	{
+		object_pack::key k{};
+		std::memcpy(k.data(), &i, sizeof(i));
+		crowded.insert(k, "new");
+	}
+	assert(crowded.lookup(a) == bytes);
+	const auto replacement = crowded.save(hash);
+	assert(crowded.skipped == 1 && crowded.added == object_pack::max_records - 1);
+	assert(again.load(replacement, hash) && again.lookup(a) == bytes);
 
 	// An earlier register pass can erase a store and restart the scan.
 	// Check order, duplicate visits and empty registers against a full scan.

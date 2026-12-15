@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace uwp_spu
@@ -17,7 +18,11 @@ namespace uwp_spu
 
 	inline std::string object_path(std::string_view root, std::string_view id)
 	{
-		if (root.empty() || (id != "BCUS98148" && id != "BCUS98372")) return {};
+		// Only canonical disc and PSN serials. Never interpret a title as
+		// a directory, drive, stream name or arbitrary filename.
+		if (root.empty() || id.size() != 9 ||
+			id.substr(0, 4).find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") != std::string_view::npos ||
+			id.substr(4).find_first_not_of("0123456789") != std::string_view::npos) return {};
 		return std::string(root) + "spu-" + std::string(id) + ".objects";
 	}
 
@@ -30,23 +35,34 @@ namespace uwp_spu
 	public:
 		using key = std::array<std::uint8_t, 32>;
 		static constexpr std::size_t max_file = 24u << 20;
+		static constexpr std::size_t max_total = 256u << 20;
 		static constexpr std::size_t max_object = 2u << 20;
 		static constexpr std::size_t max_records = 4096;
 		static constexpr std::size_t min_words = 128;
+		using encoder = std::string (*)(std::string_view);
+		using decoder = bool (*)(std::string_view, std::string&);
 	private:
-		static constexpr std::string_view magic = "NSPUOBJ1";
-		static constexpr std::size_t overhead = sizeof(key) + sizeof(std::uint32_t);
+		static constexpr std::string_view magic = "NSPUOBJ2";
+		static constexpr std::size_t overhead = sizeof(key) + 2 * sizeof(std::uint32_t);
 		struct record
 		{
 			std::string bytes;
+			std::uint32_t original{};
 			bool used = false;
+			bool fresh = false;
 		};
 		std::map<key, record> records;
-		std::size_t occupied = magic.size() + sizeof(key), kept{};
+		std::vector<record*> pending;
+		std::size_t occupied = magic.size() + sizeof(key), kept{}, staged = magic.size() + sizeof(key);
 		std::mutex mutex;
+		const encoder compress;
+		const decoder expand;
 	public:
+		explicit object_pack(encoder encode = nullptr, decoder decode = nullptr)
+			: compress(encode), expand(decode) {}
+
 		// Read after join only.
-		unsigned hits{}, misses{}, added{}, skipped{};
+		unsigned hits{}, misses{}, added{}, skipped{}, invalid{};
 
 		// Validate the complete archive before exposing any bytes to LLVM.
 		template<typename Hash>
@@ -65,21 +81,23 @@ namespace uwp_spu
 			{
 				if (input.size() < overhead || checked.size() >= max_records) return false;
 				key id{};
-				std::uint32_t size = 0;
+				std::uint32_t size = 0, original = 0;
 				std::memcpy(id.data(), input.data(), id.size());
 				std::memcpy(&size, input.data() + id.size(), sizeof(size));
+				std::memcpy(&original, input.data() + id.size() + sizeof(size), sizeof(original));
 				input.remove_prefix(overhead);
-				if (!size || size > max_object || size > input.size()) return false;
-				if (!checked.emplace(id, record{std::string(input.substr(0, size)), false}).second) return false;
+				if (!size || size > original || original > max_object || size > input.size() ||
+					(size < original && !expand)) return false;
+				if (!checked.emplace(id, record{std::string(input.substr(0, size)), original}).second) return false;
 				input.remove_prefix(size);
 			}
 			records.swap(checked);
 			return true;
 		}
 
-		std::string_view lookup(const key& id)
+		std::string lookup(const key& id)
 		{
-			std::lock_guard lock(mutex);
+			std::unique_lock lock(mutex);
 			const auto it = records.find(id);
 			if (it == records.end())
 			{
@@ -87,37 +105,74 @@ namespace uwp_spu
 				return {};
 			}
 			auto& item = it->second;
-			// Records remain immutable until all worker threads have joined.
-			if (!item.used && occupied + overhead + item.bytes.size() <= max_file && kept < max_records)
+			// Stable map nodes, no erasure or mutation of payloads. Expand
+			// only on a key match, outside the lock, up to 2 MiB per job.
+			lock.unlock();
+			std::string result(item.original, '\0');
+			if (item.original == item.bytes.size())
+				std::memcpy(result.data(), item.bytes.data(), result.size());
+			else if (!expand(item.bytes, result))
+			{
+				lock.lock();
+				++invalid;
+				++misses;
+				return {};
+			}
+			lock.lock();
+			if (!item.used && !item.fresh)
 			{
 				++kept;
 				item.used = true;
 				occupied += overhead + item.bytes.size();
 			}
 			++hits;
-			return item.bytes;
+			return result;
 		}
 
 		void insert(const key& id, std::string_view object)
 		{
+			if (object.empty() || object.size() > max_object)
+			{
+				std::lock_guard lock(mutex);
+				++skipped;
+				return;
+			}
+			auto encoded = compress && expand ? compress(object) : std::string{};
+			if (encoded.empty() || encoded.size() >= object.size()) encoded.assign(object);
 			std::lock_guard lock(mutex);
-			if (object.empty() || object.size() > max_object || occupied + overhead + object.size() > max_file ||
-				kept >= max_records)
+			if (staged + overhead + encoded.size() > max_file || pending.size() >= max_records)
 			{
 				++skipped;
 				return;
 			}
-			if (records.emplace(id, record{std::string(object), true}).second)
+			const auto [it, ok] = records.emplace(id, record{std::move(encoded), static_cast<std::uint32_t>(object.size()), false, true});
+			if (ok)
 			{
-				occupied += overhead + object.size();
-				++kept;
+				pending.push_back(&it->second);
+				staged += overhead + it->second.bytes.size();
 				++added;
 			}
 		}
 
 		template<typename Hash>
-		std::string save(Hash hash) const
+		std::string save(Hash hash)
 		{
+			// After join, retain verified hits before filling remaining
+			// space in compilation order. A miss racing ahead of a valid
+			// hit must never push the hit out of the next launch.
+			for (auto* item : pending)
+			{
+				if (occupied + overhead + item->bytes.size() > max_file || kept >= max_records)
+				{
+					++skipped;
+					--added;
+					continue;
+				}
+				++kept;
+				item->used = true;
+				occupied += overhead + item->bytes.size();
+			}
+			pending.clear();
 			if (!added) return {};
 			std::string out(magic);
 			out.reserve(occupied);
@@ -127,6 +182,7 @@ namespace uwp_spu
 				const auto size = static_cast<std::uint32_t>(item.bytes.size());
 				out.append(reinterpret_cast<const char*>(id.data()), id.size());
 				out.append(reinterpret_cast<const char*>(&size), sizeof(size));
+				out.append(reinterpret_cast<const char*>(&item.original), sizeof(item.original));
 				out.append(item.bytes);
 			}
 			const auto sum = hash(out);

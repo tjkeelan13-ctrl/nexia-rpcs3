@@ -490,11 +490,11 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	{
 		using gate = rpcs3::utils::uwp_compile_gate;
 		const bool automatic = !uwp_work::custom_pipeline_limit;
-		const bool paired = automatic && uwp_rsx::lbp1_glass;
+		const bool adjustable = automatic && g_uwp_pipeline_limit == 512;
 		const bool adaptive = automatic && uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
 		const u32 waiting = adaptive ? uwp_work::memory_waiters.load(std::memory_order_relaxed) : 0;
-		const u64 now = paired || waiting ? get_system_time() : 0;
-		const auto normal = budget.normal(paired, g_uwp_pipeline_limit, now, gate::headroom_mb, [](auto& cap)
+		const u64 now = adjustable || waiting ? get_system_time() : 0;
+		const auto normal = budget.normal(adjustable, g_uwp_pipeline_limit, now, gate::headroom_mb, [](auto& cap)
 		{
 			u64 limit = 0;
 			const auto probe = rpcs3::utils::g_uwp_app_memory;
