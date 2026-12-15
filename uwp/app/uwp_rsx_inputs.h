@@ -102,14 +102,16 @@ namespace uwp_rsx
 			if (!id) return nullptr;
 			auto& head = targets[id - 1];
 			if (addr - head.base < head.bytes) return &head;
-			const word now = serial.load(std::memory_order_relaxed);
-			word youngest = ~word{0};
+			// Compare publication stamps directly. An RSX rebind can race
+			// the scan and be newer than an earlier snapshot of serial.
+			word latest = 0;
 			target* result = nullptr;
 			for (auto& t : targets)
 			{
 				const word bound = t.last.load(std::memory_order_acquire);
-				if (!bound || now - bound >= youngest || addr - t.base >= t.bytes) continue;
-				youngest = now - bound;
+				if (!bound || addr - t.base >= t.bytes ||
+					(result && static_cast<std::int32_t>(bound - latest) <= 0)) continue;
+				latest = bound;
 				result = &t;
 			}
 			return result;

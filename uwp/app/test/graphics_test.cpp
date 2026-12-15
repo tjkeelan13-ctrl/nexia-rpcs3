@@ -135,6 +135,11 @@ static void test_input_trace()
 	const auto& right = trace.targets[33];
 	bind_small(base);
 	bind_small(second);
+	// A second thread can rebind the left buffer during the shared-page
+	// lookup. Simulate observing a publication one ahead of our clock.
+	trace.targets[32].last = trace.serial.load() + 1;
+	assert(trace.owner(base) == &left);
+	trace.targets[32].last = trace.serial.load() - 1;
 	assert(select() && left.protected_binds == 1 && !left.queued);
 	assert(trace.writeback(second, 128, 72, 512, 4, 8));
 	assert(trace.writeback(0x40000000u - bytes, 128, 72, 512, 4, 8));
