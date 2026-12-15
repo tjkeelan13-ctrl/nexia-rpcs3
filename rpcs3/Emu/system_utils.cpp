@@ -98,6 +98,11 @@ namespace rpcs3::utils
 		s_uwp_compiles--;
 	}
 
+	bool uwp_compile_gate::idle()
+	{
+		return s_uwp_compiles.load() == 0;
+	}
+
 	std::pair<u64, u64> uwp_compile_gate::take_stats()
 	{
 		return {s_uwp_compile_peak.exchange(0), s_uwp_compile_wait.exchange(0)};

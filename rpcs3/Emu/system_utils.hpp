@@ -43,6 +43,9 @@ namespace rpcs3::utils
 		// Counted for each job already running (they grow after they start). LocalState/compile_job_mb.
 		static inline u32 job_mb = 128;
 
+		// A blocked secondary worker alone does not mean the first job is stuck.
+		static bool idle();
+
 		// Peak app memory seen by the gate and total time jobs waited, since the last call.
 		static std::pair<u64, u64> take_stats();
 	};

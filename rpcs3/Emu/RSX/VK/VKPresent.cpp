@@ -16,6 +16,9 @@
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_gameplay.h"
 #include "uwp/app/uwp_compile_work.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_rsx_transfer.h"
+#include "Emu/system_utils.hpp"
 #include "Emu/RSX/Overlays/overlay_cursor.h"
 #include "Emu/RSX/Overlays/overlay_message.h"
 namespace vk { extern atomic_t<u64> g_uwp_fence_wait_us, g_uwp_submit_us; }
@@ -481,22 +484,34 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	}
 
 #ifdef RPCS3_UWP
-	// Every pipeline costs host memory in Dozen/D3D12 (about 1 MB on the Xbox) and RPCS3 never frees them:
-	// evict ones unused for 10 s once more than g_uwp_pipeline_limit exist.
-	static u64 s_evicted_pipelines = 0;
+	// Keep cache accounting local to this renderer when switching games.
+	auto& budget = m_uwp_graphics.pipelines;
 	if (m_prog_buffer)
 	{
-		const bool adaptive = !uwp_work::custom_pipeline_limit && uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+		using gate = rpcs3::utils::uwp_compile_gate;
+		const bool automatic = !uwp_work::custom_pipeline_limit;
+		const bool paired = automatic && uwp_rsx::lbp1_glass;
+		const bool adaptive = automatic && uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
 		const u32 waiting = adaptive ? uwp_work::memory_waiters.load(std::memory_order_relaxed) : 0;
-		const u32 target = m_uwp_graphics.relief.target(adaptive, g_uwp_pipeline_limit, waiting, waiting ? get_system_time() : 0);
-		// Keep active, previous and pending pipelines. Reuse deferred Vulkan
-		// destruction without a fence wait or any change to the disk cache.
-		const auto retired = m_prog_buffer->evict_idle_pipelines(target ? target : g_uwp_pipeline_limit,
+		const u64 now = paired || waiting ? get_system_time() : 0;
+		const auto normal = budget.normal(paired, g_uwp_pipeline_limit, now, gate::headroom_mb, [](auto& cap)
+		{
+			u64 limit = 0;
+			const auto probe = rpcs3::utils::g_uwp_app_memory;
+			const u64 usage = probe ? probe(&limit) : 0;
+			cap = limit;
+			return usage;
+		});
+		const u32 target = m_uwp_graphics.relief.target(waiting && gate::idle(), normal,
+			adaptive ? uwp_diagnostics::spu_optimized.load(std::memory_order_relaxed) : 0, now);
+		// Preserve active, previous and pending pipelines. Limit the two extra
+		// attempts to 48 idle objects each, without forcing a GPU fence.
+		const auto retired = m_prog_buffer->evict_idle_pipelines(target ? target : normal,
 			target ? 30'000'000 : 10'000'000, m_program, m_prev_program,
-			[](std::unique_ptr<vk::glsl::program>& prog) { vk::get_gc()->dispose(prog); });
-		s_evicted_pipelines += retired;
+			[](std::unique_ptr<vk::glsl::program>& prog) { vk::get_gc()->dispose(prog); }, target ? 48 : 0);
+		budget.evicted += retired;
 		if (target)
-			rsx_log.notice("UWP optimizer: %u waiting, target %u, retired %llu cold pipelines", waiting, target, static_cast<u64>(retired));
+			rsx_log.notice("UWP optimizer: %u waiting, no compiler running, target %u, retired %llu cold pipelines", waiting, target, static_cast<u64>(retired));
 	}
 
 	// Video memory by use every 10 s (it comes out of the app's 5 GB on the Xbox).
@@ -508,7 +523,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		rsx_log.notice("UWP VRAM: %s | pools MB: %s | texture cache %llu MB (%u unreleased), surface cache %llu MB | %s | %llu pipelines (%llu evicted)",
 			vk::get_current_mem_allocator()->get_heap_summary(), vk::vmm_get_usage_summary(),
 			resources->texture_cache.get_texture_memory_in_use() >> 20, resources->texture_cache.get_unreleased_textures_count(), resources->surface_cache.m_active_memory_used >> 20,
-			vk::get_descriptor_pool_stats(), m_prog_buffer ? m_prog_buffer->pipeline_count() : 0, s_evicted_pipelines);
+			vk::get_descriptor_pool_stats(), m_prog_buffer ? m_prog_buffer->pipeline_count() : 0, budget.evicted);
 	}
 #endif
 

@@ -65,23 +65,53 @@ namespace uwp_graphics
 		us handoff_us{};
 	};
 
-	// Owned by the renderer. Request at most two cold pipeline collections
-	// per boot, and only after sustained contention on the optimizer gate.
-	// Never shrink a manually sized cache or change the normal frame budget.
+	// The paired lighting path preloads more than 700 pipelines. Keep these
+	// through a long boot if the app has room, without growing the cache on
+	// small devices. A 256 MiB hysteresis avoids cycling at the boundary.
+	struct pipeline_budget
+	{
+		us next_probe{}, evicted{};
+		bool expanded{};
+
+		template <typename Probe>
+		word normal(bool paired, word limit, us now, word reserve_mib, Probe probe)
+		{
+			if (!paired || limit != 512) return limit;
+			if (!next_probe || now >= next_probe)
+			{
+				next_probe = now + 500'000;
+				us cap = 0;
+				const us used = probe(cap);
+				const us reserve = reserve_mib < 1280 ? 1280 : reserve_mib;
+				const us needed = (reserve + (expanded ? 256 : 512)) << 20;
+				expanded = used && cap >= (5ull << 30) && used < cap && cap - used >= needed;
+			}
+			return expanded ? 768 : limit;
+		}
+	};
+
+	// Only reclaim cold pipelines if the first optimizer job cannot run.
+	// A completion between frames also breaks the streak. Give deferred
+	// disposal time to free memory before considering a second collection.
 	struct optimizer_relief
 	{
 		us since{}, next{};
-		word passes{};
+		word passes{}, progress{};
 
-		word target(bool adaptive, word limit, word waiting, us now)
+		word target(bool stalled, word limit, word completed, us now)
 		{
-			if (!adaptive || limit != 512 || !waiting || now < next || passes >= 2)
+			if (completed != progress)
+			{
+				progress = completed;
+				since = 0;
+			}
+			if (!stalled || limit != 512 || now < next || passes >= 2)
 			{
 				since = 0;
 				return 0;
 			}
 			if (!since || now < since) since = now;
-			if (now - since < 250'000) return 0;
+			if (now - since < 1'500'000) return 0;
 			since = 0;
 			next = now + 5'000'000;
 			return ++passes == 1 ? 256 : 192;
@@ -92,6 +122,7 @@ namespace uwp_graphics
 	{
 		frame current{};
 		optimizer_relief relief{};
+		pipeline_budget pipelines{};
 		word remaining{}, pending{};
 		us first_draw{};
 

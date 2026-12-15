@@ -1,11 +1,35 @@
 #include "uwp_graphics.h"
 #include "uwp_rsx_transfer.h"
+#include "uwp_rsx_protection.h"
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <algorithm>
 #include <utility>
 #include <vector>
+
+static void test_texture_protection()
+{
+	uwp_rsx::texture_protection p;
+	unsigned searches = 0, writes = 0;
+	std::vector<unsigned> queue{1, 2, 3, 4};
+	const auto apply = [&](unsigned count)
+	{
+		return p.try_read_only([&] { ++searches; return count; },
+			[&](unsigned prefix)
+			{
+				assert(prefix == 3 && !writes);
+				queue.erase(queue.begin(), queue.begin() + prefix);
+			},
+			[&] { assert(queue.size() == 1 && queue.front() == 4); ++writes; });
+	};
+	assert(!apply(3) && !searches);
+	p.begin("BCUS98372");
+	assert(apply(3) && apply(0));
+	assert(p.immediate == 2 && p.conflicts == 1 && searches == 2 && writes == 2);
+	p.begin("BCUS98148");
+	assert(!apply(0) && !p.immediate && !p.conflicts && searches == 2 && writes == 2);
+}
 
 static void test_color_rebind()
 {
@@ -43,6 +67,59 @@ static void test_color_rebind()
 	slots[2] = &other;
 	assert(uwp_rsx::color_alias_units(slots, 42) == 0x8002);
 	assert(!uwp_rsx::color_alias_units(slots, 100));
+}
+
+static void test_hud_streams()
+{
+	// Simulate a weak hit with a stable anchor but a different atlas UV.
+	struct range { unsigned uv; };
+	struct weak_cache
+	{
+		range old{12};
+		virtual const range* find_vertex_range(std::uint32_t address, std::uint32_t)
+		{
+			return address == 0x1000 ? &old : nullptr;
+		}
+		virtual ~weak_cache() = default;
+	};
+	using streams = uwp_rsx::hud_streams;
+	uwp_rsx::reflection_sampling r{};
+	auto& hud = r.hud;
+	uwp_rsx::hud_vertex_cache<weak_cache, range> cache(hud);
+	static_assert(!streams::supports("BCUS98372"));
+	{
+		r.begin("BCUS98148", true, 100);
+		assert(hud.enabled && !hud.candidate && !hud.refreshed && !hud.draws);
+		hud.draw(true, 8, true, false, true);
+		assert(hud.candidate && hud.draws == 1);
+		cache.old.uv = 12;
+		const auto* cached = cache.find_vertex_range(0x1000, 128);
+		const unsigned current_uv = cached ? cached->uv : 24;
+		assert(current_uv == 24 && hud.refreshed == 1 && hud.refreshed_bytes == 128);
+		assert(!cache.find_vertex_range(0x1000, streams::max_bytes));
+		assert(cache.find_vertex_range(0x1000, streams::max_bytes + 1));
+		assert(!cache.find_vertex_range(0x2000, 128));
+		assert(hud.refreshed == 2 && hud.refreshed_bytes == 128 + streams::max_bytes);
+
+		// State transitions do not require a different shader.
+		hud.draw(true, 8, true, true, true);
+		assert(cache.find_vertex_range(0x1000, 128));
+		hud.draw(true, 8, false, false, true);
+		assert(cache.find_vertex_range(0x1000, 128));
+		hud.draw(false, 8, true, false, true);
+		assert(cache.find_vertex_range(0x1000, 128));
+		hud.draw(true, 8, true, false, false);
+		assert(cache.find_vertex_range(0x1000, 128));
+		hud.draw(true, 9, true, false, true);
+		assert(cache.find_vertex_range(0x1000, 128));
+		hud.draw(true, 0, true, false, true);
+		assert(cache.find_vertex_range(0x1000, 128));
+		assert(hud.refreshed == 2 && hud.draws == 1);
+	}
+	r.begin("BCUS98245", true, 100);
+	hud.draw(true, 8, true, false, true);
+	assert(!hud.enabled && !hud.draws && !hud.refreshed && !hud.refreshed_bytes);
+	assert(cache.find_vertex_range(0x1000, 128));
 }
 
 static void test_pipeline_burst()
@@ -135,6 +212,8 @@ static void test_sample_pairs()
 
 int main()
 {
+	test_hud_streams();
+	test_texture_protection();
 	test_pipeline_burst();
 	test_sample_pairs();
 	test_color_rebind();

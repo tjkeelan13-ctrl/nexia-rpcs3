@@ -142,6 +142,13 @@ namespace uwp_pacing
 		return label && !(label >> 32);
 	}
 
+	// Lower bits encode temporary reservation locks. The outer SPU
+	// check, not this hint, decides whether the reservation was lost.
+	inline constexpr bool stamp_changed(us expected, us current)
+	{
+		return ((expected ^ current) & ~us{127}) != 0;
+	}
+
 	// On the tested LBP2 disc the RSX spends most of a frame waiting for
 	// the first producer. Never give all six SPUs a busy-wait loop. Let a
 	// single already waiting SPU recheck registered lines between short
@@ -151,6 +158,7 @@ namespace uwp_pacing
 	{
 		attempts, ready, scans, elapsed_us, stamp_wakes,
 		cooldown_skips, redirected_checks, redirected_hits, registry_retries, registry_recovered,
+		generation_retries, generation_hits, direct_monitors, direct_changes, budget_skips,
 		stat_count
 	};
 	using assist_sample = std::array<word, stat_count>;
@@ -162,16 +170,36 @@ namespace uwp_pacing
 		return out;
 	}
 
+	// The notifier is shared and may not be signalled on a stamp-only
+	// update. Monitor the generation itself on alternating slices. Keep
+	// the notifier for data-only writes, including ordinary DMA. Neither
+	// a spurious wake nor a temporary lock completes the guest wait.
+	template<typename Load, typename Watch, typename Notify>
+	inline void monitor_reservation(word turn, word duration, us stamp, Load load, Watch watch, Notify notify)
+	{
+		if (turn & 1)
+		{
+			notify(duration);
+			return;
+		}
+		const auto observed = load();
+		if (stamp_changed(stamp, observed)) return;
+		watch(observed, duration);
+		assist_counts[direct_monitors].fetch_add(1, std::memory_order_relaxed);
+		if (stamp_changed(stamp, load()))
+			assist_counts[direct_changes].fetch_add(1, std::memory_order_relaxed);
+	}
+
 	struct reservation_assist
 	{
 		static constexpr word slice = 50;
 		static constexpr word credits = 100; // at most 5 ms requested per 33.33 ms, shared
 		// A miss used to silence all six workers for up to 2 ms. Keep a
 		// cooldown per bucket instead. Aliases only share scheduling hints.
-		// No guest address or reservation value is retained.
+		// Keep only a generation hint. No guest address or data is retained.
 		struct history
 		{
-			us next{};
+			us next{}, stamp{};
 			word misses{};
 			bool productive{};
 		};
@@ -207,7 +235,7 @@ namespace uwp_pacing
 		}
 
 		template<typename Clock, typename Pending, typename Changed, typename Monitor, typename Scan>
-		bool check(word line, Clock clock, Pending pending, Changed changed, Monitor monitor, Scan scan)
+		bool check(word line, Clock clock, Pending pending, Changed changed, Monitor monitor, Scan scan, us stamp = 0)
 		{
 			if (!line || !pending() || owned.test(std::memory_order_relaxed) ||
 				owned.test_and_set(std::memory_order_acquire)) return false;
@@ -225,7 +253,11 @@ namespace uwp_pacing
 			}
 			const us start = clock();
 			auto& h = lines[bucket(line)];
-			if (start < h.next)
+			// Many workers can wait in one bucket. A miss on a previous
+			// generation should not park the next handoff for up to 2 ms.
+			// Aliasing can only spend a short retry from the existing budget.
+			const bool retry = start < h.next && stamp_changed(h.stamp, stamp);
+			if (start < h.next && !retry)
 			{
 				assist_counts[cooldown_skips].fetch_add(1, std::memory_order_relaxed);
 				return false;
@@ -237,10 +269,14 @@ namespace uwp_pacing
 				redirects_left = redirect_limit;
 			}
 			// Charge the full requested slice even on a spurious early wake.
-			const bool redirected = start < redirect_until;
-			const word available = redirected ? std::min(remaining, redirects_left) : remaining;
-			const word count = std::min(available, h.productive ? 8u : 4u);
-			if (!count) return false;
+			const bool redirected = !retry && start < redirect_until;
+			const word available = (redirected || retry) ? std::min(remaining, redirects_left) : remaining;
+			const word count = std::min(available, retry ? 2u : (h.productive ? 8u : 4u));
+			if (!count)
+			{
+				assist_counts[budget_skips].fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
 			const us until = std::min(refill, start + count * slice);
 			word passes = 0;
 			const word initial = remaining;
@@ -260,15 +296,16 @@ namespace uwp_pacing
 				}
 			}
 			const us end = clock();
+			h.stamp = stamp;
 			h.productive = hit;
 			h.misses = hit ? 0u : std::min(4u, h.misses + 1);
 			h.next = end + (hit ? 0u : 125u << h.misses);
 			redirect_until = hit ? 0 : h.next;
-			if (redirected && initial != remaining)
+			if ((redirected || retry) && initial != remaining)
 			{
 				redirects_left -= initial - remaining;
-				assist_counts[redirected_checks].fetch_add(1, std::memory_order_relaxed);
-				if (hit) assist_counts[redirected_hits].fetch_add(1, std::memory_order_relaxed);
+				assist_counts[retry ? generation_retries : redirected_checks].fetch_add(1, std::memory_order_relaxed);
+				if (hit) assist_counts[retry ? generation_hits : redirected_hits].fetch_add(1, std::memory_order_relaxed);
 			}
 			assist_counts[attempts].fetch_add(1, std::memory_order_relaxed);
 			if (hit) assist_counts[ready].fetch_add(1, std::memory_order_relaxed);
@@ -450,13 +487,6 @@ namespace uwp_pacing
 		if (!changed || address < 128 || address >= 0xc000'0000) return false;
 		// The first SPU write has already arrived if the timestamp is set.
 		return (signal_pending() || audio) && has_spu_waiter(address & ~127u, slots);
-	}
-
-	// Lower bits encode temporary reservation locks. The outer SPU
-	// check, not this hint, decides whether the reservation was lost.
-	inline constexpr bool stamp_changed(us expected, us current)
-	{
-		return ((expected ^ current) & ~us{127}) != 0;
 	}
 
 	// A waiter's fixed starting index can leave the same two lines

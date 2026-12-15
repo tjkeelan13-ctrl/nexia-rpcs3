@@ -1,6 +1,8 @@
 #include "uwp_retirement.h"
 #include "uwp_output.h"
 #include "uwp_graphics.h"
+#include "uwp_shader_cache.h"
+#include <memory>
 #include "uwp_compile_work.h"
 #include <array>
 #include <cassert>
@@ -25,22 +27,65 @@ int main()
 		assert(uwp_work::memory_waiters == 1);
 	}
 	assert(uwp_work::memory_waiters == 0 && uwp_work::memory_stalls == 2);
+	// Background work can make steady progress while three other workers
+	// wait. Only a sustained complete stop can trigger bounded reclamation.
 	assert(!relief.target(false, 512, 4, 10));
 	assert(!relief.target(true, 512, 4, 400'000));
-	assert(!relief.target(true, 512, 0, 800'000));
+	assert(!relief.target(false, 512, 4, 800'000));
 	assert(!relief.target(true, 512, 4, 900'000));
-	assert(!relief.target(true, 512, 4, 1'149'999));
-	assert(relief.target(true, 512, 4, 1'150'000) == 256);
-	assert(!relief.target(true, 512, 4, 5'999'999));
-	assert(!relief.target(true, 512, 4, 6'150'000));
-	assert(relief.target(true, 512, 4, 6'400'000) == 192);
-	assert(!relief.target(true, 512, 4, 20'000'000));
-	assert(!relief.target(true, 512, 4, 21'000'000));
+	assert(!relief.target(true, 512, 5, 2'400'000));
+	assert(!relief.target(true, 512, 5, 3'899'999));
+	assert(relief.target(true, 512, 5, 3'900'000) == 256);
+	assert(!relief.target(true, 512, 5, 8'899'999));
+	assert(!relief.target(true, 512, 5, 8'900'000));
+	assert(relief.target(true, 512, 5, 10'400'000) == 192);
+	assert(!relief.target(true, 512, 5, 20'000'000));
+	assert(!relief.target(true, 512, 5, 22'000'000));
 	uwp_graphics::optimizer_relief fresh{};
 	assert(!fresh.target(true, 0, 1, 1));
 	assert(!fresh.target(true, 256, 1, 900'000));
 	assert(!fresh.target(true, 512, 1, 1'000'000));
-	assert(fresh.target(true, 512, 1, 1'250'000) == 256);
+	assert(fresh.target(true, 512, 1, 2'500'000) == 256);
+	uwp_graphics::pipeline_budget budget{};
+	unsigned probes = 0;
+	std::uint64_t used = 3107, cap = 5120;
+	const auto sample = [&](auto& value)
+	{
+		++probes;
+		value = cap << 20;
+		return used << 20;
+	};
+	assert(budget.normal(false, 512, 0, 1280, sample) == 512);
+	assert(budget.normal(true, 256, 0, 1280, sample) == 256);
+	assert(budget.normal(true, 0, 0, 1280, sample) == 0 && !probes);
+	assert(budget.normal(true, 512, 1, 1280, sample) == 768);
+	used = 3500;
+	assert(budget.normal(true, 512, 500'000, 1280, sample) == 768 && probes == 1);
+	assert(budget.normal(true, 512, 500'001, 1280, sample) == 768 && probes == 2);
+	used = 3585;
+	assert(budget.normal(true, 512, 1'000'001, 1280, sample) == 512);
+	used = 3500;
+	assert(budget.normal(true, 512, 1'500'001, 1280, sample) == 512);
+	used = 3107;
+	assert(budget.normal(true, 512, 2'000'001, 2048, sample) == 512);
+	used = 0;
+	assert(budget.normal(true, 512, 2'500'001, 1280, sample) == 512);
+	cap = 4096;
+	used = 100;
+	assert(budget.normal(true, 512, 3'000'001, 1280, sample) == 512);
+
+	struct program { std::atomic<std::uint64_t> uwp_last_use{}; };
+	std::unordered_map<unsigned, std::unique_ptr<program>> pipelines;
+	for (unsigned i = 0; i < 723; ++i) pipelines[i] = std::make_unique<program>();
+	auto* current = pipelines.at(0).get();
+	auto* previous = pipelines.at(1).get();
+	pipelines[2].reset();
+	pipelines[3]->uwp_last_use = 55'000'000;
+	uwp_shader::pipeline_expiry expiry;
+	assert(expiry.collect(pipelines, 768, 10'000'000, 60'000'000, current, previous).empty());
+	assert(expiry.collect(pipelines, 256, 30'000'000, 60'000'000, current, previous, 48).size() == 48);
+	assert(pipelines.at(0).get() == current && pipelines.at(1).get() == previous && !pipelines.at(2) && pipelines.at(3));
+	assert(expiry.collect(pipelines, 512, 10'000'000, 60'000'000, current, previous).size() == 675 - 448);
 	using uwp_output::choose;
 	using uwp_output::paired_glass;
 	static_assert(paired_glass("BCUS98148", false));

@@ -40,6 +40,17 @@ int main()
 		assert(startup_workers(mode::gameplay, true, 3908, 4, 8, 1500 * mb, 5120 * mb, 1280, 128, id) == 4);
 	}
 	static_assert(startup_workers(mode::gameplay, false, 3908, 6, 8, 1500 * mb, 5120 * mb, 1280, 128, "OTHER") == 8);
+	static_assert(runtime_workers(4, 3811 * mb, 5120 * mb, 1280, 128) == 1);
+	static_assert(runtime_workers(4, 3712 * mb, 5120 * mb, 1280, 128) == 1);
+	static_assert(runtime_workers(4, 3712 * mb - 1, 5120 * mb, 1280, 128) == 2);
+	static_assert(runtime_workers(4, 3107 * mb, 5120 * mb, 1280, 128) == 4);
+	static_assert(runtime_workers(4, 4100 * mb, 5120 * mb, 1280, 128) == 1);
+	static_assert(runtime_workers(4, 0, 5120 * mb, 1280, 128) == 4);
+	static_assert(runtime_workers(4, 3811 * mb, 5120 * mb, 1280, 0) == 4);
+	static_assert(runtime_workers(1, 1200 * mb, 5120 * mb, 1280, 128) == 1);
+	static_assert(runtime_workers(4, 5120 * mb, 5120 * mb, 1280, 128) == 1);
+	static_assert(runtime_workers(4, 3200 * mb, 5120 * mb, 1536, 256) == 2);
+
 	assert(!startup_batch::batched());
 	for (const auto policy : {mode::gameplay, mode::quick, mode::standard})
 	{
@@ -49,6 +60,60 @@ int main()
 		assert(startup_batch::quick() == (policy == mode::quick));
 	}
 	assert(!startup_batch::batched());
+	assert(object_path("/private/", "BCUS98148") == "/private/spu-BCUS98148.objects");
+	assert(object_path("/private/", "BCUS98372") == "/private/spu-BCUS98372.objects");
+	assert(object_path("/private/", "../game").empty() && object_path("", "BCUS98372").empty());
+	object_pack pack;
+	{
+		startup_batch primary(mode::gameplay, &pack);
+		startup_batch::binding bind(primary);
+		assert(startup_batch::archive() == &pack);
+		for (const auto choice : {mode::quick, mode::standard})
+		{
+			startup_batch other(choice, &pack);
+			startup_batch::binding inner(other);
+			assert(!startup_batch::archive());
+		}
+		assert(startup_batch::archive() == &pack);
+	}
+	assert(!startup_batch::archive());
+	// Deterministic stand-in for production SHA-256. Exercise binary NULs,
+	// repeat hits and invalid archives without linking the emulator.
+	const auto hash = [](std::string_view s)
+	{
+		object_pack::key out{};
+		unsigned pos = 0;
+		for (unsigned char c : s)
+		{
+			auto& x = out[pos++ % out.size()];
+			x = static_cast<unsigned char>(31 * x + c);
+		}
+		return out;
+	};
+	const auto a = hash("module-a"), b = hash("module-b");
+	const std::string bytes("test\0bytes", 10);
+	assert(pack.lookup(a).empty());
+	pack.insert(a, bytes);
+	pack.insert(b, "");
+	assert(pack.misses == 1 && pack.added == 1 && pack.skipped == 1);
+	auto saved = pack.save(hash);
+	assert(saved.size() < object_pack::max_file);
+	object_pack replay;
+	for (std::size_t i = 0; i < saved.size(); ++i)
+		assert(!replay.load(std::string_view(saved).substr(0, i), hash));
+	for (auto& c : saved)
+	{
+		c ^= 1;
+		assert(!replay.load(saved, hash));
+		c ^= 1;
+	}
+	assert(replay.load(saved, hash));
+	for (unsigned i = 0; i < 5000; ++i) assert(replay.lookup(a) == bytes);
+	assert(replay.lookup(b).empty() && replay.save(hash).empty());
+	replay.insert(b, "other");
+	object_pack updated;
+	assert(updated.load(replay.save(hash), hash));
+	assert(updated.lookup(a) == bytes && updated.lookup(b) == "other");
 
 	// An earlier register pass can erase a store and restart the scan.
 	// Check order, duplicate visits and empty registers against a full scan.

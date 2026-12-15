@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_compile_work.h"
+#include "uwp_spu_objects.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -106,10 +107,16 @@ namespace uwp_spu
 		std::vector<std::atomic<std::uint64_t>> dirty;
 		static inline thread_local startup_batch* current = nullptr;
 		const mode policy;
+		object_pack* const objects;
 
 	public:
-		explicit startup_batch(mode choice)
-			: dirty(choice == mode::standard ? 0 : word_count), policy(choice) {}
+		explicit startup_batch(mode choice, object_pack* pack = nullptr)
+			: dirty(choice == mode::standard ? 0 : word_count), policy(choice), objects(pack) {}
+
+		static object_pack* archive()
+		{
+			return current && current->policy == mode::gameplay ? current->objects : nullptr;
+		}
 
 		struct binding
 		{
@@ -312,6 +319,20 @@ namespace uwp_spu
 			return item;
 		}
 	};
+
+	// Predict how many jobs can actually enter the compile gate. Keep the
+	// first waiter even when completely blocked, so memory relief can run.
+	// The real gate still checks every job against fresh measurements.
+	inline constexpr std::uint32_t runtime_workers(std::uint32_t configured, std::uint64_t used,
+		std::uint64_t cap, std::uint32_t reserve_mib, std::uint32_t job_mib)
+	{
+		if (configured < 2 || !used || !cap) return configured;
+		const std::uint64_t floor = std::uint64_t{reserve_mib} << 20;
+		if (used >= cap || cap - used <= floor) return 1;
+		if (!job_mib) return configured;
+		const auto slots = 1 + (cap - used - floor - 1) / (std::uint64_t{job_mib} << 20);
+		return slots < configured ? static_cast<std::uint32_t>(slots) : configured;
+	}
 
 	using uwp_work::least_loaded;
 

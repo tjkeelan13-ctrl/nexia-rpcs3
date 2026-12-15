@@ -13,7 +13,9 @@
 #include <thread>
 
 #ifdef RPCS3_UWP
+#include "Crypto/sha256.h"
 #include "uwp/app/uwp_rsx_transfer.h"
+#include <array>
 // Stencil masks and depth bias are baked into the pipelines instead of being dynamic state
 // (LocalState/dynamic_stencil_bias turns it off, uwp_main.cpp). Dozen on the Xbox's D3D12
 // (no IndependentFrontAndBackStencilRefMask, no DynamicDepthBias) can't make those dynamic: it
@@ -49,6 +51,10 @@ namespace vk
 		const std::string path;
 		atomic_t<u64> saved{0}, since{0};
 		atomic_t<u32> phase{uwp_saver_waiting};
+		// Only the saver touches these while it is running. A zero byte
+		// count means no previous successful snapshot is available.
+		std::array<u8, 32> digest{};
+		fs::stat_t committed{};
 
 		explicit cache_save_state(const std::string& file) : path(file) {}
 		void set_phase(uwp_saver_phase value)
@@ -68,7 +74,7 @@ namespace vk
 	};
 	static std::vector<pending_write> g_pending_writes;
 
-	static void uwp_save_pipeline_cache(cache_save_state& session)
+	static void uwp_save_pipeline_cache(cache_save_state& session, bool background = false)
 	{
 		const auto start = get_system_time();
 		const u64 count = g_uwp_pipelines_created;
@@ -111,16 +117,49 @@ namespace vk
 		const std::string& path = session.path;
 		const std::string tmp = path + ".tmp";
 		session.set_phase(uwp_saver_writing);
+
+		// Rebuilding an evicted pipeline can leave the driver blob unchanged.
+		// Compare full snapshots on this worker only. Do not retain the blob,
+		// reread its contents, or hash on the synchronous shutdown path.
+		std::array<u8, 32> digest{};
+		bool hashed = false;
+		if (background && data.size() <= (32u << 20))
+		{
+			thread_ctrl::scoped_priority guest_first(-1);
+			hashed = mbedtls_sha256_ret(data.data(), data.size(), digest.data(), 0) == 0;
+		}
+		if (hashed && data.size() == session.committed.size && digest == session.digest)
+		{
+			fs::stat_t current{};
+			if (fs::get_stat(path, current) && !current.is_directory && !current.is_symlink &&
+				current.size == session.committed.size && current.mtime == session.committed.mtime &&
+				current.ctime == session.committed.ctime)
+			{
+				session.saved = count;
+				rsx_log.notice("UWP: unchanged pipeline cache, skipped %u KB write (%u pipelines, %.0f ms total)",
+					data.size() >> 10, count, (get_system_time() - start) / 1000.);
+				return;
+			}
+		}
+		const auto checked = get_system_time();
 		const bool written = fs::write_file(tmp, fs::rewrite, data);
 		const auto wrote = get_system_time();
 		session.set_phase(uwp_saver_renaming);
 		if (written && fs::rename(tmp, path, true))
 		{
+			session.committed = {};
+			fs::stat_t persisted{};
+			if (hashed && fs::get_stat(path, persisted) && !persisted.is_directory &&
+				!persisted.is_symlink && persisted.size == data.size())
+			{
+				session.committed = persisted;
+				session.digest = digest;
+			}
 			session.saved = count;
 			const auto end = get_system_time();
 			const auto log = end - start >= 1'000'000 ? &rsx_log.warning : &rsx_log.notice;
-			(*log)("UWP: saved the pipeline cache (%u KB, %u pipelines made this session) in %.0f ms (%.0f ms getting it, %.0f ms writing it, %.0f ms renaming it)",
-				data.size() >> 10, count, (end - start) / 1000., (got - start) / 1000., (wrote - got) / 1000., (end - wrote) / 1000.);
+			(*log)("UWP: saved the pipeline cache (%u KB, %u pipelines made this session) in %.0f ms (%.0f ms getting it, %.0f ms checking it, %.0f ms writing it, %.0f ms committing it)",
+				data.size() >> 10, count, (end - start) / 1000., (got - start) / 1000., (checked - got) / 1000., (wrote - checked) / 1000., (end - wrote) / 1000.);
 		}
 		else
 			rsx_log.error("UWP: could not save the pipeline cache to %s (%s, after %.0f ms)", path, fs::g_tls_error, (get_system_time() - got) / 1000.);
@@ -555,7 +594,7 @@ namespace vk
 
 						if (uwp_work::save_due(now_count != saved, quiet, uwp_work::busy.load() != 0, get_system_time() - last_save))
 						{
-							uwp_save_pipeline_cache(session);
+							uwp_save_pipeline_cache(session, true);
 							session.set_phase(uwp_saver_waiting);
 							// A busy driver can decline the snapshot. Keep dirty data eligible.
 							saved = session.saved.load();

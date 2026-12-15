@@ -458,7 +458,7 @@ public:
 	// looked up for min_idle_us to dispose (deferred destruction) until 7/8 of max_live are left. They are
 	// rebuilt from their (kept) shaders when needed again. Returns how many were evicted.
 	template <typename Disposer>
-	usz evict_idle_pipelines(usz max_live, u64 min_idle_us, const pipeline_type* keep1, const pipeline_type* keep2, Disposer&& dispose)
+	usz evict_idle_pipelines(usz max_live, u64 min_idle_us, const pipeline_type* keep1, const pipeline_type* keep2, Disposer&& dispose, usz max_retired = 0)
 	{
 		if (!max_live) return 0;
 
@@ -466,7 +466,7 @@ public:
 		{
 			std::lock_guard lock(m_pipeline_mutex);
 			if (m_storage.size() <= max_live) return 0;
-			retired = m_expiry.collect(m_storage, max_live, min_idle_us, get_system_time(), keep1, keep2);
+			retired = m_expiry.collect(m_storage, max_live, min_idle_us, get_system_time(), keep1, keep2, max_retired);
 		}
 		// Defer destruction through Vulkan GC without blocking new pipeline publication.
 		for (auto& pipeline : retired) dispose(pipeline);

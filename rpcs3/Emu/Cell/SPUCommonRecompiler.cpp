@@ -4,6 +4,7 @@
 #include "uwp/app/uwp_spu_cache.h"
 #include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_pacing.h"
+#include "Crypto/sha256.h"
 #endif
 
 #include "Emu/System.h"
@@ -1053,7 +1054,38 @@ void spu_cache::initialize(bool build_existing_cache)
 
 #ifdef RPCS3_UWP
 	const uwp_spu::section_index<spu_cache::precompile_data_t> sections(data_list);
-	uwp_spu::startup_batch dispatch(worker_count ? startup_mode : uwp_spu::mode::standard);
+	uwp_spu::object_pack objects;
+	std::string archive;
+	const auto checksum = [](std::string_view bytes)
+	{
+		uwp_spu::object_pack::key digest{};
+		if (mbedtls_sha256_ret(reinterpret_cast<const u8*>(bytes.data()), bytes.size(), digest.data(), 0) != 0)
+			return uwp_spu::object_pack::key{};
+		return digest;
+	};
+	if (game_start && worker_count && !func_list.empty() && startup_mode == uwp_spu::mode::gameplay &&
+		g_cfg.core.spu_cache && g_cfg.core.spu_decoder == spu_decoder_type::llvm && !g_cfg.core.spu_debug)
+	{
+		archive = uwp_spu::object_path(uwp_spu::private_root, Emu.GetTitleID());
+		if (!archive.empty())
+		{
+			fs::stat_t info{};
+			if (fs::get_stat(archive, info) && (info.is_directory || info.is_symlink))
+				archive.clear();
+			else if (fs::file input{archive, fs::read})
+			{
+				const u64 size = input.size();
+				if (size && size <= uwp_spu::object_pack::max_file)
+				{
+					std::string bytes(static_cast<usz>(size), 0);
+					if (input.read(bytes.data(), size) != size || !objects.load(bytes, checksum))
+						spu_log.warning("UWP SPU objects: invalid archive, rebuilding");
+				}
+			}
+		}
+	}
+	uwp_spu::startup_batch dispatch(worker_count ? startup_mode : uwp_spu::mode::standard,
+		archive.empty() ? nullptr : &objects);
 	// A soft time budget for cold starts only. Never interrupt LLVM mid-job.
 	const auto warm_until = std::chrono::steady_clock::now() + std::chrono::seconds(6);
 	const auto warm_expired = [&]() { return warm_game && std::chrono::steady_clock::now() >= warm_until; };
@@ -1178,7 +1210,15 @@ void spu_cache::initialize(bool build_existing_cache)
 				continue;
 #endif
 			}
+#ifdef RPCS3_UWP
+			// The analyser reserves 10,000 words. Each worker owns a distinct
+			// index. After the full comparison, keep the exact-size cache vector
+			// in the runtime item instead of retaining the analyser's slack.
+			func2.data = std::move(func_list[func_i].data);
+			if (!compile_program(std::move(func2)))
+#else
 			else if (!compile_program(std::move(func2)))
+#endif
 			{
 				// Likely, out of JIT memory. Signal to prevent further building.
 				fail_flag |= 1;
@@ -1470,6 +1510,21 @@ void spu_cache::initialize(bool build_existing_cache)
 		finalizers.join();
 	}
 	const auto dispatch_end = std::chrono::steady_clock::now();
+	if (!archive.empty() && !fail_flag && !Emu.IsStopped())
+	{
+		bool saved = false;
+		fs::device_stat st{};
+		if (objects.added && fs::statfs(uwp_spu::private_root, st) && st.avail_free >= (256ull << 20))
+		{
+			const auto bytes = objects.save(checksum);
+			fs::pending_file output;
+			if (!bytes.empty() && output.open(archive) && output.file.write(bytes.data(), bytes.size()) == bytes.size())
+				saved = output.commit();
+		}
+		spu_log.always()("UWP SPU objects: %u hits, %u misses, %u new, %u skipped, replaced=%u in %.3fs",
+			objects.hits, objects.misses, objects.added, objects.skipped, static_cast<u32>(saved),
+			std::chrono::duration<double>(std::chrono::steady_clock::now() - dispatch_end).count());
+	}
 	if (game_start)
 	{
 		const auto seconds = [](auto duration) { return std::chrono::duration<double>(duration).count(); };
@@ -9412,6 +9467,9 @@ struct spu_llvm
 
 #ifdef RPCS3_UWP
 		uwp_spu::hot_queue<spu_item, atomic_t<u64>> enqueued;
+		std::atomic<bool> constrained{};
+		std::chrono::steady_clock::time_point next_probe{};
+		u32 width = 0;
 #else
 		// To compile (hash -> item)
 		std::unordered_multimap<u64, spu_item*, value_hash<u64>> enqueued;
@@ -9459,7 +9517,7 @@ struct spu_llvm
 				// at 50 kHz while all workers are occupied.
 #ifdef RPCS3_UWP
 				const bool blocked = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed) &&
-					uwp_work::memory_waiters.load(std::memory_order_relaxed) != 0;
+					(constrained.load(std::memory_order_relaxed) || uwp_work::memory_waiters.load(std::memory_order_relaxed) != 0);
 				thread_ctrl::wait_for(blocked ? 1'000 : 200, false);
 #else
 				thread_ctrl::wait_for(20, false);
@@ -9555,17 +9613,36 @@ struct spu_llvm
 			}
 
 #ifdef RPCS3_UWP
-			// Do not strand a newly hot block behind a long compile. Keep
-			// profiling until a worker is free to take the next assignment.
-			const u32 available = uwp_spu::next_worker(worker_index, worker_count,
-				[&](u32 index) { return (workers.begin() + index)->outstanding.load(); });
-			if (available == worker_count)
+			// Leave hot candidates in the profiler instead of binding them to
+			// workers that will wait on the memory gate. Use a stable prefix
+			// to avoid constructing a different LLVM context for every slot.
+			const bool adaptive = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+			if (adaptive)
 			{
-				// If every worker is sleeping on the 20 ms memory gate,
-				// polling the optimizer queue at 5 kHz cannot advance work.
-				const bool blocked = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed) &&
-					uwp_work::memory_waiters.load(std::memory_order_relaxed) >= worker_count;
-				thread_ctrl::wait_for(blocked ? 2'000 : 200, false);
+				const auto now = std::chrono::steady_clock::now();
+				if (!width || now >= next_probe)
+				{
+					next_probe = now + std::chrono::milliseconds(250);
+					using gate = rpcs3::utils::uwp_compile_gate;
+					const auto probe = rpcs3::utils::g_uwp_app_memory;
+					u64 limit = 0;
+					const auto usage = probe ? probe(&limit) : 0;
+					const u32 allowed = uwp_spu::runtime_workers(worker_count, usage, limit, gate::headroom_mb, gate::job_mb);
+					if (allowed != width)
+					{
+						width = allowed;
+						constrained.store(width < worker_count, std::memory_order_relaxed);
+						spu_log.notice("UWP optimizer: dispatching to %u of %u workers at %u MiB", width, worker_count, static_cast<u32>(usage >> 20));
+					}
+				}
+			}
+			const u32 slots = adaptive ? width : worker_count;
+			const u32 available = uwp_spu::next_worker(worker_index, slots,
+				[&](u32 index) { return (workers.begin() + index)->outstanding.load(); });
+			if (available == slots)
+			{
+				const bool blocked = adaptive && uwp_work::memory_waiters.load(std::memory_order_relaxed) >= slots;
+				thread_ctrl::wait_for(blocked ? 2'000 : (slots < worker_count ? 500 : 200), false);
 				continue;
 			}
 			worker_index = available;

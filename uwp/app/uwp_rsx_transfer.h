@@ -48,6 +48,51 @@ namespace uwp_rsx
 	// Set by the shell before boot. Each texture cache takes its own snapshot.
 	inline bool lbp1_glass = false;
 
+	// A short run of quads may be rewritten at the same address with the
+	// first screen position unchanged. The weak cache checks only that
+	// first eight-byte word, which does not cover later vertices or UVs.
+	struct hud_streams
+	{
+		static constexpr unsigned max_bytes = 16 * 1024;
+		bool enabled{}, candidate{};
+		unsigned draws{}, skipped{}, refreshed{};
+		std::uint64_t refreshed_bytes{};
+
+		static constexpr bool supports(std::string_view title)
+		{
+			return title == "BCUS98148";
+		}
+
+		void draw(bool single_target, unsigned texture_mask, bool blend, bool depth_writes, bool full_mask)
+		{
+			candidate = enabled && single_target && texture_mask && !(texture_mask & (texture_mask - 1)) &&
+				blend && !depth_writes && full_mask;
+			draws += candidate;
+		}
+	};
+
+	template<typename WeakCache, typename Range>
+	class hud_vertex_cache final : public WeakCache
+	{
+		hud_streams& streams;
+
+	public:
+		explicit hud_vertex_cache(hud_streams& state) : streams(state) {}
+
+		const Range* find_vertex_range(std::uint32_t address, std::uint32_t length) override
+		{
+			const auto* hit = WeakCache::find_vertex_range(address, length);
+			if (!hit || !streams.candidate || !length || length > hud_streams::max_bytes)
+				return hit;
+
+			// Let the normal uploader allocate, copy and replace the old range.
+			// Never alter a buffer that was already submitted to the GPU.
+			++streams.refreshed;
+			streams.refreshed_bytes += length;
+			return nullptr;
+		}
+	};
+
 	// Per renderer context. Only the submitting RSX thread touches these
 	// counters. A worker receives its usual job, never a pointer to this state.
 	struct pipeline_burst
@@ -113,6 +158,7 @@ namespace uwp_rsx
 	{
 		sample_pair pair{};
 		pipeline_burst pipelines{};
+		hud_streams hud{};
 		std::uint32_t color_aliases{};
 		bool enabled{};
 		std::uint32_t feedback{}, expanded{}, cubes{}, unnormalized{}, direct{}, stale{};
@@ -121,6 +167,7 @@ namespace uwp_rsx
 		{
 			*this = {};
 			enabled = title == "BCUS98148" && single_sample && scale == 100;
+			hud.enabled = hud_streams::supports(title);
 		}
 
 		// Only replace the expanded copy for a complete, read-only color

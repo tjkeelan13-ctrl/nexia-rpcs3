@@ -2146,14 +2146,35 @@ static inline bool uwp_before_park(u32 addr, u64 stamp, atomic_t<u32>& signal, u
 	const auto monitor = [&](u32 duration) { utils::spin_on_cacheline_once(signal, expected, duration); };
 	if (uwp_pacing::check_dispatch(now, addr, audio || uwp_pacing::signal_pending(), changed, [&] { monitor(50); }))
 		return true;
-	if (!worker || !addr || !uwp_pacing::assist_lbp2.load(std::memory_order_relaxed)) return false;
+	if (!worker || !addr || !uwp_pacing::assist_lbp2.load(std::memory_order_relaxed) ||
+		!uwp_pacing::signal_pending()) return false;
 
 	// Only a pure LR wait can help. Never defer a timed event, an audio-only
 	// request or a stop. No atomic_wait callbacks have been installed yet.
-	return uwp_pacing::helper.check(addr, [] { return get_system_time(); }, [&]
+	auto& reservation = vm::reservation_acquire(addr);
+	u32 turn = 0;
+	const auto watch = [&](u32 duration)
+	{
+		uwp_pacing::monitor_reservation(turn++, duration, stamp,
+			[&] { return reservation.load(); },
+			[&](u64 observed, u32 slice) { utils::spin_on_cacheline_once(reservation, observed, slice); }, monitor);
+	};
+	const bool hit = uwp_pacing::helper.check(addr, [] { return get_system_time(); }, [&]
 	{
 		return uwp_pacing::signal_pending() && !worker->is_stopped() && !worker->is_paused();
-	}, changed, monitor, [] { lv2_obj::notify_all(); });
+	}, changed, watch, [] { lv2_obj::notify_all(); }, stamp);
+	// Cover a data-only store while another worker owned the helper or
+	// during the last local probe. Return to full validation on a change.
+	return hit || changed();
+}
+
+static inline bool uwp_take_worker_probe()
+{
+	// Credit may outlive the request. Skip the clock read in that case.
+	if (!uwp_pacing::producer.credit || (!uwp_pacing::signal_pending() &&
+		!uwp_pacing::audio_deadline.load(std::memory_order_relaxed))) return false;
+	const u64 now = get_system_time();
+	return uwp_pacing::producer_pending(now) && utils::has_um_wait() && uwp_pacing::producer.take(now);
 }
 
 template <typename T, usz Align>
@@ -2161,13 +2182,16 @@ static inline void uwp_monitor_worker(const atomic_t<T, Align>& word, T observed
 {
 	utils::spin_on_cacheline_once(word, observed, 30);
 	bool changed = word.load() != observed;
-	if (!changed && uwp_pacing::producer.productive && uwp_pacing::producer_pending(get_system_time()) &&
-		uwp_pacing::producer.retry(get_system_time()))
+	if (!changed && uwp_pacing::producer.productive)
 	{
-		utils::spin_on_cacheline_once(word, observed, 30);
-		changed = word.load() != observed;
-		uwp_pacing::extra_checks.fetch_add(1, std::memory_order_relaxed);
-		if (changed) uwp_pacing::extra_hits.fetch_add(1, std::memory_order_relaxed);
+		const u64 now = get_system_time();
+		if (uwp_pacing::producer_pending(now) && uwp_pacing::producer.retry(now))
+		{
+			utils::spin_on_cacheline_once(word, observed, 30);
+			changed = word.load() != observed;
+			uwp_pacing::extra_checks.fetch_add(1, std::memory_order_relaxed);
+			if (changed) uwp_pacing::extra_hits.fetch_add(1, std::memory_order_relaxed);
+		}
 	}
 	uwp_pacing::end_probe(changed);
 }
@@ -2179,10 +2203,13 @@ static inline void uwp_worker_woke(u32 line, u64 stamp, const atomic_t<u32>& fla
 	// The flag can be shared by unrelated lines. Require both a wake and
 	// a changed generation on this reservation before earning a probe.
 	if (line && (uwp_pacing::signal_pending() || uwp_pacing::audio_deadline.load(std::memory_order_relaxed)) &&
-		flag.load() != observed && (vm::reservation_acquire(line).load() & ~127ull) != stamp && utils::has_um_wait() &&
-		uwp_pacing::producer_pending(get_system_time()) && uwp_pacing::producer.handoff(get_system_time()))
+		flag.load() != observed && (vm::reservation_acquire(line).load() & ~127ull) != stamp && utils::has_um_wait())
 	{
-		uwp_pacing::handoffs.fetch_add(1, std::memory_order_relaxed);
+		const u64 now = get_system_time();
+		if (uwp_pacing::producer_pending(now) && uwp_pacing::producer.handoff(now))
+		{
+			uwp_pacing::handoffs.fetch_add(1, std::memory_order_relaxed);
+		}
 	}
 #endif
 }
@@ -4721,8 +4748,7 @@ bool spu_thread::process_mfc_cmd()
 							// Repeated GETLLAR loops use the same per-writer budget as
 							// RdEventStat. Keep notification registration and both data
 							// checks below, including when the monitor times out.
-							if (uwp_pacing::producer.credit && uwp_pacing::producer_pending(get_system_time()) &&
-								utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
+							if (uwp_take_worker_probe())
 							{
 								uwp_monitor_worker(signal, static_cast<u32>(flag_val));
 							}
@@ -5569,7 +5595,9 @@ usz spu_thread::register_cache_line_waiter(u32 addr)
 	}
 
 #ifdef RPCS3_UWP
-	if (uwp_pacing::assist_lbp2.load(std::memory_order_relaxed) && uwp_pacing::signal_pending())
+	// The participating SPUs can already be parked when the next RSX
+	// dependency starts. Also recover collisions during that lead-in.
+	if (uwp_pacing::assist_lbp2.load(std::memory_order_relaxed))
 	{
 		uwp_pacing::assist_counts[uwp_pacing::registry_retries].fetch_add(1, std::memory_order_relaxed);
 		const auto recovered = uwp_pacing::retry_waiter_registration(value, g_spu_waiters_by_value);
@@ -6131,8 +6159,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 				// A short hardware monitor can avoid parking a recently active
 				// producer. Re-enter the full validation above in either case.
 				if (is_first && mask1 == SPU_EVENT_LR && eventstat_busy_waiting_switch != 1 &&
-					uwp_pacing::producer.credit && uwp_pacing::producer_pending(get_system_time()) &&
-					utils::has_um_wait() && uwp_pacing::producer.take(get_system_time()))
+					uwp_take_worker_probe())
 				{
 					auto& reservation = vm::reservation_acquire(raddr);
 					const u64 observed = rtime;

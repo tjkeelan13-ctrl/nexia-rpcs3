@@ -2,6 +2,8 @@
 #include "SPURecompiler.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_spu_cache.h"
+#include "rpcs3_version.h"
+#include "Crypto/sha256.h"
 #endif
 
 #include "Emu/System.h"
@@ -41,6 +43,12 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #pragma GCC diagnostic ignored "-Wmissing-noreturn"
 #pragma GCC diagnostic ignored "-Wstrict-aliasing"
+#endif
+#ifdef RPCS3_UWP
+#include <llvm/Config/llvm-config.h>
+#include <llvm/ExecutionEngine/ObjectCache.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Target/TargetMachine.h>
 #endif
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/Analysis/PostDominators.h>
@@ -91,6 +99,51 @@ namespace
 void spu_llvm_set_compile_context(spu_llvm_compile_context* context) noexcept
 {
 	g_spu_llvm_compile_context = context;
+}
+#endif
+
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+namespace
+{
+	// Run the ordinary SPU analyser, IR transforms, verifier and symbol setup
+	// on every boot. Cache only LLVM's relocatable output. MCJIT applies the
+	// current dispatcher, branch patchpoints and other external mappings.
+	class spu_replay_cache final : public llvm::ObjectCache
+	{
+		uwp_spu::object_pack& objects;
+		const llvm::Module* module;
+		uwp_spu::object_pack::key id{};
+		bool valid{};
+
+	public:
+		spu_replay_cache(uwp_spu::object_pack& pack, const llvm::Module& source, const llvm::TargetMachine& target)
+			: objects(pack), module(&source)
+		{
+			// Full optimized IR includes all immediates, even embedded host
+			// addresses and timer constants. A changed literal must miss.
+			static const std::string build = uwp_spu::package_version + "/" + rpcs3::get_verbose_version();
+			std::string ir;
+			llvm::raw_string_ostream out(ir);
+			out << "xbox-spu-gameplay-v1\n" << build << '\n' << LLVM_VERSION_STRING << '\n'
+				<< target.getTargetCPU() << '\n' << target.getTargetFeatureString() << '\n';
+			source.print(out, nullptr);
+			out.flush();
+			valid = mbedtls_sha256_ret(reinterpret_cast<const u8*>(ir.data()), ir.size(), id.data(), 0) == 0;
+		}
+
+		std::unique_ptr<llvm::MemoryBuffer> getObject(const llvm::Module* source) override
+		{
+			if (!valid || source != module) return nullptr;
+			const auto bytes = objects.lookup(id);
+			if (bytes.empty()) return nullptr;
+			return llvm::MemoryBuffer::getMemBufferCopy(llvm::StringRef(bytes.data(), bytes.size()), source->getName());
+		}
+
+		void notifyObjectCompiled(const llvm::Module* source, llvm::MemoryBufferRef image) override
+		{
+			if (valid && source == module) objects.insert(id, {image.getBufferStart(), image.getBufferSize()});
+		}
+	};
 }
 #endif
 
@@ -4353,6 +4406,20 @@ public:
 				// Testing only
 				m_jit.add(std::move(_module), m_spurt->get_cache_path() + "llvm/");
 			}
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+			else if (auto* pack = uwp_spu::startup_batch::archive(); pack && func_size >= uwp_spu::object_pack::min_words)
+			{
+				auto& engine = m_jit.get_engine();
+				spu_replay_cache cache(*pack, *_module, *engine.getTargetMachine());
+				struct cache_scope
+				{
+					llvm::ExecutionEngine& owner;
+					~cache_scope() { owner.setObjectCache(nullptr); }
+				} scope{engine};
+				engine.setObjectCache(&cache);
+				m_jit.add(std::move(_module));
+			}
+#endif
 			else
 			{
 				m_jit.add(std::move(_module));

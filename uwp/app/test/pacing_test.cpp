@@ -35,6 +35,75 @@ static void check_lbp2_waiters()
 	assert(retry_waiter_registration(key, entries) == 3); // genuinely full
 }
 
+static void check_lbp2_progress()
+{
+	using namespace uwp_pacing;
+	reservation_assist a;
+	us now = 100, generation = 128, current = generation;
+	word direct = 0, signal = 0, turn = 0;
+	bool advance = false, signalled = false;
+	auto clock = [&] { return now; };
+	auto pending = [] { return true; };
+	auto changed = [&] { return stamp_changed(generation, current) || signalled; };
+	auto watch = [&](word duration)
+	{
+		monitor_reservation(turn++, duration, generation, [&] { return current; },
+			[&](us observed, word slice)
+			{
+				assert(observed == current);
+				++direct;
+				now += slice;
+				if (advance) current += 128;
+			}, [&](word slice) { ++signal; now += slice; });
+	};
+	auto run = [&]
+	{
+		turn = 0;
+		return a.check(128, clock, pending, changed, watch, [] {}, generation);
+	};
+	const auto before = assist_snapshot();
+	assert(!run() && direct == 2 && signal == 2);
+	current = generation = 128 | 64; // temporary lock cannot reopen the line
+	assert(!run() && direct == 2 && signal == 2);
+	current = generation = 256;
+	advance = true;
+	assert(run() && direct == 3 && signal == 2 && !signalled);
+	assert(a.remaining == a.credits - 5 && a.redirects_left == a.redirect_limit - 1);
+	const auto after = assist_snapshot();
+	assert(after[generation_retries] == before[generation_retries] + 1);
+	assert(after[generation_hits] == before[generation_hits] + 1);
+	assert(after[direct_monitors] == before[direct_monitors] + 3);
+	assert(after[direct_changes] == before[direct_changes] + 1);
+
+	// A stamp change already visible before the hardware wait needs no probe.
+	turn = 0;
+	watch(50);
+	assert(direct == 3 && signal == 2);
+	// On alternate slices a data-only notification still gets through.
+	monitor_reservation(1, 50, generation, [&] { return current; },
+		[](us, word) { assert(false); }, [&](word) { signalled = true; });
+	assert(signalled);
+
+	// Stamp churn cannot reset or exceed either cap, even over wrap.
+	a.reset();
+	signalled = advance = false;
+	current = generation = ~us{127};
+	assert(!run());
+	for (unsigned i = 0; i < a.redirect_limit / 2; ++i)
+	{
+		generation += 128;
+		current = generation;
+		assert(!run() && turn == 2);
+	}
+	assert(!a.redirects_left && a.remaining == a.credits - 4 - a.redirect_limit);
+	generation += 128;
+	current = generation;
+	assert(!run() && turn == 0);
+	assert(assist_snapshot()[budget_skips] == before[budget_skips] + 1);
+	now += 33'333;
+	assert(!run() && turn == 4 && a.remaining == a.credits - 4);
+}
+
 static void check_lbp2_assist()
 {
 	using namespace uwp_pacing;
@@ -132,6 +201,7 @@ static void check_lbp2_assist()
 int main()
 {
 	check_lbp2_waiters();
+	check_lbp2_progress();
 	check_lbp2_assist();
 	{
 		using namespace uwp_pacing;

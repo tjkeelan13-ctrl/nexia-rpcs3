@@ -1579,6 +1579,13 @@ std::unique_ptr<rsx::context_resources> VKGSRender::create_context_resources(rsx
 
 	if (g_cfg.video.disable_vertex_cache)
 		resources->vertex_cache = std::make_unique<vk::null_vertex_cache>();
+#ifdef RPCS3_UWP
+	else if (uwp_rsx::hud_streams::supports(Emu.GetTitleID()))
+	{
+		using cache = uwp_rsx::hud_vertex_cache<vk::weak_vertex_cache, rsx::vertex_cache::uploaded_range>;
+		resources->vertex_cache = std::make_unique<cache>(resources->texture_cache.uwp_reflections.hud);
+	}
+#endif
 	else
 		resources->vertex_cache = std::make_unique<vk::weak_vertex_cache>();
 
@@ -1636,6 +1643,9 @@ void VKGSRender::on_release_context_resources(rsx::context* ctx)
 
 	const auto resources = res(ctx);
 #ifdef RPCS3_UWP
+	if (const auto& hud = resources->texture_cache.uwp_reflections.hud; hud.enabled && hud.draws)
+		rsx_log.notice("UWP HUD: candidate draws=%u skipped for pipeline=%u vertex refreshes=%u bytes=%llu",
+			hud.draws, hud.skipped, hud.refreshed, static_cast<u64>(hud.refreshed_bytes));
 	if (const auto& r = resources->texture_cache.uwp_reflections; r.enabled)
 	{
 		rsx_log.notice("UWP glass: feedback=%u expanded=%u cubes=%u unnormalized=%u direct=%u stale=%u alpha changes=%u",
@@ -2126,6 +2136,15 @@ bool VKGSRender::load_program()
 	auto& fp = m_ctx->program.fragment_program;
 	const u32 pair_ctrl = pair.candidate
 		? pair.draw(REGS(m_ctx)->msaa_sample_mask(), REGS(m_ctx)->msaa_alpha_to_coverage_enabled()) : 0;
+	if (glass.hud.enabled)
+	{
+		// Classify before any pipeline fast return. A later draw may reuse the
+		// same shader while changing its textures, blend state or depth mask.
+		const auto& state = m_ctx->draw_state;
+		glass.hud.draw(m_draw_buffers.size() == 1, m_ctx->program.fp_metadata.referenced_textures_mask,
+			(state.blend.enable_mask & 1u) != 0, state.depth_stencil.depth_test_enabled && state.depth_stencil.depth_write_enabled,
+			!pair.wide || uwp_rsx::sample_pair::lanes(pair_ctrl) == 3);
+	}
 	if ((fp.ctrl & uwp_rsx::sample_pair::bits) != pair_ctrl)
 	{
 		fp.ctrl = (fp.ctrl & ~uwp_rsx::sample_pair::bits) | pair_ctrl;
@@ -2317,6 +2336,7 @@ bool VKGSRender::load_program()
 		m_fs_binding_table = nullptr;
 #ifdef RPCS3_UWP
 		// No pipeline or interpreter is ready. end_draw skips this draw.
+		glass.hud.skipped += glass.hud.candidate;
 		if (pair.wide)
 			++glass.pipelines.skipped[uwp_rsx::sample_pair::lanes(pair_ctrl)];
 		else if (glass.enabled)

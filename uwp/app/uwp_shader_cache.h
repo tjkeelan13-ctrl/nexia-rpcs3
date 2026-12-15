@@ -19,7 +19,7 @@ namespace uwp_shader
 
 		template <typename Map, typename Pipeline>
 		auto collect(Map& storage, std::size_t limit, std::uint64_t idle_us, std::uint64_t now,
-			const Pipeline* current, const Pipeline* previous)
+			const Pipeline* current, const Pipeline* previous, std::size_t max_retired = 0)
 		{
 			std::vector<typename Map::mapped_type> retired;
 			if (!limit || storage.size() <= limit || now < next_scan) return retired;
@@ -39,7 +39,8 @@ namespace uwp_shader
 					idle.emplace_back(last, it);
 			}
 
-			const auto count = std::min(idle.size(), storage.size() - (limit - limit / 8));
+			auto count = std::min(idle.size(), storage.size() - (limit - limit / 8));
+			if (max_retired && count > max_retired) count = max_retired;
 			if (count < idle.size()) next_scan = 0;
 			std::partial_sort(idle.begin(), idle.begin() + count, idle.end(),
 				[](const auto& a, const auto& b) { return a.first < b.first; });

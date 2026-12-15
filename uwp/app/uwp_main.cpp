@@ -16,6 +16,7 @@
 #include "uwp_firmware.h"
 #include "uwp_diagnostics.h"
 #include "uwp_rsx_transfer.h"
+#include "uwp_rsx_protection.h"
 #include "uwp_heap_guard.h"
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
@@ -779,6 +780,7 @@ namespace
 		g_emu_callbacks.init_gs_render = [](utils::serial* ar)
 		{
 			uwp_rsx::lbp1_glass = uwp_output::paired_glass(Emu.GetTitleID(), uwp_output::classic_lbp1.load());
+			uwp_rsx::texture_watches.begin(Emu.GetTitleID());
 			rsx::create_render_thread(ar);
 		};
 		g_emu_callbacks.close_gs_frame = []() {};
@@ -827,6 +829,11 @@ namespace
 		g_emu_callbacks.on_stop = []()
 		{
 			// The core has joined the guest threads and destroyed the renderer.
+			if (auto& watches = uwp_rsx::texture_watches; watches.enabled.exchange(false))
+			{
+				sys_log.notice("UWP LBP2: immediate read-only protections=%u overlapping flushes=%u",
+					watches.immediate.load(), watches.conflicts.load());
+			}
 			// Finish telemetry before retiring the last frame and its trace.
 			uwp_pacing::end_session();
 			flush_completed_trace();
@@ -930,6 +937,11 @@ namespace
 	{
 		{
 			g_local_dir = get_local_state_dir();
+#ifdef RPCS3_XBOX_VERSION
+			uwp_spu::package_version = RPCS3_XBOX_VERSION;
+			if (!g_local_dir.empty() && !fs::is_file(g_local_dir + "no_spu_objects"))
+				uwp_spu::private_root = g_local_dir;
+#endif
 			uwp_heap::detailed = fs::is_file(g_local_dir + "detailed_memory");
 
 			// Desktop RPCS3 starts Winsock in main(); without it every guest socket call fails
@@ -1718,6 +1730,9 @@ namespace
 			sys_log.always()("UWP SPU routing (30 s): %u cooldown skips, %u redirected checks, %u changes, %u registration retries, %u recovered",
 				stats[uwp_pacing::cooldown_skips], stats[uwp_pacing::redirected_checks], stats[uwp_pacing::redirected_hits],
 				stats[uwp_pacing::registry_retries], stats[uwp_pacing::registry_recovered]);
+			sys_log.always()("UWP SPU progress (30 s): %u generation retries, %u changes, %u direct monitors, %u direct generation changes, %u budget skips",
+				stats[uwp_pacing::generation_retries], stats[uwp_pacing::generation_hits], stats[uwp_pacing::direct_monitors],
+				stats[uwp_pacing::direct_changes], stats[uwp_pacing::budget_skips]);
 			sys_log.always()("UWP optimizer (30 s): %u queued, %u optimized, %u new memory waits, %u still waiting",
 				optim.queued, optim.optimized, optim.stalls, optim.waiting);
 		}
