@@ -84,4 +84,99 @@ int main()
 	assert(draw(a, 3) == 1);
 	++a[1][1];
 	assert(draw(a, 4) == 4);
+
+	// The two sets bind at different locations. Updating vertex resources
+	// must leave an unchanged fragment set alone (and vice versa).
+	bound_sets<unsigned, unsigned> graphics, compute;
+	std::array<unsigned, 2> pair{42, 43};
+	auto check = [&](unsigned layout, unsigned first, unsigned count)
+	{
+		const auto r = graphics.update(layout, pair);
+		assert(r.count == count && (!count || r.first == first));
+	};
+	check(1, 0, 2);
+	check(1, 0, 0);
+	assert(compute.update(1, pair).count == 2);
+	++pair[0];
+	check(1, 0, 1);
+	++pair[1];
+	check(1, 1, 1);
+	check(2, 0, 2);
+	assert(graphics.update(2, {pair.data(), 1}).count == 1);
+	check(2, 0, 2);
+	graphics = {}; // Dynamic offsets or new recording.
+	check(2, 0, 2);
+	assert(!graphics.update(2, {}).count);
+	check(2, 0, 2);
+
+	draw_key key;
+	std::array<binding, max_bindings> desired{};
+	unsigned reads = 0;
+	auto read = [&](unsigned i, binding& out)
+	{
+		out = desired[i];
+		++reads;
+		return true;
+	};
+	assert(!key.refresh(0, read) && !key.refresh(max_bindings + 1, read));
+	assert(key.refresh(max_bindings, read) && reads == max_bindings);
+	assert(key.refresh(max_bindings, read) && reads == max_bindings);
+	const auto initial = key.tag();
+	key.changed(31);
+	key.changed(31);
+	desired[31][0] = 3;
+	assert(key.refresh(max_bindings, read) && reads == max_bindings + 1 && key.tag() != initial);
+	assert(key.data()[31] == desired[31]);
+	key.changed(31);
+	desired[31][0] = 0;
+	assert(!key.refresh(max_bindings, [](unsigned, binding&) { return false; }));
+	assert(key.refresh(max_bindings, read) && key.tag() == initial);
+	assert(key.refresh(4, read) && key.data().size() == 4);
+
+	// All tags deliberately collide within each group. A hit still needs
+	// a complete resource match. Pressure in one row leaves others intact.
+	for (unsigned i = 0; i < 16; ++i)
+	{
+		desired[3][0] = i;
+		cache.remember(9, 1, desired, 1000 + i, i % 4);
+	}
+	for (unsigned i = 0; i < 16; ++i)
+	{
+		desired[3][0] = i;
+		assert(cache.find(9, 1, desired, i % 4) == 1000 + i);
+		assert(!cache.find(9, 2, desired, i % 4));
+		assert(!cache.find(10, 1, desired, i % 4));
+	}
+	desired[3][0] = 16;
+	cache.remember(9, 1, desired, 1016, 0);
+	desired[3][0] = 0;
+	assert(!cache.find(9, 1, desired, 0));
+	desired[3][0] = 1;
+	assert(cache.find(9, 1, desired, 1) == 1001);
+
+	// Replay an alternating material/vertex workload with changing offsets.
+	// Check the incremental key against a complete rebuild and replay each
+	// partial bind against a reference that always emits both sets.
+	unsigned commands = 0;
+	std::array<unsigned, 2> simulated{};
+	graphics = {};
+	for (unsigned i = 1; i <= 10170; ++i)
+	{
+		const auto index = (i * 7) % 12;
+		desired[index][i % 4] ^= i * 256ull;
+		key.changed(index);
+		assert(key.refresh(12, read));
+		draw_key reference;
+		assert(reference.refresh(12, read) && reference.tag() == key.tag());
+		assert(!std::memcmp(key.data().data(), desired.data(), key.data().size_bytes()));
+
+		if (i % 47 == 0) graphics = {};
+		pair[i % 2] = i + 100;
+		const auto r = graphics.update(i / 53 + 1, pair);
+		for (unsigned j = r.first; j < r.first + r.count; ++j)
+			simulated[j] = pair[j];
+		assert(simulated == pair);
+		commands += r.count;
+	}
+	assert(commands < 11000);
 }

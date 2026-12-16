@@ -110,6 +110,7 @@ private:
 	std::unique_ptr<vk::swapchain_base> m_swapchain;
 #ifdef RPCS3_UWP
 	uwp_draw::dynamic_state<VkPipeline> m_uwp_draw_state;
+	uwp_graphics::sampler_checks m_uwp_sampler_checks;
 	uwp_graphics::scheduler m_uwp_graphics;
 	uwp_rsx::blit_batch m_uwp_blits;
 	std::string m_uwp_order_path;

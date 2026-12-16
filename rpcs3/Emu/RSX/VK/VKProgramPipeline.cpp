@@ -771,35 +771,37 @@ namespace vk
 			if (!m_any_descriptors_dirty && m_descriptor_set)
 				return m_descriptor_set.value();
 
-			std::array<uwp_descriptors::binding, uwp_descriptors::max_bindings> keys;
 			const auto slots = ::size32(m_descriptor_slots);
-			for (u32 i = 0; i < slots; ++i)
+			const auto read = [this](u32 i, uwp_descriptors::binding& key)
 			{
 				const auto& slot = m_descriptor_slots[i];
 				if (const auto image = std::get_if<VkDescriptorImageInfoEx>(&slot))
 				{
-					keys[i] = { image->resourceId, reinterpret_cast<uptr>(image->imageView),
+					key = { image->resourceId, reinterpret_cast<uptr>(image->imageView),
 						reinterpret_cast<uptr>(image->sampler), static_cast<u64>(image->imageLayout) };
 				}
 				else if (const auto buffer = std::get_if<VkDescriptorBufferInfoEx>(&slot))
 				{
-					keys[i] = { buffer->resourceId, reinterpret_cast<uptr>(buffer->buffer), buffer->offset, buffer->range };
+					key = { buffer->resourceId, reinterpret_cast<uptr>(buffer->buffer), buffer->offset, buffer->range };
 				}
 				else if (const auto view = std::get_if<VkDescriptorBufferViewEx>(&slot))
 				{
-					keys[i] = { view->resourceId, reinterpret_cast<uptr>(view->view), 0, 0 };
+					key = { view->resourceId, reinterpret_cast<uptr>(view->view), 0, 0 };
 				}
 				else
 				{
-					return commit();
+					return false;
 				}
-			}
+				return true;
+			};
 
-			const std::span<const uwp_descriptors::binding> key{keys.data(), slots};
+			if (!m_uwp_key.refresh(slots, read)) return commit();
+			const auto key = m_uwp_key.data();
+			const auto tag = m_uwp_key.tag();
 			uwp_descriptors::recorded.fetch_add(1, std::memory_order_relaxed);
 			if (m_descriptor_pool)
 			{
-				if (auto hit = m_uwp_recent.find(cmd.uwp_recording_id, m_descriptor_pool->uwp_generation, key))
+				if (auto hit = m_uwp_recent.find(cmd.uwp_recording_id, m_descriptor_pool->uwp_generation, key, tag))
 				{
 					// Rebind the immutable set. Do not clear per-slot dirtiness here:
 					// the next miss must refresh the last written descriptor template.
@@ -812,7 +814,7 @@ namespace vk
 
 			const auto set = commit();
 			// Allocation can switch the active pool or flush the command buffer.
-			m_uwp_recent.remember(cmd.uwp_recording_id, m_descriptor_pool->uwp_generation, key, set);
+			m_uwp_recent.remember(cmd.uwp_recording_id, m_descriptor_pool->uwp_generation, key, set, tag);
 			return set;
 		}
 #endif

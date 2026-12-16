@@ -14,6 +14,7 @@
 
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_shader_cache.h"
+#include "uwp/app/uwp_scene_prediction.h"
 #include "uwp/app/uwp_pipeline_store.h"
 #include "uwp/app/uwp_spirv_cache.h"
 #include <thread>
@@ -137,6 +138,15 @@ namespace rsx
 			atomic_t<u32> processed(0);
 #ifdef RPCS3_UWP
 			uwp_shader::preload reads;
+			// Each worker owns its directory position. The last-write time
+			// is already in the listing and requires no additional file I/O.
+			std::vector<uwp_shader::scene_plan::stamp> hints;
+			if constexpr (requires { m_storage.predictions(); })
+			{
+				const auto& plan = m_storage.predictions();
+				if (plan.enabled && plan.previous() < uwp_shader::scene_plan::capacity)
+					hints.resize(std::min<u32>(entry_count, uwp_shader::scene_plan::capacity));
+			}
 #endif
 
 			std::function<void(u32)> shader_load_worker = [&](u32 stop_at)
@@ -193,6 +203,11 @@ namespace rsx
 					if constexpr (requires { pdata.pipeline_properties.state.cs.pAttachments = nullptr; })
 						pdata.pipeline_properties.state.cs.pAttachments = nullptr;
 					descriptor_files.remember(pdata);
+					if constexpr (requires { m_storage.scene_hint(std::get<1>(entry), std::get<2>(entry), std::get<0>(entry)); })
+					{
+						if (pos < hints.size() && tmp.mtime > 0)
+							hints[pos] = {tmp.mtime, m_storage.scene_hint(std::get<1>(entry), std::get<2>(entry), std::get<0>(entry))};
+					}
 #endif
 					m_storage.preload_programs(nullptr, std::get<1>(entry), std::get<2>(entry));
 
@@ -203,6 +218,10 @@ namespace rsx
 			};
 
 			await_workers(nb_workers, 0, shader_load_worker, processed, entry_count, dlg);
+#ifdef RPCS3_UWP
+			if constexpr (requires { m_storage.predictions(); })
+				m_storage.predictions().seed(hints);
+#endif
 		}
 
 		template <typename... Args>

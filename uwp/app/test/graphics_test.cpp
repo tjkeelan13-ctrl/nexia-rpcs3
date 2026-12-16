@@ -1059,8 +1059,77 @@ static void test_spu_images()
 	current = result::absent;
 }
 
+static void test_sampler_checks()
+{
+	using uwp_graphics::sampler_checks;
+	enum source { shader_read, framebuffer_storage, blit, dma };
+	enum class operation { nop, copy };
+	struct descriptor
+	{
+		source upload_context = shader_read;
+		bool image_handle = true, uwp_color_source{}, is_cyclic_reference{};
+		unsigned samples = 1;
+		struct
+		{
+			operation op = operation::nop;
+			bool do_not_cache{}, force_bg_load{}, external_handle{};
+		} external_subresource_desc;
+	};
+	const descriptor plain{};
+	sampler_checks checks;
+	const auto remember = [&]
+	{
+		checks.checked(checks.fragment, 0, plain, true);
+		checks.checked(checks.fragment, 15, plain, true);
+		checks.checked(checks.vertex, 3, plain, true);
+	};
+	const auto reuse = [&] { return checks.reusable(2, 7, false, 0x8001, 0, 8, 0); };
+	assert(!reuse());
+	remember();
+	for (int draw = 0; draw < 10'000; ++draw) assert(reuse());
+	assert(!checks.reusable(2, 7, false, 0x8003, 0, 8, 0));
+	assert(!checks.reusable(2, 7, false, 1, 0, 1, 0));
+	// An unreferenced unit can change, then return on a different shader.
+	assert(checks.reusable(2, 7, false, 1, 0x8000, 8, 0) && !reuse());
+	remember();
+	assert(!checks.reusable(2, 7, false, 1, 0, 8, 8) && !reuse());
+	remember();
+	assert(!checks.reusable(2, 7, true, 1, 0, 0, 0) && !reuse()); // write, unmap, trim
+	remember();
+	assert(!checks.reusable(2, 8, false, 1, 0, 8, 0)); // new render targets
+	remember();
+	assert(!checks.reusable(3, 8, false, 1, 0, 8, 0)); // recycled command buffer
+	remember();
+	assert(!checks.reusable(0, 8, false, 1, 0, 8, 0));
+	remember();
+	assert(!checks.reusable(0, 8, false, 1, 0, 8, 0));
+	checks = {}; // renderer changes context
+	assert(!reuse());
+	const auto reject = [&](auto change, bool color = true)
+	{
+		remember();
+		assert(reuse());
+		auto d = plain;
+		change(d);
+		checks.checked(checks.fragment, 15, d, color);
+		assert(!reuse() && checks.fragment == 1 && checks.vertex == 8);
+	};
+	for (auto context : {framebuffer_storage, blit, dma})
+		reject([&](auto& d) { d.upload_context = context; });
+	reject([](auto& d) { d.image_handle = false; });
+	reject([](auto& d) { d.samples = 2; });
+	reject([](auto& d) { d.uwp_color_source = true; });
+	reject([](auto& d) { d.is_cyclic_reference = true; });
+	reject([](auto& d) { d.external_subresource_desc.op = operation::copy; });
+	reject([](auto& d) { d.external_subresource_desc.do_not_cache = true; });
+	reject([](auto& d) { d.external_subresource_desc.force_bg_load = true; });
+	reject([](auto& d) { d.external_subresource_desc.external_handle = true; });
+	reject([](auto&) {}, false);
+}
+
 int main()
 {
+	test_sampler_checks();
 	test_spu_images();
 	test_lbp2_mlaa_alternates();
 	test_transform_updates();
@@ -1234,6 +1303,12 @@ int main()
 	}
 	views.push_back(&dialog);
 	assert(composite());
+	for (unsigned flags = 0; flags < 64; ++flags)
+		assert(copy_under_overlay(flags, true, false, false, true) == (flags == 4));
+	static_assert(!copy_under_overlay(4, false, false, false, true));
+	static_assert(!copy_under_overlay(4, true, true, false, true));
+	static_assert(!copy_under_overlay(4, true, false, true, true));
+	static_assert(!copy_under_overlay(4, true, false, false, false));
 	static_assert(direct_copy(true, true, false, 1280, 720, 1280, 720, 0, 0, 1280, 720));
 	static_assert(direct_copy(true, true, false, 1920, 1080, 1920, 1080, 0, 0, 1920, 1080));
 	static_assert(!direct_copy(false, true, false, 1280, 720, 1280, 720, 0, 0, 1280, 720));

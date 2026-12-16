@@ -3,7 +3,6 @@
 #include "sys_rsx_event_wait.hpp"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_diagnostics.h"
-#include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_rsx_progress.h"
 #include <optional>
 #endif
@@ -250,8 +249,8 @@ static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1
 		auto cpu = get_current_cpu_thread();
 
 #ifdef RPCS3_UWP
-		const bool blank = !cpu && (event_flags & SYS_RSX_EVENT_VBLANK) &&
-			uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+		const bool blank = sys_rsx_internal::dedicated_blank(!cpu && lock && lock->owns_lock(),
+			event_flags, vblank_event_flags);
 		const auto wait = [&]()
 		{
 			// Descheduling a PPU can immediately run the event consumer.

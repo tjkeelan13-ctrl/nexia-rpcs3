@@ -4,6 +4,7 @@
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace uwp_shader
@@ -14,15 +15,33 @@ namespace uwp_shader
 	{
 	public:
 		using id = std::uint64_t;
-		static constexpr unsigned capacity = 4096, ahead = 64;
+		using stamp = std::pair<std::int64_t, id>;
+		// Retain a larger upcoming scene than the window in which a worker
+		// may actually start a speculative link. Neither changes the budget.
+		static constexpr unsigned capacity = 4096, ahead = 64, retain = 256;
 		static constexpr id signature = 0x314e414c50535852ull; // RXSPLAN1
 		static constexpr unsigned max_bytes = (capacity + 2) * sizeof(id);
 	private:
-		std::vector<id> prior, used;
+		// The route starts with persisted observations, followed by weaker
+		// preload hints and finally first uses learned during this session.
+		// Only real game lookups can enter the saved order.
+		std::vector<id> route, used;
 		std::unordered_map<id, unsigned> index;
 		std::unordered_set<id> seen;
+		unsigned restored{}, seeded{};
 		unsigned cursor{}, seek{}, matched{}, gaps{};
 		bool locked = false;
+		void append(id token)
+		{
+			if (route.size() < capacity && index.try_emplace(token, static_cast<unsigned>(route.size())).second)
+				route.push_back(token);
+		}
+		unsigned proximity(id token) const
+		{
+			const auto it = index.find(token);
+			if (it == index.end() || it->second < cursor || it->second - cursor >= retain) return 0;
+			return retain - (it->second - cursor);
+		}
 		static id checksum(std::span<const id> data)
 		{
 			id value = 14695981039346656037ull;
@@ -32,49 +51,74 @@ namespace uwp_shader
 	public:
 		bool enabled{};
 		unsigned scheduled{}, ready_hits{}, reclaims{};
+		unsigned from_preload{}, new_states{}, new_stages{}, unseen_retired{};
 		bool restore(std::span<const id> data)
 		{
 			if (data.size() < 4 || data.size() > capacity + 2 || data.front() != signature ||
-				checksum(data.first(data.size() - 1)) != data.back() || !prior.empty()) return false;
+				checksum(data.first(data.size() - 1)) != data.back() || !route.empty()) return false;
 			auto entries = data.subspan(1, data.size() - 2);
 			decltype(index) fresh;
 			for (unsigned i = 0; i < entries.size(); ++i)
 				if (!entries[i] || !fresh.emplace(entries[i], i).second) return false;
 			index.swap(fresh);
-			prior.assign(entries.begin(), entries.end());
+			route.assign(entries.begin(), entries.end());
+			restored = static_cast<unsigned>(entries.size());
 			return true;
+		}
+
+		// Last writes of cached descriptors often follow the original level
+		// order. A copied cache can have identical or missing dates. Use
+		// distinct dates only, after loading finishes, never worker order.
+		void seed(std::span<stamp> files)
+		{
+			if (files.empty() || files.size() > capacity || !used.empty() || seeded || restored == capacity) return;
+			std::sort(files.begin(), files.end());
+			const auto valid = [](const stamp& file) { return file.first > 0 && file.second; };
+			const auto first = std::find_if(files.begin(), files.end(), valid);
+			if (first == files.end() || std::none_of(first, files.end(), [&](const stamp& file)
+				{ return valid(file) && file.first != first->first; })) return;
+			for (const auto& file : files)
+				if (valid(file)) append(file.second);
+			seeded = static_cast<unsigned>(route.size()) - restored;
 		}
 
 		std::vector<id> save() const
 		{
 			// A menu-only launch should not displace a longer route.
-			if (used.size() < 2 || used == prior) return {};
+			if (used.size() < 2) return {};
 			std::vector<id> data{signature};
 			data.insert(data.end(), used.begin(), used.end());
-			for (auto token : prior)
+			for (unsigned i = 0; i < restored; ++i)
 			{
 				if (data.size() > capacity) break;
-				if (!seen.contains(token)) data.push_back(token);
+				if (!seen.contains(route[i])) data.push_back(route[i]);
 			}
-			if (data.size() == prior.size() + 1 && std::equal(prior.begin(), prior.end(), data.begin() + 1)) return {};
+			if (data.size() == restored + 1 && std::equal(route.begin(), route.begin() + restored, data.begin() + 1)) return {};
 			data.push_back(checksum(data));
 			return data;
 		}
 
 		bool known(id token) const { return index.contains(token); }
-		unsigned previous() const { return static_cast<unsigned>(prior.size()); }
+		unsigned previous() const { return restored; }
+		unsigned inferred() const { return seeded; }
 		unsigned recorded() const { return static_cast<unsigned>(used.size()); }
 
-		// Only the RSX producer feeds real lookups. Loading order and worker
-		// completion order have no effect on the recording. Seek from two
-		// nearby forward matches so a scene cut can quickly resynchronize.
-		void observe(id token)
+		// Only a first use or a return after a long gap can move the cursor.
+		// The recorded order stays unique, but a level restart in the same
+		// process can still resynchronize after two nearby forward matches.
+		void observe(id token, bool returning = false)
 		{
-			if (!token || used.size() >= capacity || !seen.insert(token).second) return;
-			used.push_back(token);
+			if (!token) return;
+			if (used.size() < capacity && seen.insert(token).second)
+			{
+				used.push_back(token);
+				returning = false;
+			}
+			else if (!returning) return;
 			auto it = index.find(token);
 			if (it == index.end())
 			{
+				append(token);
 				if (++gaps >= 8) { locked = false; matched = 0; }
 				return;
 			}
@@ -85,23 +129,42 @@ namespace uwp_shader
 				locked = true;
 				++matched;
 			}
-			else if (locked && pos < cursor && cursor - pos <= 8) return;
+			else if (!returning && locked && pos < cursor && cursor - pos <= 8) return;
 			else { locked = false; matched = 1; }
 			cursor = pos + 1;
 			seek = cursor;
 		}
 
-		// Soft retention only. A predicted entry can still be evicted if
-		// necessary, and pressure overrides all preferences.
+		// Soft victim ordering only, including during a pressure trim. The
+		// progress dialog can flip while preloading is still in progress.
+		// Protect the beginning of a route even before the first game draw.
 		unsigned rank(id token) const
 		{
-			if (!locked) return 0;
-			const auto it = index.find(token);
-			if (it == index.end() || it->second < cursor || it->second - cursor >= ahead) return 0;
-			return ahead - (it->second - cursor);
+			return matched || used.empty() ? proximity(token) : 0u;
 		}
 
-		bool pending() const { return locked && seek < prior.size() && seek < cursor + ahead; }
+		unsigned retention(id token, bool observed, bool returned) const
+		{
+			const auto weight = proximity(token);
+			if (weight && (matched || used.empty())) return retain + 2 + weight;
+			if (returned) return retain + 2;
+			// A burst of unfamiliar states stops speculative work. Still
+			// use the last position to order never-visited preloads, above
+			// expired one-shot draws and below recurring materials.
+			return observed ? 0u : 1u + weight;
+		}
+
+		void retired(id token, bool unseen)
+		{
+			unseen_retired += unseen;
+			// The bounded scan may have skipped this recipe when it was
+			// resident. Reconsider it next time idle admission succeeds.
+			if (!locked || seek <= cursor) return;
+			if (auto it = index.find(token); it != index.end() && it->second >= cursor && it->second < seek)
+				seek = it->second;
+		}
+
+		bool pending() const { return locked && seek < route.size() && seek < cursor + ahead; }
 		template<typename Missing>
 		id next(Missing missing)
 		{
@@ -109,8 +172,8 @@ namespace uwp_shader
 			// per eligible flip. The caller serializes with the live cache.
 			for (unsigned i = 0; i < 8 && pending(); ++i)
 			{
-				const auto token = prior[seek++];
-				if (!seen.contains(token) && missing(token)) return token;
+				const auto token = route[seek++];
+				if (missing(token)) return token;
 			}
 			return 0;
 		}

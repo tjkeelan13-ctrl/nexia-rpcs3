@@ -3,6 +3,7 @@
 #include <bit>
 #include <cassert>
 #include <cstdio>
+#include <utility>
 
 struct blend_state
 {
@@ -94,6 +95,85 @@ static void test_values()
 	check(true, true);
 }
 
+static void test_reloads()
+{
+	// Cover all dirty group combinations, including an existing reload from
+	// an overlay, scissor change, new render pass or fresh command buffer.
+	for (unsigned flags = 0; flags < 32; ++flags)
+	{
+		const bool fixed = flags & 1;
+		const bool raster = flags & 2;
+		const bool depth = flags & 4;
+		const bool viewport = flags & 8;
+		const bool explicit_reload = flags & 16;
+		uwp_draw::dynamic_state<unsigned> state;
+		const bool requested = state.needs_full_reload(fixed, raster, depth, viewport);
+		const bool full = explicit_reload || requested;
+		assert(full == (explicit_reload || viewport || (!fixed && (raster || depth))));
+		assert(state.take_depth_update(full) == (full || depth));
+		assert(!state.take_depth_update(false));
+	}
+
+	// A draw without valid geometry cannot consume a pending update.
+	uwp_draw::dynamic_state<unsigned> state;
+	assert(!state.needs_full_reload(true, false, true, false));
+	state.invalidate();
+	assert(!state.needs_full_reload(true, true, false, false));
+	assert(state.take_depth_update(false));
+	assert(!state.take_depth_update(false));
+
+	// A previously matched pass is insufficient after a recording change.
+	static_assert(uwp_draw::keep_pass(true, false, 1, 1));
+	static_assert(!uwp_draw::keep_pass(false, false, 1, 1));
+	static_assert(!uwp_draw::keep_pass(true, true, 1, 1));
+	static_assert(!uwp_draw::keep_pass(true, false, 0, 0));
+	static_assert(!uwp_draw::keep_pass(true, false, 1, 2));
+}
+
+static void test_view_changes()
+{
+	// Model the same sequence with all state writes and with the filtered
+	// commands. Negative heights and reversed depth ranges are intentional.
+	struct view
+	{
+		int height{}, left{}, zmin{}, zmax{};
+		bool operator==(const view&) const = default;
+	};
+	uwp_draw::dynamic_state<unsigned> state;
+	view source{720, 0, 0, 1}, applied{};
+	unsigned bounds{}, applied_bounds{}, old_writes{}, writes{};
+	for (unsigned i = 0; i < 10'170; ++i)
+	{
+		const bool viewport = !(i % 37), scissor = !(i % 23);
+		const bool raster = !(i % 2), depth = !(i % 3);
+		const bool overlay = !(i % 113), new_pass = !(i % 64);
+		if (viewport)
+		{
+			source.height = -source.height;
+			std::swap(source.zmin, source.zmax);
+		}
+		if (scissor) source.left = (source.left + 1) % 32;
+		if (depth) ++bounds;
+		if (overlay || new_pass)
+		{
+			applied = {};
+			applied_bounds = 0;
+		}
+		const bool forced = overlay || new_pass || scissor;
+		const bool full = state.needs_full_reload(true, raster, depth, viewport) || forced;
+		if (forced || raster || depth || viewport) old_writes += 2;
+		if (state.take_depth_update(full)) applied_bounds = bounds;
+		if (full)
+		{
+			applied = source;
+			writes += 2;
+		}
+		assert(applied == source && applied_bounds == bounds);
+	}
+	assert(writes < old_writes);
+	std::printf("10170 synthetic draws, viewport and scissor writes %u -> %u\n", old_writes, writes);
+}
+
 // Count dynamic commands, not GPU time. Model the effective state seen by
 // every draw and compare it to a driver receiving the original command stream.
 static void workload(unsigned run)
@@ -147,6 +227,8 @@ int main()
 {
 	test_boundaries();
 	test_values();
+	test_reloads();
+	test_view_changes();
 	workload(1);
 	workload(8);
 }

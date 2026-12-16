@@ -5,6 +5,13 @@
 // be reused during the wait, so reject a replacement with a different event port.
 namespace sys_rsx_internal
 {
+	// Evaluate the flags after the guest handler mask. A second VBlank
+	// can survive without the primary bit. A mixed event stays urgent.
+	constexpr bool dedicated_blank(bool dedicated, unsigned long long flags, unsigned long long blank_mask)
+	{
+		return dedicated && flags && !(flags & ~blank_mask);
+	}
+
 	// When a long load fills the 32-entry queue, retrying a VBlank every
 	// 100 us competes with the PPU that must empty it. Only the dedicated
 	// VBlank producer backs off. Flip, user and display events stay urgent.

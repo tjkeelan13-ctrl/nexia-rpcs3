@@ -993,6 +993,8 @@ VKGSRender::~VKGSRender()
 		}
 		rsx_log.notice("UWP: scene order %u previous, %u observed, %u predicted requests, %u ready before use, %u repeat misses",
 			plan.previous(), plan.recorded(), plan.scheduled, plan.ready_hits, plan.reclaims);
+		rsx_log.notice("UWP: scene hints %u inferred, %u unused preloads retired, %u repeat preload misses, %u new states, %u pipelines needing new shader stages",
+			plan.inferred(), plan.unseen_retired, plan.from_preload, plan.new_states, plan.new_stages);
 	}
 	// Producers have stopped. Drain the renderer's own writer and join it.
 	m_shaders_cache.reset();
@@ -1703,6 +1705,9 @@ rsx::device_status VKGSRender::check_device_status() const
 
 void VKGSRender::on_bind_context(rsx::context* ctx)
 {
+#ifdef RPCS3_UWP
+	m_uwp_sampler_checks = {};
+#endif
 	m_vertex_layout.set_context(ctx);
 	m_shader_interpreter.set_context(ctx);
 

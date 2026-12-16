@@ -2,6 +2,7 @@
 #include "uwp_output.h"
 #include "uwp_graphics.h"
 #include "uwp_shader_cache.h"
+#include "uwp_scene_prediction.h"
 #include <memory>
 #include "uwp_compile_work.h"
 #include <array>
@@ -152,6 +153,30 @@ int main()
 	assert(expiry.collect(pipelines, 256, 30'000'000, 60'000'000, current, previous, 48).size() == 48);
 	assert(pipelines.at(0).get() == current && pipelines.at(1).get() == previous && !pipelines.at(2) && pipelines.at(3));
 	assert(expiry.collect(pipelines, 512, 10'000'000, 60'000'000, current, previous).size() == 674 - 448);
+	// A pressure trim still releases the full batch even if all eligible
+	// victims are predicted. Ignore pending, recently used and bound PSOs.
+	{
+		uwp_shader::scene_plan plan;
+		std::vector<uwp_shader::scene_plan::stamp> files;
+		struct entry { std::atomic<std::uint64_t> uwp_last_use{}; unsigned id{}; };
+		std::unordered_map<unsigned, std::unique_ptr<entry>> live;
+		for (unsigned i = 1; i <= 300; ++i)
+		{
+			files.emplace_back(i, i);
+			auto& p = live[i] = std::make_unique<entry>();
+			p->uwp_last_use = i > 256 ? 45'000'000 : i;
+			p->id = i;
+		}
+		live[301].reset();
+		plan.seed(files);
+		uwp_shader::pipeline_expiry policy;
+		auto evicted = policy.collect(live, 256, 30'000'000, 60'000'000,
+			live.at(255).get(), live.at(256).get(), 48,
+			[&](const entry& p) { return plan.retention(p.id, false, false); });
+		assert(evicted.size() == 48 && live.size() == 253);
+		assert(!live.at(301) && live.at(255) && live.at(256) && live.at(257));
+		for (const auto& p : evicted) assert(p->id >= 207 && p->id <= 254 && plan.rank(p->id));
+	}
 	// 500 resident programs plus the observed 192-job burst fit in a
 	// 512-entry resident budget until the compilers actually publish.
 	{

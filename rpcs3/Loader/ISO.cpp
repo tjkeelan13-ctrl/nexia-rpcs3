@@ -1363,7 +1363,7 @@ iso_archive::iso_archive(const std::string& path)
 	// NOTE: the file is opened once here and then handed over to the parsing below. Recognizing the ISO through its
 	//       path (i.e. "is_iso_file(m_path)") would open it and read its volume descriptor a second time, which is a
 	//       physical read when the path points to an optical drive
-	auto file = std::make_unique<iso_file>(m_path);
+	auto file = std::make_unique<iso_file>(m_path, fs::read_iso);
 
 	if (!is_iso_file(*file))
 	{
@@ -1590,7 +1590,7 @@ std::unique_ptr<fs::file_base> iso_archive::get_iso_file(const std::string& path
 
 			if (!m_image)
 			{
-				auto file = std::make_shared<fs::file>(m_path, fs::read);
+				auto file = std::make_shared<fs::file>(m_path, fs::read_iso);
 
 				if (*file)
 				{

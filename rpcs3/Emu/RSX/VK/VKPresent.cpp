@@ -548,12 +548,13 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		// Preserve active, previous and pending pipelines. Limit the two extra
 		// attempts to 48 idle objects each, without forcing a GPU fence.
 		// Spread normal retirement across flips. A memory-pressure pass
-		// keeps the original immediate reclamation behavior.
+		// keeps the original immediate reclamation behavior. Victim order
+		// can still protect imminent draws without reducing the trim.
 		const u32 batch = target ? 48 : (adjustable && normal > 512 ? 24 : 0);
 		const auto retired = m_prog_buffer->evict_idle_pipelines(target ? target : normal,
 			target ? 30'000'000 : 10'000'000, m_program, m_prev_program,
 			[](std::unique_ptr<vk::glsl::program>& prog) { vk::get_gc()->dispose(prog); }, batch,
-			adjustable && !pressure && !target);
+			adjustable);
 		budget.evicted += retired;
 		// Use spare capacity only after real demand has subsided. Never
 		// evict a working pipeline just to make room for a prediction.
@@ -1084,7 +1085,29 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 				target_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 			}
 
-			m_upscaler->scale_output(*m_current_command_buffer, image_to_flip, target_image, target_layout, rgn, UPSCALE_AND_COMMIT | UPSCALE_DEFAULT_VIEW);
+#ifdef RPCS3_UWP
+			// A live overlay requires the intermediate target. For an exact
+			// BGRA8 frame copy the base image without a filtered blit. The
+			// regular transfer barrier and overlay render pass still follow.
+			if (uwp_graphics::copy_under_overlay(m_uwp_graphics.current.fallback,
+				has_overlay || g_cfg.video.debug_overlay, need_media_capture, m_output_scaling == output_scaling_mode::fsr,
+				m_swapchain->is_headless() && image_to_flip->format() == VK_FORMAT_B8G8R8A8_UNORM &&
+				m_swapchain->get_surface_format() == image_to_flip->format() && target_image != image_to_flip->value &&
+				image_to_flip->width() >= buffer_width && image_to_flip->height() >= buffer_height))
+			{
+				VkImageCopy copy{};
+				copy.srcSubresource = rgn.srcSubresource;
+				copy.dstSubresource = rgn.dstSubresource;
+				copy.extent = { buffer_width, buffer_height, 1 };
+				image_to_flip->push_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+				vkCmdCopyImage(*m_current_command_buffer, image_to_flip->value, image_to_flip->current_layout, target_image, target_layout, 1, &copy);
+				image_to_flip->pop_layout(*m_current_command_buffer);
+			}
+			else
+#endif
+			{
+				m_upscaler->scale_output(*m_current_command_buffer, image_to_flip, target_image, target_layout, rgn, UPSCALE_AND_COMMIT | UPSCALE_DEFAULT_VIEW);
+			}
 		}
 	}
 

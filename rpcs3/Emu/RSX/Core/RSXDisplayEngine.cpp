@@ -398,10 +398,17 @@ namespace rsx
 
 						post_vblank_event(post_event_time);
 #ifdef RPCS3_UWP
-						if (pressure.yield_after_tick(uwp_pacing::assist_lbp2.load(std::memory_order_relaxed),
+						const bool paced = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+						if (pressure.yield_after_tick(paced || !m_pump->isHLE,
 							current - post_event_time, vblank_period / vblank_rate))
 						{
-							thread_ctrl::wait_for(1'000);
+							// Preserve the existing timed handoff. For other LV2
+							// queues just give the consumer a chance to run without
+							// adding a fixed sleep to each group of overdue ticks.
+							if (paced)
+								thread_ctrl::wait_for(1'000);
+							else
+								std::this_thread::yield();
 						}
 #endif
 					}

@@ -10,6 +10,45 @@ namespace uwp_graphics
 	using word = std::uint32_t;
 	using us = std::uint64_t;
 
+	// A shader-read image without a surface alias has no expiry work in
+	// texture_cache::test_if_descriptor_expired. Remember just the slots
+	// that passed that check, never an image, guest address or sampler.
+	struct sampler_checks
+	{
+		std::uint64_t recording{}, surface_tag{};
+		word fragment{}, vertex{};
+
+		bool reusable(std::uint64_t command, std::uint64_t surfaces, bool invalidated,
+			word fs, word dirty_fs, word vs, word dirty_vs)
+		{
+			if (invalidated || !command || recording != command || surface_tag != surfaces)
+			{
+				recording = command;
+				surface_tag = surfaces;
+				fragment = vertex = 0;
+				return false;
+			}
+
+			// Include changes to slots outside the current shader. A later
+			// shader may reference them again after the dirty bit is consumed.
+			fragment &= ~dirty_fs;
+			vertex &= ~dirty_vs;
+			return !(fs & ~fragment) && !(vs & ~vertex);
+		}
+
+		template<typename Descriptor>
+		static void checked(word& slots, word index, const Descriptor& image, bool color)
+		{
+			const auto& copy = image.external_subresource_desc;
+			slots &= ~(1u << index);
+			if (color && image.image_handle && image.samples == 1 &&
+				image.upload_context == decltype(image.upload_context)::shader_read &&
+				!image.uwp_color_source && !image.is_cyclic_reference &&
+				copy.op == decltype(copy.op)::nop && !copy.do_not_cache && !copy.force_bg_load && !copy.external_handle)
+				slots |= 1u << index;
+		}
+	};
+
 	// Message and cursor managers remain registered when empty. Both their
 	// update and draw methods return immediately while invisible. Other
 	// overlays can need updates even when their visible flag is false.
@@ -34,6 +73,13 @@ namespace uwp_graphics
 		return compatible && single_sample && !effects && width && height &&
 			width == output_width && height == output_height && !left && !top &&
 			right == static_cast<int>(width) && bottom == static_cast<int>(height);
+	}
+
+	// Only the effects bit may be set. No calibration, format conversion,
+	// resizing, MSAA resolve, capture or FSR operation may be bypassed.
+	inline constexpr bool copy_under_overlay(word reasons, bool overlay, bool capture, bool fsr, bool matching)
+	{
+		return reasons == 4 && overlay && !capture && !fsr && matching;
 	}
 
 	// RGBA8 UNORM differs from the shell's BGRA8 only in channel order.

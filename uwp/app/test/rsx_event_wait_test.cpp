@@ -15,6 +15,16 @@ namespace
 int main()
 {
 	using sys_rsx_internal::wait_for_event_space;
+	using sys_rsx_internal::dedicated_blank;
+	constexpr auto primary = 4ull, secondary = 8ull, blank_mask = primary | secondary | (secondary << 1);
+	static_assert(dedicated_blank(true, primary, blank_mask));
+	static_assert(dedicated_blank(true, secondary, blank_mask));
+	static_assert(dedicated_blank(true, primary | (secondary << 1), blank_mask));
+	static_assert(!dedicated_blank(false, primary, blank_mask));
+	static_assert(!dedicated_blank(true, 0, blank_mask));
+	static_assert(!dedicated_blank(true, 1, blank_mask));
+	static_assert(!dedicated_blank(true, primary | 1, blank_mask));
+	static_assert(!dedicated_blank(true, primary | (1ull << 32), blank_mask));
 	sys_rsx_internal::blank_pressure pressure;
 	for (unsigned i = 0; i < 512; ++i)
 	{
@@ -33,6 +43,18 @@ int main()
 	assert(yields == 73);
 	assert(!pressure.yield_after_tick(true, 0, 16'666));
 	assert(!pressure.yield_after_tick(true, 5'000'000, 0));
+	// A short stall never starts catch-up. Returning on time discards
+	// the partial burst, even when a second long stall follows.
+	for (unsigned pass = 0; pass < 2; ++pass)
+	{
+		for (unsigned i = 0; i < 3; ++i)
+			assert(!pressure.yield_after_tick(true, 8 * 16'666, 16'666));
+		assert(!pressure.yield_after_tick(true, 8 * 16'666 - 1, 16'666));
+	}
+	// The next notification after any long wait starts with urgent retries.
+	sys_rsx_internal::blank_pressure next_event;
+	assert(next_event.retry_us(true) == 100 && next_event.retry_us(true) == 100);
+	assert(next_event.retry_us(true) == 500);
 	std::mutex mutex;
 	std::unique_lock guard(mutex);
 	context first{{9}}, second{{10}};

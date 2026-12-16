@@ -5,6 +5,14 @@
 
 namespace uwp_draw
 {
+	// renderpass_op already compared both handles. Descriptor allocation
+	// can flush a command list, so check the recording again after binding.
+	inline constexpr bool keep_pass(bool matched, bool programmable_blend, std::uint64_t recording,
+		std::uint64_t current)
+	{
+		return matched && !programmable_blend && recording && recording == current;
+	}
+
 	// The draw path always binds its pipeline before consulting this cache.
 	// Only eliminate duplicate dynamic commands on consecutive draws. The
 	// pipeline contains the stencil masks when the Xbox defaults are active.
@@ -22,11 +30,30 @@ namespace uwp_draw
 		float m_color[4]{};
 		std::uint8_t m_front{}, m_back{};
 		bool m_two_sided{};
+		bool m_depth_pending{};
 
 	public:
 		void invalidate()
 		{
 			m_valid = {};
+		}
+
+		// Static depth bias and masks are baked into the pipeline. Line
+		// width and stencil references are checked separately on each draw.
+		// Leave explicit reloads (including scissor and overlays) alone.
+		[[nodiscard]] bool needs_full_reload(bool fixed, bool raster, bool depth, bool viewport)
+		{
+			m_depth_pending |= depth;
+			return viewport || (!fixed && (raster || depth));
+		}
+
+		// Consume only when a valid draw reaches update_draw_state. An
+		// empty/invalid vertex range must not lose the depth bounds change.
+		[[nodiscard]] bool take_depth_update(bool full_reload)
+		{
+			const bool update = full_reload || m_depth_pending;
+			m_depth_pending = false;
+			return update;
 		}
 
 		template <typename Blend, typename DepthStencil>

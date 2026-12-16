@@ -235,6 +235,7 @@ protected:
 		pipeline_key key;
 		const vertex_program_type* vp;
 		const fragment_program_type* fp;
+		bool preloaded;
 	};
 	uwp_shader::scene_plan m_plan;
 	std::unordered_map<u64, warm_recipe> m_recipes;
@@ -341,6 +342,16 @@ public:
 	{}
 
 #ifdef RPCS3_UWP
+	// A cached descriptor and a live validated key use the same hint.
+	// Stale descriptors may fail to match. Only an exact in-memory recipe
+	// can ever be submitted to the compiler.
+	static u64 scene_hint(const RSXVertexProgram& vp, const RSXFragmentProgram& fp, const pipeline_properties& properties)
+	{
+		const usz stages = rpcs3::hash64(program_hash_util::vertex_program_storage_hash{}(vp),
+			program_hash_util::fragment_program_storage_hash{}(fp));
+		return rpcs3::hash64(stages, rpcs3::hash_struct<pipeline_properties>(properties));
+	}
+
 	// Read-only second chance after the normal missed-draw yield. Check
 	// the full render state, including the output mask, exactly as on the
 	// first lookup. No demand update, duplicate compilation or cache I/O.
@@ -392,12 +403,22 @@ public:
 		{
 			if (slot)
 			{
-				slot->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
-				if (allow_notification && slot->uwp_hint && !slot->uwp_observed)
+				const auto now = get_system_time();
+				const auto last = slot->uwp_last_use.load(std::memory_order_relaxed);
+				slot->uwp_last_use.store(now, std::memory_order_relaxed);
+				if (allow_notification && slot->uwp_hint)
 				{
-					slot->uwp_observed = true;
-					m_plan.observe(slot->uwp_hint);
-					if (slot->uwp_predicted) ++m_plan.ready_hits;
+					if (!slot->uwp_observed)
+					{
+						slot->uwp_observed = true;
+						m_plan.observe(slot->uwp_hint, slot->uwp_predicted);
+						if (slot->uwp_predicted) ++m_plan.ready_hits;
+					}
+					else if (now > last && now - last >= 5'000'000)
+					{
+						slot->uwp_returned = true;
+						m_plan.observe(slot->uwp_hint, true);
+					}
 				}
 			}
 			else if (allow_notification)
@@ -455,16 +476,26 @@ public:
 			{
 				// Only on insertion, never hash guest code per draw. A hint
 				// collision can change ordering, never the key used for a draw.
-				const usz stages = rpcs3::hash64(program_hash_util::vertex_program_storage_hash{}(vertex_shader),
-					program_hash_util::fragment_program_storage_hash{}(fragment_shader));
-				hint = rpcs3::hash64(stages, rpcs3::hash_struct<decltype(key.properties)>(key.properties));
-				if (m_plan.known(hint))
+				hint = scene_hint(vertex_shader, fragment_shader, key.properties);
+				// Keep first-session preloads too, even without a saved route.
+				// Missing from the live map but present in the recipe index
+				// means this exact state was evicted earlier in the session.
+				auto it = m_recipes.find(hint);
+				if (hint && it == m_recipes.end() && m_recipes.size() < uwp_shader::scene_plan::capacity)
 				{
-					auto [it, inserted] = m_recipes.try_emplace(hint, warm_recipe{key, &vertex_program, &fragment_program});
-					if (!inserted && allow_notification && pipeline_key_compare{}(it->second.key, key))
-						++m_plan.reclaims;
+					m_recipes.emplace(hint, warm_recipe{key, &vertex_program, &fragment_program, !allow_notification});
+					if (allow_notification)
+					{
+						if (already_existing_vertex_program && already_existing_fragment_program) ++m_plan.new_states;
+						else ++m_plan.new_stages;
+					}
 				}
-				if (allow_notification) m_plan.observe(hint);
+				else if (allow_notification && it != m_recipes.end() && pipeline_key_compare{}(it->second.key, key))
+				{
+					++m_plan.reclaims;
+					m_plan.from_preload += it->second.preloaded;
+				}
+				if (allow_notification) m_plan.observe(hint, true);
 			}
 			if (allow_notification && compile_async)
 			{
@@ -625,7 +656,9 @@ public:
 		auto job = std::make_shared<uwp_work::draw_demand>();
 		job->speculative = true;
 		m_prediction = job;
-		m_cooldown = 3;
+		// Keep one job at a time. Only shorten the delay when a matching
+		// scene is about to need the result. Live work still wins admission.
+		m_cooldown = m_plan.rank(token) > uwp_shader::scene_plan::retain - 32 ? 0u : 3u;
 		++m_plan.scheduled;
 		auto complete = [this, token, key = recipe->key, job, limit](pipeline_storage_type& result) -> pipeline_type*
 		{
@@ -654,8 +687,15 @@ public:
 		{
 			std::lock_guard lock(m_pipeline_mutex);
 			if (m_storage.size() <= max_live) return 0;
+			const bool order = predict && m_plan.enabled;
 			retired = m_expiry.collect(m_storage, max_live, min_idle_us, get_system_time(), keep1, keep2, max_retired,
-				[&](const auto& program) { return predict ? m_plan.rank(program.uwp_hint) : 0u; });
+				[&](const auto& program)
+				{
+					return order ? m_plan.retention(program.uwp_hint, program.uwp_observed, program.uwp_returned) : 0u;
+				});
+			if (order)
+				for (const auto& program : retired)
+					m_plan.retired(program->uwp_hint, !program->uwp_observed && !program->uwp_predicted);
 		}
 		// Defer destruction through Vulkan GC without blocking new pipeline publication.
 		for (auto& pipeline : retired) dispose(pipeline);

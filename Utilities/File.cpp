@@ -1,4 +1,7 @@
 #include "File.h"
+#ifdef RPCS3_UWP
+#include "../uwp/app/uwp_iso_read.h"
+#endif
 #include "mutex.h"
 #include "StrFmt.h"
 
@@ -600,8 +603,17 @@ namespace fs
 		HANDLE m_handle;
 		u64 m_raw_device_size; // Size of the raw device, 0 if it's not one: it never changes, so it's retrieved once when the file is opened
 		atomic_t<u64> m_pos {0};
+#ifdef RPCS3_UWP
+		std::unique_ptr<uwp_iso::read_ahead> m_iso;
+#endif
 
 	public:
+#ifdef RPCS3_UWP
+		void enable_iso_reads(u64 size)
+		{
+			m_iso = std::make_unique<uwp_iso::read_ahead>(size);
+		}
+#endif
 		windows_file(HANDLE handle, u64 raw_device_size = 0)
 			: m_handle(handle), m_raw_device_size(raw_device_size)
 		{
@@ -701,6 +713,16 @@ namespace fs
 #ifdef RPCS3_UWP
 				// The kernel can't fault in lazily committed guest pages (sys_vm memory).
 				utils::memory_commit_lazy(data, size);
+				if (m_iso && m_iso->serve(offset, data, size, [&](void* dest, unsigned amount)
+				{
+					OVERLAPPED request = ovl;
+					DWORD actual = 0;
+					return ReadFile(m_handle, dest, amount, &actual, &request) && actual == amount;
+				}))
+				{
+					// A window hit is always smaller than the per-call DWORD limit.
+					return nread_sum + size;
+				}
 #endif
 				ensure(ReadFile(m_handle, data, size, &nread, &ovl) || GetLastError() == ERROR_HANDLE_EOF); // "file::read"
 				nread_sum += nread;
@@ -2081,6 +2103,10 @@ fs::file::file(const std::string& path, bs_t<open_mode> mode)
 		return;
 	}
 
+#ifdef RPCS3_UWP
+	const bool iso = mode == fs::read_iso;
+	if (iso) mode = fs::read;
+#endif
 	if (auto device = get_virtual_device(path))
 	{
 		if (auto&& _file = device->open(path, mode))
@@ -2126,7 +2152,18 @@ fs::file::file(const std::string& path, bs_t<open_mode> mode)
 		share |= FILE_SHARE_WRITE;
 	}
 
+#ifdef RPCS3_UWP
+	// Never keep prefetched bytes on a handle shared with a writer.
+	// If another process has write access, retain normal direct reads.
+	const bool candidate = iso && !is_optical_raw_device(path);
+	HANDLE handle = candidate ? CreateFileW(to_wchar(path).get(), access, share & ~FILE_SHARE_WRITE,
+		nullptr, disp, FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
+	const bool buffered = handle != INVALID_HANDLE_VALUE;
+	if (!buffered)
+		handle = CreateFileW(to_wchar(path).get(), access, share, nullptr, disp, FILE_ATTRIBUTE_NORMAL, NULL);
+#else
 	const HANDLE handle = CreateFileW(to_wchar(path).get(), access, share, nullptr, disp, FILE_ATTRIBUTE_NORMAL, NULL);
+#endif
 
 	if (handle == INVALID_HANDLE_VALUE)
 	{
@@ -2193,7 +2230,14 @@ fs::file::file(const std::string& path, bs_t<open_mode> mode)
 		return;
 	}
 
+#ifdef RPCS3_UWP
+	auto opened = std::make_unique<windows_file>(handle);
+	if (buffered)
+		opened->enable_iso_reads((u64{info.nFileSizeHigh} << 32) | info.nFileSizeLow);
+	m_file = std::move(opened);
+#else
 	m_file = std::make_unique<windows_file>(handle);
+#endif
 #else
 	// An optical raw device can only be read: any write related flag makes the opening fail (handled as any other error)
 	const bool raw_device = is_optical_raw_device(path);

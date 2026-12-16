@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <span>
@@ -27,44 +28,143 @@ namespace uwp_descriptors
 	using binding = std::array<std::uint64_t, 4>;
 	inline std::atomic<std::uint64_t> recorded{}, reused{};
 
+	// A graphics draw generally changes the vertex set or the fragment
+	// set, but not both. Only retain neighbors under the identical layout.
+	// Each command recording and each pipeline bind point has its own state.
+	template<typename Layout, typename Handle>
+	class bound_sets
+	{
+		Layout layout{};
+		std::array<Handle, 2> last{};
+		unsigned size{};
+
+	public:
+		struct range { unsigned first{}, count{}; };
+
+		range update(Layout next, std::span<const Handle> sets)
+		{
+			const auto n = static_cast<unsigned>(sets.size());
+			if (!n || n > last.size() || !next)
+			{
+				size = 0;
+				return {0, n};
+			}
+
+			const bool same = layout == next && size == n;
+			const bool vertex = !same || last[0] != sets[0];
+			const bool fragment = n == 2 && (!same || last[1] != sets[1]);
+			layout = next;
+			size = n;
+			if (vertex) last[0] = sets[0];
+			if (fragment) last[1] = sets[1];
+			return {vertex ? 0u : 1u, unsigned(vertex) + unsigned(fragment)};
+		}
+	};
+
+	// Rebuild only slots dirtied since the last lookup. Template dirtiness
+	// is separate: it persists across cache hits until a real write occurs.
+	class draw_key
+	{
+		std::vector<binding> values;
+		std::uint32_t dirty = ~0u;
+		std::uint64_t signature{};
+
+		static constexpr std::uint64_t mix(unsigned slot, const binding& b)
+		{
+			// Keep this linear-time in changed slots. This is only a bucket
+			// selector, never an identity check.
+			const auto v = b[0] ^ std::rotl(b[1], 13) ^ std::rotl(b[2], 29) ^ std::rotl(b[3], 47);
+			return std::rotl(v * 0x9e3779b97f4a7c15ull, static_cast<int>(slot));
+		}
+
+	public:
+		void changed(unsigned slot)
+		{
+			if (slot < max_bindings) dirty |= std::uint32_t{1} << slot;
+		}
+
+		template<typename Read>
+		bool refresh(unsigned count, Read read)
+		{
+			if (!count || count > max_bindings) return false;
+			if (values.size() != count)
+			{
+				values.assign(count, binding{});
+				signature = 0;
+				dirty = ~0u >> (max_bindings - count);
+			}
+
+			while (dirty)
+			{
+				const unsigned i = std::countr_zero(dirty);
+				binding next;
+				if (i >= count || !read(i, next)) return false;
+				signature ^= mix(i, values[i]) ^ mix(i, next);
+				values[i] = next;
+				dirty &= dirty - 1;
+			}
+			return true;
+		}
+
+		std::span<const binding> data() const { return values; }
+		std::uint64_t tag() const { return signature; }
+	};
+
 	template<typename Handle>
 	class recent_sets
 	{
-		static constexpr unsigned ways = 4;
-		std::array<Handle, ways> handles{};
+		static constexpr unsigned ways = 4, groups = 4;
+		struct group
+		{
+			std::array<Handle, ways> handles{};
+			std::array<std::uint64_t, ways> tags{};
+			unsigned count{}, cursor{};
+		};
+		std::array<group, groups> buckets{};
 		std::vector<binding> snapshots;
 		std::uint64_t command{}, generation{};
-		unsigned count{}, cursor{};
+
+		static constexpr unsigned bucket(std::uint64_t tag)
+		{
+			return static_cast<unsigned>((tag ^ (tag >> 16) ^ (tag >> 32) ^ (tag >> 48)) & (groups - 1));
+		}
 
 	public:
-		Handle find(std::uint64_t recording, std::uint64_t pool, std::span<const binding> key) const
+		Handle find(std::uint64_t recording, std::uint64_t pool, std::span<const binding> key, std::uint64_t tag = 0) const
 		{
 			if (!recording || command != recording || generation != pool ||
-				key.empty() || snapshots.size() != ways * key.size()) return {};
+				key.empty() || snapshots.size() != groups * ways * key.size()) return {};
 
-			for (unsigned i = 0; i < count; ++i)
+			const auto index = bucket(tag);
+			const auto& row = buckets[index];
+			for (unsigned n = 1; n <= row.count; ++n)
 			{
-				if (!std::memcmp(snapshots.data() + i * key.size(), key.data(), key.size_bytes()))
-					return handles[i];
+				const auto i = (row.cursor - n) % ways;
+				if (row.tags[i] == tag &&
+					!std::memcmp(snapshots.data() + (index * ways + i) * key.size(), key.data(), key.size_bytes()))
+					return row.handles[i];
 			}
 			return {};
 		}
 
-		void remember(std::uint64_t recording, std::uint64_t pool, std::span<const binding> key, Handle set)
+		void remember(std::uint64_t recording, std::uint64_t pool, std::span<const binding> key, Handle set, std::uint64_t tag = 0)
 		{
 			if (!recording || key.empty() || key.size() > max_bindings || !set) return;
-			if (command != recording || generation != pool || snapshots.size() != ways * key.size())
+			if (command != recording || generation != pool || snapshots.size() != groups * ways * key.size())
 			{
 				command = recording;
 				generation = pool;
-				cursor = count = 0;
-				snapshots.resize(ways * key.size());
+				for (auto& row : buckets) row.cursor = row.count = 0;
+				snapshots.resize(groups * ways * key.size());
 			}
 
-			std::memcpy(snapshots.data() + cursor * key.size(), key.data(), key.size_bytes());
-			handles[cursor] = set;
-			if (count < ways) ++count;
-			cursor = (cursor + 1) % ways;
+			const auto index = bucket(tag);
+			auto& row = buckets[index];
+			std::memcpy(snapshots.data() + (index * ways + row.cursor) * key.size(), key.data(), key.size_bytes());
+			row.tags[row.cursor] = tag;
+			row.handles[row.cursor] = set;
+			if (row.count < ways) ++row.count;
+			row.cursor = (row.cursor + 1) % ways;
 		}
 	};
 }

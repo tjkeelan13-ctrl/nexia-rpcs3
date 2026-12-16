@@ -172,7 +172,9 @@ void VKGSRender::invalidate_render_pass()
 
 void VKGSRender::update_draw_state()
 {
+#ifndef RPCS3_UWP
 	m_profiler.start();
+#endif
 
 	const auto& raster = m_ctx->draw_state.raster;
 	const auto& depth_stencil = m_ctx->draw_state.depth_stencil;
@@ -190,9 +192,9 @@ void VKGSRender::update_draw_state()
 #ifdef RPCS3_UWP
 	// New passes, overlay draws and viewport changes request a reload.
 	// A recycled command buffer also starts a new recording.
+	const bool full_reload = (m_current_command_buffer->flags & vk::command_buffer::cb_reload_dynamic_state) != 0;
 	const auto [set_blend, set_stencil] = m_uwp_draw_state.prepare(
-		m_current_command_buffer->uwp_recording_id, m_program->value(),
-		(m_current_command_buffer->flags & vk::command_buffer::cb_reload_dynamic_state) != 0,
+		m_current_command_buffer->uwp_recording_id, m_program->value(), full_reload,
 		g_uwp_static_pipeline_state, blend, depth_stencil);
 #else
 	const bool set_blend = !!blend.enable_mask;
@@ -234,12 +236,19 @@ void VKGSRender::update_draw_state()
 	}
 
 	// The remaining dynamic state should only be set once and we have signals to enable/disable mid-renderpass
+#ifdef RPCS3_UWP
+	// emit_geometry times this entire setup interval, including the
+	// descriptor bind. Restarting its timer here would lose that work.
+	if (!m_uwp_draw_state.take_depth_update(full_reload))
+		return;
+#else
 	if (!(m_current_command_buffer->flags & vk::command_buffer::cb_reload_dynamic_state))
 	{
 		// Dynamic state already set
 		m_ctx->stats.setup_time += m_profiler.duration();
 		return;
 	}
+#endif
 
 #ifdef RPCS3_UWP
 	if (g_uwp_static_pipeline_state)
@@ -308,10 +317,16 @@ void VKGSRender::update_draw_state()
 		vkCmdSetDepthBounds(*m_current_command_buffer, bounds_min, bounds_max);
 	}
 
+#ifdef RPCS3_UWP
+	if (!full_reload)
+		return;
+#endif
 	bind_viewport();
 
 	m_current_command_buffer->flags &= ~vk::command_buffer::cb_reload_dynamic_state;
+#ifndef RPCS3_UWP
 	m_ctx->stats.setup_time += m_profiler.duration();
+#endif
 }
 
 rsx::flags32_t VKGSRender::load_texture_env()
@@ -339,7 +354,20 @@ rsx::flags32_t VKGSRender::load_texture_env()
 
 	std::lock_guard lock(m_sampler_mutex);
 
-	for (u32 textures_ref = m_ctx->program.fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+	u32 fragment_refs = m_ctx->program.fp_metadata.referenced_textures_mask;
+	u32 vertex_refs = m_ctx->program.vp_metadata.referenced_textures_mask;
+#ifdef RPCS3_UWP
+	// Skip only the two expiry scans. Depth feedback, async ordering and
+	// image layout checks during binding still run for every draw.
+	auto& checks = m_uwp_sampler_checks;
+	if (checks.reusable(m_current_command_buffer->uwp_recording_id, res()->surface_cache.cache_tag,
+		!!m_samplers_dirty, fragment_refs, m_ctx->textures.fragment_textures_dirty,
+		vertex_refs, m_ctx->textures.vertex_textures_dirty))
+	{
+		fragment_refs = vertex_refs = 0;
+	}
+#endif
+	for (u32 textures_ref = fragment_refs, i = 0; textures_ref; textures_ref >>= 1, ++i)
 	{
 		if (!(textures_ref & 1))
 		{
@@ -359,9 +387,15 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			!(m_ctx->textures.fragment_textures_dirty & (1u << i)) &&
 			check_surface_cache_sampler_valid(sampler_state, tex))
 		{
+#ifdef RPCS3_UWP
+			checks.checked(checks.fragment, i, *sampler_state, previous_format_class == RSX_FORMAT_CLASS_COLOR);
+#endif
 			continue;
 		}
 
+#ifdef RPCS3_UWP
+		checks.fragment &= ~(1u << i);
+#endif
 		const bool is_sampler_dirty = !!(m_ctx->textures.fragment_textures_dirty & (1u << i));
 
 		if (!tex.enabled())
@@ -586,7 +620,7 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			border_color, compare_enabled, depth_compare_mode);
 	}
 
-	for (u32 textures_ref = m_ctx->program.vp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+	for (u32 textures_ref = vertex_refs, i = 0; textures_ref; textures_ref >>= 1, ++i)
 	{
 		if (!(textures_ref & 1))
 		{
@@ -606,9 +640,15 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			!(m_ctx->textures.vertex_textures_dirty & (1u << i)) &&
 			check_surface_cache_sampler_valid(sampler_state, tex))
 		{
+#ifdef RPCS3_UWP
+			checks.checked(checks.vertex, i, *sampler_state, previous_format_class == RSX_FORMAT_CLASS_COLOR);
+#endif
 			continue;
 		}
 
+#ifdef RPCS3_UWP
+		checks.vertex &= ~(1u << i);
+#endif
 		const bool is_sampler_dirty = !!(m_ctx->textures.vertex_textures_dirty & (1u << i));
 
 		if (!REGS(m_ctx)->vertex_textures[i].enabled())
@@ -670,7 +710,16 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, border_color);
 	}
 
+#ifdef RPCS3_UWP
+	if (m_samplers_dirty)
+	{
+		// A texture upload can itself trigger memory reclamation.
+		checks = {};
+		m_samplers_dirty.store(false);
+	}
+#else
 	m_samplers_dirty.store(false);
+#endif
 
 	if (m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)
 	{
@@ -1045,7 +1094,13 @@ bool VKGSRender::bind_interpreter_texture_env()
 void VKGSRender::emit_geometry(u32 sub_index)
 {
 	auto &draw_call = REGS(m_ctx)->current_draw_clause;
-	m_profiler.start();
+#ifdef RPCS3_UWP
+	// The texture timing sample just started the first vertex interval.
+	if (sub_index)
+#endif
+	{
+		m_profiler.start();
+	}
 
 	const rsx::flags32_t vertex_state_mask = rsx::vertex_base_changed | rsx::vertex_arrays_changed;
 	const rsx::flags32_t state_flags = (sub_index == 0) ? rsx::vertex_arrays_changed : draw_call.execute_pipeline_dependencies(m_ctx);
@@ -1159,7 +1214,11 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		m_program->bind_uniform(volatile_buffer, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 1);
 	}
 
-	bool reload_state = (!m_current_draw.subdraw_id++);
+	const bool first_draw = !m_current_draw.subdraw_id++;
+	bool pass_changed = false;
+#ifdef RPCS3_UWP
+	const u64 recording = m_current_command_buffer->uwp_recording_id;
+#endif
 	vk::renderpass_op(*m_current_command_buffer, [&](const vk::command_buffer& cmd, VkRenderPass pass, VkFramebuffer fbo)
 	{
 		if (get_render_pass() == pass && m_draw_fbo->value == fbo)
@@ -1177,10 +1236,11 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		// Starting a new renderpass should clobber dynamic state
 		m_current_command_buffer->flags |= vk::command_buffer::cb_reload_dynamic_state;
 
-		reload_state = true;
+		pass_changed = true;
 	});
 
-	if (m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING)
+	const bool programmable_blend = !!(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING);
+	if (programmable_blend)
 	{
 		// Subpass inter-draw dependency for input attachment reads. Preserves open renderpasses.
 		for (u32 i = 0; i < m_ctx->program.fragment_program.mrt_buffers_count; ++i)
@@ -1205,10 +1265,25 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	// FIXME: We only need to rebind the pipeline when reload state is set. Flags?
 	m_program->bind(*m_current_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
 
-	if (reload_state)
+#ifdef RPCS3_UWP
+	// A pool recovery can replace the recording even on the same handle.
+	if (recording != m_current_command_buffer->uwp_recording_id)
+	{
+		m_current_command_buffer->flags |= vk::command_buffer::cb_reload_dynamic_state;
+		pass_changed = true;
+	}
+#endif
+	if (first_draw || pass_changed)
 	{
 		update_draw_state();
-		begin_render_pass();
+#ifdef RPCS3_UWP
+		// Avoid a second renderpass map lookup when the first one already
+		// found the exact active pass and framebuffer on this recording.
+		if (!uwp_draw::keep_pass(!pass_changed, programmable_blend, recording, m_current_command_buffer->uwp_recording_id))
+#endif
+		{
+			begin_render_pass();
+		}
 
 		if (m_ctx->cond_render.hw_cond_active && m_device->get_conditional_render_support())
 		{
@@ -1365,7 +1440,10 @@ bool VKGSRender::end_draw()
 
 	// Load program execution environment
 	load_program_env();
+#ifndef RPCS3_UWP
+	// Xbox accounts for this and the following barriers together.
 	m_ctx->stats.setup_time += m_profiler.duration();
+#endif
 
 	// Apply write memory barriers
 	if (auto ds = std::get<1>(res()->surface_cache.m_bound_depth_stencil))
@@ -1431,9 +1509,16 @@ bool VKGSRender::end_draw()
 	m_current_draw.subdraw_id = 0;   // Host subdraw ID. Invalid RSX subdraws do not increment this value
 
 	// Scissor changes request the reload themselves when they are applied (set_scissor)
+#ifdef RPCS3_UWP
+	if (m_uwp_draw_state.needs_full_reload(g_uwp_static_pipeline_state,
+		m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::raster),
+		m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::depth_stencil),
+		m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::viewport)))
+#else
 	if (m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::raster) ||
 		m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::depth_stencil) ||
 		m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::viewport))
+#endif
 	{
 		m_current_command_buffer->flags |= vk::command_buffer::cb_reload_dynamic_state;
 	}
