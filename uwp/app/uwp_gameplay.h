@@ -19,8 +19,8 @@ namespace uwp_gameplay
 	inline constexpr unsigned series = 156 + uwp_continuity::size;
 	inline constexpr unsigned scheduling = series + 6 * 4;
 	inline constexpr unsigned scene = scheduling + uwp_pacing::measure_count;
-	using row = std::array<word, scene + 146>;
-	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 402);
+	using row = std::array<word, scene + 177>;
+	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 433);
 	inline constexpr unsigned compatible_width = 365;
 	static_assert(11 * compatible_width + 80 <= 4096); // Guaranteed fallback even with all uint32 at maximum width.
 
@@ -72,6 +72,7 @@ namespace uwp_gameplay
 		scene_sample loading{};
 		word tag_hits{}, tag_corrections{}, tag_correction_peak{}, repeat_blocks{}, repeat_peak{};
 		word front_active{}, center_active{}, stereo_difference{}, phrase_repeats{}, phrase_lag{};
+		word first_loops{}, other_loops{}, port_lag{}, queue_peak{}, shortened{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -101,7 +102,8 @@ namespace uwp_gameplay
 			uwp_pacing::extra_checks.load(), uwp_pacing::extra_hits.load(), uwp_continuity::totals.read(), uwp_pacing::read_measures(),
 			a.ring_rejected.load(), a.ring_holds.load(), a.callback_lock_misses.load(), a.engine_glitches.load(), a.engine_queries.load(), {},
 			a.tag_hits.load(), a.tag_corrections.load(), a.tag_correction_peak.exchange(0), a.repeat_blocks.load(), a.repeat_peak.exchange(0),
-			a.front_active.load(), a.center_active.load(), a.stereo_difference.load(), a.phrase_repeats.load(), a.phrase_lag.exchange(0)};
+			a.front_active.load(), a.center_active.load(), a.stereo_difference.load(), a.phrase_repeats.load(), a.phrase_lag.exchange(0),
+			a.first_loops.load(), a.other_loops.load(), a.port_lag.exchange(0), a.queue_peak.exchange(0), uwp_continuity::totals.shortened.load()};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -158,6 +160,14 @@ namespace uwp_gameplay
 			add(399, now.stereo_difference, prev.stereo_difference);
 			add(400, now.phrase_repeats, prev.phrase_repeats);
 			data[401] = std::max(data[401], now.phrase_lag);
+			add(432, now.shortened, prev.shortened);
+			add(418, now.first_loops, prev.first_loops);
+			add(419, now.other_loops, prev.other_loops);
+			data[420] = std::max(data[420], now.port_lag);
+			data[421] += us > 50'000 && (now.first_loops > prev.first_loops || now.other_loops > prev.other_loops);
+			data[422] = std::max(data[422], now.queue_peak);
+			// The mixer may run on while a guest frame is stalled.
+			data[423] += us > 100'000 && delta(now.mixed, prev.mixed) * wide{5333} >= us * 3 / 4;
 			const auto blocks = delta(now.mixed, prev.mixed);
 			const auto quiet = delta(now.quiet, prev.quiet);
 			if (supplied_quiet && blocks > quiet)
@@ -228,6 +238,42 @@ namespace uwp_gameplay
 		{
 			const auto& g = now.rsx.graphics;
 			const auto& prior = prev.rsx.graphics;
+			// A slow producer and a slow final fence can be different frames.
+			// Pair the producer interval with its own work. Never sum driver
+			// counters from other threads into the RSX stage totals.
+			const auto& a = prev.rsx;
+			const auto& b = now.rsx;
+			const auto interval = a.time && b.time > a.time ? b.time - a.time : 0;
+			if (interval > data[402])
+			{
+				data[402] = narrow(interval);
+				data[403] = narrow(g.setup_us);
+				data[404] = narrow(g.vertex_us);
+				data[405] = narrow(g.texture_us);
+				data[406] = narrow(g.draw_us);
+				data[407] = g.geometry_draws;
+				data[408] = narrow(g.geometry_units);
+				data[409] = g.host_upload_bytes;
+				data[410] = g.submits;
+				data[411] = g.vertex_requests;
+				data[412] = g.vertex_misses;
+				data[413] = narrow(delta(b.wait, a.wait));
+				data[414] = narrow(delta(b.submit, a.submit));
+				data[415] = narrow(time / 1000);
+			}
+			data[416] += g.stream_splits;
+			data[417] += g.early_dense;
+			if (us > 50'000)
+			{
+				data[424] += g.setup_us >= 20'000;
+				data[425] += g.vertex_us >= 20'000;
+				data[426] += g.texture_us >= 20'000;
+				data[427] += g.draw_us >= 20'000;
+				data[428] += delta(b.wait, a.wait) >= 20'000;
+				data[429] += delta(b.submit, a.submit) >= 20'000;
+				data[430] += g.host_upload_bytes >= (3u << 20);
+				data[431] += g.geometry_draws >= 4096;
+			}
 			if (narrow(fence) > data[63])
 			{
 				data[379] = (g.target_splits ? 1u : 0u) | (g.mixed_splits ? 2u : 0u) | (g.large_splits ? 4u : 0u) |

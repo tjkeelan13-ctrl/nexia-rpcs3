@@ -778,7 +778,11 @@ namespace uwp_diagnostics
 				if (enabled && active && !crash)
 				{
 					startup_snapshot();
-					const auto row = reports.tick(current, base + current.frame - reports.frame_base, hold || held, flags.load());
+					// A confirmed Quit can itself stall while the emulator is
+					// paused. Continue sampling that transition, never suspension.
+					const bool quitting = shutdown_step.load(std::memory_order_relaxed) != exit_step::running;
+					const auto row = reports.tick(current, base + current.frame - reports.frame_base,
+						suspended || ((hold || held) && !quitting), flags.load());
 					if (!row.empty()) save_automatic(uwp_trace_upload::format::gap_v1, row);
 				}
 				const bool changed = held != hold;
@@ -904,6 +908,7 @@ namespace uwp_diagnostics
 				incident_log.always()("Session %s", active_id);
 		}
 		uwp_spu::reset_startup_report();
+		shutdown_step = exit_step::running;
 		reports.begin(active_id, millis(), frames.load());
 		uwp_work::scene_ready_us.store(0, std::memory_order_relaxed);
 		uwp_gameplay::reports.begin(reports.session, reports.boot);

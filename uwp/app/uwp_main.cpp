@@ -979,6 +979,7 @@ namespace
 				sys_log.notice("UWP RSX: immediate read-only protections=%u overlapping flushes=%u masks=%u other rewrites=%u",
 					watches.immediate.load(), watches.conflicts.load(), watches.masks.load(), watches.rewrites.load());
 			}
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::reports;
 			// Finish telemetry before retiring the last frame and its trace.
 			uwp_pacing::end_session();
 			flush_completed_trace();

@@ -59,6 +59,49 @@ namespace
 int main()
 {
 	{
+		using namespace uwp_continuity;
+		writer_guard guard{};
+		counters stats{};
+		const auto prime = [&](us until)
+		{
+			for (unsigned i = 200; i; --i)
+				guard.finish(until - i * 5333, 3, 0, 1, stats);
+		};
+		for (unsigned i = 1; i <= 3; ++i)
+		{
+			const us t = i * 9'000'000ull;
+			prime(t);
+			assert(guard.check(t, 81000, 3, 3, 0, false, true, stats, true));
+			assert(guard.until - t == (i < 3 ? 61000u : 12000u));
+			guard.finish(guard.until, 3, 3, 0, stats);
+		}
+		assert(stats.shortened == 1);
+		prime(35'000'000);
+		assert(guard.check(35'000'000, 81000, 3, 3, 0, false, true, stats, true));
+		guard.finish(35'008'000, 3, 0, 1, stats);
+		assert(!guard.failures && stats.shortened == 2);
+		prime(40'000'000);
+		assert(guard.check(40'000'000, 81000, 3, 3, 0, false, true, stats, true));
+		assert(guard.until == 40'061'000);
+		guard.restart_ports(1);
+		assert(!guard.failed_mask);
+	}
+	{
+		uwp_audio::stats counts{};
+		uwp_audio::port_history history;
+		for (unsigned i = 1; i <= 8; ++i) history.observe(i, true, true, false, counts);
+		for (unsigned i = 0; i < 500; ++i) history.observe(0, true, false, false, counts);
+		for (unsigned i = 1; i <= 8; ++i) history.observe(i, true, true, false, counts);
+		assert(counts.first_loops == 1 && counts.port_lag == 508 && !counts.other_loops);
+		history.observe(0, false, false, true, counts);
+		for (unsigned i = 1; i <= 8; ++i) history.observe(i, true, true, true, counts);
+		assert(!counts.other_loops);
+		for (unsigned i = 1; i <= 8; ++i) history.observe(i, true, true, true, counts);
+		assert(counts.other_loops == 1);
+		for (unsigned i = 0; i < 900; ++i) history.observe(42, true, true, true, counts);
+		assert(counts.other_loops == 1);
+	}
+	{
 		// A restored port has no recorded block times. Reused counters,
 		// gaps and wrap must not recover stamps from another lifetime.
 		uwp_audio::tag_history tags;

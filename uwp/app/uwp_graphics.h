@@ -111,6 +111,9 @@ namespace uwp_graphics
 		word skipped_draws{}, pipeline_requests{}, spare_jobs{};
 		bool queued{}, rgba{}, idle_overlay{};
 		us handoff_us{};
+		// Same flip as this recording. Timings cover host work, not GPU execution.
+		us setup_us{}, vertex_us{}, texture_us{}, draw_us{};
+		word submits{}, vertex_requests{}, vertex_misses{}, stream_splits{}, early_dense{};
 		word geometry_draws{}, geometry_passes{}, geometry_run{}, dense_splits{};
 		std::uint64_t geometry_units{}, geometry_peak{};
 		word host_upload_bytes{}, transfer_only_splits{};
@@ -187,7 +190,11 @@ namespace uwp_graphics
 		pipeline_budget pipelines{};
 		word remaining{}, pending{};
 		us previous_submit{}, previous_idle{};
-		word busy_frames{}, dense_frames{};
+		word busy_frames{}, dense_frames{}, stream_frames{};
+		// Repeated video-sized uploads can arrive in bursts interspersed
+		// with otherwise fast frames. Only arm on a late, busy stream. A
+		// sign-in pause, a FIFO stall or a reset idle counter cannot arm it.
+		static constexpr word stream_bytes = 3u << 20;
 
 		// A fast final readback does not mean recording the scene was fast.
 		// Use submission intervals only to open the existing target-change
@@ -197,6 +204,12 @@ namespace uwp_graphics
 			const us elapsed = now > previous_submit ? now - previous_submit : 0;
 			const bool busy = previous_submit && elapsed >= 43'000 && elapsed <= 125'000 &&
 				idle >= previous_idle && idle - previous_idle < elapsed / 3 && current.draws >= 384;
+			const bool streaming = previous_submit && elapsed >= 43'000 && elapsed <= 500'000 &&
+				idle >= previous_idle && idle - previous_idle < elapsed / 3 &&
+				current.draws >= 384 && current.host_upload_bytes >= stream_bytes;
+			if (streaming) stream_frames = 6;
+			else if (!elapsed || elapsed > 500'000 || idle < previous_idle) stream_frames = 0;
+			else if (stream_frames) --stream_frames;
 			previous_submit = now;
 			previous_idle = idle;
 			busy_frames = busy ? (busy_frames ? 2u : 1u) : 0;
@@ -260,9 +273,9 @@ namespace uwp_graphics
 			previous_stream = enabled && current.draws >= 384 && current.host_upload_bytes >= mixed_upload;
 			current = {};
 			submitted();
-			if (!enabled) remaining = 0;
+			if (!enabled) remaining = stream_frames = 0;
 			else if (late) remaining = 8;
-			else if (busy_frames >= 2 && remaining < 3) remaining = 3;
+			else if ((busy_frames >= 2 || stream_frames) && remaining < 3) remaining = 3;
 			else if (remaining) --remaining;
 		}
 
@@ -300,9 +313,18 @@ namespace uwp_graphics
 			upload_bytes = bytes >= large_upload - upload_bytes ? large_upload : upload_bytes + bytes;
 		}
 
+		// Spend at most one existing upload slot on a completed stream
+		// copy. Require fresh bytes on this recording, even after a DMA
+		// reset. Do not split a small upload on a cold or light frame.
+		bool stream_ready() const
+		{
+			return stream_frames && previous_stream && upload_bytes >= stream_bytes &&
+				upload_bytes < large_upload && !current.batches;
+		}
+
 		bool upload_ready(bool allow_transfer_only = false) const
 		{
-			return upload_bytes == large_upload && current.batches < 2 &&
+			return (upload_bytes == large_upload || stream_ready()) && current.batches < 2 &&
 				(pending || (allow_transfer_only && !current.transfer_only_splits));
 		}
 
@@ -328,6 +350,7 @@ namespace uwp_graphics
 		bool at_upload_boundary(bool allow_transfer_only = false)
 		{
 			if (!upload_ready(allow_transfer_only)) return false;
+			if (stream_ready()) ++current.stream_splits;
 			++current.large_splits;
 			return submit_upload();
 		}

@@ -542,7 +542,7 @@ namespace uwp_diagnostics
 			uwp_gameplay::row counts{};
 			const auto width = std::count(s.begin(), s.end(), ',') + 1;
 			if (width != 30 && width != 42 && width != 60 && width != 78 && width != 92 &&
-				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != 256 && width != 288 && width != 320 && width != 360 && width != 365 && width != static_cast<int>(counts.size())) return false;
+				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != 256 && width != 288 && width != 320 && width != 360 && width != 365 && width != 402 && width != static_cast<int>(counts.size())) return false;
 			for (number j = 0; j < static_cast<number>(width); ++j)
 			{
 				const number max = j == 4 || j == 5 ? 1000 : j == 24 ? 250 : j == 25 || j == 30 || j == 55 ? 1 :
@@ -591,11 +591,16 @@ namespace uwp_diagnostics
 				counts[345] > counts[72] || counts[346] > counts[1] || counts[347] < counts[331] ||
 				counts[348] < counts[325] || counts[349] < counts[326] || counts[349] > counts[348] ||
 				counts[356] > counts[357])) return false;
-			if (width == 402 && (counts[375] > counts[72] || counts[376] > counts[72] || counts[377] > counts[72] ||
+			if (width >= 402 && (counts[375] > counts[72] || counts[376] > counts[72] || counts[377] > counts[72] ||
 				counts[378] > counts[377] || counts[379] > 31 || counts[381] > counts[1] || counts[382] > counts[381] ||
 				counts[382] > counts[2] || counts[385] > counts[2] || counts[386] > counts[2] ||
 				counts[395] > 7 || counts[396] > 31 || counts[401] > 375)) return false;
-			const bool tail = width == 402 && counts[29] == 4;
+			if (width == 433 && (counts[416] > counts[377] || counts[417] > counts[344] ||
+				counts[420] > 750 || counts[421] > counts[2] || counts[423] > counts[3])) return false;
+			if (width == 433)
+				for (unsigned i = 424; i < 432; ++i)
+					if (counts[i] > counts[2]) return false;
+			const bool tail = width >= 402 && counts[29] == 4;
 			return counts[0] >= (tail ? 1u : 5000u) && counts[1] >= (tail ? 1u : 2u) && counts[3] <= counts[2] && counts[2] <= counts[1] &&
 				counts[4] <= counts[5] && (counts[26] == 720 || counts[26] == 1080) &&
 				counts[27] <= counts[2] && counts[28] <= counts[2] && counts[29] != 0 &&

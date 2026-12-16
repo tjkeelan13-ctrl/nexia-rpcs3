@@ -4,6 +4,10 @@
 
 int main(int argc, char**)
 {
+	uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::joining;
+	assert(uwp_diagnostics::exit_status(6) == 86);
+	uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::running;
+	assert(uwp_diagnostics::exit_status(6) == 6);
 	using namespace uwp_diagnostics;
 	using namespace uwp_trace_upload;
 	constexpr std::string_view id = "ab12fedc000000000000000000000000";

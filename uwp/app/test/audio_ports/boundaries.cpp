@@ -122,6 +122,7 @@ struct cell_audio_thread
 	std::array<audio_port, 8> ports{};
 #if defined(TEST_PORT_HANDOFF) && !defined(TEST_PREVIOUS)
 	std::array<uwp_audio::tag_history, AUDIO_PORT_COUNT> m_uwp_tags{};
+	std::array<uwp_audio::port_history, AUDIO_PORT_COUNT> m_uwp_history{};
 #endif
 	struct
 	{

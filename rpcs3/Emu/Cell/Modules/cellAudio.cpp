@@ -1177,6 +1177,7 @@ void cell_audio_thread::operator()()
 		if (cfg.uwp_recovery_enabled)
 		{
 			uwp_audio::totals.queue_us.fetch_add(depth, std::memory_order_relaxed);
+			uwp_audio::record_delay(uwp_audio::totals.queue_peak, depth);
 			uwp_audio::totals.queue_samples.fetch_add(1, std::memory_order_relaxed);
 			if (media.active)
 			{
@@ -1319,6 +1320,7 @@ void cell_audio_thread::operator()()
 					partial_write = {};
 					output_gate = {};
 					repeats.reset();
+					for (auto& history : m_uwp_history) history.reset();
 					previous_missing = 0;
 					restarted = 0;
 					uwp_pacing::update_audio(0, false);
@@ -1412,6 +1414,8 @@ void cell_audio_thread::operator()()
 			if (m_uwp_starts_seen)
 			{
 				restarted |= m_uwp_starts_seen;
+				for (u32 i = 0; i < AUDIO_PORT_COUNT; ++i)
+					if (m_uwp_starts_seen & (1u << i)) m_uwp_history[i].reset();
 				writers.restart_ports(m_uwp_starts_seen);
 				previous_missing &= ~m_uwp_starts_seen;
 				media.missing &= ~m_uwp_starts_seen;
@@ -1679,6 +1683,9 @@ void cell_audio_thread::operator()()
 			if (cfg.uwp_recovery_enabled && untouched == active_ports && !g_cfg.audio.disable_sampling_skip)
 			{
 				if (cfg.uwp_lbp_media && !consume_empty_ports(timestamp)) continue;
+				// A whole missing block never enters mix(). Break any
+				// per-port sequence before consuming the next real audio.
+				for (auto& history : m_uwp_history) history.reset();
 				finish_media(0);
 				finish_grace(0, timestamp);
 				++uwp_audio::totals.empty_blocks;
@@ -2034,6 +2041,7 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 		// cellAudioSetPortLevel holds the same mutex. A block needs only one load.
 		// Attribute activity by active port order, without storing samples.
 		const bool other = ordinal++ != 0;
+		uwp_audio::port_key signature;
 		bool has_audio = false, center_used = false;
 		bool sides = false, bass = false, muted_input = false;
 		bool front = false, center_active = false, different = false;
@@ -2101,7 +2109,11 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 				const float left  = scaled(buf[in + 0]);
 				const float right = scaled(buf[in + 1]);
 #ifdef RPCS3_UWP
-				if (cfg.uwp_lbp_media) measure_front(left, right);
+				if (cfg.uwp_lbp_media)
+				{
+					measure_front(left, right);
+					signature.sample(in / 2, left, right);
+				}
 #endif
 				out_buffer[out + 0] += left;
 				out_buffer[out + 1] += right;
@@ -2125,6 +2137,7 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 #ifdef RPCS3_UWP
 				if (cfg.uwp_lbp_media)
 				{
+					signature.sample(in / 8, left, right);
 					if (!sides) sides = std::abs(side_left) > 0.0001f || std::abs(side_right) > 0.0001f ||
 						std::abs(rear_left) > 0.0001f || std::abs(rear_right) > 0.0001f;
 					if (!bass) bass = std::abs(low_freq) > 0.0001f;
@@ -2227,6 +2240,8 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 		{
 			if (center_used) ++uwp_audio::totals.center_blocks;
 			const bool supplied = !(m_uwp_missing_mask & (1u << port.number));
+			m_uwp_history[port.number].observe(signature.key, supplied && port.num_channels != 0,
+				front && has_audio, other, uwp_audio::totals);
 			if (supplied && has_audio)
 			{
 				if (front) uwp_audio::totals.front_active.fetch_add(1, std::memory_order_relaxed);

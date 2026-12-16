@@ -2290,6 +2290,8 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 				!RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested) &&
 				vk::is_renderpass_open(*m_current_command_buffer))
 			{
+				if (m_uwp_geometry.front_loaded(m_uwp_graphics.current, m_uwp_graphics.dense_frames, m_uwp_graphics.remaining))
+					++m_uwp_graphics.current.early_dense;
 				++m_uwp_graphics.current.dense_splits;
 				flush_command_queue();
 			}

@@ -480,6 +480,7 @@ public:
 	void prepare_lbp_port(audio_port& port, bool clear);
 	// Transient history, deliberately outside the bitwise-serialized port.
 	std::array<uwp_audio::tag_history, AUDIO_PORT_COUNT> m_uwp_tags{};
+	std::array<uwp_audio::port_history, AUDIO_PORT_COUNT> m_uwp_history{};
 
 	// Written and read exclusively by the mixer during the same tag check.
 	u32 m_uwp_open_mask{}, m_uwp_sound_mask{};

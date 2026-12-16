@@ -1233,6 +1233,34 @@ static void test_upload_boundaries()
 
 int main()
 {
+	{
+		using scheduler = uwp_graphics::scheduler;
+		scheduler s;
+		const auto copy = scheduler::upload_type::plain;
+		const auto point = scheduler::upload_point::before_draw;
+		s.observe_submission(1000, 0);
+		s.current.draws = 1100;
+		s.uploaded(1, 7372800, copy);
+		assert(!s.upload_ready(true));
+		s.observe_submission(317750, 0);
+		s.next_frame(true, false);
+		s.uploaded(2, 3686400, copy);
+		assert(s.stream_ready() && s.upload_ready(true) && !s.upload_ready());
+		assert(!s.at_closed_upload(2, point, true, true));
+		assert(s.at_closed_upload(2, point, true, false));
+		assert(s.current.stream_splits == 1 && s.current.transfer_only_splits == 1);
+		s.uploaded(3, 3686400, copy);
+		assert(!s.stream_ready());
+		s.current.draws = 1200;
+		s.observe_submission(590000, 100);
+		s.next_frame(true, false);
+		s.uploaded(4, 3686400, copy);
+		assert(!s.at_closed_upload(5, point, true, false) && !s.stream_ready());
+		s.observe_submission(1100000, 200);
+		assert(!s.stream_frames);
+		s.next_frame(false, true);
+		assert(!s.active() && !s.stream_ready());
+	}
 	test_upload_boundaries();
 	test_sampler_checks();
 	test_spu_images();

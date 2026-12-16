@@ -272,6 +272,7 @@ namespace uwp_audio
 		std::atomic<u32_t> tag_hits{}, tag_corrections{}, repeat_blocks{};
 		std::atomic<u32_t> tag_correction_peak{}, repeat_peak{};
 		std::atomic<u32_t> phrase_repeats{}, phrase_lag{};
+		std::atomic<u32_t> first_loops{}, other_loops{}, port_lag{}, queue_peak{};
 		std::atomic<u32_t> pcm_ready{}, pcm_taken{}, pcm_errors{}, pcm_empty{};
 		std::atomic<bool> stretching{}, recovery{};
 		void output(u32_t requested, u32_t supplied, u32_t rate)
@@ -372,6 +373,61 @@ namespace uwp_audio
 			size = count;
 			mask = supplied;
 			run = 0;
+		}
+	};
+
+	// One changing voice may loop under unrelated music. Sample a few
+	// already scaled front channels on the mixing thread, before summing.
+	// No PCM, signatures, channel indices or guest identifiers leave it.
+	struct port_key
+	{
+		u32_t key = 2166136261u;
+		void sample(u32_t frame, float left, float right)
+		{
+			if (frame & 15u) return;
+			u32_t a{}, b{};
+			std::memcpy(&a, &left, sizeof(a));
+			std::memcpy(&b, &right, sizeof(b));
+			key = (((key ^ a) * 16777619u) ^ b) * 16777619u;
+		}
+	};
+
+	struct port_history
+	{
+		static constexpr u32_t span = 8, max_lag = 750, capacity = span + max_lag;
+		std::array<u32_t, capacity> keys{};
+		// Direct lookup gives a fixed cost even at maximum port count.
+		std::array<u32_t, 512> last{};
+		u32_t cursor{}, active{};
+
+		void reset()
+		{
+			if (cursor) last.fill(0);
+			cursor = active = 0;
+		}
+
+		void observe(u32_t key, bool supplied, bool sound, bool other, stats& out)
+		{
+			if (!supplied || cursor == UINT32_MAX) reset();
+			if (!supplied) return;
+			keys[cursor % capacity] = sound ? key : 0;
+			++cursor;
+			if (!sound) { active = 0; return; }
+			active = (std::min)(active + 1, span);
+			auto& slot = last[(key ^ (key >> 16)) & 511u];
+			const auto prior = slot;
+			slot = cursor;
+			const auto lag = cursor - prior;
+			if (active < span || prior < span || lag < span || lag > max_lag) return;
+			for (u32_t i = 1; i <= span; ++i)
+			{
+				const auto value = keys[(cursor - i) % capacity];
+				if (!value || value != keys[(prior - i) % capacity]) return;
+				for (u32_t j = 1; j < i; ++j)
+					if (value == keys[(cursor - j) % capacity]) return;
+			}
+			(other ? out.other_loops : out.first_loops).fetch_add(1, std::memory_order_relaxed);
+			record_peak(out.port_lag, lag);
 		}
 	};
 

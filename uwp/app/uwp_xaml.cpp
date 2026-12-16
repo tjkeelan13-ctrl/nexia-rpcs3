@@ -11,6 +11,7 @@
 
 #include "stdafx.h"
 #include "uwp_xaml.h"
+#include "uwp_diagnostics.h"
 #include "uwp_frame_timing.h"
 #include "uwp_profiles.h"
 #include "uwp_frontend.h"
@@ -1895,6 +1896,7 @@ namespace uwp_xaml
 			// The user confirmed "Stop game": drop the pause menu, stop the emulation.
 			void after_stop_chosen()
 			{
+				uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::confirmed;
 				pause_open = false;
 				set_visible(pause_layer, false);
 				uwp_frontend::screen_close(); // a trophies / friends / save state list over it

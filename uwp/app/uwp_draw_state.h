@@ -99,6 +99,16 @@ namespace uwp_draw
 			if (pass_draws > frame.geometry_run) frame.geometry_run = pass_draws;
 		}
 
+		// A sustained high-geometry pass can end before draw 2048.
+		// Start its first chunk earlier, never add a third split. Units
+		// and draws must both come from this command recording.
+		template<typename Frame>
+		bool front_loaded(const Frame& frame, unsigned dense_frames, unsigned late) const
+		{
+			return late && dense_frames >= 2 && !frame.dense_splits && !feedback &&
+				draws >= 1024 && units >= (320u << 10) && draws < 2048;
+		}
+
 		// The usual target-change budget cannot start GPU work during
 		// a long pass. Allow at most two additional submissions in dense
 		// scenes that were already late, or an exceptional single batch.
@@ -107,6 +117,7 @@ namespace uwp_draw
 		bool ready(const Frame& frame, unsigned dense_frames, unsigned late) const
 		{
 			constexpr std::uint64_t large = 4u << 20;
+			if (front_loaded(frame, dense_frames, late)) return true;
 			if ((draws < 2048 && units < large) || feedback || frame.dense_splits >= 2) return false;
 			if (draws >= 8192 || units >= 4 * large) return true;
 			return late && (dense_frames >= 2 || units >= large);

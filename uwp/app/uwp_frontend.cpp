@@ -6052,8 +6052,10 @@ namespace uwp_frontend
 
 	void stop_game()
 	{
+		uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::queued;
 		g_host.run_on_main([]()
 		{
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::dispatched;
 			g_paused_by_menu = false;
 			ui_log.notice("UI: stopping the game from the pause menu");
 			Emu.GracefulShutdown(false, true);

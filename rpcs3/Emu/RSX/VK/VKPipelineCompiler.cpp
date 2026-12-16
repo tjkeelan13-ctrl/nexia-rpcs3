@@ -222,30 +222,9 @@ namespace vk
 		}
 	}
 
-	static void uwp_save_pipeline_cache(cache_save_state& session, bool background = false)
+	static void uwp_store_snapshot(cache_save_state& session, std::vector<u8>& data,
+		u64 start, u64 count, u64 got, bool background)
 	{
-		// Stop must wait for Vulkan access, but not for a slow drive. Close
-		// the race between observing an idle worker and starting its read.
-		std::unique_lock capture(session.capture);
-		if (background && session.stopping) return;
-		const auto start = get_system_time();
-		const u64 count = g_uwp_pipelines_created;
-		std::vector<u8> data;
-		session.set_phase(uwp_saver_getting);
-
-		uwp_snapshot(data, background ? driver_cache::legacy_limit : driver_cache::max_file);
-
-		if (data.empty())
-			return;
-
-		// Timed apart: most saves take 0.1-0.3 s, but some took 7 s, 34 s (F1) and 254 s (Portal 2, with
-		// the cache on a USB drive), and a stop waits for a save that is running. On 0.1.35.0 one write
-		// took 969 s (GTA V, 11 MB) and a Portal 2 stop waited 173 s+ on one, so write and rename are timed
-		// apart too. From here on only local copies are used: a stop may leave this thread writing.
-		const auto got = get_system_time();
-		session.set_phase(uwp_saver_checking);
-		capture.unlock();
-
 		// A warm start or a rebuilt pipeline is not evidence of new
 		// cache contents. Always compare every byte, then verify the file
 		// is still there. No hash pass, reread or change to disk format.
@@ -293,6 +272,47 @@ namespace vk
 		}
 		else
 			rsx_log.warning("UWP: pipeline cache update skipped, previous snapshot retained (%.0f ms)", (get_system_time() - got) / 1000.);
+	}
+
+	static void uwp_save_pipeline_cache(cache_save_state& session, bool background = false)
+	{
+		// Stop must wait for Vulkan access, but not for a slow drive. Close
+		// the race between observing an idle worker and starting its read.
+		std::unique_lock capture(session.capture);
+		if (background && session.stopping) return;
+		const auto start = get_system_time();
+		const u64 count = g_uwp_pipelines_created;
+		std::vector<u8> data;
+		session.set_phase(uwp_saver_getting);
+
+		uwp_snapshot(data, background ? driver_cache::legacy_limit : driver_cache::max_file);
+
+		if (data.empty())
+			return;
+
+		// Timed apart: most saves take 0.1-0.3 s, but some took 7 s, 34 s (F1) and 254 s (Portal 2, with
+		// the cache on a USB drive), and a stop waits for a save that is running. On 0.1.35.0 one write
+		// took 969 s (GTA V, 11 MB) and a Portal 2 stop waited 173 s+ on one, so write and rename are timed
+		// apart too. From here on only local copies are used: a stop may leave this thread writing.
+		const auto got = get_system_time();
+		session.set_phase(uwp_saver_checking);
+		capture.unlock();
+
+		// The normal final save used to run even the quota scan,
+		// write and rename synchronously during shutdown. Only the Vulkan
+		// snapshot requires this thread. Reuse the pending-path guard so
+		// a restart cannot race a second writer on the same scratch file.
+		if (!background && !session.local.empty() && g_pending_writes.size() < 4)
+		{
+			auto bytes = std::make_shared<std::vector<u8>>(std::move(data));
+			g_pending_writes.push_back({session.path, session.local, std::make_unique<cache_worker>("VK Final Cache",
+				[owner = g_cache_state, bytes, start, count, got]()
+				{
+					uwp_store_snapshot(*owner, *bytes, start, count, got, false);
+				})});
+			return;
+		}
+		uwp_store_snapshot(session, data, start, count, got, background);
 	}
 
 	static const char* uwp_saver_phase_name(u32 phase)

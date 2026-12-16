@@ -9,6 +9,8 @@ int main()
 	for (const auto* bad : {"", "v1.2.3.4", "1", "1.2.3", "1.02.3.4", "1.2.3.", "1..2.3", ".1.2.3", "1.2.3.-4", "1.2.3.4.5", "65536.0.0.0", "1.2.3.4/else"})
 		assert(!feed::parse_version(bad));
 	assert(feed::parse_version("65535.0.0.0"));
+	assert(feed::parse_version("1.4.0.0") > feed::parse_version("0.1.35.99"));
+	assert(feed::parse_version("1.4.0.1") > feed::parse_version("1.4.0.0"));
 	assert(feed::parse_version("0.1.35.100") > feed::parse_version("0.1.35.99"));
 
 	const std::string release = R"({"body":"\"tag_name\":\"v9.9.9.9\" \u003c", "assets":[{"name":"Microsoft.UI.Xaml.2.8.appx","size":3000,"state":"uploaded"},

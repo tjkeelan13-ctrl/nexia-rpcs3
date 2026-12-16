@@ -356,6 +356,19 @@ static void test_geometry()
 
 int main()
 {
+	{
+		uwp_graphics::frame frame{};
+		uwp_draw::geometry_batch batch{};
+		batch.units = 363000;
+		batch.draws = 1024;
+		assert(!batch.ready(frame, 1, 1) && !batch.ready(frame, 2, 0));
+		assert(batch.front_loaded(frame, 2, 1) && batch.ready(frame, 2, 1));
+		batch.feedback = true;
+		assert(!batch.ready(frame, 2, 1));
+		batch.feedback = false;
+		frame.dense_splits = 1;
+		assert(!batch.ready(frame, 2, 1));
+	}
 	test_index_binding();
 	test_geometry();
 	test_boundaries();

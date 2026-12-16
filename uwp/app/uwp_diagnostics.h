@@ -51,6 +51,15 @@ namespace uwp_diagnostics
 	// Low nibble is the current phase (0 idle). Generation bits above
 	// the phase are local only and must never be included in a report.
 	inline std::atomic<unsigned> saver_phase{};
+	// Independent of the Vulkan saver. Both phases fit in one byte
+	// in the numeric gap report. No thread names or addresses.
+	enum class exit_step : unsigned { running, confirmed, queued, dispatched, stopping, joining, joined,
+		final_queue, cleanup, objects, memory, jit, reset, callback, reports };
+	inline std::atomic<exit_step> shutdown_step{exit_step::running};
+	inline unsigned exit_status(unsigned saver)
+	{
+		return (saver & 15u) | (static_cast<unsigned>(shutdown_step.load(std::memory_order_relaxed)) << 4);
+	}
 	// The per-session rsx_queue_busy flag can outlast the actual retry.
 	inline counter event_retries{};
 	struct event_retry

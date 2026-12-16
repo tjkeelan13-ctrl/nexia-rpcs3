@@ -30,6 +30,7 @@ namespace uwp_continuity
 	}
 	struct counters
 	{
+		std::atomic<word> shortened{};
 		std::array<std::atomic<word>, size> n{};
 		void add(unsigned index, word amount = 1)
 		{
@@ -236,6 +237,20 @@ namespace uwp_continuity
 		}
 		us opened{}, until{};
 		bool probed{}, held{};
+		// Whole-port holes can be waiting for the next index, even if
+		// the preceding run had supplied hundreds of blocks. Learn only
+		// from repeated long, completely fruitless polling waits. Never
+		// shorten a partial mix, a new port's grace or a first miss.
+		word failed_mask{}, failures{};
+		us last_failure{};
+		bool whole_poll{}, shortened{};
+
+		void forget_failures()
+		{
+			failed_mask = failures = 0;
+			last_failure = 0;
+			whole_poll = shortened = false;
+		}
 
 		// Port numbers are reused across movie segments. Never attribute
 		// another clip's sound or backoff to this writer.
@@ -243,6 +258,7 @@ namespace uwp_continuity
 		{
 			for (unsigned i = 0; i < port_count; ++i)
 				if (started & (1u << i)) lanes[i] = {};
+			if (started) forget_failures();
 			first_active &= ~started;
 			first_missing &= ~started;
 			protect &= ~started;
@@ -323,6 +339,14 @@ namespace uwp_continuity
 				short_probe = index_driven && !onset_only && alone && !proven;
 				us limit = short_probe ? 1'500 : (pending || whole || established) ? 120'000 : 32'000;
 				if (onset_only) limit = std::min<us>(queued - floor, 60'000);
+				whole_poll = index_driven && !single && whole && !onset_only && (active & (active - 1)) &&
+					!(ahead & active) && watched;
+				if (whole_poll && failed_mask == active && failures >= 2 && now >= last_failure &&
+					now - last_failure <= 30'000'000 && limit > 12'000 && queued > 32'000)
+				{
+					limit = 12'000;
+					shortened = true;
+				}
 				opened = now;
 				until = now + std::min(limit, queued - 20'000);
 			}
@@ -348,6 +372,16 @@ namespace uwp_continuity
 			if (held)
 			{
 				const auto elapsed = static_cast<word>(std::min<us>(now >= opened ? now - opened : 0, 1'000'000));
+				if (shortened) stats.shortened.fetch_add(1, std::memory_order_relaxed);
+				if (same && (returned || (whole_poll && holes != active))) forget_failures();
+				else if (same && whole_poll && holes == active && !ready_successor &&
+					(elapsed >= 30'000 || (shortened && elapsed >= 12'000)))
+				{
+					const bool recent = failed_mask == active && now >= last_failure && now - last_failure <= 30'000'000;
+					failures = recent ? std::min(2u, failures + 1) : 1u;
+					failed_mask = active;
+					last_failure = now;
+				}
 				stats.add(waited);
 				stats.add(spent_us, elapsed);
 				stats.peak(peak_us, elapsed);
@@ -412,7 +446,7 @@ namespace uwp_continuity
 			if (masked) stats.add(lost_over_music);
 			first_active = first_missing = protect = watched = 0;
 			opened = until = 0;
-			probed = held = short_probe = false;
+			probed = held = short_probe = whole_poll = shortened = false;
 		}
 	};
 }

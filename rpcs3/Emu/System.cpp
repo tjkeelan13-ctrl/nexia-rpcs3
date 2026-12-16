@@ -3757,6 +3757,9 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 	// Enable logging
 	rpcs3::utils::configure_logs(true);
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::stopping;
+#endif
 	sys_log.notice("Stopping emulator...");
 
 	const bool continuous_savestate_mode = savestate && !g_cfg.savestate.suspend_emu;
@@ -3874,6 +3877,9 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			*closed_sucessfully = true;
 		}));
 
+#ifdef RPCS3_UWP
+		uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::joining;
+#endif
 		// Join threads
 		for (const auto& [type, data] : *g_fxo)
 		{
@@ -3883,6 +3889,9 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			}
 		}
 
+#ifdef RPCS3_UWP
+		uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::joined;
+#endif
 		for (const auto& spu : save_stage.paused_spus)
 		{
 			if (spu.first->pc != spu.second || spu.first->unsavable)
@@ -4319,22 +4328,37 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 
 		set_progress_message("Resetting Objects");
 
+#ifdef RPCS3_UWP
+		uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::final_queue;
+#endif
 		// Final termination from main thread (move the last ownership of join thread in order to destroy it)
 		CallFromMainThread([join_thread = std::move(join_thread), reset_emu_state, verbose_message, stop_watchdog, init_mtx, allow_autoexit, return_to_big_picture_mode, this]()
 		{
+#ifdef RPCS3_UWP
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::cleanup;
+#endif
 			cpu_thread::cleanup();
 
 			lv2_obj::cleanup();
 
+#ifdef RPCS3_UWP
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::objects;
+#endif
 			g_fxo->reset();
 
 			sys_log.notice("Objects cleared...");
 
+#ifdef RPCS3_UWP
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::memory;
+#endif
 			vm::close();
 
 			*stop_watchdog = thread_state::finished;
 			static_cast<void>(init_mtx->reset());
 
+#ifdef RPCS3_UWP
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::jit;
+#endif
 			jit_runtime::finalize();
 
 			perf_stat_base::report();
@@ -4365,6 +4389,9 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			m_stop_ctr++;
 			m_stop_ctr.notify_all();
 
+#ifdef RPCS3_UWP
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::reset;
+#endif
 			// Boot arg cleanup (preserved in the case restarting)
 			reset_emu_state();
 
@@ -4389,6 +4416,9 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 				};
 			}
 
+#ifdef RPCS3_UWP
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::callback;
+#endif
 			g_emu_callbacks.on_stop();
 
 			// Always Enable display sleep, not only if it was prevented.

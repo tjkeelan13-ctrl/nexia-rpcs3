@@ -9,6 +9,28 @@
 int main()
 {
 	{
+		using namespace uwp_gameplay;
+		window probe{};
+		counters start{}, mid{}, end{};
+		start.rsx.time = 1000;
+		mid.rsx.time = 317750;
+		mid.rsx.graphics.texture_us = 178000;
+		mid.rsx.graphics.host_upload_bytes = 7372800;
+		mid.rsx.graphics.geometry_draws = 1100;
+		mid.mixed = 59;
+		end.rsx.time = 330000;
+		end.rsx.graphics.geometry_draws = 7328;
+		end.rsx.graphics.early_dense = 1;
+		end.rsx.graphics.stream_splits = 1;
+		end.mixed = mid.mixed;
+		probe.add(316600, 168, 502, start, mid);
+		probe.add(600000, 586000, 900, mid, end);
+		const auto& r = probe.data;
+		assert(r[402] == 316750 && r[405] == 178000 && r[407] == 1100 && r[409] == 7372800);
+		assert(r[324] == 7328 && r[63] == 586000 && r[416] == 1 && r[417] == 1);
+		assert(r[423] == 1 && r[426] == 1 && r[430] == 1 && r[431] == 1);
+	}
+	{
 		using namespace uwp_guest_trace;
 		recorder trace;
 		trace.begin();
@@ -586,6 +608,10 @@ int main()
 		now.tag_corrections = 1;
 		now.tag_correction_peak = 68'968;
 		now.repeat_blocks = now.repeat_peak = 3;
+		now.first_loops = 3;
+		now.other_loops = 2;
+		now.port_lag = 501;
+		now.queue_peak = 91234;
 		now.phrase_repeats = 8;
 		now.phrase_lag = 187;
 		now.front_active = 15;
@@ -605,11 +631,12 @@ int main()
 		assert(saved[376] == 1 && saved[379] == 2 && saved[380] == 6000 && saved[381] == 1 && saved[382] == 1);
 		assert(saved[383] == 9 && saved[384] == 7100 && saved[385] == 1 && saved[386] == 1);
 		assert(saved[387] == 20000 && saved[395] == 4 && saved[396] == 31);
+		assert(saved[418] == 3 && saved[419] == 2 && saved[420] == 501 && saved[421] == 1 && saved[422] == 91234);
 		assert(saved[400] == 8 && saved[401] == 187);
 		assert(saved[397] == 15 && saved[398] == 4 && saved[399] == 14);
 		auto encode_short = [&](row r) { return encode_gameplay(id, "0.1.35.99", r); };
 		assert(valid(encode_short(saved)));
-		for (const auto& [key,value] : {std::pair{29, 2}, {378, 1}, {379, 32}, {381, 3}, {382, 2}, {385, 2}, {386, 2}, {395, 8}, {396, 32}, {401, 376}})
+		for (const auto& [key,value] : {std::pair{29, 2}, {378, 1}, {379, 32}, {381, 3}, {382, 2}, {385, 2}, {386, 2}, {395, 8}, {396, 32}, {401, 376}, {416, 1}, {417, 1}, {420, 751}, {421, 2}, {423, 1}, {426, 2}})
 		{
 			auto invalid = saved;
 			invalid[key] = value;
@@ -629,7 +656,7 @@ int main()
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
 	assert(sync[317] == 2 && !sync[319]);
-	for (unsigned trailing : {37, 5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	for (unsigned trailing : {31, 37, 5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
 	{
 		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));

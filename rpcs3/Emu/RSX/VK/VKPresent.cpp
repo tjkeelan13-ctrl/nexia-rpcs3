@@ -1227,6 +1227,18 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, present_layout, subresource_range);
 	}
 
+#ifdef RPCS3_UWP
+	// info belongs to the flip being submitted, unlike the live stats
+	// that may already have been reset for the next RSX frame.
+	auto& times = m_uwp_graphics.current;
+	times.setup_us = info.stats.setup_time;
+	times.vertex_us = info.stats.vertex_upload_time;
+	times.texture_us = info.stats.textures_upload_time;
+	times.draw_us = info.stats.draw_exec_time;
+	times.submits = static_cast<u32>(info.stats.submit_count);
+	times.vertex_requests = static_cast<u32>(info.stats.vertex_cache_request_count);
+	times.vertex_misses = static_cast<u32>(info.stats.vertex_cache_miss_count);
+#endif
 	queue_swap_request();
 
 	m_ctx->stats.flip_time = m_profiler.duration();

@@ -140,7 +140,7 @@ namespace uwp_diagnostics
 				session, number(hit.kind), hit.gap_ms, episode, age(boot), count, faults & report_mask,
 				age(o.stamps.main), age(o.stamps.overlay), age(o.stamps.present), number(o.stamps.shell & 7u),
 				age(o.stamps.shell >> 3), o.work.used_mib, o.work.limit_mib, o.waits, number(o.fence), number(o.flush),
-				o.saver, o.built, o.loaded, o.gated, o.busy, o.packets, o.decoded, o.output, o.errors,
+				exit_status(o.saver), o.built, o.loaded, o.gated, o.busy, o.packets, o.decoded, o.output, o.errors,
 				o.prepared, o.queued, o.optimized, uwp_spu::live_pending.load(), active_spu,
 				uwp_spu::live_deferred.load(), uwp_spu::live_stall_deferred.load(),
 				gfx.active, gfx.peak, gfx.oldest_ms, gfx.longest_ms, gfx.completed, gfx.deferred, gfx.queued, gfx.peak_queued,
