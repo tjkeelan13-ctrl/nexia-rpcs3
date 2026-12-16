@@ -1,7 +1,10 @@
 #pragma once
 
 #include "uwp_gameplay.h"
+#include "uwp_rsx_transfer.h"
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -9,6 +12,20 @@
 
 namespace uwp_present
 {
+	// A wait can cross timeout slices. Cover the whole readback through
+	// publication so the shell never mistakes a retry for a new idle frame.
+	inline std::atomic<unsigned> pending_readbacks{};
+
+	// Only consulted for a previously presented serial. While its
+	// replacement is underway, keep the compositor's copy instead of
+	// uploading stale pixels into the same busy adapter. A safety refresh
+	// still probes Present for device loss if the readback stops progressing.
+	inline constexpr bool hold_picture(std::chrono::steady_clock::duration age, bool playing, bool pending)
+	{
+		return age < std::chrono::seconds(1) ||
+			(playing && pending && age < std::chrono::seconds(5));
+	}
+
 	struct frame
 	{
 		std::uint32_t image, width, height;
@@ -119,6 +136,7 @@ namespace uwp_present
 	template <typename Wait, typename Copy>
 	auto readback(Wait wait, Copy copy)
 	{
+		uwp_rsx::activity busy(pending_readbacks);
 		const auto status = wait();
 		if (status == 0) copy();
 		return status;

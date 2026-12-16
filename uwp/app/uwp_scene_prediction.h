@@ -29,8 +29,8 @@ namespace uwp_shader
 		std::unordered_map<id, unsigned> index;
 		std::unordered_set<id> seen;
 		unsigned restored{}, seeded{};
-		unsigned cursor{}, seek{}, matched{}, gaps{};
-		bool locked = false;
+		unsigned cursor{}, seek{}, alternate{}, gaps{};
+		bool matched = false, locked = false;
 		void append(id token)
 		{
 			if (route.size() < capacity && index.try_emplace(token, static_cast<unsigned>(route.size())).second)
@@ -119,18 +119,26 @@ namespace uwp_shader
 			if (it == index.end())
 			{
 				append(token);
-				if (++gaps >= 8) { locked = false; matched = 0; }
+				if (++gaps >= 8) { locked = matched = false; alternate = 0; }
 				return;
 			}
 			gaps = 0;
 			const unsigned pos = it->second;
-			if (matched && pos >= cursor && pos - cursor < ahead)
+			const auto nearby = [pos](unsigned start) { return pos >= start && pos - start < ahead; };
+			const bool confirmed = alternate && nearby(alternate);
+			if (!confirmed && !nearby(cursor))
 			{
-				locked = true;
-				++matched;
+				if (!returning && !alternate && locked && pos < cursor && cursor - pos <= 8) return;
+				// A reused material can be hundreds of positions behind the
+				// current shot. Pause speculative links and retain the current
+				// neighborhood until another distinct key confirms the jump.
+				// Store the NEXT expected position so 0 is always unambiguous.
+				alternate = pos + 1;
+				return;
 			}
-			else if (!returning && locked && pos < cursor && cursor - pos <= 8) return;
-			else { locked = false; matched = 1; }
+			locked = matched || confirmed;
+			matched = true;
+			alternate = 0;
 			cursor = pos + 1;
 			seek = cursor;
 		}
@@ -164,7 +172,7 @@ namespace uwp_shader
 				seek = it->second;
 		}
 
-		bool pending() const { return locked && seek < route.size() && seek < cursor + ahead; }
+		bool pending() const { return locked && !alternate && seek < route.size() && seek < cursor + ahead; }
 		template<typename Missing>
 		id next(Missing missing)
 		{

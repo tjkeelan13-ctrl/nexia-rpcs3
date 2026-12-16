@@ -7,6 +7,7 @@
 #include "vkutils/ex.h"
 
 #include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 #include <variant>
@@ -118,6 +119,9 @@ namespace vk
 			VkShaderModule m_handle = VK_NULL_HANDLE;
 			std::string m_source;
 			std::vector<u32> m_compiled;
+#ifdef RPCS3_UWP
+			std::shared_ptr<const std::vector<u32>> m_cached_words;
+#endif
 
 		public:
 			shader() = default;

@@ -378,4 +378,71 @@ namespace uwp_rsx
 			if (result != timeout || n == dma_attempts) return result;
 		}
 	}
+
+	// The transfer worker and the RSX can both finish waits during a frame.
+	// Keep duration and attempt count in one atomic sample. On a tie retain
+	// the larger attempt count, including a wait below clock resolution.
+	struct dma_wait_peak
+	{
+		std::atomic<std::uint64_t> sample{};
+
+		void record(std::uint64_t us, unsigned attempts)
+		{
+			const auto value = ((us > UINT32_MAX ? UINT32_MAX : us) << 32) | attempts;
+			auto prev = sample.load(std::memory_order_relaxed);
+			while (value > prev && !sample.compare_exchange_weak(prev, value, std::memory_order_relaxed)) {}
+		}
+
+		void take(std::uint32_t& us, std::uint32_t& attempts)
+		{
+			const auto value = sample.exchange(0, std::memory_order_relaxed);
+			us = static_cast<std::uint32_t>(value >> 32);
+			attempts = static_cast<std::uint32_t>(value);
+		}
+	};
+
+	// One pair per texture cache. Report waits to the first submission
+	// after they complete, independently of the display worker's fence.
+	struct dma_timing
+	{
+		dma_wait_peak event, submit;
+
+		template<typename Frame>
+		void collect(Frame& frame)
+		{
+			event.take(frame.dma_event_us, frame.dma_event_attempts);
+			submit.take(frame.dma_submit_us, frame.dma_submit_attempts);
+		}
+	};
+
+	template<typename Result, typename Wait, typename Report, typename Clock>
+	Result timed_dma(Result timeout, Wait wait, Report report, Clock clock, dma_wait_peak* peak)
+	{
+		if (!peak) return await_dma(timeout, wait, report);
+		std::uint64_t us = 0;
+		unsigned attempts = 0;
+		const Result status = await_dma(timeout, [&]
+		{
+			++attempts;
+			const auto start = clock();
+			const auto result = wait();
+			const auto end = clock();
+			if (end > start)
+			{
+				const auto elapsed = end - start;
+				us = elapsed >= UINT32_MAX - us ? UINT32_MAX : us + elapsed;
+			}
+			return result;
+		}, report);
+		peak->record(us, attempts);
+		return status;
+	}
+
+	// Prefer a fallback over a cache hit over a surface for stereo. This
+	// observes the final lookup after all pitch checks, never controls them.
+	constexpr unsigned display_path(unsigned previous, bool surface, bool resolved)
+	{
+		const unsigned source = !resolved ? 3u : surface ? 1u : 2u;
+		return previous > source ? previous : source;
+	}
 }

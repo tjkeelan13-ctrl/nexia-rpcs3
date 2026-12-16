@@ -240,6 +240,7 @@ protected:
 	uwp_shader::scene_plan m_plan;
 	std::unordered_map<u64, warm_recipe> m_recipes;
 	std::weak_ptr<uwp_work::draw_demand> m_prediction;
+	u64 m_prediction_hint{};
 	unsigned m_cooldown{};
 	// Node addresses survive unordered_map rehash. Pending nodes are
 	// excluded from eviction and are removed here on publication.
@@ -494,6 +495,13 @@ public:
 				{
 					++m_plan.reclaims;
 					m_plan.from_preload += it->second.preloaded;
+					// Only the exact recipe above may supersede a prediction.
+					// The demand always gets its own normal publication path.
+					if (hint == m_prediction_hint)
+					{
+						if (auto prediction = m_prediction.lock())
+							prediction->superseded.store(true, std::memory_order_release);
+					}
 				}
 				if (allow_notification) m_plan.observe(hint, true);
 			}
@@ -656,6 +664,7 @@ public:
 		auto job = std::make_shared<uwp_work::draw_demand>();
 		job->speculative = true;
 		m_prediction = job;
+		m_prediction_hint = token;
 		// Keep one job at a time. Only shorten the delay when a matching
 		// scene is about to need the result. Live work still wins admission.
 		m_cooldown = m_plan.rank(token) > uwp_shader::scene_plan::retain - 32 ? 0u : 3u;
@@ -722,6 +731,7 @@ public:
 		m_expiry = {};
 		m_recipes.clear();
 		m_prediction.reset();
+		m_prediction_hint = 0;
 		m_plan = {};
 		m_cooldown = 0;
 #endif

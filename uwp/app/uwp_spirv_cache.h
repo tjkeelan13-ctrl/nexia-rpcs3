@@ -18,6 +18,7 @@ namespace uwp_shader
 	// drive, save directory or shader path is used to find these files.
 	inline std::string spirv_root, spirv_abi;
 	inline std::atomic<std::uint32_t> spirv_hits{}, spirv_misses{}, spirv_added{}, spirv_invalid{};
+	inline std::atomic<std::uint32_t> spirv_full{}, spirv_rejected{}, spirv_duplicate{}, spirv_bytes{};
 
 	inline std::string spirv_path(std::string_view root, std::string_view title)
 	{
@@ -28,8 +29,8 @@ namespace uwp_shader
 	}
 
 	// Cache only glslang output. Driver modules, Vulkan handles, descriptors
-	// and shader bindings are recreated normally. A single private pack is
-	// read before preload and replaced after the pipeline threads stop.
+	// and shader bindings are recreated normally. Private packs are read
+	// before preload and replaced only after the pipeline threads stop.
 	class spirv_cache
 	{
 	public:
@@ -44,8 +45,20 @@ namespace uwp_shader
 		static constexpr std::size_t prefix = sizeof(digest) + 2 * sizeof(word);
 		const std::string path;
 
-		spirv_cache(std::string file, digest build, hash_fn hash)
-			: path(std::move(file)), abi(build), sha256(hash) {}
+		// The original file remains readable by older releases. A second
+		// pack accepts overflow only when both packs plus one temporary
+		// read buffer fit without spending the compiler's reserve.
+		static constexpr unsigned pack_limit(std::uint64_t available, std::uint64_t reserve_bytes)
+		{
+			if (available < reserve_bytes || available - reserve_bytes < 2 * max_file) return 0;
+			return available - reserve_bytes >= 3 * max_file ? 2u : 1u;
+		}
+
+		spirv_cache(std::string file, digest build, hash_fn hash, bool overflow = false)
+			: path(std::move(file)), abi(build), sha256(hash), pack_count(overflow ? 2u : 1u) {}
+
+		unsigned packs() const { return pack_count; }
+		std::string filename(unsigned bank) const { return bank ? path + ".extra" : path; }
 
 		static constexpr bool fits(std::uint64_t bytes, std::uint64_t used, std::uint64_t free)
 		{
@@ -78,8 +91,9 @@ namespace uwp_shader
 		}
 
 		// Called before exposing this object to the compiler threads.
-		bool restore(std::string_view bytes)
+		bool restore(std::string_view bytes, unsigned bank = 0)
 		{
+			if (bank >= pack_count || occupied[bank] != overhead) return false;
 			if (bytes.size() <= overhead || bytes.size() > max_file || !bytes.starts_with(magic)) return false;
 			digest sum{};
 			bytes.remove_suffix(sizeof(sum));
@@ -88,7 +102,7 @@ namespace uwp_shader
 			if (std::memcmp(bytes.data(), abi.data(), sizeof(abi))) return true; // Another compiler build, ordinary cold start.
 			bytes.remove_prefix(sizeof(abi));
 			decltype(entries) fresh;
-			const auto payload = bytes.size();
+			std::size_t payload = 0;
 			while (!bytes.empty())
 			{
 				if (bytes.size() < prefix || fresh.size() >= max_count) return false;
@@ -102,83 +116,121 @@ namespace uwp_shader
 				code words(size / sizeof(word));
 				std::memcpy(words.data(), bytes.data(), size);
 				bytes.remove_prefix(size);
-				if (!sane(id.second, words) || !fresh.emplace(id, std::move(words)).second) return false;
+				if (!sane(id.second, words) ||
+					!fresh.emplace(id, record{std::make_shared<const code>(std::move(words)), bank}).second) return false;
 			}
-			entries.swap(fresh);
-			occupied = payload + overhead;
+			// A run on an older build may have put a spill entry into the
+			// primary pack. Keep the primary copy. Each pack is authenticated
+			// and validated in full before publishing any new entry.
+			for (auto it = fresh.begin(); it != fresh.end();)
+			{
+				if (entries.contains(it->first))
+					it = fresh.erase(it);
+				else
+				{
+					payload += prefix + it->second.words->size() * sizeof(word);
+					++it;
+				}
+			}
+			if (entries.size() + fresh.size() > max_count) return false;
+			entries.merge(fresh);
+			occupied[bank] = payload + overhead;
+			report_size();
 			return true;
 		}
 
-		// No worker performs I/O. Neither hashing, glslang, nor any driver
-		// operation runs under the cache lock. Simultaneous misses may both
-		// compile, but only one successful result occupies space in the pack.
+		// A shader can share immutable SPIR-V with the cache until destroy().
+		// No worker performs file I/O or holds the cache lock during hashing,
+		// compilation, driver calls or a copy of a restored module.
 		template <typename Compile, typename Create>
-		bool resolve(word model, std::string_view source, code& words, Compile compile, Create create)
+		bool resolve(word model, std::string_view source, code& words, Compile compile, Create create,
+			std::shared_ptr<const code>* shared = nullptr)
 		{
 			key id{};
 			id.second = model;
+			if (shared) shared->reset();
 			const bool use = !source.empty() && source.size() <= (1u << 20) && (model == 0 || model == 4) &&
 				sha256(source, id.first);
 			if (use)
 			{
-				bool hit = false;
+				std::shared_ptr<const code> hit;
 				{
 					std::lock_guard lock(mutex);
-					if (auto it = entries.find(id); it != entries.end())
-					{
-						words = it->second;
-						hit = true;
-					}
+					if (auto it = entries.find(id); it != entries.end()) hit = it->second.words;
 				}
 				if (hit)
 				{
+					if (shared) *shared = hit;
+					else words = *hit;
 					if (create())
 					{
 						++spirv_hits;
 						return true;
 					}
-					// Never publish a rejected module. Retry from the original GLSL.
+					// Retry from GLSL. A concurrent successful replacement
+					// must survive a different worker rejecting the old code.
 					++spirv_invalid;
+					if (shared) shared->reset();
 					words.clear();
 					std::lock_guard lock(mutex);
-					if (auto it = entries.find(id); it != entries.end())
+					if (auto it = entries.find(id); it != entries.end() && it->second.words == hit)
 					{
-						occupied -= prefix + it->second.size() * sizeof(word);
+						const auto bank = it->second.bank;
+						occupied[bank] -= prefix + hit->size() * sizeof(word);
 						entries.erase(it);
-						dirty = true;
+						dirty[bank] = true;
+						report_size();
 					}
 				}
 				++spirv_misses;
 			}
 			if (!compile() || !create()) return false;
-			if (use && sane(model, words))
+			if (!use) return true;
+			if (!sane(model, words))
 			{
-				const auto bytes = prefix + words.size() * sizeof(word);
-				std::lock_guard lock(mutex);
-				if (bytes <= max_file - occupied && entries.size() < max_count &&
-					entries.try_emplace(id, words).second)
-				{
-					occupied += bytes;
-					++spirv_added;
-					dirty = true;
-				}
+				++spirv_rejected;
+				return true;
 			}
+
+			const auto bytes = prefix + words.size() * sizeof(word);
+			std::lock_guard lock(mutex);
+			if (entries.contains(id))
+			{
+				++spirv_duplicate;
+				return true;
+			}
+			const unsigned bank = bytes <= max_file - occupied[0] ? 0u : 1u;
+			if (bank >= pack_count || bytes > max_file - occupied[bank] || entries.size() >= max_count)
+			{
+				++spirv_full;
+				return true;
+			}
+
+			auto saved = shared ? std::make_shared<const code>(std::move(words)) : std::make_shared<const code>(words);
+			if (shared) *shared = saved;
+			entries.emplace(id, record{std::move(saved), bank});
+			occupied[bank] += bytes;
+			report_size();
+			++spirv_added;
+			dirty[bank] = true;
 			return true;
 		}
 
 		// Snapshot once, only if new data arrived. A full cache never
 		// triggers eviction of a known-good object or another game's pack.
-		std::string snapshot()
+		std::string snapshot(unsigned bank = 0)
 		{
 			std::string bytes;
 			{
 				std::lock_guard lock(mutex);
-				if (!dirty || entries.empty()) return {};
-				bytes.reserve(occupied);
+				if (bank >= pack_count || !dirty[bank] || occupied[bank] == overhead) return {};
+				bytes.reserve(occupied[bank]);
 				bytes.append(magic);
 				bytes.append(reinterpret_cast<const char*>(abi.data()), abi.size());
-				for (const auto& [id, words] : entries)
+				for (const auto& [id, entry] : entries)
 				{
+					if (entry.bank != bank) continue;
+					const auto& words = *entry.words;
 					const word size = static_cast<word>(words.size() * sizeof(word));
 					bytes.append(reinterpret_cast<const char*>(id.first.data()), id.first.size());
 					bytes.append(reinterpret_cast<const char*>(&id.second), sizeof(word));
@@ -196,10 +248,22 @@ namespace uwp_shader
 		using key = std::pair<digest, word>;
 		const digest abi;
 		const hash_fn sha256;
+		const unsigned pack_count;
 		std::mutex mutex;
-		std::map<key, code> entries;
-		std::size_t occupied = overhead;
-		bool dirty = false;
+		struct record
+		{
+			std::shared_ptr<const code> words;
+			unsigned bank;
+		};
+		std::map<key, record> entries;
+		std::array<std::size_t, 2> occupied{overhead, overhead};
+		std::array<bool, 2> dirty{};
+
+		void report_size() const
+		{
+			const auto size = [](std::size_t n) { return n == overhead ? 0u : static_cast<word>(n); };
+			spirv_bytes.store(size(occupied[0]) + size(occupied[1]), std::memory_order_relaxed);
+		}
 	};
 
 	// Implemented alongside the Vulkan shader compiler.

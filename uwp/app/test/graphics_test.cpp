@@ -1430,8 +1430,8 @@ int main()
 		first_pass();
 		record(96, 5'000);
 		assert(!dense.at_target_change(9'000));
-		dense.deswizzled(8u << 20, true);
-		dense.deswizzled(8u << 20, true);
+		dense.uploaded(1, 8u << 20, scheduler::upload_type::deswizzle);
+		dense.uploaded(1, 8u << 20, scheduler::upload_type::deswizzle);
 		assert(dense.at_upload_boundary() && dense.combined_splits == 1);
 		assert(dense.current.batches == 2);
 		dense.next_frame(true, true); // previous frame was light
@@ -1446,34 +1446,34 @@ int main()
 		assert(!dense.active());
 	}
 
-	// Mark large inline GPU conversions only. The trigger waits for a
-	// completed draw and shares both existing early-submit opportunities.
+	// Ordinary draw boundaries still require a completed draw and share
+	// both existing early-submit opportunities.
 	scheduler uploads_in_pass;
 	auto& u = uploads_in_pass;
 	auto issue = [&] { u.drew([] { return 10; }); };
 	u.next_frame(true, false);
-	u.deswizzled((16u << 20) - 1, true);
-	u.deswizzled(16u << 20, false);
+	u.uploaded(1, (16u << 20) - 1, scheduler::upload_type::deswizzle);
+	u.uploaded(0, 16u << 20, scheduler::upload_type::deswizzle);
 	issue();
 	assert(!u.upload_ready() && !u.large_uploads);
 	u.submitted();
-	u.deswizzled(16u << 20, true);
+	u.uploaded(1, 16u << 20, scheduler::upload_type::deswizzle);
 	assert(!u.upload_ready() && !u.at_upload_boundary());
-	u.deswizzled(16u << 20, true);
+	u.uploaded(1, 16u << 20, scheduler::upload_type::deswizzle);
 	issue();
 	assert(!u.active() && u.upload_ready() && u.at_upload_boundary());
 	assert(!u.upload_ready() && !u.at_upload_boundary() && !u.pending);
 	assert(u.current.batches == 1 && u.large_uploads == 2 && u.upload_splits == 1);
-	u.deswizzled(22u << 20, true);
+	u.uploaded(1, 22u << 20, scheduler::upload_type::deswizzle);
 	issue();
 	assert(u.at_label_wait(15'000) && !u.upload_ready());
-	u.deswizzled(16u << 20, true);
+	u.uploaded(1, 16u << 20, scheduler::upload_type::deswizzle);
 	issue();
 	assert(!u.at_upload_boundary() && u.current.batches == 2);
 	u.next_frame(true, true);
 	issue();
 	assert(!u.upload_ready() && !u.at_upload_boundary());
-	u.deswizzled(16u << 20, true);
+	u.uploaded(1, 16u << 20, scheduler::upload_type::deswizzle);
 	assert(u.upload_ready());
 	u.submitted();
 	issue();
@@ -1482,40 +1482,106 @@ int main()
 	// Group small primary uploads in low latency mode. A normal submission, frame
 	// boundary or discarded list must not transfer its credit to the next.
 	constexpr auto half = scheduler::large_upload / 2;
-	static_assert(!scheduler::track_upload(0, true));
-	static_assert(!scheduler::track_upload(half, false));
-	static_assert(scheduler::track_upload(half, true));
-	static_assert(scheduler::track_upload(scheduler::large_upload, false));
+	static_assert(scheduler::track_upload(true, true, true, false, 1));
+	static_assert(!scheduler::track_upload(false, true, true, false, 1));
+	static_assert(!scheduler::track_upload(true, false, true, false, 1));
+	static_assert(!scheduler::track_upload(true, true, false, false, 1));
+	static_assert(!scheduler::track_upload(true, true, true, true, 1));
+	static_assert(!scheduler::track_upload(true, true, true, false, 6));
 	u.next_frame(true, false);
-	u.deswizzled(half, true);
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
 	u.submitted();
-	u.deswizzled(half, true);
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
 	issue();
 	assert(!u.upload_ready() && u.upload_bytes == half);
 	u.next_frame(true, false);
-	u.deswizzled(half, true);
-	u.deswizzled(half - 1, true);
-	u.deswizzled(1, false);
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
+	u.uploaded(1, half - 1, scheduler::upload_type::deswizzle);
+	u.uploaded(0, 1, scheduler::upload_type::deswizzle);
 	issue();
 	assert(!u.upload_ready() && u.upload_bytes == scheduler::large_upload - 1);
-	u.deswizzled(1, true);
+	u.uploaded(1, 1, scheduler::upload_type::deswizzle);
 	assert(u.upload_ready());
 	// The pass boundary can remain unsafe for many more conversions.
-	for (unsigned i = 0; i < 1024; ++i) u.deswizzled(half, true);
+	for (unsigned i = 0; i < 1024; ++i) u.uploaded(1, half, scheduler::upload_type::deswizzle);
 	assert(u.upload_bytes == scheduler::large_upload && u.at_upload_boundary());
 	assert(!u.upload_bytes && !u.at_upload_boundary() && u.combined_splits == 1);
 	assert(u.current.batches == 1 && u.upload_splits == 2);
-	u.deswizzled(half, true);
-	u.deswizzled(half, true);
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
 	assert(!u.at_upload_boundary());
-	u.deswizzled(~0u, true);
+	u.uploaded(1, ~0u, scheduler::upload_type::deswizzle);
 	issue();
 	assert(u.at_upload_boundary() && u.combined_splits == 1);
-	u.deswizzled(half, true);
-	u.deswizzled(half, true);
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
 	issue();
 	assert(!u.at_upload_boundary() && u.current.batches == 2);
 	u.next_frame(false, false);
 	issue();
 	assert(!u.upload_ready() && !u.upload_bytes);
+
+	// Packed rather than padded bytes. The first case holds BC blocks,
+	// the second RGBA texels. Neither scratch nor padding earns credit.
+	using type = scheduler::upload_type;
+	scheduler::host_color packed;
+	packed.valid = true;
+	packed.add(0, 0, 1, 1024, 1024, 8, 8256, 8256 * 1024);
+	packed.add(0, 1, 1, 512, 512, 8, 4096, 4096 * 512);
+	assert(packed.valid && packed.levels == 2 && packed.bytes == (10u << 20));
+	scheduler::host_color plain;
+	plain.valid = true;
+	plain.add(0, 0, 1, 2048, 768, 4, 8192, 8192 * 768);
+	assert(plain.valid && plain.bytes == (6u << 20));
+	for (auto i = 0u; i < 7; ++i)
+	{
+		scheduler::host_color invalid;
+		invalid.valid = true;
+		invalid.add(i == 0, i == 1, i == 2 ? 2 : 1, i == 3 ? 0 : 1024,
+			i == 4 ? 0 : 1024, i == 5 ? 16 : 4, i == 6 ? 0x40001000 : 4096, 4u << 20);
+		assert(!invalid.valid);
+		invalid.add(0, 0, 1, 2048, 2048, 4, 8192, 8192 * 2048);
+		assert(!invalid.valid && !invalid.bytes);
+	}
+
+	// Transfer-only trigger is opt-in at a closed, safe boundary. It
+	// precedes the first draw at most once per frame. It is mutually
+	// exclusive with a label/target split of the same submitted list.
+	scheduler streaming;
+	streaming.next_frame(true, false);
+	streaming.uploaded(71, packed.bytes, type::plain);
+	streaming.uploaded(71, plain.bytes, type::swap);
+	assert(!streaming.upload_ready() && streaming.upload_ready(true));
+	assert(!streaming.at_upload_boundary() && streaming.at_upload_boundary(true));
+	assert(streaming.plain_splits == 1 && streaming.swap_splits == 1 && streaming.upload_splits == 1);
+	assert(!streaming.large_uploads && streaming.current.host_upload_bytes == scheduler::large_upload);
+	assert(streaming.current.transfer_only_splits == 1 && streaming.current.batches == 1);
+	assert(!streaming.at_upload_boundary(true) && !streaming.at_label_wait(50000));
+	streaming.uploaded(72, scheduler::large_upload, type::plain);
+	assert(!streaming.at_upload_boundary(true));
+	streaming.drew([] { return 3; });
+	assert(streaming.at_upload_boundary(true));
+	assert(streaming.current.batches == 2 && streaming.current.transfer_only_splits == 1);
+	streaming.uploaded(73, ~word{}, type::plain);
+	assert(streaming.current.host_upload_bytes == ~word{} && !streaming.at_upload_boundary(true));
+	streaming.next_frame(true, false);
+	assert(!streaming.current.batches && !streaming.current.host_upload_bytes && !streaming.current.transfer_only_splits);
+	streaming.uploaded(74, half, type::plain);
+	streaming.uploaded(75, half, type::plain); // Rotated by a required DMA flush.
+	assert(streaming.upload_bytes == half && !streaming.upload_ready(true));
+	streaming.uploaded(75, half, type::swap);
+	assert(streaming.upload_ready(true));
+	streaming.check_recording(76);
+	assert(!streaming.at_upload_boundary(true) && streaming.current.host_upload_bytes == half * 3);
+
+	// In a dense pass, a transfer burst can retain the second hint
+	// after 1024 draws, up to the original 12 ms deadline.
+	streaming.next_frame(true, true);
+	streaming.dense_frames = 2;
+	streaming.current.batches = 1;
+	streaming.uploaded(76, half, type::plain);
+	for (unsigned i = 0; i < 1024; ++i) streaming.drew([] { return 1; });
+	assert(!streaming.at_target_change(4001));
+	assert(!streaming.at_target_change(12000));
+	assert(streaming.at_target_change(12001) && !streaming.upload_bytes);
 }

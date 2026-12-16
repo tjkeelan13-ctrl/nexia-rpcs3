@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -110,6 +111,11 @@ namespace uwp_graphics
 		word skipped_draws{}, pipeline_requests{}, spare_jobs{};
 		bool queued{}, rgba{}, idle_overlay{};
 		us handoff_us{};
+		word geometry_draws{}, geometry_passes{}, geometry_run{}, dense_splits{};
+		std::uint64_t geometry_units{}, geometry_peak{};
+		word host_upload_bytes{}, transfer_only_splits{};
+		word dma_event_us{}, dma_submit_us{}, dma_event_attempts{}, dma_submit_attempts{}, display_source{};
+		word preload_reclaims{}, reclaims{}, unseen_retired{}, new_states{}, new_stages{}, predicted_ready{};
 	};
 
 	// Do not throw away a game's warm shaders while the intro is still
@@ -198,6 +204,35 @@ namespace uwp_graphics
 		word large_uploads{}, upload_splits{}, combined_splits{};
 		word upload_bytes{};
 		bool single_large_upload{};
+		enum class upload_type { plain, swap, deswizzle };
+		word plain_splits{}, swap_splits{}, before_draw_splits{};
+		bool plain{}, swapped{};
+		std::uint64_t upload_recording{};
+
+		// Count one copy of the actual color data. A padded source and
+		// temporary conversion buffers must not inflate an upload hint.
+		// Validate every level against the uploader's computed footprint.
+		struct host_color
+		{
+			word bytes{}, levels{};
+			bool valid{};
+
+			void add(word layer, word level, word depth, word columns, word rows,
+				word block_bytes, word pitch, word footprint)
+			{
+				if (!valid) return;
+				const std::uint64_t row = std::uint64_t{columns} * block_bytes;
+				if (layer || level != levels || depth != 1 || !row || !rows || row > pitch ||
+					std::uint64_t{pitch} * rows != footprint)
+				{
+					valid = false;
+					return;
+				}
+				++levels;
+				const auto size = static_cast<word>(row * rows);
+				bytes += (std::min)(~word{} - bytes, size);
+			}
+		};
 
 		void submitted()
 		{
@@ -205,6 +240,8 @@ namespace uwp_graphics
 			first_draw = 0;
 			upload_bytes = 0;
 			single_large_upload = false;
+			plain = swapped = false;
+			upload_recording = 0;
 		}
 
 		void next_frame(bool enabled, bool late)
@@ -222,20 +259,31 @@ namespace uwp_graphics
 
 		bool active() const { return remaining && current.batches < 2; }
 
-		// A host texture upload can fill the primary list with a large
-		// compute conversion without using the RSX blit engine. Never
-		// submit under the texture lock. Coalesce until a pass boundary.
-		static constexpr bool track_upload(word bytes, bool group_small)
+		// Only credit copies on this primary list, never an async chain
+		// or a GPU-resident source. Scheduling happens outside the lock.
+		static constexpr bool track_upload(bool enabled, bool primary, bool color, bool resident, word layers)
 		{
-			return bytes >= large_upload || (group_small && bytes);
+			return enabled && primary && color && !resident && layers == 1;
 		}
 
-		void deswizzled(word bytes, bool enabled)
+		void check_recording(std::uint64_t recording)
 		{
-			if (!enabled) return;
+			// A DMA cleanup can reset and restart the same command buffer
+			// without visiting the renderer's regular submit callback.
+			if (upload_recording && upload_recording != recording) submitted();
+		}
+
+		void uploaded(std::uint64_t recording, word bytes, upload_type type)
+		{
+			if (!recording || !bytes) return;
+			check_recording(recording);
+			upload_recording = recording;
+			current.host_upload_bytes += (std::min)(~word{} - current.host_upload_bytes, bytes);
+			plain |= type == upload_type::plain;
+			swapped |= type == upload_type::swap;
 			if (bytes >= large_upload)
 			{
-				++large_uploads;
+				if (type == upload_type::deswizzle) ++large_uploads;
 				single_large_upload = true;
 			}
 			// Group eligible primary uploads. Saturate before adding so
@@ -243,14 +291,22 @@ namespace uwp_graphics
 			upload_bytes = bytes >= large_upload - upload_bytes ? large_upload : upload_bytes + bytes;
 		}
 
-		bool upload_ready() const
+		bool upload_ready(bool allow_transfer_only = false) const
 		{
-			return upload_bytes == large_upload && pending && current.batches < 2;
+			return upload_bytes == large_upload && current.batches < 2 &&
+				(pending || (allow_transfer_only && !current.transfer_only_splits));
 		}
 
-		bool at_upload_boundary()
+		bool at_upload_boundary(bool allow_transfer_only = false)
 		{
-			if (!upload_ready()) return false;
+			if (!upload_ready(allow_transfer_only)) return false;
+			if (!pending)
+			{
+				++current.transfer_only_splits;
+				++before_draw_splits;
+			}
+			plain_splits += plain;
+			swap_splits += swapped;
 			++upload_splits;
 			if (!single_large_upload) ++combined_splits;
 			++current.batches;
@@ -289,7 +345,11 @@ namespace uwp_graphics
 			// In a long run of draws, keep the second opportunity available
 			// for a later pass. Uploads and label waits can still use it
 			// immediately. Never wait or submit in the middle of a pass.
-			if (dense_frames >= 2 && current.batches == 1 && pending < 1024 && now - first_draw < 12'000)
+			// When a large transfer is still accumulating, let the second
+			// split serve it. Only defer a generic hint, never a submission
+			// required by the game, a label wait, or a completed upload.
+			const word threshold = upload_bytes >= large_upload / 4 ? 2048u : 1024u;
+			if (dense_frames >= 2 && current.batches == 1 && pending < threshold && now - first_draw < 12'000)
 				return false;
 			++current.batches;
 			submitted();

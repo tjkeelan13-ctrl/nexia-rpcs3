@@ -30,6 +30,7 @@ namespace rsx
 		using traits = _traits;
 #ifdef RPCS3_UWP
 		uwp_rsx::reflection_sampling uwp_reflections{};
+		uwp_rsx::dma_timing uwp_dma{};
 #endif
 
 		using commandbuffer_type   = typename traits::commandbuffer_type;

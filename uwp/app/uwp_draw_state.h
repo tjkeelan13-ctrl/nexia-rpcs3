@@ -13,6 +13,111 @@ namespace uwp_draw
 		return matched && !programmable_blend && recording && recording == current;
 	}
 
+	// Use the ring base as the bound address and select each draw's slice
+	// with firstIndex. A raw binding must also end the previous run.
+	template <typename Buffer>
+	class index_binding
+	{
+		struct command
+		{
+			bool bind;
+			std::uint64_t offset;
+			std::uint32_t first;
+		};
+		std::uint64_t m_recording{};
+		Buffer m_buffer{};
+		unsigned m_width{};
+
+	public:
+		void invalidate() { m_recording = 0; }
+
+		[[nodiscard]] command prepare(std::uint64_t recording, Buffer buffer, std::uint64_t capacity,
+			unsigned width, std::uint64_t offset, std::uint32_t count, bool direct)
+		{
+			// The D3D12 index view size is in bytes and limited to UINT32_MAX.
+			// Bounding the complete slice also bounds firstIndex + indexCount.
+			if (!direct || !recording || !buffer || !count || (width != 2 && width != 4) ||
+				(offset & (width - 1)) || capacity > UINT32_MAX || offset >= capacity ||
+				std::uint64_t{count} * width > capacity - offset)
+			{
+				invalidate();
+				return {true, offset, 0};
+			}
+
+			const bool bind = m_recording != recording || m_buffer != buffer || m_width != width;
+			m_recording = recording;
+			m_buffer = buffer;
+			m_width = width;
+			return {bind, 0, static_cast<std::uint32_t>(width == 2 ? offset / 2 : offset / 4)};
+		}
+	};
+
+	// Actual submitted ranges, including instancing. This measures index
+	// or vertex references, not unique vertices or GPU execution time.
+	struct geometry_work
+	{
+		std::uint64_t units{}, peak{};
+		std::uint32_t draws{};
+
+		void add(std::uint32_t count, std::uint32_t instances = 1)
+		{
+			const auto n = std::uint64_t{count} * instances;
+			++draws;
+			units += n;
+			if (n > peak) peak = n;
+		}
+	};
+
+	struct geometry_batch
+	{
+		std::uint64_t recording{}, units{};
+		std::uint32_t draws{}, pass_draws{};
+		bool feedback{};
+
+		template<typename Frame>
+		void record(Frame& frame, std::uint64_t id, bool changed, const geometry_work& work)
+		{
+			if (!work.draws) return;
+			if (id != recording || !frame.geometry_draws)
+			{
+				recording = id;
+				units = 0;
+				draws = 0;
+				changed = true;
+			}
+			if (changed)
+			{
+				pass_draws = 0;
+				++frame.geometry_passes;
+			}
+			units += work.units;
+			draws += work.draws;
+			pass_draws += work.draws;
+			frame.geometry_units += work.units;
+			frame.geometry_draws += work.draws;
+			if (work.peak > frame.geometry_peak) frame.geometry_peak = work.peak;
+			if (pass_draws > frame.geometry_run) frame.geometry_run = pass_draws;
+		}
+
+		// The usual target-change budget cannot start GPU work during
+		// a long pass. Allow at most two additional submissions in dense
+		// scenes that were already late, or an exceptional single batch.
+		// Always recheck the actual recording after texture/DMA flushes.
+		template<typename Frame>
+		bool ready(const Frame& frame, unsigned dense_frames, unsigned late) const
+		{
+			constexpr std::uint64_t large = 4u << 20;
+			if ((draws < 2048 && units < large) || feedback || frame.dense_splits >= 2) return false;
+			if (draws >= 8192 || units >= 4 * large) return true;
+			return late && (dense_frames >= 2 || units >= large);
+		}
+
+		bool same_recording(std::uint64_t id) const
+		{
+			return recording && id == recording;
+		}
+	};
+
 	// The draw path always binds its pipeline before consulting this cache.
 	// Only eliminate duplicate dynamic commands on consecutive draws. The
 	// pipeline contains the stencil masks when the Xbox defaults are active.

@@ -32,6 +32,7 @@
 #include "uwp_compile_work.h"
 #include "uwp_couch.h"
 #include "uwp_frame_timing.h"
+#include "uwp_present.h"
 #include "uwp_guest_progress.h"
 #include "uwp_guest_trace.h"
 #include "Emu/RSX/uwp_rsx_sampler.h"
@@ -2532,7 +2533,7 @@ namespace
 		static const float dark[4] = {0.08f, 0.085f, 0.105f, 1};
 		bool was_in_game = false;
 		std::optional<u64> presented_serial;
-		std::chrono::steady_clock::time_point refresh_at{};
+		std::chrono::steady_clock::time_point last_present{};
 		u32 frames = 0;
 		HRESULT last_hr = S_OK;
 
@@ -2565,16 +2566,26 @@ namespace
 			g_xaml_frame_live = game.frame_live;
 
 			// The compositor holds the last image. Only a new frame needs a full GPU copy and flip.
-			// Poll controller and state on timeout, and present at least once a second while idle.
+			// Poll controller and state on timeout. A new serial bypasses
+			// idle refresh timing even when the next readback has started.
 			const u64 display_serial = game.have_frame ? game.serial : 0;
 			if (!new_game && (st == shell_state::running || st == shell_state::booting)
-				&& presented_serial == display_serial && std::chrono::steady_clock::now() < refresh_at)
+				&& presented_serial == display_serial)
 			{
 				enter_shell(shell_phase::frame_lock);
 				std::unique_lock lock(g_frame_mutex);
-				enter_shell(shell_phase::waiting_frame);
-				g_frame_ready.wait_for(lock, std::chrono::milliseconds(16), [&] { return g_frame_serial != game.serial; });
-				continue;
+				// Recheck after update_game_frame released the lock. A new
+				// frame may have arrived just as the refresh became due.
+				if (g_frame_serial != game.serial) continue;
+				const bool playing = st == shell_state::running && game.have_frame &&
+					!uwp_diagnostics::paused.load(std::memory_order_relaxed) && !uwp_diagnostics::suspended.load(std::memory_order_relaxed);
+				if (uwp_present::hold_picture(std::chrono::steady_clock::now() - last_present, playing,
+					uwp_present::pending_readbacks.load(std::memory_order_relaxed) != 0))
+				{
+					enter_shell(shell_phase::waiting_frame);
+					g_frame_ready.wait_for(lock, std::chrono::milliseconds(16), [&] { return g_frame_serial != game.serial; });
+					continue;
+				}
 			}
 
 			enter_shell(shell_phase::copy);
@@ -2584,7 +2595,7 @@ namespace
 				ID3D11Resource* target = nullptr;
 				g.rtv->GetResource(&target);
 				// In 720p mode upload directly to the current flip buffer. The
-				// retained CPU frame also covers the once-a-second idle redraw.
+				// retained CPU frame also covers the periodic idle redraw.
 				if (uwp_output::active.direct)
 					g.ctx->UpdateSubresource(target, 0, nullptr, game.pixels, uwp_output::active.width * 4, 0);
 				else
@@ -2607,7 +2618,7 @@ namespace
 				uwp_diagnostics::present_beat.beat();
 				++uwp_diagnostics::presents;
 				presented_serial = display_serial;
-				refresh_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+				last_present = std::chrono::steady_clock::now();
 			}
 			else
 			{
@@ -2919,7 +2930,9 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 					uwp_pacing::peer_scans.load(order), uwp_pacing::peer_wakes.load(order),
 					uwp_pacing::stamp_parks.load(order), uwp_pacing::stamp_rechecks.load(order), uwp_pacing::stamp_hits.load(order),
 					uwp_work::graphics.queued_calls(), uwp_spu::live_pending.load(order), uwp_spu::live_active.load(order),
-					uwp_work::graphics.deferrals(), uwp_work::ready_draw::recovered.load(order)};
+					uwp_work::graphics.deferrals(), uwp_work::ready_draw::recovered.load(order),
+					uwp_shader::spirv_full.load(order), uwp_shader::spirv_rejected.load(order),
+					uwp_shader::spirv_duplicate.load(order), uwp_shader::spirv_bytes.load(order)};
 			}
 			const auto last = g_frame_timing.previous;
 			const bool tracing = g_guest_trace.capturing;

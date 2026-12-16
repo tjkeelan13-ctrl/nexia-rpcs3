@@ -249,7 +249,7 @@ int main()
 		const auto body = encode();
 		assert(uwp_diagnostics::valid(body) && body.size() < 4096);
 		auto legacy = body;
-		for (int i = 0; i < 32; ++i) legacy.resize(legacy.rfind(','));
+		for (int i = 0; i < 40; ++i) legacy.resize(legacy.rfind(','));
 		assert(uwp_diagnostics::valid(legacy));
 		r[259] = r[258] + 1;
 		assert(!uwp_diagnostics::valid(encode()));
@@ -571,7 +571,7 @@ int main()
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
 	assert(sync[317] == 2 && !sync[319]);
-	for (unsigned trailing : {32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	for (unsigned trailing : {40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
 	{
 		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
@@ -592,6 +592,59 @@ int main()
 		auto bad = *data;
 		bad[index] = n;
 		assert(!valid(encode_row(bad)));
+	}
+	// A late GPU signal can occur on a different frame from the longest
+	// FIFO gap. Never mix the two workloads or carry one into a new window.
+	{
+		window burst{};
+		counters a{}, b{}, d{};
+		a.rsx.time = 1;
+		a.rsx.graphics.geometry_units = 413;
+		a.rsx.graphics.host_upload_bytes = 8192;
+		b.rsx.time = 414021;
+		auto& g = b.rsx.graphics;
+		g.geometry_draws = 10320;
+		g.geometry_passes = 49;
+		g.geometry_run = 3000;
+		g.geometry_units = (1ull << 33);
+		g.geometry_peak = 4096;
+		g.dense_splits = 2;
+		g.host_upload_bytes = 20480;
+		g.display_source = 2;
+		g.dma_event_us = 125;
+		g.dma_event_attempts = 1;
+		g.dma_submit_us = 42;
+		g.dma_submit_attempts = 1;
+		g.batches = g.transfer_only_splits = 1;
+		g.reclaims = 61;
+		g.preload_reclaims = 44;
+		b.loading.cache_full = 189;
+		b.loading.cache_bytes = 8387900;
+		burst.add(3983976, 3983546, 399, a, b);
+		d.rsx.time = 7284021;
+		d.rsx.graphics.dma_event_us = 3300000;
+		d.rsx.graphics.dma_event_attempts = 2;
+		d.rsx.graphics.display_source = 3;
+		burst.add(6870152, 222, 416, b, d);
+		auto r = burst.summarize(2);
+		r[26] = 720;
+		assert(r[6] == 6870152 && r[13] == 222 && r[63] == 3983546 && r[320] == 3983);
+		assert(r[321] == 3983976 && r[322] == 414020 && r[324] == 10320 && r[325] == UINT32_MAX);
+		assert(r[327] == 49 && r[330] == 2 && r[331] == 20480 && r[332] == 2 && r[333] == 125);
+		assert(r[337] == 413 && r[338] == 8192 && r[340] == 3300000 && r[341] == 2 && r[342] == 42);
+		assert(r[344] == 2 && r[345] == 1 && r[346] == 1 && r[352] == 189 && r[355] == 8387900);
+		assert(r[356] == 44 && r[357] == 61 && valid(encode_row(r)));
+		for (auto [index, value] : std::initializer_list<std::pair<unsigned, unsigned>>{
+			{320, 11000}, {321, 7000000}, {328, 10321}, {329, 3}, {330, 3}, {332, 4},
+			{341, 5}, {343, 5}, {344, 5}, {345, 2}, {346, 3}, {347, 0}, {356, 62}})
+		{
+			auto invalid = r;
+			invalid[index] = value;
+			assert(!valid(encode_row(invalid)));
+		}
+		burst = {};
+		burst.add(30000, 3000, 95, a, a);
+		assert(!burst.data[344] && !burst.data[352] && !burst.data[356]);
 	}
 	std::puts(body.c_str());
 }

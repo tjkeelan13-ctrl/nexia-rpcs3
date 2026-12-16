@@ -76,6 +76,111 @@ static void test_revisit()
 	assert(original == session.save() && session.recorded() == 100);
 }
 
+static void test_route_jump()
+{
+	plan session;
+	std::vector<plan::stamp> stamps;
+	for (unsigned i = 1; i <= 900; ++i) stamps.emplace_back(i, i);
+	session.seed(stamps);
+	for (unsigned i = 1; i <= 500; ++i) session.observe(i);
+	assert(session.pending() && session.rank(501) == plan::retain);
+	const auto next = [&] { return session.next([](auto) { return true; }); };
+
+	// One old overlay (even if repeated) must not retarget a pressure trim.
+	session.observe(2, true);
+	session.observe(2, true);
+	assert(!next() && !session.rank(3) && session.rank(501) == plan::retain);
+	session.observe(501);
+	assert(next() == 502);
+	// A single distant forward match is also provisional.
+	session.observe(800);
+	assert(!next() && session.rank(502) == plan::retain && !session.rank(801));
+	session.observe(502);
+	assert(next() == 503);
+
+	// A genuine restart and subsequent level jump need two matches each.
+	session.observe(1, true);
+	assert(!next() && session.rank(503) == plan::retain);
+	session.observe(2, true);
+	assert(next() == 3 && !session.rank(503));
+	session.observe(500, true);
+	session.observe(505);
+	assert(next() == 506);
+	// A long unrelated burst invalidates both old and proposed routes.
+	session.observe(2, true);
+	for (unsigned i = 901; i <= 908; ++i) session.observe(i);
+	session.observe(3, true);
+	assert(!next());
+	session.observe(4, true);
+	assert(next() == 5);
+}
+
+static void test_return_during_trim()
+{
+	// A constructed sequence with 671 preloads. A single returned material
+	// interrupts the transition. Compare the old cursor position after the
+	// interruption with a real, corroborated restart under identical limits.
+	struct item { std::atomic<std::uint64_t> uwp_last_use{}; unsigned id{}; };
+	auto trial = [](bool restart)
+	{
+		plan route;
+		std::vector<plan::stamp> stamps;
+		std::unordered_map<unsigned, std::unique_ptr<item>> live;
+		for (unsigned i = 1; i <= 671; ++i)
+		{
+			stamps.emplace_back(i, i);
+			auto& p = live[i] = std::make_unique<item>();
+			p->id = i;
+			p->uwp_last_use = (i >= 350 && i <= 500) || i <= 2 ? 59'000'000 : i;
+		}
+		route.seed(stamps);
+		for (unsigned i = 1; i <= 500; ++i) route.observe(i);
+		if (restart) route.observe(1, true);
+		route.observe(2, true);
+		uwp_shader::pipeline_expiry policy;
+		auto trim = [&](unsigned limit, unsigned batch)
+		{
+			return policy.collect(live, limit, batch ? 30'000'000 : 10'000'000, 60'000'000,
+				live.at(2).get(), live.at(500).get(), batch, [&](const item& p)
+				{
+					return route.retention(p.id, p.id <= 500, p.id <= 2);
+				}).size();
+		};
+		assert(trim(512, 0) == 223 && trim(256, 48) == 48 && trim(192, 48) == 48);
+		assert(live.size() == 352);
+		unsigned upcoming = 0;
+		for (unsigned i = 501; i <= 671; ++i) upcoming += live.contains(i);
+		return upcoming;
+	};
+	assert(trial(false) == 171 && trial(true) == 0);
+}
+
+static void test_superseded_prediction()
+{
+	uwp_work::draw_queue<unsigned> queue;
+	auto hint = std::make_shared<uwp_work::draw_demand>();
+	hint->speculative = true;
+	assert(!queue.submit(1, 0, hint, 41u));
+	hint->superseded.store(true, std::memory_order_release);
+	assert(queue.submit(0, 1, std::make_shared<uwp_work::draw_demand>(), 42u) == 1);
+	assert(!queue.take_prediction());
+	auto visible = queue.take();
+	assert(visible && *visible == 42);
+	assert(!queue.take_prediction() && !queue.has_prediction());
+	assert(hint.use_count() == 1);
+	// Cancellation belongs to one request. It cannot discard a later one
+	// or invalidate a worker that won the race and started compiling.
+	auto fresh = std::make_shared<uwp_work::draw_demand>();
+	fresh->speculative = true;
+	assert(!queue.submit(1, 2, fresh, 43u));
+	auto claimed = queue.take_prediction();
+	fresh->superseded.store(true, std::memory_order_release);
+	assert(claimed && *claimed == 43 && fresh.use_count() == 1);
+	assert(!queue.submit(1, 3, hint, 44u));
+	queue.clear();
+	assert(hint.use_count() == 1 && !queue.has_prediction());
+}
+
 static void test_pressure_trim()
 {
 	// Adverse synthetic case with the observed resident and trim counts.
@@ -126,6 +231,9 @@ int main()
 {
 	test_preload();
 	test_revisit();
+	test_route_jump();
+	test_return_during_trim();
+	test_superseded_prediction();
 	test_pressure_trim();
 	plan study;
 	for (unsigned i = 1; i <= 622; ++i)

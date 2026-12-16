@@ -54,6 +54,7 @@ namespace uwp_work
 		std::atomic<std::uint64_t> seen{scene_frame.load(std::memory_order_relaxed)};
 		std::uint64_t requested{};
 		bool speculative = false; // Immutable once handed to a worker.
+		std::atomic<bool> superseded{}; // Exact key now requested by a real draw.
 
 		explicit draw_demand(unsigned initial = 0) : hits(initial) {}
 
@@ -281,6 +282,7 @@ namespace uwp_work
 		// Keep one separate slot so even a forced oldest-first turn serves
 		// a real draw. The producer owns admission and cancellation.
 		std::unique_ptr<Job> prediction;
+		demand prediction_owner;
 		std::atomic<bool> predicted{};
 		typename std::list<entry>::iterator sweep = waiting.end();
 		std::uint64_t sequence{}, last_request{}, opening{};
@@ -313,10 +315,19 @@ namespace uwp_work
 		bool has_prediction() const { return predicted.load(std::memory_order_acquire); }
 		std::unique_ptr<Job> take_prediction()
 		{
-			std::lock_guard guard(lock);
-			if (!waiting.empty() || running() || !prediction) return {};
-			predicted.store(false, std::memory_order_release);
-			return std::move(prediction);
+			std::unique_ptr<Job> job;
+			demand owner;
+			{
+				std::lock_guard guard(lock);
+				if (!waiting.empty() || running() || !prediction) return {};
+				job = std::move(prediction);
+				owner = std::move(prediction_owner);
+				predicted.store(false, std::memory_order_release);
+			}
+			// A real draw may have rebuilt the same pipeline while this
+			// job waited. Release its callback outside the queue lock.
+			if (owner->superseded.load(std::memory_order_acquire)) return {};
+			return job;
 		}
 
 		bool eligible(unsigned lane, unsigned waiting_count, bool automatic) const
@@ -335,6 +346,7 @@ namespace uwp_work
 				if (!prediction && waiting.empty() && !running())
 				{
 					prediction = std::move(next);
+					prediction_owner = std::move(misses);
 					predicted.store(true, std::memory_order_release);
 				}
 				return 0;
@@ -514,6 +526,7 @@ namespace uwp_work
 			std::lock_guard guard(lock);
 			waiting.clear();
 			prediction.reset();
+			prediction_owner.reset();
 			predicted.store(false, std::memory_order_release);
 			sweep = waiting.end();
 			sequence = last_request = opening = 0;

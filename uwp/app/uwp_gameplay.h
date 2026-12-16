@@ -19,8 +19,9 @@ namespace uwp_gameplay
 	inline constexpr unsigned series = 156 + uwp_continuity::size;
 	inline constexpr unsigned scheduling = series + 6 * 4;
 	inline constexpr unsigned scene = scheduling + uwp_pacing::measure_count;
-	using row = std::array<word, scene + 64>;
-	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 320);
+	using row = std::array<word, scene + 104>;
+	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 360);
+	static_assert(11 * row{}.size() + 80 <= 4096); // Every uint32 at maximum width.
 
 	struct scene_sample
 	{
@@ -29,6 +30,7 @@ namespace uwp_gameplay
 		word hits{}, misses{}, added{}, invalid{};
 		word scans{}, wakes{}, parked{}, rechecks{}, changed{};
 		word gfx_queue{}, spu_queue{}, spu_active{}, deferred{}, recovered{};
+		word cache_full{}, cache_rejected{}, cache_duplicate{}, cache_bytes{};
 	};
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
@@ -178,6 +180,68 @@ namespace uwp_gameplay
 			add_count(282, delta(b.deferred, a.deferred));
 			add_count(283, delta(b.recovered, a.recovered));
 		}
+		// Preserve the frame associated with the slowest display fence.
+		// This can be a different image from the longest delivery gap.
+		// Queue-tail timing includes preceding work, so keep the previous
+		// image's workload as well. No guest addresses or content.
+		void sample_gpu(wide us, wide fence, const counters& prev, const counters& now)
+		{
+			const auto& g = now.rsx.graphics;
+			const auto& prior = prev.rsx.graphics;
+			if (narrow(fence) > data[63])
+			{
+				data[320] = narrow(time / 1000);
+				data[321] = narrow(us);
+				data[322] = prev.rsx.time ? narrow(delta(now.rsx.time, prev.rsx.time)) : 0;
+				data[323] = g.draws;
+				data[324] = g.geometry_draws;
+				data[325] = narrow(g.geometry_units);
+				data[326] = narrow(g.geometry_peak);
+				data[327] = g.geometry_passes;
+				data[328] = g.geometry_run;
+				data[329] = g.batches;
+				data[330] = g.dense_splits;
+				data[331] = g.host_upload_bytes;
+				data[332] = g.display_source;
+				data[333] = g.dma_event_us;
+				data[334] = g.dma_submit_us;
+				data[335] = g.skipped_draws;
+				data[336] = narrow(g.handoff_us);
+				data[337] = narrow(prior.geometry_units);
+				data[338] = prior.host_upload_bytes;
+				data[339] = prior.geometry_draws;
+			}
+			// Peak DMA durations are independent of the display-fence frame.
+			if (g.dma_event_us > data[340] || (g.dma_event_us == data[340] && g.dma_event_attempts > data[341]))
+			{
+				data[340] = g.dma_event_us;
+				data[341] = g.dma_event_attempts;
+			}
+			if (g.dma_submit_us > data[342] || (g.dma_submit_us == data[342] && g.dma_submit_attempts > data[343]))
+			{
+				data[342] = g.dma_submit_us;
+				data[343] = g.dma_submit_attempts;
+			}
+			data[344] = narrow(wide{data[344]} + g.dense_splits);
+			data[345] = narrow(wide{data[345]} + g.transfer_only_splits);
+			data[346] += g.display_source == 3;
+			data[347] = std::max(data[347], g.host_upload_bytes);
+			data[348] = std::max(data[348], narrow(g.geometry_units));
+			data[349] = std::max(data[349], narrow(g.geometry_peak));
+			// These are per-session totals. Ignore empty UI samples during
+			// renderer teardown. Keep the last nonzero high-water marks.
+			data[350] = std::max(data[350], g.unseen_retired);
+			data[351] = std::max(data[351], g.predicted_ready);
+			data[352] = std::max(data[352], now.loading.cache_full);
+			data[353] = std::max(data[353], now.loading.cache_rejected);
+			data[354] = std::max(data[354], now.loading.cache_duplicate);
+			data[355] = std::max(data[355], now.loading.cache_bytes);
+			data[356] = std::max(data[356], g.preload_reclaims);
+			data[357] = std::max(data[357], g.reclaims);
+			data[358] = std::max(data[358], g.new_states);
+			data[359] = std::max(data[359], g.new_stages);
+		}
+
 		row data{};
 		std::array<word, 1001> bins{}; // Ceiling ms, with a final overflow bucket.
 
@@ -185,6 +249,7 @@ namespace uwp_gameplay
 		{
 			time += us;
 			sample_scene(us, prev, now);
+			sample_gpu(us, fence, prev, now);
 			++data[1];
 			++bins[std::min<wide>((us + 999) / 1000, 1000)];
 			const auto& old = prev.rsx.detail;

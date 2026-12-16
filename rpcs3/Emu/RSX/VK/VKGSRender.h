@@ -110,8 +110,11 @@ private:
 	std::unique_ptr<vk::swapchain_base> m_swapchain;
 #ifdef RPCS3_UWP
 	uwp_draw::dynamic_state<VkPipeline> m_uwp_draw_state;
+	uwp_draw::index_binding<VkBuffer> m_uwp_index_binding;
+	uwp_draw::geometry_batch m_uwp_geometry;
 	uwp_graphics::sampler_checks m_uwp_sampler_checks;
 	uwp_graphics::scheduler m_uwp_graphics;
+	bool uwp_try_submit_uploads();
 	uwp_rsx::blit_batch m_uwp_blits;
 	std::string m_uwp_order_path;
 	u64 m_uwp_next_trim_check = 0;
@@ -306,7 +309,7 @@ public:
 #ifdef RPCS3_UWP
 	// Xbox port: evicts unused textures on a frame boundary before the video memory cap is reached
 	void uwp_trim_texture_cache();
-	void uwp_note_deswizzle(const vk::command_buffer& cmd, u32 bytes);
+	void uwp_note_upload(const vk::command_buffer& cmd, u32 bytes, uwp_graphics::scheduler::upload_type type);
 #endif
 
 	// Handle pool creation failure due to fragmentation

@@ -173,8 +173,23 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 #ifdef RPCS3_UWP
 		const auto submit_time = get_system_time();
 		m_uwp_graphics.current.scale = RSX(m_ctx)->resolution_scaling_config.scale_percent;
+		if (const auto resources = res())
+			resources->texture_cache.uwp_dma.collect(m_uwp_graphics.current);
 		const u64 idle = RSX(m_ctx)->performance_counters.idle_time.load();
 		m_uwp_graphics.observe_submission(submit_time, idle);
+		// Snapshot on the producer. The presentation worker must never
+		// inspect the live prediction tables, even on a game switch.
+		if (res() && m_prog_buffer)
+		{
+			auto& stats = m_uwp_graphics.current;
+			const auto& plan = m_prog_buffer->predictions();
+			stats.preload_reclaims = plan.from_preload;
+			stats.reclaims = plan.reclaims;
+			stats.unseen_retired = plan.unseen_retired;
+			stats.new_states = plan.new_states;
+			stats.new_stages = plan.new_stages;
+			stats.predicted_ready = plan.ready_hits;
+		}
 		uwp_gameplay::current_submit = {submit_time, idle,
 			vk::g_uwp_fence_wait_us.load(), vk::g_uwp_submit_us.load(), uwp_pacing::snapshot(submit_time),
 			m_uwp_graphics.current};
@@ -441,6 +456,10 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 #endif
 	}
 
+#ifdef RPCS3_UWP
+	auto& source_kind = m_uwp_graphics.current.display_source;
+	source_kind = uwp_rsx::display_path(source_kind, !overlap_info.empty(), image_to_flip != nullptr);
+#endif
 	if (!image_to_flip) [[ unlikely ]]
 	{
 #ifdef RPCS3_UWP
@@ -701,6 +720,9 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	// Scan memory for required data. This is done early to optimize waiting for the driver image acquire below.
 	vk::viewable_image* image_to_flip = nullptr;
 	vk::viewable_image* image_to_flip2 = nullptr;
+#ifdef RPCS3_UWP
+	m_uwp_graphics.current.display_source = 0;
+#endif
 
 	if (res() && info.buffer < m_ctx->display_buffers_count && buffer_width && buffer_height)
 	{

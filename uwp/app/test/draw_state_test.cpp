@@ -1,4 +1,5 @@
 #include "uwp_draw_state.h"
+#include "uwp_graphics.h"
 #include <array>
 #include <bit>
 #include <cassert>
@@ -16,6 +17,62 @@ struct depth_state
 	bool stencil_test_enabled{true}, two_sided_stencil_test_enabled{};
 	struct face { std::uint8_t func_ref{}; } front, back;
 };
+
+static void test_index_binding()
+{
+	uwp_draw::index_binding<const int*> binding;
+	int ring{}, other{};
+	constexpr std::uint64_t capacity = 1ull << 20;
+	for (unsigned width : {2u, 4u})
+	{
+		binding.invalidate();
+		// Verify the first and last byte of every slice, including wraps.
+		unsigned binds = 0;
+		std::uint64_t base = UINT64_MAX;
+		for (unsigned i = 0; i < 10'175; ++i)
+		{
+			const auto offset = (i * 256ull) % capacity;
+			const unsigned count = 1 + (i % (256 / width));
+			const auto cmd = binding.prepare(1, &ring, capacity, width, offset, count, true);
+			if (cmd.bind)
+			{
+				++binds;
+				base = cmd.offset;
+			}
+			assert(base + cmd.first * width == offset);
+			assert(base + (cmd.first + count) * width - 1 == offset + count * width - 1);
+		}
+		assert(binds == 1);
+		assert(binding.prepare(2, &ring, capacity, width, 64, 3, true).bind);
+		assert(binding.prepare(2, &other, capacity, width, 64, 3, true).bind);
+		assert(binding.prepare(2, &other, capacity, 6 - width, 64, 3, true).bind);
+		binding.invalidate();
+		assert(binding.prepare(2, &other, capacity, 6 - width, 64, 3, true).bind);
+		const auto end = binding.prepare(2, &other, UINT32_MAX, width, (1ull << 32) - 2 * width, 1, true);
+		assert(end.offset == 0 && end.first == (1ull << 32) / width - 2);
+	}
+
+	const auto raw = [&](unsigned id, unsigned width, std::uint64_t offset,
+		unsigned count, bool direct = true, std::uint64_t size = 1ull << 20)
+	{
+		const auto cmd = binding.prepare(id, &ring, size, width, offset, count, direct);
+		assert(cmd.bind && cmd.offset == offset && cmd.first == 0);
+		assert(binding.prepare(1, &ring, capacity, 2, 64, 3, true).bind);
+	};
+	raw(1, 2, 64, 3, false); // Multi-range, fan or programmable blend
+	raw(0, 2, 64, 3);
+	raw(1, 0, 64, 3);
+	raw(1, 1, 64, 3);
+	raw(1, 2, 65, 3);
+	raw(1, 4, 66, 3);
+	raw(1, 4, 64, 0);
+	raw(1, 4, 64, UINT32_MAX);
+	raw(1, 4, capacity - 4, 2);
+	raw(1, 2, capacity, 1);
+	raw(1, 2, UINT64_MAX - 1, 1);
+	raw(1, 4, (1ull << 34), 1, true, UINT64_MAX);
+	raw(1, 4, 64, 1, true, 1ull << 32);
+}
 
 static void test_boundaries()
 {
@@ -223,8 +280,84 @@ static void workload(unsigned run)
 		draws, run, baseline, written);
 }
 
+static void test_geometry()
+{
+	uwp_graphics::frame frame{};
+	uwp_draw::geometry_batch batch;
+	uwp_draw::geometry_work singles;
+	singles.add(42);
+	singles.add(3, 4);
+	batch.record(frame, 1, false, singles);
+	assert(frame.geometry_units == 54 && frame.geometry_peak == 42 && frame.geometry_draws == 2);
+	assert(frame.geometry_passes == 1 && frame.geometry_run == 2);
+	singles = {};
+	singles.add(16, 6);
+	batch.record(frame, 1, false, singles);
+	assert(frame.geometry_units == 150 && frame.geometry_peak == 96 && frame.geometry_run == 3);
+	batch.record(frame, 1, true, singles);
+	assert(frame.geometry_passes == 2 && frame.geometry_run == 3 && batch.pass_draws == 1);
+	batch.record(frame, 2, false, singles);
+	assert(frame.geometry_passes == 3 && frame.geometry_run == 3 && batch.draws == 1);
+	assert(batch.units == 96 && batch.same_recording(2) && !batch.same_recording(1));
+	assert(!batch.ready(frame, 2, 1));
+	assert(!batch.same_recording(0));
+
+	// A single large instanced draw can cross the work budget. Count the
+	// full range in 64 bits, even when one guest clause has no siblings.
+	uwp_draw::geometry_work large;
+	large.add(65'536, 65'536);
+	frame = {};
+	batch.record(frame, 3, true, large);
+	assert(frame.geometry_units == (1ull << 32) && frame.geometry_peak == frame.geometry_units);
+	assert(batch.ready(frame, 0, 0));
+	batch.feedback = true;
+	assert(!batch.ready(frame, 2, 1));
+	batch.feedback = false;
+	frame.dense_splits = 2;
+	assert(!batch.ready(frame, 2, 1));
+
+	// Same draw count as a busy scene. Only a persistently dense and late
+	// workload can use early cuts at 2,048. A submit for any other reason
+	// invalidates that request and starts a fresh per-recording budget.
+	frame = {};
+	singles = {};
+	singles.add(8);
+	unsigned recording = 10;
+	for (unsigned i = 1; i <= 10'175; ++i)
+	{
+		batch.record(frame, recording, false, singles);
+		if (i == 2048)
+		{
+			assert(!batch.ready(frame, 2, 0));
+			assert(!batch.ready(frame, 1, 1));
+			assert(batch.ready(frame, 2, 1));
+			++recording; // Example normal upload submit.
+			assert(!batch.same_recording(recording));
+		}
+		if (batch.ready(frame, 2, 1) && batch.same_recording(recording))
+		{
+			assert(i == 4096 || i == 6144);
+			++frame.dense_splits;
+			++recording;
+		}
+	}
+	assert(frame.geometry_draws == 10'175 && frame.geometry_units == 10'175 * 8);
+	assert(frame.geometry_run == 4'031 && frame.geometry_passes == 4);
+	assert(frame.dense_splits == 2 && !frame.batches);
+
+	frame = {};
+	for (unsigned i = 1; i <= 8192; ++i)
+	{
+		batch.record(frame, recording, false, singles);
+		assert(batch.ready(frame, 0, 0) == (i == 8192));
+	}
+	assert(frame.geometry_passes == 1 && frame.geometry_run == 8192);
+}
+
 int main()
 {
+	test_index_binding();
+	test_geometry();
 	test_boundaries();
 	test_values();
 	test_reloads();

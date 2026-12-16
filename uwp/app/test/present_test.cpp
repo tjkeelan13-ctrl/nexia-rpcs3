@@ -82,6 +82,15 @@ int main()
 		assert(uwp_vk::wait_accepted(0, 1, 2, poll, [=] { return rejection; }) == rejection);
 	}
 	using namespace std::chrono_literals;
+	// A 3.984 s readback must not submit the same image a second time.
+	// Once a readback releases, normal idle refresh resumes immediately.
+	static_assert(uwp_present::hold_picture(999ms, false, false));
+	static_assert(!uwp_present::hold_picture(1000ms, false, true));
+	static_assert(!uwp_present::hold_picture(1000ms, true, false));
+	static_assert(uwp_present::hold_picture(1000ms, true, true));
+	static_assert(uwp_present::hold_picture(3984ms, true, true));
+	static_assert(uwp_present::hold_picture(4999ms, true, true));
+	static_assert(!uwp_present::hold_picture(5000ms, true, true));
 	const auto now = [] { return std::uint64_t{123}; };
 	const auto ignore = [](unsigned) {};
 	// The first image must arrive on its own, only after its fence. Simulate a
@@ -98,14 +107,16 @@ int main()
 				entered.set_value();
 				ready.wait();
 				return 0;
-			}, [&] { copied.set_value(); });
+			}, [&] { assert(uwp_present::pending_readbacks == 1); copied.set_value(); });
 		});
 		assert(!worker.submit({2, 1920, 1080}, true, ignore, now));
 		assert(entered.get_future().wait_for(2s) == std::future_status::ready);
+		assert(uwp_present::pending_readbacks == 1);
 		assert(delivered.wait_for(0s) == std::future_status::timeout);
 		signal.set_value();
 		assert(delivered.wait_for(2s) == std::future_status::ready);
 		assert(worker.finish() == 0);
+		assert(!uwp_present::pending_readbacks);
 	}
 
 	// Recording the next frame must not require the first fence to signal.
@@ -181,6 +192,7 @@ int main()
 			return uwp_present::wait_for_readback([&] { ++calls; return failure; }, 2);
 		}, [] { assert(false); });
 		assert(status == failure);
+		assert(!uwp_present::pending_readbacks);
 		assert(calls == (failure == 2 ? uwp_present::readback_wait_attempts : 1u));
 	}
 	// A device error after an initial timeout must not be retried.

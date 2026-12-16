@@ -93,6 +93,123 @@ namespace
 		assert(compiled == 1);
 	}
 
+	void spill()
+	{
+		using namespace uwp_shader;
+		constexpr auto reserve = 1280ull << 20;
+		static_assert(cache::pack_limit(0, reserve) == 0);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 2 - 1, reserve) == 0);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 2, reserve) == 1);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 3 - 1, reserve) == 1);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 3, reserve) == 2);
+
+		// Synthetic workload sized to fit 299 of 523 distinct modules in
+		// the original pack. No driver is involved in this framing test.
+		constexpr unsigned initial = 299, total = initial + 224;
+		unsigned compiled = 0;
+		std::shared_ptr<const code> owner;
+		auto use = [&](cache& pack, unsigned i)
+		{
+			code words;
+			const auto stage = (i % 2) * 4;
+			assert(pack.resolve(stage, std::to_string(i), words, [&]
+			{
+				++compiled;
+				words = module(stage);
+				words.resize(7000, 0x00010000); // OpNop
+				words[2] = i;
+				return true;
+			}, [&]
+			{
+				const auto& blob = owner ? *owner : words;
+				return blob.size() == 7000 && blob[2] == i && blob[6] == stage;
+			}, &owner));
+		};
+		std::string primary, extra;
+		const unsigned prior = spirv_full.load();
+		{
+			cache one("private", {}, hash);
+			for (unsigned i = 0; i < total; ++i) use(one, i);
+			primary = one.snapshot();
+			assert(spirv_full.load() - prior == total - initial);
+			assert(compiled == total && !owner && one.snapshot(1).empty());
+			assert(!one.restore(primary, 1));
+		}
+		{
+			cache two("private", {}, hash, true);
+			assert(two.packs() == 2 && two.filename(0) == "private" && two.filename(1) == "private.extra");
+			assert(two.restore(primary));
+			assert(!two.restore(primary, 2));
+			compiled = 0;
+			for (unsigned i = 0; i < total; ++i) use(two, i);
+			assert(compiled == total - initial && owner && two.snapshot().empty());
+			const auto keep = owner;
+			use(two, total - 1);
+			assert(owner == keep); // Identical immutable data used by both shaders.
+			extra = two.snapshot(1);
+			assert(!extra.empty() && extra.size() < cache::max_file);
+			assert(spirv_bytes == primary.size() + extra.size());
+		}
+		assert(owner && owner->at(2) == total - 1); // Cache has shut down first.
+		{
+			cache reload("private", {}, hash, true);
+			assert(reload.restore(primary));
+			auto broken = extra;
+			broken.back() ^= 1;
+			assert(!reload.restore(broken, 1));
+			compiled = 0;
+			use(reload, 0); // A corrupt overflow never damages the base.
+			assert(!compiled);
+			assert(reload.restore(extra, 1));
+			for (unsigned i = 0; i < total; ++i) use(reload, i);
+			assert(!compiled && reload.snapshot().empty() && reload.snapshot(1).empty());
+			for (unsigned i = total; i <= 2 * initial; ++i) use(reload, i);
+			assert(!owner && spirv_full.load() - prior == total - initial + 1);
+			assert(spirv_bytes <= cache::max_file * 2);
+		}
+	}
+
+	void shared_rejection_and_duplicate()
+	{
+		using namespace uwp_shader;
+		cache pack("private", {}, hash, true);
+		code words;
+		std::shared_ptr<const code> first, second;
+		const auto old_rejected = spirv_rejected.load(), old_duplicate = spirv_duplicate.load();
+		const auto translate = [&] { words = module(0); return true; };
+		const auto ok = [] { return true; };
+		assert(pack.resolve(0, "odd", words, [&] { words = module(4); return true; }, ok, &first));
+		assert(!first && spirv_rejected == old_rejected + 1);
+		assert(pack.resolve(0, "valid", words, translate, ok, &first));
+		assert(first && *first == module(0));
+
+		// Rejection drops the cache reference only. Existing shader and
+		// replacement keep independent immutable modules.
+		unsigned tries = 0;
+		assert(pack.resolve(0, "valid", words, translate, [&]
+		{
+			if (!tries++) { assert(first == second); return false; }
+			return !second && words == module(0);
+		}, &second));
+		assert(tries == 2 && second && first != second && *first == *second);
+
+		// Simulate two workers overlapping while the first is translating.
+		assert(pack.resolve(0, "race", words, [&]
+		{
+			assert(pack.resolve(0, "race", words, translate, ok, &second));
+			return translate();
+		}, ok, &first));
+		assert(!first && second && words == module(0) && spirv_duplicate == old_duplicate + 1);
+
+		// Downgrade and upgrade may leave one key in both files.
+		auto same = pack.snapshot();
+		cache reload("private", {}, hash, true);
+		assert(reload.restore(same) && reload.restore(same, 1));
+		assert(spirv_bytes == same.size());
+		assert(reload.resolve(0, "race", words, [] { return false; }, ok, &first));
+		assert(first && *first == module(0));
+	}
+
 	void concurrent()
 	{
 		cache c("private", {}, hash);
@@ -129,5 +246,7 @@ int main()
 	assert(cache::fits(4096, 0, cache::reserve + 4096));
 	round_trip();
 	malformed();
+	spill();
+	shared_rejection_and_duplicate();
 	concurrent();
 }

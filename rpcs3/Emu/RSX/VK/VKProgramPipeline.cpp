@@ -39,20 +39,22 @@ namespace uwp_shader
 		return mbedtls_sha256_ret(reinterpret_cast<const u8*>(bytes.data()), bytes.size(), hash.data(), 0) == 0;
 	}
 
-	static bool shader_headroom()
+	static unsigned shader_pack_limit()
 	{
 		const auto probe = rpcs3::utils::g_uwp_app_memory;
 		u64 limit = 0;
 		const auto used = probe ? probe(&limit) : 0;
 		const auto reserve = (std::max<u64>)(1280, rpcs3::utils::uwp_compile_gate::headroom_mb);
-		return used && limit > used && limit - used >= (reserve << 20) + 2 * spirv_cache::max_file;
+		return used && limit > used ? spirv_cache::pack_limit(limit - used, reserve << 20) : 0u;
 	}
 
 	std::shared_ptr<spirv_cache> begin_spirv_cache(std::string_view title)
 	{
 		spirv_hits = spirv_misses = spirv_added = spirv_invalid = 0;
+		spirv_full = spirv_rejected = spirv_duplicate = spirv_bytes = 0;
 		const auto path = spirv_path(spirv_root, title);
-		if (path.empty() || spirv_abi.empty() || !shader_headroom() || fs::is_symlink(fs::get_parent_dir(path)) ||
+		const auto limit = shader_pack_limit();
+		if (path.empty() || spirv_abi.empty() || !limit || fs::is_symlink(fs::get_parent_dir(path)) ||
 			fs::is_symlink(path)) return {};
 
 		// SPIRVCommon.cpp uses Vulkan 1.2, SPIR-V 1.5, optimization off.
@@ -60,17 +62,20 @@ namespace uwp_shader
 		// only if it produces the very same GLSL and execution model.
 		spirv_cache::digest abi{};
 		if (!shader_digest("glslang/vk12/spv15/no-opt/1/" + spirv_abi + "/" + std::string(title), abi)) return {};
-		auto cache = std::make_shared<spirv_cache>(path, abi, shader_digest);
-		if (fs::stat_t stat{}; fs::get_stat(path, stat))
+		auto cache = std::make_shared<spirv_cache>(path, abi, shader_digest, limit > 1 && !fs::is_symlink(path + ".extra"));
+		for (unsigned bank = 0; bank < cache->packs(); ++bank)
 		{
-			if (stat.is_directory || stat.is_symlink) return {};
-			fs::file input{path};
+			const auto file = cache->filename(bank);
+			fs::stat_t stat{};
+			if (!fs::get_stat(file, stat)) continue;
+			if (stat.is_directory || stat.is_symlink) continue;
+			fs::file input{file};
 			if (input && stat.size > spirv_cache::overhead && stat.size <= spirv_cache::max_file)
 			{
 				std::string bytes(static_cast<usz>(stat.size), 0);
 				DWORD read = 0;
 				if (!ReadFile(input.get_handle(), bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr) ||
-					read != bytes.size() || !cache->restore(bytes)) ++spirv_invalid;
+					read != bytes.size() || !cache->restore(bytes, bank)) ++spirv_invalid;
 			}
 			else ++spirv_invalid;
 		}
@@ -86,14 +91,20 @@ namespace uwp_shader
 			if (active_spirv != session) return;
 			active_spirv.reset();
 		}
-		if (!shader_headroom()) return;
-		const auto bytes = session->snapshot();
-		if (bytes.empty()) return;
+		rsx_log.notice("UWP: SPIR-V capacity skips %u, rejected %u, duplicates %u, packed bytes %u",
+			spirv_full.load(), spirv_rejected.load(), spirv_duplicate.load(), spirv_bytes.load());
 		const auto dir = fs::get_parent_dir(session->path);
-		fs::device_stat st{};
-		if (fs::create_path(dir) && !fs::is_symlink(dir) && fs::statfs(dir, st) &&
-			spirv_cache::fits(bytes.size(), fs::get_dir_size(dir, 4096), st.avail_free))
-			replace_cache_file(session->path, bytes.data(), bytes.size());
+		for (unsigned bank = 0; bank < session->packs(); ++bank)
+		{
+			if (!shader_pack_limit()) return;
+			const auto bytes = session->snapshot(bank);
+			if (bytes.empty()) continue;
+			const auto file = session->filename(bank);
+			fs::device_stat st{};
+			if (fs::create_path(dir) && !fs::is_symlink(dir) && !fs::is_symlink(file) && fs::statfs(dir, st) &&
+				spirv_cache::fits(bytes.size(), fs::get_dir_size(dir, 4096), st.avail_free))
+				replace_cache_file(file, bytes.data(), bytes.size());
+		}
 	}
 }
 
@@ -216,10 +227,15 @@ namespace vk
 			};
 			const auto create_module = [&]
 			{
+#ifdef RPCS3_UWP
+				const auto& words = m_cached_words ? *m_cached_words : m_compiled;
+#else
+				const auto& words = m_compiled;
+#endif
 				VkShaderModuleCreateInfo info{};
-				info.codeSize = m_compiled.size() * sizeof(u32);
+				info.codeSize = words.size() * sizeof(u32);
 				info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-				info.pCode = m_compiled.data();
+				info.pCode = words.data();
 				VkShaderModule module = VK_NULL_HANDLE;
 				if (vkCreateShaderModule(*g_render_device, &info, nullptr, &module) != VK_SUCCESS || !module) return false;
 				m_handle = module;
@@ -228,7 +244,7 @@ namespace vk
 #ifdef RPCS3_UWP
 			if (auto cache = uwp_shader::current_spirv(); cache && (type == glsl_vertex_program || type == glsl_fragment_program))
 			{
-				cache->resolve(type == glsl_vertex_program ? 0u : 4u, m_source, m_compiled, translate, create_module);
+				cache->resolve(type == glsl_vertex_program ? 0u : 4u, m_source, m_compiled, translate, create_module, &m_cached_words);
 				return m_handle;
 			}
 #endif
@@ -267,6 +283,9 @@ namespace vk
 		{
 			m_source.clear();
 			m_compiled.clear();
+#ifdef RPCS3_UWP
+			m_cached_words.reset();
+#endif
 
 			if (m_handle)
 			{
@@ -282,6 +301,9 @@ namespace vk
 
 		const std::vector<u32> shader::get_compiled() const
 		{
+#ifdef RPCS3_UWP
+			if (m_cached_words) return *m_cached_words;
+#endif
 			return m_compiled;
 		}
 

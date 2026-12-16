@@ -7,6 +7,7 @@
 
 #include "util/asm.hpp"
 #ifdef RPCS3_UWP
+#include "Emu/Cell/timers.hpp"
 #include "uwp/app/uwp_rsx_protection.h"
 #include "uwp/app/uwp_rsx_transfer.h"
 #include "uwp/app/uwp_rsx_inputs.h"
@@ -483,7 +484,7 @@ namespace vk
 	{
 		if (m_device->is_lost()) return false;
 
-		const auto status = uwp_rsx::await_dma(VK_TIMEOUT, [&]
+		const auto status = uwp_rsx::timed_dma(VK_TIMEOUT, [&]
 		{
 			uwp_rsx::activity waiting(uwp_rsx::dma_waits);
 			return vk::wait_for_event(dma_fence.get(), GENERAL_WAIT_TIMEOUT);
@@ -491,7 +492,7 @@ namespace vk
 		{
 			rsx_log.notice("UWP DMA: event wait %u result=%d, range=%u bytes, image=%ux%u, pitch=%u",
 				n, static_cast<s32>(result), get_confirmed_range().length(), width, height, rsx_pitch);
-		});
+		}, [] { return get_system_time(); }, m_tex_cache ? &m_tex_cache->uwp_dma.event : nullptr);
 
 		if (status == VK_SUCCESS) return true;
 		// Non-timeout errors already went through die_with_error in wait_for_event.
@@ -1584,14 +1585,14 @@ namespace vk
 
 			cmd.submit(submit_info, VK_TRUE);
 #ifdef RPCS3_UWP
-			const auto status = uwp_rsx::await_dma(VK_TIMEOUT, [&]
+			const auto status = uwp_rsx::timed_dma(VK_TIMEOUT, [&]
 			{
 				uwp_rsx::activity waiting(uwp_rsx::dma_waits);
 				return vk::wait_for_fence(submit_fence.get(), GENERAL_WAIT_TIMEOUT);
 			}, [](unsigned n, VkResult result)
 			{
 				rsx_log.notice("UWP DMA: submit wait %u result=%d", n, static_cast<s32>(result));
-			});
+			}, [] { return get_system_time(); }, &uwp_dma.submit);
 			if (status != VK_SUCCESS)
 			{
 				m_failed_dma_fence = std::move(submit_fence);

@@ -138,6 +138,7 @@ void VKGSRender::close_render_pass()
 {
 #ifdef RPCS3_UWP
 	m_uwp_draw_state.invalidate();
+	m_uwp_index_binding.invalidate();
 #endif
 	vk::end_renderpass(*m_current_command_buffer);
 }
@@ -731,6 +732,9 @@ rsx::flags32_t VKGSRender::load_texture_env()
 		check_for_cyclic_refs = true;
 	}
 
+#ifdef RPCS3_UWP
+	m_uwp_geometry.feedback = check_for_cyclic_refs;
+#endif
 	if (check_for_cyclic_refs)
 	{
 		// Regenerate renderpass key
@@ -1272,6 +1276,11 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		m_current_command_buffer->flags |= vk::command_buffer::cb_reload_dynamic_state;
 		pass_changed = true;
 	}
+	// Check before update_draw_state consumes reloads from overlays. A
+	// transfer outside the pass or a new framebuffer also breaks the run.
+	if (pass_changed || programmable_blend || !upload_info.index_info ||
+		(m_current_command_buffer->flags & vk::command_buffer::cb_reload_dynamic_state))
+		m_uwp_index_binding.invalidate();
 #endif
 	if (first_draw || pass_changed)
 	{
@@ -1304,6 +1313,11 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	// The vertex shader uses the instance base as the draw parameters index
 	const u32 first_instance = m_device->get_shader_draw_parameters_support() ? m_draw_parameters_index : 0;
 
+#ifdef RPCS3_UWP
+	// One guest clause can expand into several ranges and instances.
+	// Measure emitted ranges, including those grouped by VK_EXT_multi_draw.
+	uwp_draw::geometry_work emitted;
+#endif
 	if (!upload_info.index_info)
 	{
 		if (draw_call.is_trivial_instanced_draw)
@@ -1317,6 +1331,9 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		else if (m_device->get_multidraw_support())
 		{
 			const auto& subranges = draw_call.get_subranges();
+#ifdef RPCS3_UWP
+			for (const auto& range : subranges) emitted.add(range.count);
+#endif
 			auto ptr = utils::bless<const VkMultiDrawInfoEXT>(&subranges.front().first);
 			_vkCmdDrawMultiEXT(*m_current_command_buffer, ::size32(subranges), ptr, 1, first_instance, sizeof(rsx::draw_range_t));
 		}
@@ -1327,6 +1344,9 @@ void VKGSRender::emit_geometry(u32 sub_index)
 			for (const auto& range : subranges)
 			{
 				vkCmdDraw(*m_current_command_buffer, range.count, 1, vertex_offset, first_instance);
+#ifdef RPCS3_UWP
+				emitted.add(range.count);
+#endif
 				vertex_offset += range.count;
 			}
 		}
@@ -1336,15 +1356,30 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		const VkIndexType index_type = std::get<1>(*upload_info.index_info);
 		const VkDeviceSize offset = std::get<0>(*upload_info.index_info);
 
+#ifdef RPCS3_UWP
+		// Multi-range draws already use relative firstIndex values. Dozen
+		// can size a triangle fan rewrite from the bound view, so leave
+		// those views at the original byte offset as well.
+		const bool direct = (draw_call.is_trivial_instanced_draw || draw_call.is_single_draw()) &&
+			draw_call.primitive != rsx::primitive_type::triangle_fan && !programmable_blend;
+		const auto& ring = *m_index_buffer_ring_info.heap;
+		const unsigned width = index_type == VK_INDEX_TYPE_UINT16 ? 2u : index_type == VK_INDEX_TYPE_UINT32 ? 4u : 0u;
+		const auto [bind, binding_offset, first_index] = m_uwp_index_binding.prepare(
+			m_current_command_buffer->uwp_recording_id, ring.value, ring.info.size, width, offset, upload_info.vertex_draw_count, direct);
+		if (bind)
+			vkCmdBindIndexBuffer(*m_current_command_buffer, ring.value, binding_offset, index_type);
+#else
+		constexpr u32 first_index = 0;
 		vkCmdBindIndexBuffer(*m_current_command_buffer, m_index_buffer_ring_info.heap->value, offset, index_type);
+#endif
 
 		if (draw_call.is_trivial_instanced_draw)
 		{
-			vkCmdDrawIndexed(*m_current_command_buffer, upload_info.vertex_draw_count, draw_call.pass_count(), 0, 0, first_instance);
+			vkCmdDrawIndexed(*m_current_command_buffer, upload_info.vertex_draw_count, draw_call.pass_count(), first_index, 0, first_instance);
 		}
 		else if (REGS(m_ctx)->current_draw_clause.is_single_draw())
 		{
-			vkCmdDrawIndexed(*m_current_command_buffer, upload_info.vertex_draw_count, 1, 0, 0, first_instance);
+			vkCmdDrawIndexed(*m_current_command_buffer, upload_info.vertex_draw_count, 1, first_index, 0, first_instance);
 		}
 		else if (m_device->get_multidraw_support())
 		{
@@ -1366,6 +1401,9 @@ void VKGSRender::emit_geometry(u32 sub_index)
 				_ptr->vertexOffset = 0;
 
 				_ptr++;
+#ifdef RPCS3_UWP
+				emitted.add(count);
+#endif
 				vertex_offset += count;
 			}
 			_vkCmdDrawMultiIndexedEXT(*m_current_command_buffer, subranges_count, base_ptr, 1, first_instance, sizeof(VkMultiDrawIndexedInfoEXT), nullptr);
@@ -1378,10 +1416,19 @@ void VKGSRender::emit_geometry(u32 sub_index)
 			{
 				const auto count = get_index_count(draw_call.primitive, range.count);
 				vkCmdDrawIndexed(*m_current_command_buffer, count, 1, vertex_offset, 0, first_instance);
+#ifdef RPCS3_UWP
+				emitted.add(count);
+#endif
 				vertex_offset += count;
 			}
 		}
 	}
+
+#ifdef RPCS3_UWP
+	if (!emitted.draws && (draw_call.is_trivial_instanced_draw || draw_call.is_single_draw()))
+		emitted.add(upload_info.vertex_draw_count, draw_call.is_trivial_instanced_draw ? draw_call.pass_count() : 1u);
+	m_uwp_geometry.record(m_uwp_graphics.current, m_current_command_buffer->uwp_recording_id, pass_changed, emitted);
+#endif
 
 	m_ctx->stats.draw_exec_time += m_profiler.duration();
 }

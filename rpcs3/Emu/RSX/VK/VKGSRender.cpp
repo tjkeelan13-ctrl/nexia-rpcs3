@@ -1278,15 +1278,18 @@ void VKGSRender::on_semaphore_acquire_wait()
 #ifdef RPCS3_UWP
 	else if (uwp_pacing::active.load(std::memory_order_relaxed) &&
 		uwp_pacing::clock.waiting && uwp_pacing::clock.servicing && !uwp_pacing::clock.flip &&
-		m_uwp_graphics.pending && !m_ctx->in_begin_end && !m_occlusion_query_active &&
+		(m_uwp_graphics.pending || m_uwp_graphics.upload_ready(true)) && !m_ctx->in_begin_end && !m_occlusion_query_active &&
 		!vk::is_uninterruptible() && !(m_queue_status & flush_queue_state::flushing) &&
 		!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
-			vk::command_buffer::cb_has_conditional_render)) &&
-		m_uwp_graphics.at_label_wait(get_system_time() - uwp_pacing::clock.start))
+			vk::command_buffer::cb_has_conditional_render)))
 	{
 		// Submit only previously recorded commands. The normal command
 		// queue preserves DMA order and the guest label is still required.
-		flush_command_queue();
+		const auto age = get_system_time() - uwp_pacing::clock.start;
+		if (m_uwp_graphics.at_label_wait(age))
+			flush_command_queue();
+		else if (age >= 1'000 && !m_uwp_graphics.pending)
+			uwp_try_submit_uploads();
 	}
 #endif
 }
@@ -1707,6 +1710,7 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 {
 #ifdef RPCS3_UWP
 	m_uwp_sampler_checks = {};
+	m_uwp_geometry = {};
 #endif
 	m_vertex_layout.set_context(ctx);
 	m_shader_interpreter.set_context(ctx);
@@ -1755,7 +1759,10 @@ void VKGSRender::on_release_context_resources(rsx::context* ctx)
 		rsx_log.notice("UWP texture: %u large deswizzles, %u early submissions",
 			m_uwp_graphics.large_uploads, m_uwp_graphics.upload_splits);
 	if (m_uwp_graphics.combined_splits)
-		rsx_log.notice("UWP texture: %u early submissions from grouped small deswizzles", m_uwp_graphics.combined_splits);
+		rsx_log.notice("UWP texture: %u early submissions from grouped small uploads", m_uwp_graphics.combined_splits);
+	if (m_uwp_graphics.upload_splits)
+		rsx_log.notice("UWP texture: %u submissions included plain uploads, %u included swaps, %u without pending draws",
+			m_uwp_graphics.plain_splits, m_uwp_graphics.swap_splits, m_uwp_graphics.before_draw_splits);
 #endif
 	resources->texture_cache.destroy(); // NOTE: Always destroy this first because surface cache owns some of the resources.
 	resources->surface_cache.destroy();
@@ -2088,15 +2095,34 @@ bool VKGSRender::release_GCM_label(u32 type, u32 address, u32 args)
 }
 
 #ifdef RPCS3_UWP
-void VKGSRender::uwp_note_deswizzle(const vk::command_buffer& cmd, u32 bytes)
+void VKGSRender::uwp_note_upload(const vk::command_buffer& cmd, u32 bytes, uwp_graphics::scheduler::upload_type type)
 {
 	// Only the RSX owner of the current primary command list can set a
 	// hint. Async and auxiliary transfers must retain their own ordering.
 	if (const auto renderer = rsx::get_current_renderer();
 		renderer && renderer->is_current_thread() && m_current_command_buffer == &cmd)
 	{
-		m_uwp_graphics.deswizzled(bytes, uwp_pacing::active.load(std::memory_order_relaxed));
+		m_uwp_graphics.uploaded(cmd.uwp_recording_id, bytes, type);
 	}
+}
+
+// Completed blits and idle label waits can precede the first draw. Only
+// submit after the transfer methods have returned and released their locks.
+// A DMA readback or a requested flush keeps its own required ordering.
+bool VKGSRender::uwp_try_submit_uploads()
+{
+	if (!m_uwp_graphics.upload_ready(true)) return false;
+	auto* cmd = m_current_command_buffer;
+	if (!cmd || !cmd->is_recording() || m_ctx->in_begin_end || m_occlusion_query_active ||
+		vk::is_uninterruptible() || m_flush_requests.pending() || (m_queue_status & flush_queue_state::flushing) ||
+		(m_queue_status & flush_queue_state::deadlock) ||
+		(cmd->flags & (vk::command_buffer::cb_has_open_query | vk::command_buffer::cb_has_conditional_render |
+			vk::command_buffer::cb_has_dma_transfer)) || vk::is_renderpass_open(*cmd))
+		return false;
+	m_uwp_graphics.check_recording(cmd->uwp_recording_id);
+	if (!m_uwp_graphics.at_upload_boundary(true)) return false;
+	flush_command_queue();
+	return true;
 }
 #endif
 
@@ -2228,6 +2254,29 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 				resources->texture_cache.do_update();
 			}
 			m_ctx->graphics_state.clear(rsx::pipeline_state::framebuffer_reads_dirty);
+#ifdef RPCS3_UWP
+			// post_draw_hook raised this interrupt after the entire guest
+			// clause, including subdraws and conditional rendering, ended.
+			// Normal requests take precedence. The ordinary submission path
+			// stores attachments and the next draw reopens the pass with LOAD.
+			if (m_uwp_geometry.ready(m_uwp_graphics.current, m_uwp_graphics.dense_frames, m_uwp_graphics.remaining) &&
+				state == rsx::FIFO::state::running && m_current_command_buffer && m_current_frame &&
+				m_uwp_geometry.same_recording(m_current_command_buffer->uwp_recording_id) &&
+				m_current_command_buffer->is_recording() && m_uwp_graphics.pending && !m_uwp_graphics.upload_ready(true) &&
+				uwp_pacing::active.load(std::memory_order_relaxed) && !m_flush_requests.pending() &&
+				!m_current_frame->swap_command_buffer && !m_occlusion_query_active && !m_ctx->cond_render.hw_cond_active &&
+				!(m_ctx->program.fragment_program.ctrl & (RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING | RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)) &&
+				!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
+					vk::command_buffer::cb_has_conditional_render | vk::command_buffer::cb_has_dma_transfer |
+					vk::command_buffer::cb_load_occluson_task)) &&
+				!vk::is_uninterruptible() && !RSX(m_ctx)->capture_current_frame &&
+				!RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested) &&
+				vk::is_renderpass_open(*m_current_command_buffer))
+			{
+				++m_uwp_graphics.current.dense_splits;
+				flush_command_queue();
+			}
+#endif
 		}
 	}
 
@@ -3062,10 +3111,15 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 	});
 	// Only split completed draws at a pass boundary. Keep the normal
 	// submission path, including DMA ordering, label releases and fences.
-	if (m_draw_fbo && !layout.ignore_change && (m_uwp_graphics.active() || m_uwp_graphics.upload_ready()) &&
+	m_uwp_graphics.check_recording(m_current_command_buffer->uwp_recording_id);
+	if (!m_uwp_graphics.pending && m_uwp_graphics.upload_ready(true))
+	{
+		uwp_try_submit_uploads();
+	}
+	else if (m_draw_fbo && !layout.ignore_change && (m_uwp_graphics.active() || m_uwp_graphics.upload_ready()) &&
 		!m_occlusion_query_active && !vk::is_uninterruptible() && !(m_queue_status & flush_queue_state::flushing) &&
 		!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
-			vk::command_buffer::cb_has_conditional_render)) &&
+			vk::command_buffer::cb_has_conditional_render | vk::command_buffer::cb_has_dma_transfer)) &&
 		(m_uwp_graphics.at_upload_boundary() || m_uwp_graphics.at_target_change(get_system_time())))
 	{
 		flush_command_queue();
@@ -3375,6 +3429,12 @@ bool VKGSRender::scaled_image_from_memory(const rsx::blit_src_info& src, const r
 			if (m_uwp_blits.splits <= 3)
 				rsx_log.notice("UWP blit: split upload after %llu KiB", static_cast<u64>(m_uwp_blits.bytes >> 10));
 			flush_command_queue();
+		}
+		else if (m_uwp_graphics.upload_ready(true))
+		{
+			// Small output blits can require very large host sources.
+			// The ordinary blit split above always gets first refusal.
+			uwp_try_submit_uploads();
 		}
 #endif
 		return true;

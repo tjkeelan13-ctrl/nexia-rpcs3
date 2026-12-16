@@ -1172,6 +1172,16 @@ namespace vk
 
 		auto& cmd2 = prepare_for_transfer(cmd, dst_image, image_setup_flags);
 
+#ifdef RPCS3_UWP
+		using schedule = uwp_graphics::scheduler;
+		schedule::host_color host;
+		host.valid = schedule::track_upload(uwp_pacing::active.load(std::memory_order_relaxed), &cmd2 == &cmd,
+			dst_image->aspect() == VK_IMAGE_ASPECT_COLOR_BIT && flags == VK_IMAGE_ASPECT_COLOR_BIT,
+			!!(image_setup_flags & source_is_gpu_resident) || !!(image_setup_flags & source_is_userptr), layer_count);
+		const bool blocks = host.valid && rsx::is_compressed_host_format(caps, format);
+		const u32 block_bytes = !host.valid ? 0u : (blocks ? rsx::get_format_block_size_in_bytes(format)
+			: vk::get_format_texel_width(dst_image->format()));
+#endif
 		for (const rsx::subresource_layout &layout : subresource_layout)
 		{
 			if (layout.level >= dst_image->mipmaps())
@@ -1185,6 +1195,11 @@ namespace vk
 
 			// Calculate estimated memory utilization for this subresource
 			image_linear_size = row_pitch * layout.depth * (rsx::is_compressed_host_format(caps, format) ? layout.height_in_block : layout.height_in_texel);
+#ifdef RPCS3_UWP
+			host.add(layout.layer, layout.level, layout.depth,
+				blocks ? layout.width_in_block : layout.width_in_texel, blocks ? layout.height_in_block : layout.height_in_texel,
+				block_bytes, row_pitch, image_linear_size);
+#endif
 
 			// Only do GPU-side conversion if occupancy is good
 			if (check_hw_caps)
@@ -1458,14 +1473,13 @@ namespace vk
 		if (auto rsxthr = static_cast<VKGSRender*>(rsx::get_current_render_backend()))
 		{
 #ifdef RPCS3_UWP
-			// scratch_offset is the size of the uploaded input across mip
-			// levels, excluding temporary output and scratch heap slack.
-			if (opt.require_deswizzle &&
-				uwp_graphics::scheduler::track_upload(scratch_offset, uwp_pacing::active.load(std::memory_order_relaxed)) &&
-				&cmd2 == &cmd && layer_count == 1 && dst_image->aspect() == VK_IMAGE_ASPECT_COLOR_BIT &&
-				!(image_setup_flags & source_is_gpu_resident) && !rsx::is_compressed_host_format(caps, format))
+			// Exactly one hint after the full image, including all its
+			// mip levels, has been recorded. No submission under this lock.
+			if (host.valid && host.bytes && host.levels == subresource_layout.size())
 			{
-				rsxthr->uwp_note_deswizzle(cmd2, scratch_offset);
+				using kind = schedule::upload_type;
+				rsxthr->uwp_note_upload(cmd2, host.bytes, opt.require_deswizzle ? kind::deswizzle :
+					opt.require_swap ? kind::swap : kind::plain);
 			}
 #endif
 			rsxthr->on_guest_texture_read(cmd2);
