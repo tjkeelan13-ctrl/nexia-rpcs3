@@ -4,6 +4,7 @@
 #include "uwp/app/uwp_spu_cache.h"
 #include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_pacing.h"
+#include "Emu/Cell/timers.hpp"
 #include "Crypto/sha256.h"
 #include <zstd.h>
 #endif
@@ -9484,6 +9485,9 @@ struct spu_llvm
 			return;
 		}
 
+#ifdef RPCS3_UWP
+		const auto initial_frame = uwp_diagnostics::frame_beat.read();
+#endif
 		while (!registered && thread_ctrl::state() != thread_state::aborting)
 		{
 			// Wait for the first SPU block before launching any thread
@@ -9498,7 +9502,10 @@ struct spu_llvm
 #ifdef RPCS3_UWP
 		// The same compile gate protects every game. Always keep at least
 		// one worker. Respect Standard pacing and the existing Classic switch.
-		const auto adapt_workers = [lbp2 = Emu.GetTitleID() == "BCUS98372"]
+		const bool lbp2 = Emu.GetTitleID() == "BCUS98372";
+		const bool share_cpu = (lbp2 || Emu.GetTitleID() == "BCUS98148") && !g_cfg.video.shader_compiler_threads_count;
+		u64 deferred = 0, audio_deferred = 0, stall_deferred = 0;
+		const auto adapt_workers = [lbp2]
 		{
 			return (lbp2 ? uwp_pacing::assist_lbp2 : uwp_pacing::active).load(std::memory_order_relaxed);
 		};
@@ -9667,18 +9674,41 @@ struct spu_llvm
 					if (allowed != width)
 					{
 						width = allowed;
-						constrained.store(width < worker_count, std::memory_order_relaxed);
 						spu_log.notice("UWP optimizer: dispatching to %u of %u workers at %u MiB", width, worker_count, static_cast<u32>(usage >> 20));
 					}
 				}
 			}
 			const u32 slots = adaptive ? width : worker_count;
-			const u32 available = uwp_spu::next_worker(worker_index, slots,
-				[&](u32 index) { return (workers.begin() + index)->outstanding.load(); });
-			if (available == slots)
+			const auto load = [&](u32 index) { return (workers.begin() + index)->outstanding.load(); };
+			const u32 available = uwp_spu::next_worker(worker_index, slots, load);
+			// Only defer a new tier-2 job. Fast code is already live and the
+			// profiler can still reprioritize the queue. Recheck actual pipeline
+			// activity at dispatch time, independently of the 250 ms memory probe.
+			bool stalled = false;
+			if (lbp2 && adaptive && slots > 2 && enqueued.size() >= uwp_work::burst_threshold &&
+				!uwp_diagnostics::paused.load(std::memory_order_relaxed) && !uwp_diagnostics::suspended.load(std::memory_order_relaxed))
+			{
+				stalled = uwp_work::stalled_burst(enqueued.size(), initial_frame, uwp_diagnostics::frame_beat.read(),
+					uwp_diagnostics::millis(), uwp_diagnostics::event_retries.load(std::memory_order_relaxed) != 0);
+			}
+			const u32 pipelines = share_cpu && adaptive && slots > 1 ? uwp_work::busy.load(std::memory_order_relaxed) : 0;
+			const bool audio = pipelines >= 3 && uwp_pacing::audio_pending(get_system_time());
+			const bool writer = pipelines >= 3 && uwp_pacing::signal_pending();
+			const u32 limit = uwp_work::optimizer_budget(slots, pipelines, writer, audio, stalled);
+			const bool limited = limit < worker_count;
+			if (limited != constrained.load(std::memory_order_relaxed))
+				constrained.store(limited, std::memory_order_relaxed);
+			const bool yield_slot = available != slots && limit < slots && uwp_work::optimizer_full(limit, worker_count, load);
+			if (yield_slot)
+			{
+				++deferred;
+				audio_deferred += audio;
+				stall_deferred += stalled;
+			}
+			if (available == slots || yield_slot)
 			{
 				const bool blocked = adaptive && uwp_work::memory_waiters.load(std::memory_order_relaxed) >= slots;
-				thread_ctrl::wait_for(blocked ? 2'000 : (slots < worker_count ? 500 : 200), false);
+				thread_ctrl::wait_for(blocked ? 2'000 : (yield_slot || slots < worker_count ? 500 : 200), false);
 				continue;
 			}
 			worker_index = available;
@@ -9755,6 +9785,11 @@ struct spu_llvm
 			worker_index++;
 		}
 
+#ifdef RPCS3_UWP
+		if (deferred)
+			spu_log.notice("UWP optimizer: deferred %u dispatch checks (%u with pipeline audio pressure, %u with stalled bursts)",
+				deferred, audio_deferred, stall_deferred);
+#endif
 		static_cast<void>(prof_mutex.init_always([&]{ samples.clear(); }));
 
 		m_workers.reset();

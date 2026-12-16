@@ -80,6 +80,10 @@ namespace vk
 
 #ifdef RPCS3_UWP
 			auto compiler = vk::get_pipe_compiler(compile_async ? burst : nullptr);
+			// The async job owns a copy of both shader programs. Transfer that
+			// ownership exactly once. Inline jobs finish on the calling thread.
+			vk::pipe_compiler::callback_t queued;
+			if (compile_async) queued = std::move(callback);
 			if (!vertexProgramData.handle || !fragmentProgramData.handle)
 			{
 				// Deferred SPIR-V compile; the program objects live in the program cache.
@@ -87,11 +91,11 @@ namespace vk
 					pipelineProperties,
 					&const_cast<vertex_program_type&>(vertexProgramData).shader,
 					&const_cast<fragment_program_type&>(fragmentProgramData).shader,
-					compiler_flags, callback,
+					compiler_flags, std::move(queued),
 					vertexProgramData.uniforms,
 					fragmentProgramData.uniforms, std::move(misses));
 
-				return callback(result);
+				return compile_async ? nullptr : callback(result);
 			}
 #else
 			auto compiler = vk::get_pipe_compiler();
@@ -100,7 +104,12 @@ namespace vk
 				pipelineProperties,
 				vertexProgramData.handle,
 				fragmentProgramData.handle,
-				compiler_flags, callback,
+				compiler_flags,
+#ifdef RPCS3_UWP
+				std::move(queued),
+#else
+				callback,
+#endif
 				vertexProgramData.uniforms,
 				fragmentProgramData.uniforms
 #ifdef RPCS3_UWP
@@ -108,6 +117,9 @@ namespace vk
 #endif
 			);
 
+#ifdef RPCS3_UWP
+			if (compile_async) return nullptr;
+#endif
 			return callback(result);
 		}
 	};

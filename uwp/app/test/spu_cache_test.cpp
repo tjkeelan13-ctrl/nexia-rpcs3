@@ -51,6 +51,92 @@ int main()
 	static_assert(runtime_workers(4, 5120 * mb, 5120 * mb, 1280, 128) == 1);
 	static_assert(runtime_workers(4, 3200 * mb, 5120 * mb, 1536, 256) == 2);
 
+	// Two primary graphics compilers alone do not affect runtime LLVM.
+	// Extra graphics workers share CPU time without bypassing the memory gate.
+	using uwp_work::optimizer_budget;
+	static_assert(optimizer_budget(4, 3, false, false) == 4);
+	static_assert(optimizer_budget(4, 3, true, false) == 3);
+	static_assert(optimizer_budget(4, 4, false, false) == 3);
+	static_assert(optimizer_budget(4, 4, true, false) == 2);
+	static_assert(optimizer_budget(4, 6, false, false) == 2);
+	static_assert(optimizer_budget(4, 7, true, true) == 1);
+	static_assert(optimizer_budget(1, 7, true, true) == 1);
+	// A stale previous game's heartbeat, a new frame or a short pause
+	// between submissions must leave normal CPU-only dispatch unchanged.
+	using uwp_work::stalled_burst;
+	static_assert(!stalled_burst(296, 0, 0, 20'000, false));
+	static_assert(!stalled_burst(296, 100, 100, 20'000, false));
+	static_assert(!stalled_burst(296, 100, 201, 200, false));
+	static_assert(!stalled_burst(296, 100, 200, 299, false));
+	static_assert(stalled_burst(64, 100, 200, 300, false));
+	static_assert(!stalled_burst(63, 100, 200, 300, true));
+	static_assert(stalled_burst(64, 100, 200, 200, true));
+	static_assert(optimizer_budget(4, 0, false, false, true) == 2);
+	static_assert(optimizer_budget(1, 0, false, false, true) == 1);
+	static_assert(optimizer_budget(4, 6, false, true, true) == 1);
+	{
+		// Replay a CPU-only surge, draining jobs even when an optimization
+		// fails. No lifetime completion counter is needed to restore width.
+		hot_queue<unsigned, std::atomic<unsigned>> pending;
+		std::atomic<unsigned> weight{1};
+		unsigned items[296]{};
+		for (auto& item : items) pending.push(&item, weight);
+		const auto budget = [&](std::uint64_t stamp, bool retry)
+		{
+			return optimizer_budget(4, 0, false, false, stalled_burst(pending.size(), 100, stamp, 13'200, retry));
+		};
+		assert(budget(200, false) == 2);
+		assert(budget(13'199, false) == 4);
+		assert(budget(13'199, true) == 2);
+		while (pending.size() >= 64)
+		{
+			assert(budget(200, false) == 2);
+			assert(pending.take());
+		}
+		assert(budget(200, false) == 4 && budget(200, true) == 4);
+	}
+	for (unsigned width = 1; width <= 8; ++width)
+	{
+		for (unsigned pipelines = 0; pipelines <= 8; ++pipelines)
+		{
+			for (bool writer : {false, true})
+			{
+				for (bool audio : {false, true})
+				{
+					const auto budget = optimizer_budget(width, pipelines, writer, audio);
+					assert(budget >= 1 && budget <= width);
+					if (pipelines < 3) assert(budget == width);
+					if (!audio && width >= 2) assert(budget >= 2);
+					if (pipelines) assert(budget <= optimizer_budget(width, pipelines - 1, writer, audio));
+				}
+			}
+		}
+	}
+	{
+		// An in-flight job outside the current dispatch prefix still counts.
+		// A retiring job, the end of a burst or the end of an audio handoff
+		// immediately makes room without another memory probe.
+		unsigned running[] = {0, 1, 0, 1};
+		const auto full = [&](unsigned limit)
+		{
+			return uwp_work::optimizer_full(limit, 4, [&](unsigned i) { return running[i]; });
+		};
+		assert(full(optimizer_budget(3, 6, true, false)));
+		assert(!full(optimizer_budget(3, 2, true, false)));
+		running[1] = 0;
+		assert(full(optimizer_budget(3, 6, false, true)));
+		assert(!full(optimizer_budget(3, 6, false, false)));
+		running[3] = 0;
+		assert(!full(optimizer_budget(3, 6, true, true)));
+	}
+	// Audio-only holds use a short recheck in both LBP games.
+	static_assert(uwp_work::assist_delay(4, 1280, false, true, true) == 16'000);
+	static_assert(uwp_work::assist_delay(5, 1408, false, true, true) == 16'000);
+	static_assert(uwp_work::assist_delay(5, 1408, false, false, true) == 0);
+	static_assert(uwp_work::assist_delay(5, 1408, true, true, true) == 500'000);
+	static_assert(uwp_work::assist_delay(5, 1407, false, true, true) == 500'000);
+	static_assert(uwp_work::assist_delay(5, 1408, false, true, false) == 500'000);
+
 	assert(!startup_batch::batched());
 	for (const auto policy : {mode::gameplay, mode::quick, mode::standard})
 	{

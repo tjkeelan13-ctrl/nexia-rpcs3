@@ -15,6 +15,13 @@
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_shader_cache.h"
 #include "uwp/app/uwp_pipeline_store.h"
+#include <thread>
+
+namespace uwp_shader
+{
+	// VKGSRender.cpp keeps the Windows I/O declarations out of shared RSX headers.
+	bool replace_cache_file(const std::string& path, const void* data, std::size_t size);
+}
 #endif
 
 #include <chrono>
@@ -81,6 +88,40 @@ namespace rsx
 #ifdef RPCS3_UWP
 		uwp_shader::recent_files vertex_files, fragment_files;
 		uwp_shader::recent_descriptors<pipeline_data> descriptor_files;
+		uwp_shader::write_queue<pipeline_data> writes;
+		std::thread writer;
+
+		bool replace_file(const std::string& path, const void* data, usz size)
+		{
+			if (uwp_shader::replace_cache_file(path, data, size))
+				return true;
+			// The drive may have disappeared. Recheck both stages on retry.
+			fragment_files.invalidate_owned();
+			vertex_files.invalidate_owned();
+			return false;
+		}
+
+		void write_shaders()
+		{
+			thread_ctrl::scoped_priority low_priority(-1);
+			writes.run([this](bool fragment, u64 hash, const void* data, usz size)
+			{
+				auto& files = fragment ? fragment_files : vertex_files;
+				return files.check_owned(hash, size, [&]
+				{
+					const auto path = fmt::format("%s/raw/%llX.%s", root_path, hash, fragment ? "fp" : "vp");
+					if (fs::stat_t stat{}; fs::get_stat(path, stat) && !stat.is_directory && !stat.is_symlink && stat.size == size)
+						return true;
+					return replace_file(path, data, size);
+				});
+			}, [this](const pipeline_data& data)
+			{
+				if (!replace_file(descriptor_path(data), &data, sizeof(data)))
+					return false;
+				descriptor_files.remember(data);
+				return true;
+			});
+		}
 #endif
 
 		static std::string get_message(u32 index, u32 processed, u32 entry_count)
@@ -266,9 +307,24 @@ namespace rsx
 				if (std::string cache_path = rpcs3::cache::get_ppu_cache(); !cache_path.empty())
 				{
 					root_path = std::move(cache_path) + "shaders_cache/";
+#ifdef RPCS3_UWP
+					writer = std::thread([this] { write_shaders(); });
+#endif
 				}
 			}
 		}
+
+#ifdef RPCS3_UWP
+		~shaders_cache()
+		{
+			if (!writer.joinable()) return;
+			writes.close();
+			writer.join();
+			const auto stats = writes.report();
+			rsx_log.notice("UWP: shader writer saved %u, failed %u, merged %u, skipped %u, peak backlog %u",
+				stats.saved, stats.failed, stats.merged, stats.skipped, stats.peak);
+		}
+#endif
 
 		template <typename... Args>
 		void load(shader_loading_dialog* dlg, Args&& ...args)
@@ -295,6 +351,11 @@ namespace rsx
 			{
 				if (tmp.is_directory)
 					continue;
+#ifdef RPCS3_UWP
+				// An interrupted atomic replacement is never a live descriptor.
+				if (tmp.name.ends_with(".tmp"))
+					continue;
+#endif
 
 				entries.push_back(tmp);
 			}
@@ -360,22 +421,9 @@ namespace rsx
 				data.pipeline_properties.state.cs.pAttachments = nullptr;
 			if (descriptor_files.matches(data))
 				return;
-			const auto persist = [&](uwp_shader::recent_files& files, u64 hash, const char* ext, const void* bytes, u64 size)
-			{
-				return files.check(hash, size, [&]
-				{
-					const auto path = fmt::format("%s/raw/%llX.%s", root_path, hash, ext);
-					if (fs::stat_t stat{}; fs::get_stat(path, stat) && stat.size == size)
-						return true;
-					fs::file output(path, fs::rewrite);
-					return output && output.write(bytes, size) == size;
-				});
-			};
-
-			// Don't write a new descriptor pointing at a failed raw file.
-			if (!persist(fragment_files, data.fragment_program_hash, "fp", fp.get_data(), fp.ucode_length) ||
-				!persist(vertex_files, data.vertex_program_hash, "vp", vp.data.data(), vp.data.size() * sizeof(u32)))
-				return;
+			// Only owned bytes cross threads. No backend, guest memory, shader
+			// module or callback needs to stay alive while the device writes.
+			writes.submit(data, fp.get_data(), fp.ucode_length, vp.data.data(), vp.data.size() * sizeof(u32));
 #else
 			std::string fp_name = root_path + "/raw/" + fmt::format("%llX.fp", data.fragment_program_hash);
 			std::string vp_name = root_path + "/raw/" + fmt::format("%llX.vp", data.vertex_program_hash);
@@ -391,8 +439,13 @@ namespace rsx
 			{
 				fs::write_file(vp_name, fs::rewrite, vp.data);
 			}
-#endif
 
+			fs::write_file(descriptor_path(data), fs::rewrite, &data, sizeof(data));
+#endif
+		}
+
+		std::string descriptor_path(const pipeline_data& data) const
+		{
 			const u32 state_params[] =
 			{
 				data.vp_ctrl0,
@@ -418,14 +471,7 @@ namespace rsx
 #endif
 
 			const std::string pipeline_file_name = fmt::format("%llX+%llX+%llX+%llX.bin", data.vertex_program_hash, data.fragment_program_hash, data.pipeline_storage_hash, state_hash);
-			const std::string pipeline_path = root_path + "/pipelines/" + pipeline_class_name + "/" + version_prefix + "/" + pipeline_file_name;
-#ifdef RPCS3_UWP
-			fs::file output(pipeline_path, fs::rewrite);
-			if (output && output.write(&data, sizeof(data)) == sizeof(data))
-				descriptor_files.remember(data);
-#else
-			fs::write_file(pipeline_path, fs::rewrite, &data, sizeof(data));
-#endif
+			return root_path + "/pipelines/" + pipeline_class_name + "/" + version_prefix + "/" + pipeline_file_name;
 		}
 
 		RSXVertexProgram load_vp_raw(u64 program_hash) const

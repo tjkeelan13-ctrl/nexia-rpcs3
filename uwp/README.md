@@ -1063,3 +1063,10 @@ For a console comparison, revisit the pod after the first load, then quit the ga
 - If you moved your games, connect the USB drive before opening Nexia. Keep **RPCS3/dev_hdd0** and **PS3ISO** at the root of E:. Nexia recognizes an existing profile with installed game data or saves on E: and follows it when the previous D: library is gone or empty. No file edits are needed.
 - When both libraries contain game data, Nexia keeps the previously selected library and leaves the other copy intact. Reconnect a missing saved drive and restart Nexia before playing. Confirm your player profile and game version before saving.
 - In **Games → Menu → LittleBigPlanet Online → How to patch on PC**, verify the active PS3 folder. Back up the data and fully quit Nexia before moving the drive. Select the USB's **RPCS3/dev_hdd0** folder in Refresher on Windows. Reconnect the drive and choose **Check this game’s patch**.
+
+## Xbox beta 0.1.35.88
+
+- LittleBigPlanet 2 (BCUS98372) gives the game more CPU time during heavy SPU compilation and spaces out display timing retries when the event queue is full. Skipping the narrated intro still works through the game's own controls. The dashboard exit needs a Series X retest.
+- A background writer saves shader data so compiler workers can handle new graphics while disk writes finish. If the queue fills, a shader can stay usable in memory without being saved for next launch.
+- Nexia can reuse compatible local Vulkan caches after moving a game library between internal storage and USB. It checks the game executable and driver identity and ignores empty snapshots. The renderer also checks fragment constant bounds before copying data.
+- Install over .87 in Game mode with the same drive connected. Keep the existing caches, online patch and graphics settings for the first comparison. Skip the narrated LBP2 movie once and check whether the game reaches playable movement.

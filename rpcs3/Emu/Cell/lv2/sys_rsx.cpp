@@ -3,6 +3,7 @@
 #include "sys_rsx_event_wait.hpp"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_pacing.h"
 #endif
 
 #include "Emu/System.h"
@@ -226,6 +227,9 @@ static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1
 	}
 
 	auto error = sys_event_port_send(ctx->fw.rsx_event_port, data1, event_flags, data3);
+#ifdef RPCS3_UWP
+	sys_rsx_internal::blank_pressure pressure{};
+#endif
 
 	while (error + 0u == CELL_EBUSY)
 	{
@@ -234,18 +238,31 @@ static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1
 #endif
 		auto cpu = get_current_cpu_thread();
 
+#ifdef RPCS3_UWP
+		const bool blank = !cpu && (event_flags & SYS_RSX_EVENT_VBLANK) &&
+			uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+		const auto wait = [&]()
+		{
+			// Descheduling a PPU can immediately run the event consumer.
+			// Never hold the context mutex over that scheduler handoff.
+			if (cpu && cpu->get_class() == thread_class::ppu)
+				lv2_obj::sleep(*cpu, 100);
+			thread_ctrl::wait_for(pressure.retry_us(blank));
+		};
+#else
 		if (cpu && cpu->get_class() == thread_class::ppu)
 		{
 			// Deschedule
 			lv2_obj::sleep(*cpu, 100);
 		}
+		const auto wait = []() { thread_ctrl::wait_for(100); };
+#endif
 
 #ifdef RPCS3_UWP
 		if (lock && lock->owns_lock() && !(uwp_diagnostics::flags.fetch_or(uwp_diagnostics::rsx_queue_busy) & uwp_diagnostics::rsx_queue_busy))
 			sys_rsx.notice("UWP: released RSX context lock to let a full event queue drain");
 #endif
-		if (!sys_rsx_internal::wait_for_event_space(ctx, lock,
-			[]() { thread_ctrl::wait_for(100); },
+		if (!sys_rsx_internal::wait_for_event_space(ctx, lock, wait,
 			[render](auto& guard) { return _sys_rsx_lock_context_calls(render, guard); },
 			[render](u32 id) { return _sys_rsx_get_lv2_context(render, id); }))
 		{

@@ -16,6 +16,7 @@
 #include "Emu/Cell/timers.hpp"
 #include "uwp/app/uwp_shader_cache.h"
 #include "uwp/app/uwp_compile_work.h"
+#include "uwp/app/uwp_fragment_constants.h"
 #include <algorithm>
 #include <vector>
 #endif
@@ -483,7 +484,7 @@ public:
 			pipeline_properties,             // Pipeline state
 #endif
 			compile_async,                  // Allow asynchronous compilation
-			callback,                       // Insertion and notification callback
+			std::move(callback),            // Insertion and notification callback
 #ifdef RPCS3_UWP
 			std::move(misses),
 #endif
@@ -494,12 +495,24 @@ public:
 
 	void fill_fragment_constants_buffer(std::span<f32> dst_buffer, const fragment_program_type& fragment_program, const RSXFragmentProgram& rsx_prog, bool sanitize = false) const
 	{
+#ifdef RPCS3_UWP
+		// The guest can replace a program between prefetch and the draw.
+		// Check the *whole* table before the first 16-byte load or store.
+		if (!uwp_shader::check_constants(dst_buffer, rsx_prog.get_data(), rsx_prog.ucode_length, fragment_program.constant_offsets))
+		{
+			static std::atomic<bool> reported{false};
+			if (!reported.exchange(true, std::memory_order_relaxed))
+				rsx_log.warning("UWP: skipped stale fragment constants during a shader change");
+			return;
+		}
+#else
 		if (dst_buffer.size_bytes() < (fragment_program.constant_offsets.size() * 16))
 		{
 			// This can happen if CELL alters the shader after it has been loaded by RSX.
 			rsx_log.error("Insufficient constants buffer size passed to fragment program! Corrupt shader?");
 			return;
 		}
+#endif
 
 		rsx::write_fragment_constants_to_buffer(dst_buffer, rsx_prog, fragment_program.constant_offsets, sanitize);
 	}

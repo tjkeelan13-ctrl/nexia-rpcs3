@@ -300,6 +300,7 @@ namespace uwp_spu
 		std::vector<entry> pending;
 	public:
 		bool empty() const { return pending.empty(); }
+		std::size_t size() const { return pending.size(); }
 		void push(Item* item, const Counter& samples) { pending.push_back({item, &samples}); }
 
 		Item* take()

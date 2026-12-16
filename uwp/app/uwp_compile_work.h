@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -51,11 +52,50 @@ namespace uwp_work
 
 	// The mixer requests a 6 ms handoff. A single handoff should not park
 	// an otherwise eligible helper for an entire 500 ms memory retry.
-	inline constexpr unsigned assist_delay(unsigned lane, unsigned free_mib, bool memory, bool audio, bool lbp1)
+	inline constexpr unsigned assist_delay(unsigned lane, unsigned free_mib, bool memory, bool audio, bool lbp)
 	{
 		if (!assist(lane, free_mib, memory)) return 500'000;
-		if (lane >= 4 && audio) return lbp1 ? 16'000 : 500'000;
+		if (lane >= 4 && audio) return lbp ? 16'000 : 500'000;
 		return 0;
+	}
+
+	// LBP2 can queue hundreds of blocks on a scene change even with no
+	// pipeline jobs. Require a live queue and either an active event retry
+	// or three missed 30 Hz intervals after this game's first frame. Never
+	// extrapolate a backlog from lifetime success counters or a prior game.
+	inline constexpr unsigned burst_threshold = 64;
+	inline constexpr bool stalled_burst(std::size_t queued, std::uint64_t initial_frame, std::uint64_t last_frame,
+		std::uint64_t now_ms, bool retrying)
+	{
+		return queued >= burst_threshold && (retrying ||
+			(last_frame > initial_frame && now_ms >= last_frame && now_ms - last_frame >= 100));
+	}
+
+	// During gameplay the two primary pipeline workers can run alongside
+	// normal SPU optimization. When helpers join, aim for seven background
+	// jobs, six while the RSX needs a guest write or the mixer needs data.
+	// Keep two hot optimizers making progress where memory permits. Only
+	// an active audio handoff can give up the second one in a heavy burst.
+	inline constexpr unsigned optimizer_budget(unsigned width, unsigned pipelines, bool writer, bool audio, bool stalled = false)
+	{
+		if (stalled && width > 2) width = 2;
+		if (width < 2 || pipelines < 3) return width;
+		const unsigned target = writer || audio ? 6 : 7;
+		const unsigned floor = audio ? 1 : 2;
+		const unsigned available = pipelines >= target - floor ? floor : target - pipelines;
+		return width < available ? width : available;
+	}
+
+	// The scheduler is the only producer. Count all outstanding jobs,
+	// including ones outside a recently narrowed memory window. Jobs can
+	// finish during this check, in which case the next probe sees the slot.
+	template <typename Load>
+	bool optimizer_full(unsigned limit, unsigned workers, Load load)
+	{
+		unsigned active = 0;
+		for (unsigned i = 0; i < workers; ++i)
+			if (load(i) && ++active >= limit) return true;
+		return false;
 	}
 
 	// Only the primary worker can borrow normal priority, only for one

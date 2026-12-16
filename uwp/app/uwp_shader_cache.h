@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <list>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -200,10 +203,18 @@ namespace uwp_shader
 		template <typename Verify>
 		bool check(std::uint64_t hash, std::uint64_t bytes, Verify verify)
 		{
+			auto& slot = slots[(hash ^ (hash >> 32)) % slots.size()];
+			std::lock_guard lock(slot.mutex);
+			return check_owned(hash, bytes, verify);
+		}
+
+		// Only the dedicated disk writer touches its raw file indexes.
+		template <typename Verify>
+		bool check_owned(std::uint64_t hash, std::uint64_t bytes, Verify verify)
+		{
 			if (!bytes)
 				return false;
 			auto& slot = slots[(hash ^ (hash >> 32)) % slots.size()];
-			std::lock_guard lock(slot.mutex);
 			if (slot.remaining && slot.hash == hash && slot.bytes == bytes)
 			{
 				--slot.remaining;
@@ -216,6 +227,117 @@ namespace uwp_shader
 			slot.bytes = bytes;
 			slot.remaining = 63;
 			return true;
+		}
+
+		void invalidate_owned()
+		{
+			for (auto& slot : slots) slot.remaining = 0;
+		}
+	};
+
+	// Producers publish the live pipeline before submitting its optional disk
+	// copy. The front entry stays in the budget and duplicate check during I/O.
+	template <typename Record>
+	class write_queue
+	{
+	public:
+		static constexpr std::size_t max_jobs = 96;
+		static constexpr std::size_t max_bytes = 2u << 20;
+		struct stats
+		{
+			unsigned saved{}, failed{}, merged{}, skipped{}, peak{};
+		};
+
+	private:
+		struct job
+		{
+			Record descriptor;
+			std::size_t fp_size;
+			std::vector<unsigned char> raw;
+		};
+		std::list<job> pending;
+		std::mutex mutex;
+		std::condition_variable changed;
+		std::size_t bytes = 0;
+		bool closing = false;
+		stats totals{};
+
+	public:
+		bool submit(const Record& descriptor, const void* fp, std::size_t fp_size, const void* vp, std::size_t vp_size)
+		{
+			std::unique_lock lock(mutex);
+			if (closing || !fp || !vp || !fp_size || !vp_size || fp_size % 16 || vp_size % 16 ||
+				fp_size > max_bytes || vp_size > max_bytes - fp_size)
+			{
+				++totals.skipped;
+				return false;
+			}
+			const auto size = fp_size + vp_size;
+			for (const auto& entry : pending)
+			{
+				if (entry.fp_size == fp_size && entry.raw.size() == size &&
+					!std::memcmp(&entry.descriptor, &descriptor, sizeof(Record)) &&
+					!std::memcmp(entry.raw.data(), fp, fp_size) &&
+					!std::memcmp(entry.raw.data() + fp_size, vp, vp_size))
+				{
+					++totals.merged;
+					return true;
+				}
+			}
+			// Never stall the compiler on a full or disconnected drive. A
+			// skipped descriptor isn't memoized, so it remains retryable.
+			if (pending.size() >= max_jobs || size + sizeof(Record) > max_bytes - bytes)
+			{
+				++totals.skipped;
+				return false;
+			}
+			pending.push_back(job{descriptor, fp_size, std::vector<unsigned char>(size)});
+			auto& entry = pending.back();
+			std::memcpy(entry.raw.data(), fp, fp_size);
+			std::memcpy(entry.raw.data() + fp_size, vp, vp_size);
+			bytes += size + sizeof(Record);
+			totals.peak = (std::max)(totals.peak, static_cast<unsigned>(pending.size()));
+			lock.unlock();
+			changed.notify_one();
+			return true;
+		}
+
+		// A single consumer, joined by the renderer. Entries are immutable
+		// while queued. No lock is held during any stat, write or rename.
+		template <typename Raw, typename Commit>
+		void run(Raw raw, Commit commit)
+		{
+			std::unique_lock lock(mutex);
+			for (;;)
+			{
+				changed.wait(lock, [&] { return closing || !pending.empty(); });
+				if (pending.empty()) return;
+				const auto& entry = pending.front();
+				lock.unlock();
+				const bool ok = raw(true, entry.descriptor.fragment_program_hash, entry.raw.data(), entry.fp_size) &&
+					raw(false, entry.descriptor.vertex_program_hash, entry.raw.data() + entry.fp_size, entry.raw.size() - entry.fp_size) &&
+					commit(entry.descriptor);
+				lock.lock();
+				if (ok) ++totals.saved;
+				else ++totals.failed;
+				bytes -= entry.raw.size() + sizeof(Record);
+				pending.pop_front();
+			}
+		}
+
+		void close()
+		{
+			{
+				std::lock_guard lock(mutex);
+				closing = true;
+			}
+			changed.notify_one();
+		}
+
+		stats report()
+		{
+			std::lock_guard lock(mutex);
+			return totals;
 		}
 	};
 

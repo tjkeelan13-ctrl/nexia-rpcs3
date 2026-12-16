@@ -7,6 +7,8 @@
 #ifdef RPCS3_UWP
 #include "Emu/RSX/uwp_rsx_sampler.h"
 #include "Emu/RSX/uwp_rsx_wake.h"
+#include "Emu/Cell/lv2/sys_rsx_event_wait.hpp"
+#include "uwp/app/uwp_pacing.h"
 #endif
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/lv2/sys_rsx.h"
@@ -353,6 +355,9 @@ namespace rsx
 			u64 vblank_period = 1'000'000 + u64{g_cfg.video.vblank_ntsc.get()} * 1000;
 
 			u64 local_vblank_count = 0;
+#ifdef RPCS3_UWP
+			sys_rsx_internal::blank_pressure pressure{};
+#endif
 
 			// TODO: exit condition
 			while (!m_pump->is_stopped() && !m_pump->has_unsent_gcm_events() && thread_ctrl::state() != thread_state::aborting)
@@ -392,6 +397,13 @@ namespace rsx
 						}
 
 						post_vblank_event(post_event_time);
+#ifdef RPCS3_UWP
+						if (pressure.yield_after_tick(uwp_pacing::assist_lbp2.load(std::memory_order_relaxed),
+							current - post_event_time, vblank_period / vblank_rate))
+						{
+							thread_ctrl::wait_for(1'000);
+						}
+#endif
 					}
 				}
 				else if (wait_sleep)

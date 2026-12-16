@@ -35,6 +35,29 @@
 #include "Emu/cache_utils.hpp"
 #include <vulkan/vulkan_core.h>
 
+#ifdef RPCS3_UWP
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "uwp/app/uwp_storage.h"
+#include "../rsx_cache.h"
+
+bool uwp_shader::replace_cache_file(const std::string& path, const void* data, std::size_t size)
+{
+	// Optional cache writes must tolerate a full or unplugged drive. Use
+	// the nonfatal Windows path, and replace only after a complete write.
+	if (fs::is_symlink(path)) return false;
+	const auto temp = fs::generate_neighboring_path(path, 0);
+	fs::file file{temp, fs::write_new};
+	if (!file) return false;
+	const bool complete = uwp_storage::write_all(file, data, size);
+	file.close();
+	if (complete && fs::rename(temp, path, true)) return true;
+	fs::remove_file(temp);
+	return false;
+}
+#endif
+
 namespace vk
 {
 	VkCompareOp get_compare_func(rsx::comparison_function op, bool reverse_direction = false);
@@ -926,6 +949,10 @@ VKGSRender::~VKGSRender()
 
 	// Shaders
 	vk::destroy_pipe_compiler();        // Ensure no pending shaders being compiled
+#ifdef RPCS3_UWP
+	// Producers have stopped. Drain the renderer's own writer and join it.
+	m_shaders_cache.reset();
+#endif
 	spirv::finalize_compiler_context(); // Shut down the glslang compiler
 	m_prog_buffer->clear();             // Delete shader objects
 	m_shader_interpreter.destroy();
@@ -980,7 +1007,6 @@ VKGSRender::~VKGSRender()
 	// Join the copier and free them with the allocator and accounting still live.
 	// Keep the device for global teardown, then destroy it in the full pass.
 	m_swapchain->destroy(false);
-	m_shaders_cache.reset();
 	m_prog_buffer.reset();
 	g_uwp_pipeline_cache_path.clear();
 #endif
@@ -2485,7 +2511,7 @@ void VKGSRender::load_program_env()
 			m_fragment_constants_dynamic_offset = m_fragment_constants_allocator->alloc_bytes(fragment_constants_size);
 			auto buf = m_fragment_constants_ring_info.map(m_fragment_constants_dynamic_offset, fragment_constants_size);
 
-			m_prog_buffer->fill_fragment_constants_buffer({ reinterpret_cast<float*>(buf), fragment_constants_size },
+			m_prog_buffer->fill_fragment_constants_buffer({ reinterpret_cast<float*>(buf), fragment_constants_size / sizeof(float) },
 				*ensure(m_fragment_prog), m_ctx->program.fragment_program, false);
 
 			m_fragment_constants_ring_info.unmap();

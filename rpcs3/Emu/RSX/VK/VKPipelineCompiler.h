@@ -7,6 +7,7 @@ namespace uwp_rsx { struct pipeline_burst; }
 #include "VKProgramPipeline.h"
 #include "vkutils/graphics_pipeline_state.hpp"
 #include "util/fnv_hash.hpp"
+#include <utility>
 
 namespace vk
 {
@@ -171,7 +172,7 @@ namespace vk
 				op_flags flags_,
 				callback_t func)
 			{
-				callback_func = func;
+				callback_func = std::move(func);
 				graphics_data = props;
 				graphics_modules[0] = modules[0];
 				graphics_modules[1] = modules[1];
@@ -205,8 +206,8 @@ namespace vk
 				op_flags flags_,
 				callback_t func)
 			{
-				callback_func = func;
-				create_info_func = pipe_info_create_fn;
+				callback_func = std::move(func);
+				create_info_func = std::move(pipe_info_create_fn);
 				is_graphics_job = true;
 				flags = flags_;
 
@@ -224,7 +225,7 @@ namespace vk
 				op_flags flags_,
 				callback_t func)
 			{
-				callback_func = func;
+				callback_func = std::move(func);
 				compute_data = props;
 				is_graphics_job = false;
 				flags = flags_;

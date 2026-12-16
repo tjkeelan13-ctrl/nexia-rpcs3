@@ -5,6 +5,37 @@
 // be reused during the wait, so reject a replacement with a different event port.
 namespace sys_rsx_internal
 {
+	// When a long load fills the 32-entry queue, retrying a VBlank every
+	// 100 us competes with the PPU that must empty it. Only the dedicated
+	// VBlank producer backs off. Flip, user and display events stay urgent.
+	struct blank_pressure
+	{
+		unsigned retries{};
+		unsigned burst{};
+
+		unsigned retry_us(bool display_tick)
+		{
+			if (!display_tick) return 100;
+			if (retries < 9) ++retries;
+			return retries <= 2 ? 100 : retries <= 8 ? 500 : 1'000;
+		}
+
+		// A blocked producer may have hundreds of overdue notifications.
+		// Let the consumer run between small groups without dropping a tick
+		// or changing its timestamp. Normal frame pacing bypasses this path.
+		bool yield_after_tick(bool active, unsigned long long lateness, unsigned long long period)
+		{
+			if (!active || !period || lateness / period < 8)
+			{
+				burst = 0;
+				return false;
+			}
+			if (++burst < 4) return false;
+			burst = 0;
+			return true;
+		}
+	};
+
 	template <typename Context, typename Lock, typename Wait, typename Relock, typename Find>
 	bool wait_for_event_space(Context*& ctx, Lock* lock, Wait wait, Relock relock, Find find)
 	{

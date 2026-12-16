@@ -15,6 +15,24 @@ namespace
 int main()
 {
 	using sys_rsx_internal::wait_for_event_space;
+	sys_rsx_internal::blank_pressure pressure;
+	for (unsigned i = 0; i < 512; ++i)
+	{
+		assert(pressure.retry_us(false) == 100);
+		assert(pressure.retry_us(true) == (i < 2 ? 100u : i < 8 ? 500u : 1000u));
+	}
+	// A skipped sequence can make several seconds' worth of ticks due.
+	// Count every event and pace only the overdue groups.
+	unsigned yields = 0;
+	for (unsigned i = 300; i; --i)
+	{
+		assert(!pressure.yield_after_tick(false, 5'000'000, 16'666));
+	}
+	for (unsigned i = 300; i; --i)
+		yields += pressure.yield_after_tick(true, i * 16'666ull, 16'666);
+	assert(yields == 73);
+	assert(!pressure.yield_after_tick(true, 0, 16'666));
+	assert(!pressure.yield_after_tick(true, 5'000'000, 0));
 	std::mutex mutex;
 	std::unique_lock guard(mutex);
 	context first{{9}}, second{{10}};
