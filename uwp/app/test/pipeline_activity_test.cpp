@@ -283,6 +283,62 @@ static void test_pair_concurrency()
 	assert(pair_conflicts <= built.size() && pair_duplicates <= pair_conflicts);
 }
 
+static void test_changing_scene()
+{
+	using namespace uwp_work;
+	static_assert(assist_delay(4, 1280, true, false, true, true) == 32'000);
+	static_assert(assist_delay(5, 1407, true, true, true, true) == 500'000);
+	static_assert(assist_delay(5, 1408, true, false, true, false) == 500'000);
+	static_assert(assist_delay(4, 1280, false, true, true, true) == 16'000);
+
+	// An outgoing scene has 136 busy jobs. A new camera angle needs
+	// fourteen different ones, including a persistent low-volume pass.
+	for (const bool automatic : {false, true})
+	{
+		draw_queue<unsigned> queue;
+		scene_frame = UINT32_MAX - 2;
+		for (unsigned i = 0; i < 136; ++i)
+			queue.submit(0, 1, std::make_shared<draw_demand>(200), i);
+		scene_frame = UINT32_MAX;
+		auto repeated = std::make_shared<draw_demand>();
+		queue.submit(0, 2, repeated, 149);
+		scene_frame = 0;
+		repeated->observe(false);
+		for (unsigned i = 136; i < 149; ++i)
+			queue.submit(0, 3, std::make_shared<draw_demand>(), i);
+		std::array<bool, 150> built{};
+		unsigned visible = 0;
+		for (unsigned turn = 1; turn <= built.size(); ++turn)
+		{
+			draw_flight flight;
+			auto job = queue.take(automatic ? 0u : private_lane, 4, nullptr, automatic ? &flight : nullptr, true);
+			assert(job && !built.at(*job));
+			if (turn == 1) assert(*job == (automatic ? 149u : 0u));
+			if (turn % (automatic ? 8 : 4) == 0)
+				for (unsigned i = 0; i < *job; ++i) assert(built[i]);
+			built[*job] = true;
+			if (turn <= 16 && *job >= 136) ++visible;
+		}
+		assert(visible == (automatic ? 14u : 0u));
+		assert(!queue.running() && !queue.pending());
+		assert(queue.clear().scene_claims == (automatic ? 14u : 0u));
+	}
+
+	// An independent pair with nearly equal live demand should run
+	// ahead of a variant another compiler is already translating.
+	draw_queue<pair_job> queue;
+	draw_pairs.reset();
+	draw_pairs.claim(1, 21);
+	shader_pairs::lease owner(draw_pairs, 1);
+	for (unsigned i = 0; i < 16; ++i)
+		queue.submit(0, 1, std::make_shared<draw_demand>(i == 0 ? 15 : i == 1 ? 12 : 1),
+			pair_job{i, 21 + i, true});
+	draw_flight flight;
+	auto job = queue.take(0, 2, nullptr, &flight, true);
+	shader_pairs::lease lease(draw_pairs, 0);
+	assert(job && job->index == 1 && !pair_duplicates);
+}
+
 int main()
 {
 	test_live_ages();
@@ -298,6 +354,7 @@ int main()
 		assert(split < fifo && uwp_work::pair_conflicts > split);
 	}
 	test_pair_concurrency();
+	test_changing_scene();
 	{
 		uwp_work::graphics_call call;
 		assert(uwp_work::graphics.snapshot(uwp_diagnostics::millis()).active == 1);

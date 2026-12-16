@@ -2,6 +2,7 @@
 #include "SPURecompiler.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_spu_cache.h"
+#include "uwp/app/uwp_spu_defaults.h"
 #include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_pacing.h"
 #include "Emu/Cell/timers.hpp"
@@ -956,10 +957,11 @@ void spu_cache::initialize(bool build_existing_cache)
 	}
 
 #ifdef RPCS3_UWP
-	// Only an empty per-title cache may speculate. Replay all previously seen blocks.
+	// On a cold inFamous launch, learn SPU entries from execution. Keep
+	// saved blocks and explicit full precompilation on their normal paths.
 	const bool warm_game = build_existing_cache && func_list.empty() && total_precompile &&
 		g_cfg.core.spu_cache && g_cfg.core.spu_decoder == spu_decoder_type::llvm &&
-		!g_cfg.core.llvm_precompilation && !Emu.IsVsh();
+		!g_cfg.core.llvm_precompilation && !Emu.IsVsh() && !uwp_spu::is_infamous(Emu.GetTitleID());
 	const bool spu_precompilation_enabled = warm_game ||
 		(func_list.empty() && g_cfg.core.spu_cache && g_cfg.core.llvm_precompilation);
 	if (build_existing_cache)
@@ -9556,7 +9558,8 @@ struct spu_llvm
 		// The same compile gate protects every game. Always keep at least
 		// one worker. Respect Standard pacing and the existing Classic switch.
 		const bool lbp2 = Emu.GetTitleID() == "BCUS98372";
-		const bool share_cpu = (lbp2 || Emu.GetTitleID() == "BCUS98148") && !g_cfg.video.shader_compiler_threads_count;
+		const bool share_cpu = !g_cfg.video.shader_compiler_threads_count &&
+			(lbp2 || Emu.GetTitleID() == "BCUS98148" || uwp_spu::is_infamous(Emu.GetTitleID()));
 		u64 deferred = 0, audio_deferred = 0, stall_deferred = 0;
 		const auto adapt_workers = [lbp2]
 		{
@@ -9751,7 +9754,7 @@ struct spu_llvm
 			const bool limited = limit < worker_count;
 			if (limited != constrained.load(std::memory_order_relaxed))
 				constrained.store(limited, std::memory_order_relaxed);
-			const bool yield_slot = available != slots && limit < slots && uwp_work::optimizer_full(limit, worker_count, load);
+			const bool yield_slot = uwp_spu::defer_idle_worker(available, slots, limit, worker_count, load);
 			if (yield_slot)
 			{
 				++deferred;

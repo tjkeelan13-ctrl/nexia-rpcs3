@@ -130,6 +130,37 @@ int main()
 		running[3] = 0;
 		assert(!full(optimizer_budget(3, 6, true, true)));
 	}
+	{
+		// Reproduce a 2 -> 1 memory-width change during an LBP2 scene.
+		// Slot 0 is free while slot 1 finishes its previous assignment.
+		unsigned running[] = {0, 1, 0, 0};
+		const auto load = [&](unsigned i) { return running[i]; };
+		const auto slots = runtime_workers(4, 3801 * mb, 5120 * mb, 1280, 128);
+		const auto limit = optimizer_budget(slots, 5, false, false);
+		assert(slots == 1 && limit == slots && next_worker(0, slots, load) == 0);
+		assert(defer_idle_worker(0, slots, limit, 4, load));
+		running[1] = 0;
+		assert(!defer_idle_worker(0, slots, limit, 4, load));
+
+		// Check every combination of busy workers and narrowed CPU and
+		// memory budgets. No idle worker means the ordinary wait path.
+		for (unsigned mask = 0; mask < 16; ++mask)
+		{
+			unsigned busy = 0;
+			for (unsigned i = 0; i < 4; ++i)
+			{
+				running[i] = (mask >> i) & 1u;
+				busy += running[i];
+			}
+			for (unsigned width = 1; width <= 4; ++width)
+				for (unsigned budget = 1; budget <= width; ++budget)
+				{
+					const auto available = next_worker(0, width, load);
+					assert(defer_idle_worker(available, width, budget, 4, load) ==
+						(available < width && busy >= budget));
+				}
+		}
+	}
 	// Audio-only holds use a short recheck in both LBP games.
 	static_assert(uwp_work::assist_delay(4, 1280, false, true, true) == 16'000);
 	static_assert(uwp_work::assist_delay(5, 1408, false, true, true) == 16'000);

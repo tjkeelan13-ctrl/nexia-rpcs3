@@ -42,6 +42,7 @@
 #include "Loader/disc.h"
 
 #ifdef RPCS3_UWP
+#include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_disc_install.h"
 #include "uwp/app/uwp_scanout.h"
 #endif
@@ -4425,6 +4426,11 @@ game_boot_result Emulator::Restart(bool graceful, bool reset_path)
 
 	Emu.after_kill_callback = [this, reset_path]
 	{
+#ifdef RPCS3_UWP
+		// The previous session has stopped. This path bypasses the shell's
+		// BootGame call, so arm the crash checkpoint before attempting Load.
+		uwp_diagnostics::begin();
+#endif
 		// Reset boot path in case of ISO
 		if (m_path.starts_with(iso_device::virtual_device_name))
 		{
@@ -4448,6 +4454,9 @@ game_boot_result Emulator::Restart(bool graceful, bool reset_path)
 		if (const auto error = Load(m_title_id); error != game_boot_result::no_errors)
 		{
 			sys_log.error("Restart failed: %s", error);
+#ifdef RPCS3_UWP
+			uwp_diagnostics::stop();
+#endif
 		}
 	};
 

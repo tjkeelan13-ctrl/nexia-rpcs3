@@ -301,4 +301,36 @@ int main()
 	beats.fault = native_fault::stack;
 	assert(timeline.tick(663, beats, false, true) == event::failure);
 	assert(host_context::decode(timeline.current[11]).fault == native_fault::stack);
+
+	// One terminal incident for a .94 SPURS failure, with the launch ID
+	// shared by boot, gameplay and log counters. Ignore near matches.
+	constexpr auto stop_message = "Thread terminated due to fatal error: Unknown STOP code: 0x0 (op=0x0, Out_MBox=empty)";
+	constexpr auto prefix = "{SPU[0x12345678] Thread (CellSpursKernel0) [0x3f9b0]}";
+	assert(spu_failure_context("Unknown STOP code: 0x01 (op=0x0,") == 0);
+	assert(spu_failure_context("Unknown STOP code: 0x0 (op=0x01,") == 0);
+	assert(spu_failure_context(stop_message) == zero_stop_seen);
+	assert(spu_failure_context("SPU runtime", prefix) == spurs_seen);
+	observation caught{};
+	caught.gated = 2;
+	caught.busy = 7;
+	caught.spu_detail = spu_failure_context(stop_message, prefix);
+	assert(caught.spu_detail == (zero_stop_seen | spurs_seen));
+	detector incident;
+	assert(incident.tick(1, caught, false, false) == event::none);
+	assert(incident.current[11] == 2 && incident.current[12] == 7);
+	const auto before = encode(event::interrupted, id, "0.1.35.94", 0, 0, incident);
+	assert(incident.tick(1, caught, false, true) == event::failure);
+	assert(host_context::decode(incident.current[11]).zero_stop);
+	assert(poll_context::decode(incident.current[12]).spurs);
+	assert(incident.current[11] == 0x80000002u && incident.current[12] == 0x80000007u);
+	const auto fatal_wire = encode(event::failure, id, "0.1.35.94", fatal | spu, 0, incident);
+	assert(valid(fatal_wire) && fatal_wire.starts_with("3|" + id + "|0.1.35.94|513|0|"));
+	assert(fatal_wire.find("CellSpursKernel") == fatal_wire.npos && fatal_wire.find("0x3f9b0") == fatal_wire.npos);
+	assert(incident.tick(2, caught, false, true) == event::none);
+	const auto enriched = with_faults(before, fatal, native_fault::none, caught.spu_detail);
+	assert(valid(enriched) && enriched.substr(1) == fatal_wire.substr(1));
+	const auto combined = with_faults(enriched, fatal, native_fault::stack);
+	assert(valid(combined) && combined.find(",2952790018,2147483655,") != combined.npos);
+	assert(valid(with_faults(old, fatal, native_fault::none, caught.spu_detail)));
+	std::cout << fatal_wire << '\n';
 }

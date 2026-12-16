@@ -344,7 +344,7 @@ namespace uwp_rsx
 		void begin(std::string_view title)
 		{
 			*this = {};
-			enabled = title == "BCUS98372";
+			enabled = title == "BCUS98372" || title == "BCUS98148";
 		}
 
 		bool record(unsigned width, unsigned height, unsigned bpp, bool safe)

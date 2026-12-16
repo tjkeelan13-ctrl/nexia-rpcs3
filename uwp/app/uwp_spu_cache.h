@@ -486,6 +486,17 @@ namespace uwp_spu
 
 	using uwp_work::least_loaded;
 
+	// A memory probe can narrow the dispatch prefix while an optimizer
+	// outside it is still running. Count that job even when the CPU budget
+	// permits the entire new prefix. Leave the next hot block in the
+	// profiler until there is room instead of parking it at the memory gate.
+	template <typename Load>
+	bool defer_idle_worker(std::uint32_t available, std::uint32_t slots,
+		std::uint32_t limit, std::uint32_t workers, Load load)
+	{
+		return available < slots && limit < workers && uwp_work::optimizer_full(limit, workers, load);
+	}
+
 	// Leave waiting work in the profiler. The next free worker can take the
 	// hottest block even if another worker is busy with a long compile.
 	template <typename Load>

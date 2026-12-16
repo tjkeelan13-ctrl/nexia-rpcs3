@@ -1703,9 +1703,11 @@ void VKGSRender::on_release_context_resources(rsx::context* ctx)
 	}
 	if (m_uwp_blits.enabled)
 		rsx_log.notice("UWP blit: %u large upload splits this session", m_uwp_blits.splits);
-	if (m_uwp_graphics.large_uploads)
+	if (m_uwp_graphics.large_uploads || m_uwp_graphics.upload_splits)
 		rsx_log.notice("UWP texture: %u large deswizzles, %u early submissions",
 			m_uwp_graphics.large_uploads, m_uwp_graphics.upload_splits);
+	if (m_uwp_graphics.combined_splits)
+		rsx_log.notice("UWP texture: %u early submissions from grouped small deswizzles", m_uwp_graphics.combined_splits);
 #endif
 	resources->texture_cache.destroy(); // NOTE: Always destroy this first because surface cache owns some of the resources.
 	resources->surface_cache.destroy();
@@ -2364,13 +2366,19 @@ bool VKGSRender::load_program()
 		}
 		if (!m_program && shadermode == shader_mode::async_recompiler)
 		{
-			// Exactly the handoff end_draw used to make after a miss.
-			// A compiler finishing during the handoff can serve THIS draw.
+			// Recheck every publication, even when the scene has already
+			// handed off several times waiting on the same compilation.
+			const bool automatic_scene = !g_cfg.video.shader_compiler_threads_count &&
+				uwp_pacing::prioritize_scene.load(std::memory_order_relaxed);
 			publication.retry(m_program, [&]() -> vk::glsl::program*
 			{
 				if (!m_vertex_prog || !m_fragment_prog) return nullptr;
 				return m_prog_buffer->find_published(*m_vertex_prog, *m_fragment_prog, m_pipeline_properties);
-			}, [] { std::this_thread::yield(); });
+			}, [&]
+			{
+				if (uwp_work::yield_on_miss(automatic_scene, glass.hud.prioritize, m_uwp_graphics.current.skipped_draws))
+					std::this_thread::yield();
+			});
 		}
 #endif
 

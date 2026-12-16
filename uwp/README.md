@@ -1111,3 +1111,12 @@ For a console comparison, revisit the pod after the first load, then quit the ga
 - Menu-like draws receive priority on their first request, including in LBP2. The renderer recognizes a common draw pattern that can also occur outside Popit. A pipeline still missing across consecutive frames can receive a temporary priority boost even at the end of a short queue. LBP1 keeps its vertex refresh, glass and particle fixes.
 - On Xbox, when another worker is preparing a shared vertex shader, a worker can start its own fragment shader first. The renderer still requires the matching shaders and render state. Resolution, effects, audio settings and existing cache formats are unchanged.
 - Update over .92 in **Game** mode and keep your caches. Check the first Popit open and a new area, then revisit both. Some effects can still appear late while the driver compiles them for the first time. Console timing is unverified.
+
+## Xbox beta 0.1.35.94
+
+- In LittleBigPlanet 2 Special Edition (BCUS98372) and the original inFamous, automatic graphics compilation favors materials the current scene still requests. During large bursts, every eighth claim goes to the oldest job. The renderer yields less often on repeated misses and still checks for a matching completed pipeline. It can still take time for new scenery to appear.
+- In LittleBigPlanet (BCUS98148), large bursts of completed graphics copies can go to the GPU earlier. LBP2 can group small texture conversions toward the same 16 MiB threshold and submit at an existing safe pass boundary. The resolution, glass, particle synchronization and audio settings are unchanged.
+- inFamous now shares CPU time between SPU optimization and new graphics. An empty SPU cache learns blocks from gameplay instead of guessing them at boot. Previously saved blocks still load. The logo crash and performance in busy areas need a console retest.
+- The automatic optimizer counts jobs still running when its memory budget shrinks. Compatible .92 and .93 caches remain eligible. Manual compiler limits still apply.
+- Paired private crash reports now cover the restart loading path, link a fatal incident with numeric log counters from that launch and identify a SPURS kernel or zero STOP with a zero opcode. No raw logs, messages or thread names are uploaded.
+- Update over .93 in Game mode. Keep existing caches and settings. The main comparisons are LBP2's first Popit open and end of the tutorial, LBP1's level entry, and the first busy area in inFamous.

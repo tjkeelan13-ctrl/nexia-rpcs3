@@ -325,6 +325,8 @@ namespace vk
 			rsx_log.notice("UWP: LBP1 cold pipeline helper claimed %u jobs", stats.cold_claims);
 		if (stats.early_helpers)
 			rsx_log.notice("UWP: short graphics bursts used spare workers for %u jobs below the usual queue thresholds", stats.early_helpers);
+		if (stats.scene_claims)
+			rsx_log.notice("UWP: %u live scene jobs selected over older demand during graphics bursts", stats.scene_claims);
 	}
 
 	// scoped_priority restores normal on destruction, so nesting it would
@@ -350,7 +352,7 @@ namespace vk
 
 	static bool short_draw_bursts()
 	{
-		return uwp_rsx::lbp1_glass || uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+		return uwp_rsx::lbp1_glass || uwp_pacing::prioritize_scene.load(std::memory_order_relaxed);
 	}
 
 	static unsigned draw_assist_delay(unsigned lane, uwp_work::draw_relief& relief, u64 initial_frame)
@@ -364,8 +366,10 @@ namespace vk
 		const auto available = static_cast<unsigned>((limit - usage) >> 20);
 		if (lane >= 4 && available < rpcs3::utils::uwp_compile_gate::headroom_mb) return 500'000;
 		const bool lbp2 = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+		const bool scene = uwp_pacing::prioritize_scene.load(std::memory_order_relaxed);
 		const auto delay = uwp_work::assist_delay(lane, available, uwp_work::memory_waiters.load(std::memory_order_relaxed) != 0,
-			lane >= 4 && uwp_pacing::audio_pending(get_system_time()), uwp_rsx::lbp1_glass || lbp2);
+			lane >= 4 && uwp_pacing::audio_pending(get_system_time()), uwp_rsx::lbp1_glass || scene,
+			scene && uwp_work::graphics.queued_calls() >= 16);
 		if (delay || !lbp2 || lane < 3) return delay;
 		const bool playing = !uwp_diagnostics::paused.load(std::memory_order_relaxed) &&
 			!uwp_diagnostics::suspended.load(std::memory_order_relaxed);
@@ -481,7 +485,8 @@ namespace vk
 				// previous cooldown intact if the mixer or LLVM needs time.
 				const bool promote = lane == 0 && !draw_pressure();
 				uwp_work::draw_flight flight;
-				if (auto job = draws.take(lane, get_system_time(), promote ? &priority : nullptr, lbp ? &flight : nullptr))
+				if (auto job = draws.take(lane, get_system_time(), promote ? &priority : nullptr, lbp ? &flight : nullptr,
+					uwp_pacing::prioritize_scene.load(std::memory_order_relaxed)))
 				{
 					uwp_work::shader_pairs::lease claim(uwp_work::draw_pairs, lane);
 					// A single claim, never a private batch. Return to private

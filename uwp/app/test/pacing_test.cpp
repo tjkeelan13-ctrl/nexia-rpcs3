@@ -275,15 +275,23 @@ static void check_lbp2_assist()
 	for (unsigned pass = 0; pass < 2; ++pass)
 	{
 		begin("BCUS98372", "");
-		assert(active && assist_lbp2 && reservation_adaptive());
+		assert(active && assist_lbp2 && reservation_adaptive() && prioritize_scene);
 		begin("BCUS98148", "");
-		assert(active && !assist_lbp2 && !reservation_adaptive());
+		assert(active && !assist_lbp2 && !reservation_adaptive() && !prioritize_scene);
+		begin("BCUS98119", "");
+		assert(!active && !assist_lbp2 && !prioritize_scene);
 		begin("BCUS98362", "LittleBigPlanet 3");
 		assert(!active && !assist_lbp2 && standard);
 		begin("", "");
 		assert(!active && !assist_lbp2);
 	}
 	standard = false;
+	begin("BCUS98119", "");
+	assert(active && prioritize_scene && !assist_lbp2 && !reservation_adaptive());
+	end_session();
+	assert(!prioritize_scene);
+	begin("OTHER", "");
+	assert(!prioritize_scene);
 	begin("BCUS98372", "");
 	assert(active && assist_lbp2 && !signal_pending());
 

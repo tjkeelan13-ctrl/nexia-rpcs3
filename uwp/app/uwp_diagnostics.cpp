@@ -50,7 +50,8 @@ namespace uwp_diagnostics
 		std::string active_id; // session_mutex, stable only for this boot
 		std::string latest_incident, acknowledged_incident, incident_notice;
 		std::atomic<bool> enabled{}, wake{}, active{}, started{};
-		counter generation{};
+		counter generation{}, fatal_detail{};
+		bool failure_saved{}; // session_mutex
 		number cursor{}, perf_cursor{};
 		progress (*read_work)() = nullptr;
 
@@ -640,6 +641,7 @@ namespace uwp_diagnostics
 			current.fence = fence_waits.load(std::memory_order_relaxed) != 0;
 			current.flush = flush_waits.load(std::memory_order_relaxed) != 0;
 			current.fault = native_fault(native_failure.load(std::memory_order_relaxed));
+			current.spu_detail = fatal_detail.load();
 			return current;
 		}
 
@@ -659,7 +661,7 @@ namespace uwp_diagnostics
 				timer.mark(poll_stage::sleep);
 				if (enabled && !suspended) capture_log();
 				timer.mark(poll_stage::log);
-				std::lock_guard session_guard(session_mutex);
+				std::unique_lock session_guard(session_mutex);
 				timer.mark(poll_stage::session);
 				if (enabled) queue_gameplay(d.last.work);
 				timer.mark(poll_stage::gameplay);
@@ -708,10 +710,20 @@ namespace uwp_diagnostics
 				if (kind == event::failure)
 				{
 					checkpoint_gameplay(current.work, true);
-					if (enqueue(encode(kind, random_id(), RPCS3_XBOX_VERSION, flags, gpu_error, d)))
+					// The terminal report, boot counters and bounded log use the
+					// same launch ID. Nonterminal events keep independent IDs.
+					const auto id = active_id.empty() ? random_id() : active_id;
+					failure_saved = enqueue(encode(kind, id, RPCS3_XBOX_VERSION, flags, gpu_error, d));
+					if (failure_saved)
 						fs::remove_file(marker);
 					else
-						save(marker, encode(event::interrupted, active_id.empty() ? random_id() : active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d));
+						save(marker, encode(event::interrupted, id, RPCS3_XBOX_VERSION, flags, gpu_error, d));
+					// A fatal screen can remain open forever without on_stop.
+					// Seal once and drain on this monitor outside the session
+					// lock. The fatal listener never touches storage or HTTP.
+					queue_exit_log();
+					session_guard.unlock();
+					capture_log();
 					continue;
 				}
 				if (kind != event::none)
@@ -771,12 +783,27 @@ namespace uwp_diagnostics
 		std::lock_guard session_guard(session_mutex);
 		if (started)
 		{
-			if ((flags.load() & fatal) || native_failure.load())
+			if (!failure_saved && ((flags.load() & fatal) || native_failure.load()))
 			{
+				// A stop and restart can fit between monitor polls. Never
+				// attach the new failure to an unrelated older checkpoint.
 				const auto prior = tail(folder + "active.txt", 4096);
-				if (valid(prior) && prior.front() == '4')
-					enqueue(with_faults(prior, flags.load(), native_fault(native_failure.load())));
+				if (valid(prior) && prior.front() == '4' && prior.compare(2, 32, active_id) == 0)
+				{
+					auto body = with_faults(prior, flags.load(), native_fault(native_failure.load()), fatal_detail.load());
+					body.front() = static_cast<char>('0' + number(event::failure));
+					enqueue(body);
+				}
+				else
+				{
+					// The normal pause path removes the interruption marker.
+					detector last;
+					last.tick(0, observe(reports.frame_base, compiled, linked), false, true);
+					enqueue(encode(event::failure, active_id.empty() ? random_id() : active_id,
+						RPCS3_XBOX_VERSION, flags.load() | fatal, gpu_error, last));
+				}
 				checkpoint_gameplay(read_work(), true);
+				queue_exit_log();
 			}
 			std::lock_guard lock(queue_mutex);
 			fs::remove_file(folder + "active-gameplay.txt");
@@ -793,6 +820,8 @@ namespace uwp_diagnostics
 		uwp_work::scene_ready_us.store(0, std::memory_order_relaxed);
 		uwp_gameplay::reports.begin(reports.session, reports.boot);
 		paused = false;
+		failure_saved = false;
+		fatal_detail = 0;
 		flags = 0;
 		missing_roots = 0;
 		gpu_error = 0;
@@ -851,9 +880,12 @@ namespace uwp_diagnostics
 		}
 	}
 
-	void signal_fatal(std::string_view channel, std::string_view message)
+	void signal_fatal(std::string_view channel, std::string_view message, std::string_view prefix)
 	{
-		if (active) flags.fetch_or(fatal | classify(channel) | classify(message));
+		if (!active) return;
+		const auto detail = spu_failure_context(message, prefix);
+		if (detail) fatal_detail.fetch_or(detail);
+		flags.fetch_or(fatal | classify(channel) | classify(message) | (detail ? spu : 0u));
 	}
 
 	bool paired() { return enabled; }

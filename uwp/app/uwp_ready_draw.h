@@ -6,6 +6,14 @@
 
 namespace uwp_work
 {
+	// A cold scene can issue hundreds of draws against the same pending
+	// program. Hand off early, then sample instead of yielding on every
+	// draw. This only gates the voluntary yield, never the publication check.
+	inline constexpr bool yield_on_miss(bool automatic_scene, bool hud, std::uint32_t skipped)
+	{
+		return !automatic_scene || hud || skipped < 2 || (skipped & 31u) == 0;
+	}
+
 	// Many new materials can share one vertex stage. If another worker
 	// owns it, prepare this draw's fragment stage before waiting. Each
 	// call releases its own lock, even when both stages use the same stripe.

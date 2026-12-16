@@ -48,23 +48,24 @@ namespace uwp_diagnostics
 	// Bits 12..16 indicate activity at the sample (DMA, submit,
 	// readback, shell copy, Present). Bits 17..20 hold the cache saver phase.
 	// Bits 21..27 count seconds between polls, capped at 127. Bits 28..30
-	// identify the longest section. Upper bits are zero on normal frames.
+	// identify the longest section. On .94+ bit 31 identifies a fatal
+	// SPURS kernel message. No thread names or guest addresses are retained.
 	struct poll_context
 	{
 		number busy{}, waits{}, saver{}, seconds{};
 		poll_stage stage{};
-		bool retrying{};
+		bool retrying{}, spurs{};
 
 		constexpr number encode() const
 		{
 			return (std::min)(busy, 2047u) | (number(retrying) << 11) | ((waits & 31u) << 12) | ((saver & 15u) << 17) |
-				((std::min)(seconds, 127u) << 21) | ((number(stage) & 7u) << 28);
+				((std::min)(seconds, 127u) << 21) | ((number(stage) & 7u) << 28) | (number(spurs) << 31);
 		}
 
 		static constexpr poll_context decode(number value)
 		{
 			return {value & 2047u, value >> 12 & 31u, value >> 17 & 15u,
-				value >> 21 & 127u, poll_stage(value >> 28 & 7u), (value & 2048u) != 0};
+				value >> 21 & 127u, poll_stage(value >> 28 & 7u), (value & 2048u) != 0, bool(value >> 31)};
 		}
 	};
 
@@ -75,7 +76,8 @@ namespace uwp_diagnostics
 	// Bits 0..10 gated workers, 11 fence wait, 12 flush wait, 13..15 XAML
 	// phase, 16..20 seconds in that phase, 21..25 seconds in the longest
 	// poll section (both capped at 31). 26/27 latch suspend/resume for this
-	// boot, 28..30 classify a recovered unhandled native fault.
+	// boot, 28..30 classify a recovered unhandled native fault. On .94+
+	// bit 31 indicates the SPU's specific STOP-zero and opcode-zero pair.
 	struct host_context
 	{
 		number gated{};
@@ -83,19 +85,31 @@ namespace uwp_diagnostics
 		shell_phase phase{};
 		number phase_seconds{}, longest_seconds{}, lifecycle_bits{};
 		native_fault fault{};
+		bool zero_stop{};
 
 		constexpr number encode() const
 		{
 			return (std::min)(gated, 2047u) | (number(fence) << 11) | (number(flush) << 12) |
 				((number(phase) & 7u) << 13) | ((std::min)(phase_seconds, 31u) << 16) |
-				((std::min)(longest_seconds, 31u) << 21) | ((lifecycle_bits & 3u) << 26) | ((number(fault) & 7u) << 28);
+				((std::min)(longest_seconds, 31u) << 21) | ((lifecycle_bits & 3u) << 26) | ((number(fault) & 7u) << 28) |
+				(number(zero_stop) << 31);
 		}
 		static constexpr host_context decode(number value)
 		{
 			return {value & 2047u, bool(value & 2048u), bool(value & 4096u), shell_phase(value >> 13 & 7u),
-				value >> 16 & 31u, value >> 21 & 31u, value >> 26 & 3u, native_fault(value >> 28 & 7u)};
+				value >> 16 & 31u, value >> 21 & 31u, value >> 26 & 3u, native_fault(value >> 28 & 7u), bool(value >> 31)};
 		}
 	};
+
+	// Classify only fatal signals. The listener stores two bits and never
+	// copies the crash message, the thread prefix or the mailbox contents.
+	enum spu_context : number { zero_stop_seen = 1, spurs_seen = 2 };
+	inline number spu_failure_context(std::string_view message, std::string_view prefix = {})
+	{
+		const bool zero = message.find("Unknown STOP code: 0x0 (op=0x0,") != message.npos;
+		const bool kernel = prefix.find("CellSpursKernel") != prefix.npos || message.find("CellSpursKernel") != message.npos;
+		return (zero ? zero_stop_seen : 0u) | (kernel ? spurs_seen : 0u);
+	}
 
 	struct thread_stamps
 	{
@@ -123,6 +137,7 @@ namespace uwp_diagnostics
 		number longest_seconds{}, transitions{};
 		bool fence{}, flush{};
 		native_fault fault{};
+		number spu_detail{};
 
 		void finish_poll(poll_timer& timer, bool reset)
 		{
@@ -178,6 +193,8 @@ namespace uwp_diagnostics
 			host_context host{o.gated};
 			host.lifecycle_bits = o.transitions & 3u;
 			host.fault = o.fault;
+			host.zero_stop = crashed && (o.spu_detail & zero_stop_seen);
+			context.spurs = crashed && (o.spu_detail & spurs_seen);
 			if (late || delayed || crashed)
 			{
 				host.fence = o.fence;
@@ -460,12 +477,13 @@ namespace uwp_diagnostics
 
 	// Preserve the interrupted event, original ID, build and all observations.
 	// A native marker from .81+ annotates the final 27-column sample.
-	inline std::string with_faults(std::string checkpoint, number extra, native_fault fault = native_fault::none)
+	inline std::string with_faults(std::string checkpoint, number extra, native_fault fault = native_fault::none, number detail = 0)
 	{
-		if ((!extra && fault == native_fault::none) || !valid(checkpoint) || checkpoint.front() != '4') return checkpoint;
-		if (fault != native_fault::none)
+		if ((!extra && fault == native_fault::none && !detail) || !valid(checkpoint) || checkpoint.front() != '4') return checkpoint;
+		if (fault != native_fault::none || detail)
 		{
 			extra |= fatal;
+			if (detail) extra |= spu;
 			const auto row = checkpoint.find_last_of("|;") + 1;
 			const auto last = std::string_view(checkpoint).substr(row);
 			if (std::count(last.begin(), last.end(), ',') == 26)
@@ -476,7 +494,16 @@ namespace uwp_diagnostics
 				number encoded{};
 				std::from_chars(checkpoint.data() + first, checkpoint.data() + end, encoded);
 				auto host = host_context::decode(encoded);
-				host.fault = fault;
+				if (fault != native_fault::none) host.fault = fault;
+				host.zero_stop |= bool(detail & zero_stop_seen);
+				if (detail & spurs_seen)
+				{
+					const auto last_poll = checkpoint.find(',', end + 1);
+					std::from_chars(checkpoint.data() + end + 1, checkpoint.data() + last_poll, encoded);
+					auto poll = poll_context::decode(encoded);
+					poll.spurs = true;
+					checkpoint.replace(end + 1, last_poll - end - 1, std::to_string(poll.encode()));
+				}
 				checkpoint.replace(first, end - first, std::to_string(host.encode()));
 			}
 		}

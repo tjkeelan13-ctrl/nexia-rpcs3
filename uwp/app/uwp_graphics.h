@@ -149,14 +149,16 @@ namespace uwp_graphics
 
 		us first_draw{};
 		static constexpr word large_upload = 16u << 20;
-		word large_uploads{}, upload_splits{};
-		bool upload_pending{};
+		word large_uploads{}, upload_splits{}, combined_splits{};
+		word upload_bytes{};
+		bool single_large_upload{};
 
 		void submitted()
 		{
 			pending = 0;
 			first_draw = 0;
-			upload_pending = false;
+			upload_bytes = 0;
+			single_large_upload = false;
 		}
 
 		void next_frame(bool enabled, bool late)
@@ -174,22 +176,34 @@ namespace uwp_graphics
 		// A host texture upload can fill the primary list with a large
 		// compute conversion without using the RSX blit engine. Never
 		// submit under the texture lock. Coalesce until a pass boundary.
+		static constexpr bool track_upload(word bytes, bool lbp2)
+		{
+			return bytes >= large_upload || (lbp2 && bytes);
+		}
+
 		void deswizzled(word bytes, bool enabled)
 		{
-			if (!enabled || bytes < large_upload) return;
-			++large_uploads;
-			upload_pending = true;
+			if (!enabled) return;
+			if (bytes >= large_upload)
+			{
+				++large_uploads;
+				single_large_upload = true;
+			}
+			// Only LBP2 forwards smaller inputs. Saturate before adding so
+			// even a long pass blocked by queries cannot wrap the counter.
+			upload_bytes = bytes >= large_upload - upload_bytes ? large_upload : upload_bytes + bytes;
 		}
 
 		bool upload_ready() const
 		{
-			return upload_pending && pending && current.batches < 2;
+			return upload_bytes == large_upload && pending && current.batches < 2;
 		}
 
 		bool at_upload_boundary()
 		{
 			if (!upload_ready()) return false;
 			++upload_splits;
+			if (!single_large_upload) ++combined_splits;
 			++current.batches;
 			submitted();
 			return true;

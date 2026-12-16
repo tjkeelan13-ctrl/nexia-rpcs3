@@ -1123,6 +1123,16 @@ int main()
 	uploads.submitted();
 	assert(!uploads.record(2048, 1024, 4, true));
 	uploads.begin("BCUS98148");
+	assert(uploads.enabled && !uploads.bytes && !uploads.splits);
+	assert(!uploads.record(2048, 1024, 4, true));
+	assert(!uploads.record(2048, 1024, 4, false));
+	assert(uploads.record(1, 1, 4, true));
+	uploads.submitted();
+	assert(!uploads.bytes && uploads.splits == 1);
+	assert(!uploads.record(2048, 1024, 4, true));
+	uploads.submitted();
+	assert(!uploads.record(2048, 1024, 4, true));
+	uploads.begin("BCUS98245");
 	assert(!uploads.bytes && !uploads.splits && !uploads.record(4096, 4096, 4, true));
 
 	{
@@ -1275,5 +1285,45 @@ int main()
 	assert(u.upload_ready());
 	u.submitted();
 	issue();
-	assert(!u.upload_ready() && u.upload_splits == 1);
+	assert(!u.upload_ready() && u.upload_splits == 1 && !u.combined_splits);
+
+	// LBP2 also groups smaller primary uploads. A normal submission, frame
+	// boundary or discarded list must not transfer its credit to the next.
+	constexpr auto half = scheduler::large_upload / 2;
+	static_assert(!scheduler::track_upload(0, true));
+	static_assert(!scheduler::track_upload(half, false));
+	static_assert(scheduler::track_upload(half, true));
+	static_assert(scheduler::track_upload(scheduler::large_upload, false));
+	u.next_frame(true, false);
+	u.deswizzled(half, true);
+	u.submitted();
+	u.deswizzled(half, true);
+	issue();
+	assert(!u.upload_ready() && u.upload_bytes == half);
+	u.next_frame(true, false);
+	u.deswizzled(half, true);
+	u.deswizzled(half - 1, true);
+	u.deswizzled(1, false);
+	issue();
+	assert(!u.upload_ready() && u.upload_bytes == scheduler::large_upload - 1);
+	u.deswizzled(1, true);
+	assert(u.upload_ready());
+	// The pass boundary can remain unsafe for many more conversions.
+	for (unsigned i = 0; i < 1024; ++i) u.deswizzled(half, true);
+	assert(u.upload_bytes == scheduler::large_upload && u.at_upload_boundary());
+	assert(!u.upload_bytes && !u.at_upload_boundary() && u.combined_splits == 1);
+	assert(u.current.batches == 1 && u.upload_splits == 2);
+	u.deswizzled(half, true);
+	u.deswizzled(half, true);
+	assert(!u.at_upload_boundary());
+	u.deswizzled(~0u, true);
+	issue();
+	assert(u.at_upload_boundary() && u.combined_splits == 1);
+	u.deswizzled(half, true);
+	u.deswizzled(half, true);
+	issue();
+	assert(!u.at_upload_boundary() && u.current.batches == 2);
+	u.next_frame(false, false);
+	issue();
+	assert(!u.upload_ready() && !u.upload_bytes);
 }

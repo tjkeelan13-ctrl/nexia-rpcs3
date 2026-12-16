@@ -2,6 +2,7 @@
 
 #include "uwp_lbp_online.h"
 #include "uwp_guest_trace.h"
+#include "uwp_spu_defaults.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -166,6 +167,9 @@ namespace uwp_pacing
 	// single already waiting SPU recheck registered lines between short
 	// hardware waits. The original notification and LR checks remain final.
 	inline std::atomic<bool> assist_lbp2{};
+	// Graphics scheduling only. Do not opt in to LBP-specific RSX or
+	// guest reservation behavior when sharing the compilation policy.
+	inline std::atomic<bool> prioritize_scene{};
 	// Cumulative counters. No guest address, generation or thread ID is
 	// exported. A claimed notification need not unblock the guest.
 	inline std::atomic<word> peer_scans{}, peer_wakes{}, stamp_parks{}, stamp_rechecks{}, stamp_hits{};
@@ -1035,6 +1039,7 @@ namespace uwp_pacing
 		writers.reset();
 		active = false;
 		assist_lbp2 = false;
+		prioritize_scene = false;
 		watched_label = 0;
 		audio_deadline = 0;
 	}
@@ -1058,6 +1063,7 @@ namespace uwp_pacing
 		const bool low_latency = adaptive || id == "BCUS98148" || (!id.empty() && !standard.load());
 		active = low_latency;
 		assist_lbp2 = adaptive;
+		prioritize_scene = adaptive || (low_latency && uwp_spu::is_infamous(id));
 		label_pressure.reset(adaptive, low_latency && !adaptive, id == "BCUS98148");
 	}
 

@@ -1191,7 +1191,7 @@ namespace
 				{
 					if (logs::level{msg} == logs::level::fatal && !(msg->name && std::string_view{msg->name} == "PAT"))
 					{
-						uwp_diagnostics::signal_fatal(msg->name ? msg->name : "", text);
+						uwp_diagnostics::signal_fatal(msg->name ? msg->name : "", text, prefix);
 						{
 							std::lock_guard lock(g_frame_mutex);
 							if (g_fatal_text.empty())

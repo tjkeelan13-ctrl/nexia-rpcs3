@@ -3,6 +3,7 @@
 #include "uwp_pipeline_activity.h"
 
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <list>
 #include <memory>
@@ -74,6 +75,17 @@ namespace uwp_work
 			// material. Unsigned subtraction also handles a counter wrap.
 			return (tag >> 32) && frame - static_cast<std::uint32_t>(tag) <= 1u;
 		}
+
+		// During a scene change, a heavily used material from the previous
+		// shot can have many hits left when a worker next checks the queue.
+		// Prefer a draw from the last two submissions even on its first miss.
+		// Read the stamp once so recency and persistence describe the same draw.
+		unsigned visibility(std::uint32_t frame) const
+		{
+			const auto tag = seen.load(std::memory_order_relaxed);
+			if (frame - static_cast<std::uint32_t>(tag) > 1u) return 0;
+			return tag >> 32 ? 2u : 1u;
+		}
 	};
 
 	using demand = std::shared_ptr<draw_demand>;
@@ -130,8 +142,12 @@ namespace uwp_work
 
 	// The mixer requests a 6 ms handoff. A single handoff should not park
 	// an otherwise eligible helper for an entire 500 ms memory retry.
-	inline constexpr unsigned assist_delay(unsigned lane, unsigned free_mib, bool memory, bool audio, bool lbp)
+	inline constexpr unsigned assist_delay(unsigned lane, unsigned free_mib, bool memory, bool audio, bool lbp,
+		bool deep_scene = false)
 	{
+		// Never bypass the memory gate. A temporary LLVM waiter can clear
+		// in a frame, so recheck sooner if the actual headroom is sufficient.
+		if (deep_scene && memory && (lane == 4 || lane == 5) && assist(lane, free_mib)) return 32'000;
 		if (!assist(lane, free_mib, memory)) return 500'000;
 		if (lane >= 4 && audio) return lbp ? 16'000 : 500'000;
 		return 0;
@@ -258,7 +274,7 @@ namespace uwp_work
 
 		struct stats
 		{
-			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{}, cold_claims{}, early_helpers{};
+			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{}, cold_claims{}, early_helpers{}, scene_claims{};
 			std::uint64_t longest_us{};
 		};
 
@@ -300,7 +316,7 @@ namespace uwp_work
 		}
 
 		std::unique_ptr<Job> take(unsigned lane = private_lane, std::uint64_t now = 0, draw_priority* priority = nullptr,
-			draw_flight* flight = nullptr)
+			draw_flight* flight = nullptr, bool prioritize_scene = false)
 		{
 			std::lock_guard guard(lock);
 			const auto waiting_count = static_cast<unsigned>(waiting.size());
@@ -309,10 +325,12 @@ namespace uwp_work
 			bool deep = false;
 			unsigned active_hits = 0;
 			std::pair<unsigned, std::uint32_t> top{};
-			if (++turn % 4 && waiting.size() > 1)
+			// Reserve an oldest-first turn even under continuous demand.
+			// Give a moving scene seven of eight claims in deep bursts.
+			const bool scene = prioritize_scene && flight && lane < private_lane && waiting_count >= 16;
+			if (++turn % (scene ? 8u : 4u) && waiting.size() > 1)
 			{
-				// Compare with the old weighted-hit policy during the same
-				// bounded scan. Every fourth claim still takes the oldest job.
+				// Compare with weighted hits during the same bounded scan.
 				const auto frame = scene_frame.load(std::memory_order_relaxed);
 				auto by_hits = best;
 				std::pair<unsigned, std::uint32_t> strongest{};
@@ -336,12 +354,24 @@ namespace uwp_work
 						strongest = score;
 						by_hits = it;
 					}
-					if (lane < private_lane && count && it->misses->persistent(frame))
-						score.first += 2;
-					if (score < top) return;
-					if (score == top)
+					if (scene)
 					{
-						bool prefer = it->ticket < best->ticket;
+						const auto visible = it->misses->visibility(frame);
+						if (visible)
+						{
+							// Avoid starting two variants of an uncached shader
+							// pair if an independent draw has similar demand.
+							// Keep the original hit count as the final tie break.
+							score.first = 4u + visible * 64u + std::bit_width(count);
+						}
+					}
+					else if (lane < private_lane && count && it->misses->persistent(frame))
+						score.first += 2;
+					const bool similar = scene && score.first > 2 && score.first == top.first;
+					if (!similar && score < top) return;
+					if (similar || score == top)
+					{
+						bool prefer = score > top || (score == top && it->ticket < best->ticket);
 						// On an otherwise equal claim, try independent shader
 						// work. If every candidate is busy the oldest still wins.
 						if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
@@ -390,7 +420,8 @@ namespace uwp_work
 					for (unsigned i = 0; i < 64 && sweep != last; ++i)
 						inspect(sweep++, true);
 				}
-				if (top.first > 2 && by_hits != best && !by_hits->misses->persistent(frame))
+				if (scene && top.first > 2 && by_hits != best) ++totals.scene_claims;
+				if (top.first > 2 && by_hits != best && best->misses->persistent(frame) && !by_hits->misses->persistent(frame))
 					scene_promotions.fetch_add(1, std::memory_order_relaxed);
 			}
 			if constexpr (requires(const Job& job) { job.uwp_claim_shader(lane); })

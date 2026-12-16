@@ -109,4 +109,23 @@ int main()
 	live.clear();
 	before_trim.retry(result, lookup, give_up);
 	assert(!result && yields == 4 && checks == 3 && ready_draw::recovered == 1);
+
+	static_assert(uwp_work::yield_on_miss(false, false, 27));
+	static_assert(uwp_work::yield_on_miss(true, true, 27));
+	static_assert(uwp_work::yield_on_miss(true, false, 0));
+	static_assert(uwp_work::yield_on_miss(true, false, 1));
+	static_assert(!uwp_work::yield_on_miss(true, false, 2));
+	static_assert(uwp_work::yield_on_miss(true, false, 32));
+	unsigned handoffs = 0;
+	for (unsigned i = 0; i < 128; ++i)
+		handoffs += uwp_work::yield_on_miss(true, false, i);
+	assert(handoffs == 5);
+	ready_draw no_yield;
+	live[100] = 61;
+	++ready_draw::published;
+	no_yield.retry(result, lookup, [&]
+	{
+		if (uwp_work::yield_on_miss(true, false, 27)) ++yields;
+	});
+	assert(result && *result == 61 && yields == 4 && checks == 4 && ready_draw::recovered == 2);
 }

@@ -1,5 +1,6 @@
 #include "uwp_spu_startup_report.h"
 #include "uwp_spu_cache.h"
+#include "uwp_spu_defaults.h"
 
 #include <cassert>
 #include <thread>
@@ -8,6 +9,13 @@ using namespace uwp_spu;
 
 namespace
 {
+	static_assert(is_infamous("BCUS98119") && is_infamous("NPUA80480"));
+	static_assert(is_infamous("BCES00609") && is_infamous("NPEA00252"));
+	static_assert(is_infamous("BCAS20074") && is_infamous("BCJS30037") && is_infamous("BCKS10082"));
+	static_assert(!is_infamous("BCUS98119X") && !is_infamous("") && !is_infamous("bcus98119"));
+	static_assert(!is_infamous("BCUS98125") && !is_infamous("NPUA80657") && !is_infamous("NPUA70046"));
+	static_assert(!is_infamous("BCUS98148") && !is_infamous("BCUS98372"));
+
 	void live_dispatch_buffers()
 	{
 		using words = std::vector<std::uint32_t>;
