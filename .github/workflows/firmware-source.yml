@@ -132,6 +132,8 @@ jobs:
             -DWITH_LLVM=OFF -DBUILD_LLVM=OFF -DUSE_NATIVE_INSTRUCTIONS=OFF -DUSE_PRECOMPILED_HEADERS=OFF \
             -DUSE_SDL=OFF -DUSE_FAUDIO=OFF -DUSE_SYSTEM_ZLIB=OFF -DUSE_SYSTEM_CURL=OFF \
             -DUSE_SYSTEM_SDL=OFF -DUSE_DISCORD_RPC=OFF -DUSE_GAMEMODE=OFF -DUSE_LIBEVDEV=OFF
+          # compile_startup.py calls the compiler directly, bypassing target dependencies.
+          cmake --build build --target uwp_cache_inputs
           mkdir -p build/uwp_localized build/uwp_xaml
           python3 uwp/app/gen_localized.py rpcs3/rpcs3qt/localized_emu.h build/uwp_localized/uwp_localized_strings.inc
           python3 uwp/app/gen_xaml_pages.py uwp/app/xaml build/uwp_xaml/uwp_xaml_pages.inc
