@@ -298,6 +298,50 @@ int main()
 	assert(crowded.skipped == 1 && crowded.added == object_pack::max_records - 1);
 	assert(again.load(replacement, hash) && again.lookup(a) == bytes);
 
+	// Short jobs finishing first cannot reserve the last slot ahead of
+	// either kind of priority entry. The archive must survive a second boot.
+	const auto numbered = [](unsigned i)
+	{
+		object_pack::key k{};
+		std::memcpy(k.data(), &i, sizeof(i));
+		return k;
+	};
+	{
+		object_pack staged, loaded;
+		assert(staged.load(saved, hash));
+		for (unsigned i = 0; i < object_pack::max_records; ++i)
+			staged.insert(numbered(i), "short", 1);
+		staged.insert(b, "priority boundary", 32);
+		assert(staged.skipped == 1 && staged.added == object_pack::max_records);
+		assert(staged.lookup(a, 128) == bytes);
+		assert(loaded.load(staged.save(hash), hash));
+		assert(staged.skipped == 2 && staged.added == object_pack::max_records - 1);
+		assert(loaded.lookup(a, 128) == bytes && loaded.lookup(b, 32) == "priority boundary");
+		assert(loaded.lookup(numbered(0), 1) == "short");
+		assert(loaded.lookup(numbered(object_pack::max_records - 1), 1).empty());
+	}
+	// A reusable short hit also yields to a late, larger module. Cover
+	// byte pressure independently from the number of records.
+	{
+		object_pack previous, staged, loaded;
+		const std::string small(800u << 10, 's');
+		previous.insert(a, bytes, 128);
+		previous.insert(b, small, 31);
+		assert(staged.load(previous.save(hash), hash));
+		assert(staged.lookup(b, 31) == small);
+		for (unsigned i = 0; i < 11; ++i)
+			staged.insert(numbered(i), std::string(object_pack::max_object, 'x'), 128);
+		staged.insert(extra, small, 1);
+		const std::string late(1792u << 10, 'L');
+		staged.insert(numbered(11), late, 32);
+		assert(staged.skipped == 1 && staged.added == 12);
+		assert(staged.lookup(a) == bytes);
+		const auto full = staged.save(hash);
+		assert(full.size() <= object_pack::max_file && loaded.load(full, hash));
+		assert(loaded.lookup(a) == bytes && loaded.lookup(numbered(11), 32) == late);
+		assert(loaded.lookup(b, 31).empty() && loaded.lookup(extra, 1).empty());
+	}
+
 	// An earlier register pass can erase a store and restart the scan.
 	// Check order, duplicate visits and empty registers against a full scan.
 	struct block { std::array<bool, 128> store{}; };

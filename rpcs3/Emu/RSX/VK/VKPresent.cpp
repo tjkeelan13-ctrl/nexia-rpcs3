@@ -18,6 +18,7 @@
 #include "uwp/app/uwp_compile_work.h"
 #include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_rsx_transfer.h"
+#include "uwp/app/uwp_scanout.h"
 #include "Emu/system_utils.hpp"
 #include "Emu/RSX/Overlays/overlay_cursor.h"
 #include "Emu/RSX/Overlays/overlay_message.h"
@@ -359,6 +360,11 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 
 	// Check the surface store first
 	const auto format_bpp = rsx::get_format_block_size_in_bytes(info->format);
+	const auto expected_format = RSX_display_format_to_vk_format(avconfig.format);
+#ifdef RPCS3_UWP
+	auto& stats = uwp_rsx::scanout;
+	const bool track = stats.record(info->width, info->height, info->pitch);
+#endif
 	const auto overlap_info = res()->surface_cache.get_merged_texture_memory_region(*m_current_command_buffer,
 		info->address, info->width, info->height, info->pitch, format_bpp, rsx::surface_access::transfer_read);
 
@@ -394,6 +400,9 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 			if (viable)
 			{
 				image_to_flip = section.surface->get_surface(rsx::surface_access::transfer_read);
+#ifdef RPCS3_UWP
+				if (track && image_to_flip) stats.render.fetch_add(1, std::memory_order_relaxed);
+#endif
 
 				std::tie(info->width, info->height) = rsx::apply_resolution_scale<true>(
 					RSX(m_ctx)->resolution_scaling_config,
@@ -408,15 +417,34 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 		// Hack - this should be the first location to check for output
 		// The render might have been done offscreen or in software and a blit used to display
 		image_to_flip = dynamic_cast<vk::viewable_image*>(surface->get_raw_texture());
+#ifdef RPCS3_UWP
+		if (track && image_to_flip)
+		{
+			// The surface store checks pitch, but this lookup matches only
+			// address and format. A previous view can have different rows.
+			const auto& caps = m_device->get_formats_support();
+			const bool can_upload = format_bpp == 4 && !avconfig.stereo_enabled &&
+				((expected_format == VK_FORMAT_B8G8R8A8_UNORM && caps.bgra8_linear) ||
+				 (expected_format == VK_FORMAT_R8G8B8A8_UNORM && caps.argb8_linear));
+			if (stats.reject_pitch(info->width, info->height, info->pitch, surface->get_rsx_pitch(),
+				surface->is_swizzled(), can_upload, info->address, rsx::constants::local_mem_base, RSX(m_ctx)->local_mem_size))
+			{
+				stats.pitch_rejected.fetch_add(1, std::memory_order_relaxed);
+				image_to_flip = nullptr; // Use the normal synchronized upload below.
+			}
+			else
+			{
+				stats.cached.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+#endif
 	}
-
-	// The correct output format is determined by the AV configuration set in CellVideoOutConfigure by the game.
-	// 99.9% of the time, this will match the backbuffer fbo format used in rendering/compositing the output.
-	// But in some cases, let's just say some devs are creative.
-	const auto expected_format = RSX_display_format_to_vk_format(avconfig.format);
 
 	if (!image_to_flip) [[ unlikely ]]
 	{
+#ifdef RPCS3_UWP
+		if (track) stats.linear.fetch_add(1, std::memory_order_relaxed);
+#endif
 		// Read from cell
 		const auto range = utils::address_range32::start_length(info->address, info->pitch * info->height);
 		const u32  lookup_mask = rsx::texture_upload_context::blit_engine_dst | rsx::texture_upload_context::framebuffer_storage;
@@ -673,7 +701,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		};
 		image_to_flip = get_present_source(&present_info, avconfig);
 
-		if (avconfig.stereo_enabled) [[unlikely]]
+		if (image_to_flip && avconfig.stereo_enabled) [[unlikely]]
 		{
 			const auto [unused, min_expected_height] = rsx::apply_resolution_scale<true>(RSX(m_ctx)->resolution_scaling_config, RSX_SURFACE_DIMENSION_IGNORED, buffer_height + 30);
 			if (image_to_flip->height() < min_expected_height)

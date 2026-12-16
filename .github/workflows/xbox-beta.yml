@@ -41,7 +41,7 @@ jobs:
           c++ -std=c++20 -O2 -pthread -fno-exceptions -Wall -Wextra -Werror -Iuwp/app uwp/app/test/present_test.cpp -o "$RUNNER_TEMP/present-test"
           timeout 15 "$RUNNER_TEMP/present-test"
           python3 -B uwp/app/test/cache_compat_test.py
-          for name in audio recovery profiles retirement gameplay certificate pacing graphics heap dependency spu_cache spirv_cache cache_compat; do
+          for name in audio recovery profiles retirement gameplay certificate pacing graphics heap dependency spu_cache spirv_cache cache_compat spu_startup scanout input_writes graphics_report; do
             c++ -std=c++20 -O2 -pthread -fno-exceptions -Wall -Wextra -Werror -Iuwp/app "uwp/app/test/${name}_test.cpp" -o "$RUNNER_TEMP/$name-test"
             timeout 15 "$RUNNER_TEMP/$name-test"
           done

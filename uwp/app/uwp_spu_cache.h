@@ -374,18 +374,17 @@ namespace uwp_spu
 		programs.erase(std::unique(programs.begin(), programs.end()), programs.end());
 	}
 
-	// Saved programs are already sorted largest first. Let medium blocks
-	// use otherwise vacant object slots, but stop before a tie would fill
-	// the pack. Never exclude a block the previous policy could cache.
-	// Speculative cold starts have no known size distribution.
+	// Saved programs are sorted largest first. Use otherwise empty slots
+	// down to one word, excluding a tied size if it would overflow the
+	// record budget. The pack gives the former >=32-word tier first claim
+	// on space. Leave speculative starts and very large caches alone.
 	template <typename Programs>
 	std::size_t replay_threshold(const Programs& programs)
 	{
-		constexpr std::size_t medium = 32;
 		if (programs.empty()) return object_pack::min_words;
-		if (programs.size() <= object_pack::max_records) return medium;
+		if (programs.size() <= object_pack::max_records) return 1;
 		const auto cutoff = programs[object_pack::max_records].data.size();
-		return cutoff >= object_pack::min_words ? object_pack::min_words : std::max(medium, cutoff + 1);
+		return cutoff >= object_pack::min_words ? object_pack::min_words : cutoff + 1;
 	}
 
 	// The drained precompile queue is a linked list. Index its immutable sections

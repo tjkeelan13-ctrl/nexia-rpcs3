@@ -43,6 +43,7 @@
 
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_disc_install.h"
+#include "uwp/app/uwp_scanout.h"
 #endif
 
 #include "rpcs3_version.h"
@@ -1782,6 +1783,13 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 		{
 			if (m_config_mode == cfg_mode::database_config || m_config_mode == cfg_mode::custom)
 			{
+#ifdef RPCS3_UWP
+				// Apply this title default before merging custom keys. An
+				// online-only custom file must not turn off the renderer fix.
+				// An explicit per-game setting always wins.
+				if (uwp_rsx::scanout_stats::tiled_default(m_title_id))
+					g_cfg.video.handle_tiled_memory.set(true);
+#endif
 				if (!m_db_config)
 				{
 					// Get database config if possible. This only happens if the database config hasn't been set by the UI (e.g. if booted with no-gui).

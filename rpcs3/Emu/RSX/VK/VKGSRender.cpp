@@ -2431,7 +2431,11 @@ bool VKGSRender::load_program()
 		m_fs_binding_table = nullptr;
 #ifdef RPCS3_UWP
 		// No pipeline or interpreter is ready. end_draw skips this draw.
-		if (input_producer) ++uwp_rsx::inputs.producer.skipped;
+		if (input_producer)
+		{
+			++uwp_rsx::inputs.producer.skipped;
+			uwp_rsx::inputs.missed.fetch_add(1, std::memory_order_relaxed);
+		}
 		glass.hud.skipped += glass.hud.candidate;
 		if (pair.wide)
 			++glass.pipelines.skipped[uwp_rsx::sample_pair::lanes(pair_ctrl)];
@@ -3180,6 +3184,24 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 		if (!m_ctx->fb.surface_info[index].address || !m_ctx->fb.surface_info[index].pitch) continue;
 
 		const utils::address_range32 surface_range = m_ctx->fb.surface_info[index].get_memory_range();
+#ifdef RPCS3_UWP
+		// Track effect inputs with either global color writeback setting.
+		if (auto* surface = res()->surface_cache.m_bound_render_targets[index].second;
+			!pair.wide && samples == 1 && surface && surface->get_spp() == 1 &&
+			surface->resolution_scaling_config.scale_percent == 100 &&
+			surface->get_memory_range() == surface_range &&
+			uwp_rsx::inputs.writeback(surface_range.start, layout.width, layout.height,
+				m_ctx->fb.surface_info[index].pitch, color_bpp, static_cast<u32>(layout.color_format),
+				uwp_rsx::inputs.enabled.load(std::memory_order_relaxed) &&
+				uwp_rsx::input_trace::relocated(RSX(m_ctx)->iomap_table, surface_range.start, layout.width,
+					layout.height, m_ctx->fb.surface_info[index].pitch, color_bpp, static_cast<u32>(layout.color_format))))
+		{
+			res()->texture_cache.uwp_lock_input(*m_current_command_buffer, surface, surface_range,
+				layout.width, layout.height, m_ctx->fb.surface_info[index].pitch, index);
+			res()->surface_cache.uwp_track_input(index);
+			continue;
+		}
+#endif
 		if (g_cfg.video.write_color_buffers)
 		{
 			res()->texture_cache.lock_memory_region(
@@ -3187,18 +3209,6 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 				m_ctx->fb.surface_info[index].width, m_ctx->fb.surface_info[index].height, m_ctx->fb.layout.actual_color_pitch[index],
 				res()->surface_cache.m_bound_render_targets[index].second);
 		}
-#ifdef RPCS3_UWP
-		else if (auto* surface = res()->surface_cache.m_bound_render_targets[index].second;
-			!pair.wide && samples == 1 && surface && surface->get_spp() == 1 &&
-			surface->resolution_scaling_config.scale_percent == 100 &&
-			surface->get_memory_range() == surface_range &&
-			uwp_rsx::inputs.writeback(surface_range.start, layout.width, layout.height,
-				m_ctx->fb.surface_info[index].pitch, color_bpp, static_cast<u32>(layout.color_format)))
-		{
-			res()->texture_cache.uwp_lock_input(*m_current_command_buffer, surface, surface_range,
-				layout.width, layout.height, m_ctx->fb.surface_info[index].pitch, index);
-		}
-#endif
 		else
 		{
 			res()->texture_cache.commit_framebuffer_memory_region(*m_current_command_buffer, surface_range);

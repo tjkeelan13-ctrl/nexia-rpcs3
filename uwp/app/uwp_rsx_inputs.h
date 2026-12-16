@@ -20,7 +20,7 @@ namespace uwp_rsx
 			word base{}, bytes{}, width{}, height{}, pitch{}, format{}, binds{};
 			bool blit{};
 			std::atomic<word> last{}, reads{}, zero_samples{}, uniform_samples{};
-			std::atomic<word> protected_binds{}, queued{}, tiled{};
+			std::atomic<word> candidates{}, protected_binds{}, queued{}, tiled{};
 			std::atomic<word> spu_faults{}, ppu_faults{}, other_faults{};
 			std::atomic<word> flushed{}, transfer_reads{};
 		};
@@ -33,6 +33,10 @@ namespace uwp_rsx
 		std::atomic<word> serial{};
 		std::atomic<word> copies_to_main{}, matched_copies{};
 		word dropped{};
+		// Separate counters for the monitor. RSX-only producer fields below
+		// must never be sampled from a running guest on another thread.
+		std::atomic<word> near_matches{}, alternate_formats{}, mapped_high{}, renewals{}, missed{}, retagged{}, overflow{};
+		std::atomic<word> profile{};
 
 		// RSX-thread totals, consumed after shutdown. Keep these independent
 		// of the finite range trace and overlapping blit ownership.
@@ -54,10 +58,12 @@ namespace uwp_rsx
 		} producer{};
 
 		// Called before launching any render or guest workers.
-		void begin(std::string_view title)
+		void begin(std::string_view title, word settings = 0)
 		{
 			enabled = false;
 			producer = {};
+			profile = settings;
+			near_matches = alternate_formats = mapped_high = renewals = missed = retagged = overflow = 0;
 			if (title != "BCUS98148") return;
 			serial = dropped = 0;
 			copies_to_main = matched_copies = 0;
@@ -66,7 +72,7 @@ namespace uwp_rsx
 			{
 				t.binds = 0;
 				t.last = t.reads = t.zero_samples = t.uniform_samples = 0;
-				t.protected_binds = t.queued = t.tiled = 0;
+				t.candidates = t.protected_binds = t.queued = t.tiled = 0;
 				t.spu_faults = t.ppu_faults = t.other_faults = 0;
 				t.flushed = t.transfer_reads = 0;
 			}
@@ -76,6 +82,13 @@ namespace uwp_rsx
 		void bind(word base, word w, word h, word pitch, word bpp, word format, bool blit)
 		{
 			if (!enabled.load(std::memory_order_relaxed)) return;
+			const bool small = !blit && w == 128 && h == 72 && bpp == 4 && base >= 0x10000u && base < 0xc0000000u;
+			if (small)
+			{
+				near_matches.fetch_add(1, std::memory_order_relaxed);
+				if (format != 8 || pitch != 512)
+					alternate_formats.fetch_add(1, std::memory_order_relaxed);
+			}
 			const word now = serial.load(std::memory_order_relaxed) + 1;
 			serial.store(now, std::memory_order_relaxed);
 			if (!base || w < 64 || h < 48 || w > 1024 || h > 512 || !bpp || bpp > 16 ||
@@ -102,12 +115,15 @@ namespace uwp_rsx
 				else if (t.base != base || t.width != w || t.height != h || t.pitch != pitch ||
 					t.bytes != bytes || t.format != format || t.blit != blit) continue;
 				++t.binds;
+				if (small && format == 8 && pitch == 512)
+					t.candidates.fetch_add(1, std::memory_order_relaxed);
 				t.last.store(now, std::memory_order_release);
 				for (word page = base >> 16; page <= ((base + bytes - 1) >> 16); ++page)
 					pages[page].store(static_cast<std::uint8_t>(i + 1), std::memory_order_release);
 				return;
 			}
 			++dropped;
+			if (small) overflow.fetch_add(1, std::memory_order_relaxed);
 		}
 
 		// Keep the fast page lookup for SPU transfers. Two adjacent 36 KiB
@@ -156,17 +172,38 @@ namespace uwp_rsx
 			return false;
 		}
 
-		bool writeback(word base, word w, word h, word pitch, word bpp, word format)
+		// Keep the tested .74 range. Accept relocated buffers only when both
+		// ends round-trip through consecutive RSX IO mappings. A 36 KiB
+		// surface crosses at most one 1 MiB page boundary.
+		template <class Map>
+		static bool relocated(const Map& map, word base, word w, word h, word pitch, word bpp, word format)
+		{
+			constexpr word tail = 512 * 72 - 1;
+			if (base < 0x40000000u - tail || base >= 0xc0000000u - tail ||
+				!shared_input(0x10000u, w, h, pitch, bpp, format)) return false;
+			const word io = map.io[base >> 20];
+			if (io & 0xfffffu) return false;
+			const word start = io | (base & 0xfffffu);
+			if (start > 0xffffffffu - tail) return false;
+			const word last_io = map.io[(base + tail) >> 20];
+			return last_io == ((start + tail) & 0xfff00000u) &&
+				map.get_addr(start) == base && map.get_addr(start + tail) == base + tail;
+		}
+
+		bool writeback(word base, word w, word h, word pitch, word bpp, word format, bool mapped = false)
 		{
 			if (!enabled.load(std::memory_order_relaxed)) return false;
 			// X8R8G8B8 variants are diagnostic candidates only. No extra
 			// protection, readback or synchronous compilation for them.
-			if (!shared_input(base, w, h, pitch, bpp, format))
+			if (!shared_input(base, w, h, pitch, bpp, format) &&
+				!(mapped && base >= 0x40000000u - (512 * 72 - 1) && base <= 0xc0000000u - 512 * 72 &&
+					shared_input(0x10000u, w, h, pitch, bpp, format)))
 			{
 				if ((format == 4 || format == 5) && shared_input(base, w, h, pitch, bpp, 8))
 					++producer.aliases;
 				return false;
 			}
+			if (mapped) mapped_high.fetch_add(1, std::memory_order_relaxed);
 			++producer.binds;
 			if (auto* t = color_range(base, pitch * h, pitch); t && t->base == base && t->bytes == pitch * h)
 				t->protected_binds.fetch_add(1, std::memory_order_relaxed);

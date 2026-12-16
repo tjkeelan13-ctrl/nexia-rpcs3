@@ -9,6 +9,7 @@
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_rsx_transfer.h"
 #include "uwp/app/uwp_rsx_inputs.h"
+#include "uwp/app/uwp_scanout.h"
 #endif
 
 namespace vk
@@ -1767,7 +1768,26 @@ namespace vk
 		VkSubresourceLayout layout{};
 		vkGetImageSubresourceLayout(*m_device, image->value, &subresource, &layout);
 
-		void* mem = image->memory->map(0, layout.rowPitch * height);
+		VkDeviceSize map_offset = 0;
+		VkDeviceSize map_length = layout.rowPitch * height;
+#ifdef RPCS3_UWP
+		auto& stats = uwp_rsx::scanout;
+		if (stats.enabled.load(std::memory_order_relaxed))
+		{
+			// Vulkan's first texel may start after the allocation base.
+			// The guest pitch and the host row pitch are independent.
+			map_offset = layout.offset;
+			map_length = stats.map_bytes(width, height, pitch, map_offset,
+				layout.rowPitch, layout.size, image->memory->size());
+			if (!map_length)
+			{
+				stats.invalid.fetch_add(1, std::memory_order_relaxed);
+				return nullptr;
+			}
+			if (map_offset) stats.offset_applied.fetch_add(1, std::memory_order_relaxed);
+		}
+#endif
+		void* mem = image->memory->map(map_offset, map_length);
 
 		auto src = vm::_ptr<const char>(address);
 		auto dst = static_cast<char*>(mem);
@@ -1775,14 +1795,11 @@ namespace vk
 		// TODO: SSE optimization
 		for (u32 row = 0; row < height; ++row)
 		{
-			auto casted_src = reinterpret_cast<const be_t<u32>*>(src);
-			auto casted_dst = reinterpret_cast<u32*>(dst);
+			auto casted_src = reinterpret_cast<const be_t<u32>*>(src + u64{row} * pitch);
+			auto casted_dst = reinterpret_cast<u32*>(dst + row * layout.rowPitch);
 
 			for (u32 col = 0; col < width; ++col)
 				casted_dst[col] = casted_src[col];
-
-			src += pitch;
-			dst += layout.rowPitch;
 		}
 
 		image->memory->unmap();

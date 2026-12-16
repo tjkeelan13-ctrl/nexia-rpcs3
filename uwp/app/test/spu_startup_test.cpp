@@ -74,12 +74,26 @@ namespace
 		struct program { std::vector<std::uint32_t> data; };
 		std::vector<program> programs;
 		assert(replay_threshold(programs) == object_pack::min_words);
-		programs.resize(1670);
-		assert(replay_threshold(programs) == 32);
+		programs.resize(3708);
+		assert(replay_threshold(programs) == 1);
+		programs.resize(object_pack::max_records);
+		assert(replay_threshold(programs) == 1);
+		object_pack pack;
+		{
+			startup_batch batch(mode::gameplay, &pack, replay_threshold(programs));
+			startup_batch::binding bind(batch);
+			assert(!startup_batch::archive(0));
+			assert(startup_batch::archive(1) == &pack);
+			assert(startup_batch::archive(31) == &pack);
+			assert(startup_batch::archive(32) == &pack);
+		}
 		programs.resize(object_pack::max_records + 1);
+		programs.back().data.resize(1);
+		assert(replay_threshold(programs) == 2);
+		programs.back().data.resize(31);
+		assert(replay_threshold(programs) == 32);
 		programs.back().data.resize(56);
 		assert(replay_threshold(programs) == 57);
-		object_pack pack;
 		startup_batch batch(mode::gameplay, &pack, replay_threshold(programs));
 		startup_batch::binding bind(batch);
 		assert(startup_batch::archive(127) == &pack);

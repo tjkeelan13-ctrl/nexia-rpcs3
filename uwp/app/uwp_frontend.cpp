@@ -10,6 +10,7 @@
 
 #include "stdafx.h"
 #include "uwp_frontend.h"
+#include "uwp_scanout.h"
 #include "uwp_diagnostics.h"
 #include "uwp_certificate.h"
 #include "uwp_xmb.h"
@@ -1153,6 +1154,8 @@ namespace uwp_frontend
 			return title_id.size() == 9 && ::utils::isalpha(title_id[0]);
 		}
 
+		void show_modal(std::string title, std::string text, std::string accept_label, std::function<void()> on_accept);
+
 		// Main thread: saves one setting changed while a game runs. g_cfg then also holds the game's own settings (its
 		// custom config or the built-in ones), so writing all of g_cfg would make them everyone's. When the game has
 		// that setting of its own it is changed there; otherwise in config.yml, on a copy read from the file.
@@ -1161,6 +1164,24 @@ namespace uwp_frontend
 			if (const std::string title_id = Emu.GetTitleID(); has_game_config(title_id))
 			{
 				const std::string path = rpcs3::utils::get_custom_config_path(title_id);
+				// This option has a title-specific default. Keep changes made
+				// from the pause menu scoped to this game, even on first use.
+				if (uwp_rsx::scanout_stats::tiled_default(title_id) && names == node_path(&g_cfg.video.handle_tiled_memory))
+				{
+					YAML::Node own(YAML::NodeType::Map);
+					if (fs::file f{path})
+					{
+						auto [doc, error] = yaml_load(f.to_string());
+						if (!error.empty() || !doc.IsMap()) return;
+						own.reset(doc);
+					}
+					else if (fs::is_file(path)) return;
+					yaml_set(own, names, 0, value);
+					fs::create_path(rpcs3::utils::get_custom_config_dir());
+					if (!write_config_file(path, yaml_text(own)))
+						post_ui([]() { show_modal("Game settings", "Could not save RSX memory tiling for this game. Check free space before trying again.", {}, {}); });
+					return;
+				}
 				if (fs::file f{path})
 				{
 					YAML::Node own = load_yaml_map(f.to_string());
@@ -1390,7 +1411,6 @@ namespace uwp_frontend
 		};
 
 		// ---- Package (.pkg) install ----
-		void show_modal(std::string title, std::string text, std::string accept_label, std::function<void()> on_accept);
 		std::string effective_app_version(const std::string& title_id, const std::string& version);
 
 		struct package_review
@@ -5309,6 +5329,8 @@ namespace uwp_frontend
 			}
 			gs.cfg = std::make_unique<cfg_root>();
 			gs.cfg->from_string(g_cfg.to_string());
+			if (uwp_rsx::scanout_stats::tiled_default(gs.title_id))
+				gs.cfg->video.handle_tiled_memory.set(true);
 			if (from_file && !gs.own_file && fs::is_file(gs.path)) gs.online_editable = false;
 			if (gs.own.size() && !gs.cfg->from_string(yaml_text(gs.own)))
 			{
@@ -5772,7 +5794,9 @@ namespace uwp_frontend
 		const std::string value = item.node->to_string();
 		// Only what differs from config.yml (g_cfg out of a game) is the game's own.
 		const cfg::_base* global = find_node(&g_cfg, names);
-		if (global && global->to_string() == value)
+		const bool title_default = uwp_rsx::scanout_stats::tiled_default(gs.title_id) &&
+			item.node == &gs.cfg->video.handle_tiled_memory;
+		if (title_default ? value == "true" : global && global->to_string() == value)
 			yaml_remove(gs.own, names, 0);
 		else
 			yaml_set(gs.own, names, 0, value);

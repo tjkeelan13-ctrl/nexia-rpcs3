@@ -19,6 +19,7 @@
 #include "uwp_rsx_transfer.h"
 #include "uwp_rsx_protection.h"
 #include "uwp_rsx_inputs.h"
+#include "uwp_scanout.h"
 #include "uwp_heap_guard.h"
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
@@ -887,7 +888,11 @@ namespace
 		{
 			uwp_rsx::lbp1_glass = uwp_output::paired_glass(Emu.GetTitleID());
 			uwp_rsx::texture_watches.begin(Emu.GetTitleID());
-			uwp_rsx::inputs.begin(Emu.GetTitleID());
+			uwp_rsx::scanout.begin(Emu.GetTitleID());
+			uwp_rsx::inputs.begin(Emu.GetTitleID(),
+				(uwp_rsx::lbp1_glass ? 16u : 0u) | (g_cfg.video.write_color_buffers ? 8u : 0u) |
+				(g_cfg.video.handle_tiled_memory ? 4u : 0u) |
+				(uwp_rsx::scanout.enabled.load() ? 2u : 0u) | (Emu.GetTitleID() == "BCUS98148" ? 1u : 0u));
 			rsx::create_render_thread(ar);
 		};
 		g_emu_callbacks.close_gs_frame = []() {};
@@ -975,9 +980,10 @@ namespace
 			}
 			// Finish telemetry before retiring the last frame and its trace.
 			uwp_pacing::end_session();
-			uwp_spu_images::current = uwp_spu_images::result::absent;
 			flush_completed_trace();
 			uwp_diagnostics::stop();
+			uwp_spu_images::current = uwp_spu_images::result::absent;
+			uwp_spu_images::variant = 0;
 			uwp_guest_progress::reset();
 			{
 				std::lock_guard spare_lock(g_frame_spare_mutex);

@@ -3,6 +3,7 @@
 #include "uwp_audio.h"
 #include "uwp_diagnostics.h"
 #include "uwp_graphics.h"
+#include "uwp_graphics_report.h"
 #include "uwp_guest_trace.h"
 #include "uwp_pacing.h"
 #include <array>
@@ -18,8 +19,8 @@ namespace uwp_gameplay
 	inline constexpr unsigned series = 156 + uwp_continuity::size;
 	inline constexpr unsigned scheduling = series + 6 * 4;
 	inline constexpr unsigned scene = scheduling + uwp_pacing::measure_count;
-	using row = std::array<word, scene + 32>;
-	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 288);
+	using row = std::array<word, scene + 64>;
+	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 320);
 
 	struct scene_sample
 	{
@@ -192,6 +193,14 @@ namespace uwp_gameplay
 			const auto jump = delta(detail.jump, old.jump);
 			const auto semaphore = delta(detail.semaphore, old.semaphore);
 			const auto& waits = detail.waits;
+			// A game spending 35–50 ms per frame misses 30 Hz even when
+			// none of the original >50 ms hitch counters fire.
+			if (us > 34'000 && us <= 50'000)
+			{
+				data[317] += semaphore >= (us + 1) / 2;
+				data[318] += waits.slept >= (us + 1) / 2;
+				data[319] += fence >= (us + 1) / 2;
+			}
 			if (us > 50'000)
 			{
 				++data[2];
@@ -391,6 +400,7 @@ namespace uwp_gameplay
 			result[24] = uwp_audio::totals.target_ms.load();
 			result[25] = uwp_audio::totals.stretching.load();
 			result[29] = reason;
+			uwp_rsx::report_graphics(result, uwp_rsx::inputs, uwp_rsx::scanout);
 			result[135] = data[136] ? narrow(queue_sum / data[136]) : 0;
 			return result;
 		}
@@ -404,6 +414,7 @@ namespace uwp_gameplay
 		window current{};
 		counters previous{};
 		std::optional<row> ready;
+		row last_complete{};
 		word ready_context{}, session{};
 		wide boot_ms{};
 		bool first = true, started = false, testing = false;
@@ -412,6 +423,8 @@ namespace uwp_gameplay
 		{
 			if (current.time < 5'000'000 || current.data[1] < 2) return;
 			ready = current.summarize(reason);
+			uwp_rsx::check_input_progress(*ready, last_complete);
+			last_complete = *ready;
 			// A new boot can clear the flags before the uploader takes this window.
 			ready_context = uwp_diagnostics::flags.load() & uwp_diagnostics::certificate_mask;
 			current = {};
@@ -424,6 +437,7 @@ namespace uwp_gameplay
 			std::lock_guard guard(lock);
 			session = id;
 			boot_ms = now_ms;
+			last_complete = {};
 			first = true;
 			testing = false;
 			started = false;
@@ -480,7 +494,9 @@ namespace uwp_gameplay
 			std::lock_guard guard(lock);
 			if (current.time < 5'000'000 || current.data[1] < 2) return {};
 			if (context) *context = uwp_diagnostics::flags.load() & uwp_diagnostics::certificate_mask;
-			return current.summarize(4);
+			auto snapshot = current.summarize(4);
+			uwp_rsx::check_input_progress(snapshot, last_complete);
+			return snapshot;
 		}
 
 		std::optional<row> take(word* context = nullptr)

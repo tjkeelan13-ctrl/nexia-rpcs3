@@ -1482,7 +1482,7 @@ static void ppu_check_patch_spu_images(const ppu_module<lv2_obj>& mod, const ppu
 			const auto state = uwp_spu_images::apply(hash, {elf_header, seg.size - prefix_addr}, obj.progs, !!Emu.DeserialManager());
 			if (state != uwp_spu_images::result::absent)
 			{
-				uwp_spu_images::record(state);
+				uwp_spu_images::record(state, 9);
 				ppu_loader.notice("UWP SPU MLAA: %s, %s", uwp_spu_images::label(state), hash);
 				if (state == uwp_spu_images::result::fast)
 				{
@@ -1510,6 +1510,20 @@ static void ppu_check_patch_spu_images(const ppu_module<lv2_obj>& mod, const ppu
 		}
 
 #ifdef RPCS3_UWP
+		// Unlike the original recipe above, the alternate LBP2 programs
+		// were user-selectable in .91. Honor both external patch scopes.
+		if (!is_firmware)
+		{
+			if (const auto* recipe = uwp_spu_images::alternate_for(hash, Emu.GetTitleID()))
+			{
+				const auto existing = applied.size();
+				const auto state = uwp_spu_images::apply_alternate(hash, Emu.GetTitleID(),
+					{elf_header, seg.size - prefix_addr}, obj, !!Emu.DeserialManager(), applied);
+				uwp_spu_images::record(state, recipe->number);
+				ppu_loader.notice("UWP SPU MLAA: %s, %s, existing patch entries=%u",
+					uwp_spu_images::label(state), hash, existing);
+			}
+		}
 		if (!is_firmware && _main == &mod)
 		{
 			// Warmup must see the same bytes that the game will execute.
@@ -2505,6 +2519,7 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 
 	Emu.SetExecutableHash(hash);
 #ifdef RPCS3_UWP
+	uwp_spu_images::variant = 0;
 	uwp_spu_images::current = uwp_spu_images::result::absent;
 	uwp_spu_images::discovered.begin({Emu.GetTitleID(), Emu.GetAppVersion()});
 #endif

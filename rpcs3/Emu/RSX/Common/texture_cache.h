@@ -10,6 +10,7 @@
 #include "texture_cache_blit_helpers.h"
 
 #ifdef RPCS3_UWP
+#include "uwp/app/uwp_input_writes.h"
 #include "uwp/app/uwp_rsx_inputs.h"
 #include "uwp/app/uwp_rsx_transfer.h"
 #endif
@@ -2082,6 +2083,13 @@ namespace rsx
 		void uwp_retire_inputs(commandbuffer_type* predict_cmd, EndPass end_pass)
 		{
 			if (!m_uwp_input_count) return;
+			if (g_cfg.video.write_color_buffers)
+			{
+				// The ordinary color buffer loop will retire and predict
+				// every attachment. Only forget our selected slots here.
+				m_uwp_input_count = 0;
+				return;
+			}
 			std::lock_guard lock(m_cache_mutex);
 			for (u32 i = 0; i < m_uwp_input_count; ++i)
 			{
@@ -4087,18 +4095,30 @@ namespace rsx
 				AUDIT(section.get_context() == texture_upload_context::framebuffer_storage);
 				AUDIT(section.get_memory_read_flags() == memory_read_flags::flush_always);
 
-				section.reprotect(utils::protection::no);
 #ifdef RPCS3_UWP
-				// A read unlocks the surface. If it remains bound, a second
-				// reader must see the new protection before the next submit.
+				// Use the actual section under the lock, once even when
+				// multiple writable slots alias the same exact range.
+				bool tracked = false;
 				for (u32 i = 0; i < m_uwp_input_count; ++i)
 				{
 					if (m_uwp_inputs[i] != It.first) continue;
-					uwp_publish_input_protection(It.first);
-					++uwp_rsx::inputs.producer.rearms;
+					tracked = true;
 					break;
 				}
+				if (tracked)
+				{
+					uwp_rsx::input_writes::relock(*section.get_render_target(),
+						[&] { section.reprotect(utils::protection::no); },
+						[] { return rsx::get_shared_tag(); });
+					uwp_publish_input_protection(It.first);
+					uwp_rsx::inputs.renewals.fetch_add(1, std::memory_order_relaxed);
+					++uwp_rsx::inputs.producer.rearms;
+				}
+				else
 #endif
+				{
+					section.reprotect(utils::protection::no);
+				}
 				update_tag = true;
 			}
 

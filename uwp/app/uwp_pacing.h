@@ -118,6 +118,7 @@ namespace uwp_pacing
 	{
 		us refresh{}, retry_at{};
 		word last_line{}, remaining{};
+		word previous_line{}, boot{}, redirects{};
 		bool take(us now, word address, bool pressure, bool retarget = false)
 		{
 			// A notifier miss does not predict a miss on the reservation
@@ -126,16 +127,23 @@ namespace uwp_pacing
 			if (now >= refresh)
 			{
 				remaining = 24;
+				redirects = 4;
 				refresh = now + 33'333;
 			}
 			if (!remaining) return false;
 			--remaining;
 			return true;
 		}
-		void finish(us now, word line, bool changed)
+		void finish(us now, word line, bool changed, word epoch = 0)
 		{
+			// A missed B after a productive A used to suppress A for
+			// another millisecond. Remember only the immediately preceding
+			// success, on this worker and within this game.
+			previous_line = !changed && last_line != line && boot == epoch &&
+				now >= retry_at && now - retry_at <= 1'000 ? last_line : 0;
 			retry_at = changed ? now : now + (line == last_line ? 250 : 1'000);
 			last_line = changed ? line : 0;
+			boot = epoch;
 		}
 	};
 	inline thread_local dispatch_budget dispatch{};
@@ -783,10 +791,23 @@ namespace uwp_pacing
 			record(registration_races);
 			return true;
 		}
-		if (!dispatch.take(now, line, pressure, retarget)) return false;
+		// LBP2 only, during repeated late writes. Borrow at most four
+		// of the same 24 slots, never an extra wait. Keep the original
+		// cooldown in force whether the one probe succeeds or misses.
+		const bool redirect = !retarget && line == dispatch.previous_line && dispatch.redirects &&
+			now < dispatch.retry_at && dispatch.retry_at - now <= 1'000 &&
+			assist_lbp2.load(std::memory_order_relaxed) && writers.pending(now) &&
+			dispatch.boot == helper.generation.load(std::memory_order_relaxed) &&
+			signal_pending() && !audio_pending(now);
+		if (!dispatch.take(now, line, pressure, retarget || redirect)) return false;
 		monitor();
 		const bool hit = changed();
-		dispatch.finish(now, line, hit);
+		if (redirect)
+		{
+			dispatch.previous_line = 0;
+			--dispatch.redirects;
+		}
+		else dispatch.finish(now, line, hit, helper.generation.load(std::memory_order_relaxed));
 		record(worker_checks);
 		if (hit) record(worker_changes);
 		return hit;

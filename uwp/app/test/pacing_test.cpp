@@ -769,6 +769,87 @@ static void check_writer_handoffs()
 	assert(!budget.take(1025, line, true, true)); // no extra monitor slots
 }
 
+static void check_lbp2_dispatch()
+{
+	using namespace uwp_pacing;
+	constexpr word a = 0x6000'0080, b = a + 128;
+	constexpr us start = 100'000;
+	unsigned probes = 0;
+	const auto try_line = [&](us now, word line, bool success)
+	{
+		bool changed = false;
+		return check_dispatch(now, line, true, [&] { return changed; },
+			[&] { ++probes; changed = success; });
+	};
+	const auto train = [&]
+	{
+		watched_label = 0x1c80;
+		for (us t = 30'000; t <= 90'000; t += 30'000) writers.observe(t, 30'000, true);
+	};
+	const auto set_up = [&](std::string_view id)
+	{
+		begin(id, "");
+		dispatch = {};
+		probes = 0;
+		train();
+		assert(try_line(start, a, true));
+		assert(!try_line(start + 100, b, false));
+		assert(probes == 2);
+	};
+
+	for (bool success : {false, true})
+	{
+		set_up("BCUS98372");
+		assert(!try_line(start + 150, b, true)); // same miss
+		assert(!try_line(start + 160, b + 128, true)); // no recent success
+		assert(probes == 2);
+		assert(try_line(start + 180, a, success) == success);
+		assert(probes == 3 && dispatch.remaining == 21);
+		assert(!try_line(start + 200, a, true)); // single use
+		assert(!try_line(start + 1099, b, true)); // original cooldown intact
+		assert(try_line(start + 1100, b, true) && probes == 4);
+	}
+
+	for (auto id : {"BCUS98148", "OTHER"})
+	{
+		set_up(id);
+		assert(!try_line(start + 200, a, true) && probes == 2);
+	}
+	set_up("BCUS98372");
+	writers.reset();
+	assert(!try_line(start + 200, a, true));
+	train();
+	need_audio(start + 210);
+	assert(!try_line(start + 220, a, true));
+	update_audio(start + 230, false);
+	watched_label = (us{1} << 32) | 0x1c80;
+	assert(!try_line(start + 240, a, true));
+	begin("BCUS98372", "");
+	train();
+	assert(!try_line(start + 250, a, true) && probes == 2); // stale boot
+	assert(try_line(start + 2'000, a, true));
+	assert(!try_line(start + 3'001, b, false));
+	assert(!try_line(start + 3'002, a, true) && probes == 4); // stale hit
+
+	set_up("BCUS98372");
+	for (unsigned i = 0; i < 5; ++i)
+	{
+		const us t = start + 2'000 * i;
+		if (i)
+		{
+			assert(try_line(t, a, true));
+			assert(!try_line(t + 100, b, false));
+		}
+		assert(try_line(t + 200, a, true) == (i < 4));
+	}
+	assert(probes == 14 && !dispatch.redirects);
+	for (unsigned i = 0; i < 10; ++i) assert(try_line(start + 10'000 + i, a, true));
+	assert(!try_line(start + 33'332, a, true) && probes == 24);
+	assert(try_line(start + 33'333, a, true) && dispatch.redirects == 4);
+	dispatch = {};
+	end_session();
+}
+
 int main()
 {
 	check_writer_handoffs();
@@ -1282,4 +1363,5 @@ int main()
 	record_read(3000);
 	begin("BCUS98148", "LittleBigPlanet");
 	assert(snapshot(11'000).enabled && !snapshot(12'000).longest_read);
+	check_lbp2_dispatch();
 }

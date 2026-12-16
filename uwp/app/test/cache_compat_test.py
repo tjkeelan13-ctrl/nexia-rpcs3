@@ -39,10 +39,27 @@ def source(path):
 
 main = source("uwp/app/uwp_main.cpp")
 vk = source("rpcs3/Emu/RSX/VK/VKGSRender.cpp")
-assert "inputs.begin(Emu.GetTitleID())" in main and "paired_glass(Emu.GetTitleID())" in main
+assert "inputs.begin(Emu.GetTitleID()," in main and "paired_glass(Emu.GetTitleID())" in main
 assert "uwp_rsx::select_transform_window(" in vk
 assert "uwp_lock_input(" in vk and "uwp_writes_input(" in vk and "!input_producer" in vk
 assert "uwp_spu::object_abi = uwp_cache::identity(NEXIA_SPU_INPUTS" in main
 assert "uwp_shader::spirv_abi = uwp_cache::identity(NEXIA_GLSL_INPUTS" in main
 assert "<< uwp_spu::object_abi <<" in source("rpcs3/Emu/Cell/SPULLVMRecompiler.cpp")
 assert " + spirv_abi + " in source("rpcs3/Emu/RSX/VK/VKProgramPipeline.cpp")
+
+assert "scanout.begin(Emu.GetTitleID())" in main and "stats.record(info->width" in source("rpcs3/Emu/RSX/VK/VKPresent.cpp")
+assert "uwp_track_input(index)" in vk and "texture_cache.do_update()" in vk
+# Exact inputs must be tagged even if global color writeback is on.
+binding = vk[vk.index("uwp_rsx::inputs.writeback("):]
+assert binding.index("uwp_track_input(index)") < binding.index("continue;") < binding.index("if (g_cfg.video.write_color_buffers)")
+cache = source("rpcs3/Emu/RSX/Common/texture_cache.h")
+retire = cache[cache.index("void uwp_retire_inputs("):]
+assert retire.index("if (g_cfg.video.write_color_buffers)") < retire.index("m_uwp_input_count = 0") < retire.index("update_flush_always_cache(")
+assert "m_uwp_input_writes.mask" in source("rpcs3/Emu/RSX/Common/surface_store.h")
+assert "uwp_rsx::input_writes::relock(*section.get_render_target()" in cache
+assert "uwp_rsx::report_graphics(" in source("uwp/app/uwp_gameplay.h")
+
+system = source("rpcs3/Emu/System.cpp")
+assert system.index("scanout_stats::tiled_default(m_title_id)") < system.index("// Load custom configs")
+assert "scanout_stats::tiled_default(gs.title_id)" in source("uwp/app/uwp_frontend.cpp")
+assert "queue_gameplay_locked(memory);" in source("uwp/app/uwp_diagnostics.cpp")

@@ -23,7 +23,7 @@ namespace uwp_diagnostics
 	{
 		using namespace std::chrono_literals;
 		using clock_type = std::chrono::steady_clock;
-		constexpr number slots = 8, performance_slots = 4;
+		constexpr number slots = 8, performance_slots = 12;
 		// Separate quotas: neither game exits nor tests evict a queued trace.
 		constexpr number trace_slots = 8, log_slots = 16, auto_start = trace_slots + log_slots;
 		constexpr number boot_start = auto_start + 16, details = boot_start + 4;
@@ -318,12 +318,11 @@ namespace uwp_diagnostics
 			return true;
 		}
 
-		void queue_gameplay(progress memory)
+		// Caller holds queue_mutex. The last window must reach the disk
+		// queue before a clean exit clears its checkpoint.
+		void queue_gameplay_locked(progress memory)
 		{
-			// Do not stall the heartbeat behind a slow detail upload file.
-			// Nothing is consumed until we can take the queue lock.
-			std::unique_lock guard(queue_mutex, std::try_to_lock);
-			if (!guard || !enabled) return;
+			if (!enabled) return;
 			number context = 0;
 			auto pending = uwp_gameplay::reports.take(&context);
 			if (!pending) return;
@@ -331,6 +330,12 @@ namespace uwp_diagnostics
 			(*pending)[8] = memory.limit_mib;
 			if (save_gameplay_locked(encode_gameplay(random_id(), RPCS3_XBOX_VERSION, *pending, context)))
 				fs::remove_file(folder + "active-gameplay.txt");
+		}
+
+		void queue_gameplay(progress memory)
+		{
+			std::unique_lock guard(queue_mutex, std::try_to_lock);
+			if (guard) queue_gameplay_locked(memory);
 		}
 
 		bool checkpoint_gameplay(progress memory, bool failure)
@@ -823,7 +828,17 @@ namespace uwp_diagnostics
 	{
 		std::lock_guard session_guard(session_mutex);
 		if (started && active) startup_snapshot();
-		uwp_gameplay::reports.boundary(true);
+		if (started && active && enabled && read_work)
+		{
+			// Keep a completed interval and its tail if the player quits
+			// before the half-second monitor tick. Never wait for the network.
+			const auto memory = read_work();
+			std::lock_guard lock(queue_mutex);
+			queue_gameplay_locked(memory);
+			uwp_gameplay::reports.boundary(true);
+			queue_gameplay_locked(memory);
+		}
+		else uwp_gameplay::reports.boundary(true);
 		active = false;
 		paused = false;
 		if (native_failure.load()) flags.fetch_or(fatal);

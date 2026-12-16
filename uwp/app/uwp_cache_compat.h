@@ -9,6 +9,9 @@ namespace uwp_cache
 	// the two reviewed sets of compiler inputs, including the cache-key
 	// change itself. Never move these constants to a newer fingerprint.
 	inline constexpr std::string_view spu_90 = "548919226f48863624a06881f9d1434ca0703e130ed5dafe035460a5741f6d28";
+	// .92 only changes admission and retention of short SPU objects. The
+	// existing record format, digest, IR and compiler inputs remain compatible.
+	inline constexpr std::string_view spu_92_admission = "2f8392b22a3e535f6522b66c9f6a6591a59a8a90a6a9099b0306da7c0fcd492f";
 	inline constexpr std::string_view glsl_90 = "0e456f0b1202b4784848b8ecd24d68043c6852533f406719f0f80b79a256ddc3";
 	inline constexpr std::string_view legacy_90 =
 		"0.1.35.90/0.0.43-1-2c688b73 Alpha | xbox/first-run-and-cache | local_build";
@@ -17,7 +20,8 @@ namespace uwp_cache
 	{
 		if (inputs.size() != 64 || inputs.find_first_not_of("0123456789abcdef") != inputs.npos)
 			return "isolated/" + isolated;
-		if (inputs == baseline) return std::string(legacy_90);
+		if (inputs == baseline || (baseline == spu_90 && inputs == spu_92_admission))
+			return std::string(legacy_90);
 		return "xbox-codegen-v1/" + std::string(inputs);
 	}
 }

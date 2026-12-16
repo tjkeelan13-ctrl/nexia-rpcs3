@@ -30,6 +30,11 @@ int main()
 	const std::string old = "0.1.35.90/0.0.43-1-2c688b73 Alpha | xbox/first-run-and-cache | local_build";
 	const std::string changed(64, 'f');
 	assert(identity(spu_90, spu_90, "new package") == old);
+	assert(identity(spu_92_admission, spu_90, "next") == old);
+	assert(identity(spu_92_admission, glsl_90, "next") != old);
+	auto other_inputs = std::string(spu_92_admission);
+	other_inputs.back() = other_inputs.back() == 'f' ? 'e' : 'f';
+	assert(identity(other_inputs, spu_90, "next") != old);
 	assert(identity(glsl_90, glsl_90, "new package") == old);
 	assert(identity(changed, glsl_90, "one") != old);
 	assert(identity(changed, glsl_90, "one") == identity(changed, glsl_90, "two"));
@@ -43,10 +48,27 @@ int main()
 	uwp_spu::object_pack before, after;
 	before.insert(key(old, "module"), "object");
 	assert(after.load(before.save(hash_bytes), hash_bytes));
-	const auto spu = identity(spu_90, spu_90, "next");
+	const auto spu = identity(spu_92_admission, spu_90, "next");
 	assert(after.lookup(key(spu, "module")) == "object");
 	assert(after.lookup(key(spu, "modified module")).empty());
 	assert(after.lookup(key(identity(changed, spu_90, "next"), "module")).empty());
+	// Tiny programs retain distinct full-IR keys, including the entry
+	// address and the smallest change in an embedded immediate.
+	const auto first = key(spu, "__spu-0x00004:ret 1");
+	const auto second = key(spu, "__spu-0x00004:ret 2");
+	const auto third = key(spu, "__spu-0x00008:ret 1");
+	assert(first != second && first != third && second != third);
+	after.insert(first, "tiny one", 1);
+	after.insert(second, "tiny two", 1);
+	after.insert(third, "tiny three", 1);
+	uwp_spu::object_pack upgraded;
+	assert(upgraded.load(after.save(hash_bytes), hash_bytes));
+	assert(upgraded.lookup(key(old, "module")) == "object");
+	assert(upgraded.lookup(first, 1) == "tiny one");
+	assert(upgraded.lookup(second, 1) == "tiny two");
+	assert(upgraded.lookup(third, 1) == "tiny three");
+	assert(upgraded.lookup(key(identity(other_inputs, spu_90, "next"), "__spu-0x00004:ret 1"), 1).empty());
+	assert(upgraded.save(hash_bytes).empty());
 
 	using cache = uwp_shader::spirv_cache;
 	const auto shader = [](const std::string& abi, const std::string& title)

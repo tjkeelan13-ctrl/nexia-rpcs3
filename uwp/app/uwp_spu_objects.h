@@ -27,7 +27,7 @@ namespace uwp_spu
 		return std::string(root) + "spu-" + std::string(id) + ".objects";
 	}
 
-	// One private file per title, limited to large saved functions. A single
+	// One bounded private file per title. A single
 	// read before the workers start and an atomic replacement after join keep
 	// the compiler threads free of filesystem calls. Objects are relocatable,
 	// never copies of executable memory. No live mapping survives shutdown.
@@ -40,6 +40,7 @@ namespace uwp_spu
 		static constexpr std::size_t max_object = 2u << 20;
 		static constexpr std::size_t max_records = 4096;
 		static constexpr std::size_t min_words = 128;
+		static constexpr std::size_t priority_words = 32; // .91 replay floor
 		using encoder = std::string (*)(std::string_view);
 		using decoder = bool (*)(std::string_view, std::span<char>);
 	private:
@@ -51,9 +52,14 @@ namespace uwp_spu
 			std::uint32_t original{};
 			bool used = false;
 			bool fresh = false;
+			bool spare = false;
 		};
 		std::map<key, record> records;
 		std::vector<record*> pending;
+		// Workers can finish out of size order. Only fresh, unpublished
+		// short objects can be displaced while workers are active.
+		std::vector<decltype(records)::iterator> spare_pending;
+		std::size_t spare_bytes{};
 		std::size_t occupied = magic.size() + sizeof(key), kept{}, staged = magic.size() + sizeof(key);
 		std::mutex mutex;
 		const encoder compress;
@@ -103,18 +109,18 @@ namespace uwp_spu
 		// Allocate only on a match. The caller owns the destination and must
 		// discard it if an incomplete or damaged frame fails to decode.
 		template<typename Allocate>
-		bool lookup_into(const key& id, Allocate&& allocate)
+		bool lookup_into(const key& id, Allocate&& allocate, std::size_t words = min_words)
 		{
 			std::unique_lock lock(mutex);
 			const auto it = records.find(id);
-			if (it == records.end())
+			if (it == records.end() || (it->second.fresh && it->second.spare && !it->second.used))
 			{
 				++misses;
 				return false;
 			}
 			auto& item = it->second;
-			// Stable map nodes, no erasure or mutation of payloads. Expand
-			// only on a key match, outside the lock, up to 2 MiB per job.
+			// All exposed map nodes and payloads are stable until join.
+			// Expand outside the lock, up to 2 MiB per job.
 			lock.unlock();
 			const std::span<char> result = allocate(item.original);
 			if (result.size() != item.original)
@@ -135,26 +141,30 @@ namespace uwp_spu
 			lock.lock();
 			if (!item.used && !item.fresh)
 			{
-				++kept;
-				item.used = true;
-				occupied += overhead + item.bytes.size();
+				if (words < priority_words) item.spare = true;
+				else
+				{
+					++kept;
+					item.used = true;
+					occupied += overhead + item.bytes.size();
+				}
 			}
 			++hits;
 			return true;
 		}
 
-		std::string lookup(const key& id)
+		std::string lookup(const key& id, std::size_t words = min_words)
 		{
 			std::string result;
 			if (!lookup_into(id, [&](std::size_t size) -> std::span<char>
 			{
 				result.resize(size);
 				return result;
-			})) return {};
+			}, words)) return {};
 			return result;
 		}
 
-		void insert(const key& id, std::string_view object)
+		void insert(const key& id, std::string_view object, std::size_t words = min_words)
 		{
 			if (read_only || object.empty() || object.size() > max_object)
 			{
@@ -165,39 +175,70 @@ namespace uwp_spu
 			auto encoded = compress && expand ? compress(object) : std::string{};
 			if (encoded.empty() || encoded.size() >= object.size()) encoded.assign(object);
 			std::lock_guard lock(mutex);
-			if (staged + overhead + encoded.size() > max_file || pending.size() >= max_records)
+			const bool spare = words < priority_words;
+			const auto cost = overhead + encoded.size();
+			const auto full = [&]
+			{
+				return staged + spare_bytes + cost > max_file || pending.size() + spare_pending.size() >= max_records;
+			};
+			if (staged + cost > max_file || pending.size() >= max_records || (spare && full()))
 			{
 				++skipped;
 				return;
 			}
-			const auto [it, ok] = records.emplace(id, record{std::move(encoded), static_cast<std::uint32_t>(object.size()), false, true});
-			if (ok)
+			const auto [it, ok] = records.try_emplace(id, record{std::move(encoded), static_cast<std::uint32_t>(object.size()), false, true, spare});
+			if (!ok) return;
+			if (spare)
 			{
-				pending.push_back(&it->second);
-				staged += overhead + it->second.bytes.size();
-				++added;
+				spare_pending.push_back(it);
+				spare_bytes += cost;
 			}
+			else
+			{
+				// A late large function must fit whenever it would have fit in
+				// .91. Each short candidate can be removed at most once.
+				while (full())
+				{
+					const auto victim = spare_pending.back();
+					spare_bytes -= overhead + victim->second.bytes.size();
+					records.erase(victim);
+					spare_pending.pop_back();
+					++skipped;
+					--added;
+				}
+				pending.push_back(&it->second);
+				staged += cost;
+			}
+			++added;
 		}
 
 		template<typename Hash>
 		std::string save(Hash hash)
 		{
-			// After join, retain verified hits before filling remaining
-			// space in compilation order. A miss racing ahead of a valid
-			// hit must never push the hit out of the next launch.
-			for (auto* item : pending)
+			// Only priority hits reserved space during lookup. Keep priority
+			// additions next, then short hits and finally short additions.
+			const auto keep = [&](record& item)
 			{
-				if (occupied + overhead + item->bytes.size() > max_file || kept >= max_records)
+				if (occupied + overhead + item.bytes.size() > max_file || kept >= max_records)
 				{
-					++skipped;
-					--added;
-					continue;
+					if (item.fresh)
+					{
+						++skipped;
+						--added;
+					}
+					return;
 				}
 				++kept;
-				item->used = true;
-				occupied += overhead + item->bytes.size();
-			}
+				item.used = true;
+				occupied += overhead + item.bytes.size();
+			};
+			for (auto* item : pending) keep(*item);
 			pending.clear();
+			for (auto& [id, item] : records)
+				if (item.spare && !item.fresh && !item.used) keep(item);
+			for (auto it : spare_pending) keep(it->second);
+			spare_pending.clear();
+			spare_bytes = 0;
 			if (!added) return {};
 			std::string out(magic);
 			out.reserve(occupied);

@@ -151,12 +151,13 @@ namespace
 	{
 		uwp_spu::object_pack& objects;
 		const llvm::Module* module;
+		const std::size_t words; // Admission priority only. Never part of the object key.
 		uwp_spu::object_pack::key id{};
 		bool valid{};
 
 	public:
-		spu_replay_cache(uwp_spu::object_pack& pack, const llvm::Module& source, const llvm::TargetMachine& target)
-			: objects(pack), module(&source)
+		spu_replay_cache(uwp_spu::object_pack& pack, const llvm::Module& source, const llvm::TargetMachine& target, std::size_t size)
+			: objects(pack), module(&source), words(size)
 		{
 			// Full optimized IR includes all immediates, even embedded host
 			// addresses and timer constants. A changed literal must miss.
@@ -177,13 +178,13 @@ namespace
 				buffer = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(size, source->getName());
 				if (!buffer) return {};
 				return {buffer->getBufferStart(), buffer->getBufferSize()};
-			})) return nullptr;
+			}, words)) return nullptr;
 			return buffer;
 		}
 
 		void notifyObjectCompiled(const llvm::Module* source, llvm::MemoryBufferRef image) override
 		{
-			if (valid && source == module) objects.insert(id, {image.getBufferStart(), image.getBufferSize()});
+			if (valid && source == module) objects.insert(id, {image.getBufferStart(), image.getBufferSize()}, words);
 		}
 	};
 }
@@ -4545,7 +4546,7 @@ public:
 			else if (auto* pack = uwp_spu::startup_batch::archive(func_size))
 			{
 				auto& engine = m_jit.get_engine();
-				spu_replay_cache cache(*pack, *_module, *engine.getTargetMachine());
+				spu_replay_cache cache(*pack, *_module, *engine.getTargetMachine(), func_size);
 				struct cache_scope
 				{
 					llvm::ExecutionEngine& owner;

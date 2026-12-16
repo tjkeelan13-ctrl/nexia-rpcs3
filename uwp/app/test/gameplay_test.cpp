@@ -570,7 +570,8 @@ int main()
 	const auto body = encode_row(*data);
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
-	for (unsigned trailing : {32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	assert(sync[317] == 2 && !sync[319]);
+	for (unsigned trailing : {32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
 	{
 		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
@@ -586,7 +587,7 @@ int main()
 		{49, 2}, {50, 2}, {51, 2}, {52, 2}, {55, 2}, {56, 89}, {57, 69}, {58, 1},
 		{60, 24}, {60, 801}, {61, 2}, {62, 1}, {63, 3199}, {64, 1000}, {67, 0},
 		{69, 0}, {70, 0}, {71, 899}, {72, 3}, {77, 0}, {81, 1}, {82, 1}, {85, 2}, {86, 2}, {87, 64}, {92, 899}, {93, 1}, {95, 2},
-		{102, 1}, {103, 1}, {107, 2}})
+		{102, 1}, {103, 1}, {107, 2}, {288, 32}, {299, 65}, {306, 64}, {316, 5}, {316, 1793}, {317, 899}, {318, 899}, {319, 899}})
 	{
 		auto bad = *data;
 		bad[index] = n;

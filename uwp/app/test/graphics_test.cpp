@@ -834,6 +834,93 @@ static void test_sample_pairs()
 	assert(!r.enabled && !p.requested && !p.targets);
 }
 
+static void test_lbp2_mlaa_alternates()
+{
+	using namespace uwp_spu_images;
+	struct segment { unsigned p_type, p_vaddr, p_filesz, p_memsz, p_offset, p_flags; };
+	struct synthetic_elf
+	{
+		struct
+		{
+			unsigned e_ehsize = 52, e_phoff = 52, e_phentsize = 32, e_phnum = 2;
+			unsigned e_shoff = 0, e_shentsize = 40, e_shnum = 0;
+		} header;
+		// Deliberately differ from the original program's file and LS offsets.
+		std::array<segment, 2> progs{{
+			{1, 0x3200, 0x600, 0x640, 0x200, 5},
+			{1, 0x4000, 0x100, 0x100, 0x800, 6}
+		}};
+	};
+	constexpr std::string_view serial = "BCUS98372";
+	constexpr std::string_view title = "Disable SPU MLAA - LittleBigPlanet 2 (01)";
+	constexpr std::string_view early = "SPU-976d2128f08c362731413b75c934101b76c3d73b";
+	constexpr std::string_view shared = "SPU-702d0205a89d445d15dc0f96548546c4e2e7a59f";
+	const std::vector<std::uint8_t> blank(0x900, 0xcc);
+	for (auto id : {early, shared})
+	{
+		const auto* recipe = alternate_for(id, serial);
+		assert(recipe && recipe->number == (id == early ? 8u : 10u));
+		assert(managed_key(id, serial, title));
+		assert(managed_key("BCUS98372-" + std::string(id), serial));
+		assert(!managed_key("BCUS98362-" + std::string(id), serial));
+		assert(!managed_key(id, serial, title, true));
+		assert(!managed_key(id, serial, "My custom patch"));
+		assert(!managed_key(id, "BCUS98362", title));
+		auto image = blank;
+		const synthetic_elf elf{};
+		std::vector<std::uint32_t> applied;
+		auto different = std::string(id);
+		different.back() = '0';
+		assert(apply_alternate(different, serial, image, elf, false, applied) == result::absent);
+		assert(apply_alternate(id.substr(0, 12), serial, image, elf, false, applied) == result::absent);
+		for (const auto other : {"", "BCUS98148", "BCUS98245", "BCUS98362", "BCUS98372X"})
+			assert(apply_alternate(id, other, image, elf, false, applied) == result::absent);
+		assert(apply_alternate(id, serial, image, elf, true, applied) == result::restored);
+		assert(applied.empty() && image == blank);
+		applied.push_back(0x1234);
+		assert(apply_alternate(id, serial, image, elf, false, applied) == result::rejected);
+		assert(applied == std::vector<std::uint32_t>{0x1234} && image == blank);
+		applied.clear();
+		const auto reject = [&](auto change)
+		{
+			auto copy = elf;
+			change(copy);
+			assert(apply_alternate(id, serial, image, copy, false, applied) == result::rejected);
+			assert(applied.empty() && image == blank);
+		};
+		reject([](auto& e) { e.progs[0].p_type = 4; });
+		reject([](auto& e) { e.progs[0].p_flags = 4; });
+		reject([](auto& e) { e.progs[0].p_vaddr = 0xfffffffcu; });
+		reject([](auto& e) { e.progs[0].p_offset = 0xfffffffcu; });
+		reject([](auto& e) { e.progs[0].p_offset += 2; });
+		reject([](auto& e) { e.progs[0].p_vaddr = 0x3400; });
+		reject([](auto& e) { e.progs[0].p_memsz = 0x500; });
+		reject([](auto& e) { e.progs[0].p_filesz = 0x300; }); // second word file-backed, first in BSS
+		reject([](auto& e) { e.progs[1] = e.progs[0]; });
+		reject([](auto& e) { e.progs[1].p_vaddr = 0x3600; });
+		reject([](auto& e) { e.progs[1].p_offset = 0x600; });
+		reject([](auto& e) { e.header.e_phoff = 0x400; });
+		reject([](auto& e) { e.header.e_shoff = 0x600; e.header.e_shnum = 1; });
+		assert(apply_alternate(id, serial, std::span(image).first(0x7ff), elf, false, applied) == result::rejected);
+		assert(applied.empty() && image == blank);
+		const auto state = apply_alternate(id, serial, image, elf, false, applied);
+		assert(state == result::fast);
+		auto expected = blank;
+		const std::uint8_t first[]{0x40, 0x80, 0, static_cast<std::uint8_t>(id == early ? 29 : 28)};
+		const std::uint8_t second[]{0x40, 0x80, 0, 5};
+		const auto v1 = id == early ? 0x36d4u : 0x36bcu;
+		const auto v2 = id == early ? 0x33d0u : 0x33c0u;
+		std::copy_n(first, 4, expected.begin() + (v1 - 0x3000));
+		std::copy_n(second, 4, expected.begin() + (v2 - 0x3000));
+		assert(image == expected && applied.size() == 2 && applied[0] == v1 && applied[1] == v2);
+		record(state, recipe->number);
+		assert(current == result::fast && variant == recipe->number);
+		current = result::absent;
+		variant = 0;
+	}
+	assert(!alternate_for(mlaa_hash, serial));
+}
+
 static void test_spu_images()
 {
 	using namespace uwp_spu_images;
@@ -901,6 +988,7 @@ static void test_spu_images()
 int main()
 {
 	test_spu_images();
+	test_lbp2_mlaa_alternates();
 	test_transform_updates();
 	test_input_trace();
 	test_hud_streams();
