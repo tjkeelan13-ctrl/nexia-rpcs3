@@ -207,6 +207,58 @@ int main()
 		assert(complete && (*complete)[29] == 1);
 	}
 	using namespace uwp_gameplay;
+	{
+		collector c;
+		c.begin(42, 10'000);
+		counters x{};
+		x.loading.promotions = 500; // Initial process total, including a prior launch.
+		c.frame(0, 0, 0, x, 720);
+		x.rsx.graphics.skipped_draws = 20;
+		x.rsx.graphics.pipeline_requests = 3;
+		x.rsx.detail.longest_read = 25'000;
+		x.loading.promotions += 2;
+		x.loading.ready_us = 130'000;
+		x.loading.hits = 115;
+		x.loading.misses = 9;
+		x.loading.scans = 7;
+		x.loading.wakes = 3;
+		x.loading.gfx_queue = 70;
+		x.loading.spu_queue = 260;
+		x.loading.recovered = 3;
+		++x.interrupted;
+		c.frame(1'000'000, 0, 0, x, 720);
+		x.rsx.graphics.draws = 22;
+		x.rsx.graphics.pipeline_requests = 0;
+		x.rsx.detail.longest_read = 0;
+		c.frame(45'000, 0, 0, x, 720);
+		x.rsx.graphics.skipped_draws = 0;
+		x.loading.ready_us = 0;
+		x.loading.gfx_queue = 0;
+		c.frame(40'000, 0, 0, x, 720);
+		x.loading.now = 16'085;
+		for (int i = 0; i < 150; ++i) c.frame(33'333, 0, 0, x, 720);
+		auto snap = c.checkpoint();
+		assert(snap);
+		auto r = *snap;
+		assert(r[256] == 42 && r[257] == 6085 && r[258] == 40 && r[259] == 2 && r[260] == 2);
+		assert(r[261] == 85'000 && r[262] == 1 && r[263] == 3 && r[264] == 130'000 && r[265] == 2);
+		assert(r[268] == 115 && r[269] == 9 && r[272] == 7 && r[273] == 3 && r[277] == 1);
+		assert(r[278] == 3 && r[279] == 70 && r[280] == 260 && r[283] == 3 && r[284] == 1 && r[285] == 1);
+		assert(r[286] == 1000 && r[287] == 1045);
+		const auto encode = [&] { return uwp_diagnostics::encode_gameplay("0123456789abcdef0123456789abcdef", "0.1.35.90", r); };
+		const auto body = encode();
+		assert(uwp_diagnostics::valid(body) && body.size() < 4096);
+		auto legacy = body;
+		for (int i = 0; i < 32; ++i) legacy.resize(legacy.rfind(','));
+		assert(uwp_diagnostics::valid(legacy));
+		r[259] = r[258] + 1;
+		assert(!uwp_diagnostics::valid(encode()));
+		c.begin(54, 20'000);
+		x.loading.now = 26'085;
+		for (int i = 0; i < 160; ++i) c.frame(33'333, 0, 0, x, 720);
+		auto next = c.checkpoint();
+		assert(next && (*next)[256] == 54 && !(*next)[259] && !(*next)[265] && !(*next)[283]);
+	}
 	static_assert(uwp_output::choose(true, false).height == 720);
 	static_assert(!uwp_output::choose(true, true).direct && !uwp_output::choose(false, false).direct);
 	uwp_audio::totals.target_ms = 100;
@@ -518,7 +570,7 @@ int main()
 	const auto body = encode_row(*data);
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
-	for (unsigned trailing : {12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	for (unsigned trailing : {32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
 	{
 		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));

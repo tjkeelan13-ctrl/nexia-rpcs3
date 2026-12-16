@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cassert>
+#include <optional>
 #include <thread>
 
 static void test_live_ages()
@@ -73,7 +74,7 @@ static void test_visible_queue()
 	uwp_work::pipeline_activity activity;
 	uwp_work::draw_queue<unsigned> q(activity);
 	for (unsigned i = 0; i < 87; ++i)
-		q.submit(i % 2, 0, std::make_shared<std::atomic<unsigned>>(0), i);
+		q.submit(i % 2, 0, std::make_shared<uwp_work::draw_demand>(0), i);
 	assert(activity.snapshot(1).queued == 87);
 	// All three unthrottled workers can drain the burst even if the
 	// remaining helpers never get to claim a job.
@@ -93,11 +94,120 @@ static void test_visible_queue()
 	for (const auto& hits : seen) assert(hits == 1);
 	auto live = activity.snapshot(10);
 	assert(live.peak_queued == 87 && !live.queued && !live.active && live.completed == 87);
-	q.submit(0, 2, std::make_shared<std::atomic<unsigned>>(0), 0);
+	q.submit(0, 2, std::make_shared<uwp_work::draw_demand>(0), 0);
 	q.clear();
 	assert(!activity.snapshot(10).queued);
 	activity.reset();
 	assert(!activity.snapshot(10).peak_queued);
+}
+
+static void test_pair_hints()
+{
+	using namespace uwp_work;
+	shader_pairs pairs;
+	pairs.reset();
+	const int vs = 0, fs = 0;
+	const auto key = shader_pairs::signature(&vs, &fs);
+	assert(key && !shader_pairs::signature(&vs, nullptr));
+	assert(key != shader_pairs::signature(&fs, &vs));
+	pairs.claim(0, key);
+	{
+		shader_pairs::lease first(pairs, 0);
+		assert(pairs.candidate_busy(key));
+		assert(pairs.candidate_busy(key));
+		assert(!pairs.candidate_busy(0));
+		pairs.claim(1, key); // no alternative, the job still runs
+		shader_pairs::lease second(pairs, 1);
+		assert(pair_conflicts == 1 && pair_duplicates == 1);
+		// Neither completed. Returning the lanes must not mark either warm.
+	}
+	assert(!pairs.pending(key));
+	pairs.claim(0, key);
+	{
+		shader_pairs::lease success(pairs, 0);
+		assert(pairs.pending(key));
+		success.complete();
+	}
+	pairs.claim(0, key);
+	{
+		shader_pairs::lease later(pairs, 0);
+		assert(!pairs.pending(key)); // prior completion
+	}
+	pairs.reset();
+	assert(!pair_conflicts && !pair_duplicates);
+	pairs.claim(0, key);
+	shader_pairs::lease new_device(pairs, 0);
+	assert(pairs.pending(key));
+}
+
+// Compare two schedules, not wall time. All first-use jobs have equal
+// demand. Driver state variants are adjacent and every slot in the wave
+// starts before any of them finish. Every draw must be built exactly once.
+struct pair_job
+{
+	unsigned index, key;
+	bool tie_break;
+	bool uwp_inflight_shader() const
+	{
+		return tie_break && uwp_work::draw_pairs.candidate_busy(key);
+	}
+	void uwp_claim_shader(unsigned lane) const { uwp_work::draw_pairs.claim(lane, key); }
+};
+
+static unsigned overlap_count(unsigned lanes, unsigned variants, bool tie_break)
+{
+	using namespace uwp_work;
+	draw_pairs.reset();
+	draw_queue<pair_job> queue;
+	std::array<bool, 91> built{};
+	for (unsigned i = 0; i < built.size(); ++i)
+		queue.submit(0, 0, std::make_shared<draw_demand>(0), pair_job{i, 1 + i / variants, tie_break});
+
+	unsigned turn = 0;
+	while (queue.pending())
+	{
+		std::array<std::optional<shader_pairs::lease>, private_lane> wave;
+		for (unsigned lane = 0; lane < lanes; ++lane)
+		{
+			auto job = queue.take(lane, 1);
+			if (!job) break;
+			wave[lane].emplace(draw_pairs, lane);
+			assert(!built.at(job->index));
+			if (++turn % 4 == 0)
+				for (unsigned i = 0; i < job->index; ++i) assert(built[i]);
+			built[job->index] = true;
+			wave[lane]->complete();
+		}
+	}
+	for (bool once : built) assert(once);
+	return pair_duplicates.load();
+}
+
+static void test_pair_concurrency()
+{
+	using namespace uwp_work;
+	draw_pairs.reset();
+	draw_queue<pair_job> queue;
+	std::array<std::atomic<unsigned>, 289> built{};
+	std::array<std::thread, private_lane> workers;
+	for (unsigned i = 0; i < built.size(); ++i)
+		queue.submit(0, 0, std::make_shared<draw_demand>(0), pair_job{i, 1 + i / 4, true});
+	for (unsigned lane = 0; lane < workers.size(); ++lane)
+	{
+		workers[lane] = std::thread([&, lane]
+		{
+			while (auto job = queue.take(lane, 1))
+			{
+				shader_pairs::lease claim(draw_pairs, lane);
+				++built.at(job->index);
+				std::this_thread::yield();
+				if (job->index % 3) claim.complete();
+			}
+		});
+	}
+	for (auto& thread : workers) thread.join();
+	for (const auto& once : built) assert(once == 1);
+	assert(pair_conflicts <= built.size() && pair_duplicates <= pair_conflicts);
 }
 
 int main()
@@ -105,6 +215,15 @@ int main()
 	test_live_ages();
 	test_live_pressure();
 	test_visible_queue();
+	test_pair_hints();
+	for (unsigned lanes : {6u, 7u})
+	{
+		assert(!overlap_count(lanes, 1, true));
+		const auto fifo = overlap_count(lanes, 4, false);
+		const auto split = overlap_count(lanes, 4, true);
+		assert(split < fifo && uwp_work::pair_conflicts > split);
+	}
+	test_pair_concurrency();
 	{
 		uwp_work::graphics_call call;
 		assert(uwp_work::graphics.snapshot(uwp_diagnostics::millis()).active == 1);

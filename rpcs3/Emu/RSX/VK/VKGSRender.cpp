@@ -21,6 +21,7 @@
 #include "Emu/CPU/CPUThread.h"
 #include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_gpu_submit.h"
+#include "uwp/app/uwp_ready_draw.h"
 #include "uwp/app/uwp_rsx_inputs.h"
 #endif
 #include "Emu/RSX/Core/RSXRendererFactory.h"
@@ -2322,6 +2323,7 @@ bool VKGSRender::load_program()
 			!(fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE);
 
 #ifdef RPCS3_UWP
+		const uwp_work::ready_draw publication;
 		const auto previous_requests = glass.pipelines.requests;
 		const auto previous_spares = glass.pipelines.spare_jobs;
 #endif
@@ -2341,6 +2343,18 @@ bool VKGSRender::load_program()
 		m_uwp_graphics.current.spare_jobs += glass.pipelines.spare_jobs - previous_spares;
 #endif
 		vk::leave_uninterruptible();
+#ifdef RPCS3_UWP
+		if (!m_program && shadermode == shader_mode::async_recompiler)
+		{
+			// Exactly the handoff end_draw used to make after a miss.
+			// A compiler finishing during the handoff can serve THIS draw.
+			publication.retry(m_program, [&]() -> vk::glsl::program*
+			{
+				if (!m_vertex_prog || !m_fragment_prog) return nullptr;
+				return m_prog_buffer->find_published(*m_vertex_prog, *m_fragment_prog, m_pipeline_properties);
+			}, [] { std::this_thread::yield(); });
+		}
+#endif
 
 		if (m_prog_buffer->check_cache_missed())
 		{

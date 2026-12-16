@@ -165,16 +165,18 @@ namespace uwp_spu
 		std::vector<std::atomic<std::uint64_t>> dirty;
 		static inline thread_local startup_batch* current = nullptr;
 		static inline thread_local std::vector<std::uint32_t>* scratch = nullptr;
+		static inline thread_local std::vector<std::uint32_t> dispatch_words;
 		const mode policy;
 		object_pack* const objects;
+		const std::size_t minimum;
 
 	public:
-		explicit startup_batch(mode choice, object_pack* pack = nullptr)
-			: dirty(choice == mode::standard ? 0 : word_count), policy(choice), objects(pack) {}
+		explicit startup_batch(mode choice, object_pack* pack = nullptr, std::size_t threshold = object_pack::min_words)
+			: dirty(choice == mode::standard ? 0 : word_count), policy(choice), objects(pack), minimum(threshold) {}
 
-		static object_pack* archive()
+		static object_pack* archive(std::size_t words = object_pack::min_words)
 		{
-			return current && current->policy == mode::gameplay ? current->objects : nullptr;
+			return current && current->policy == mode::gameplay && words >= current->minimum ? current->objects : nullptr;
 		}
 
 		struct binding
@@ -201,7 +203,22 @@ namespace uwp_spu
 		static void borrow_words(std::vector<std::uint32_t>& data)
 		{
 			if (scratch) data.swap(*scratch);
+			else if (dispatch_words.capacity()) data.swap(dispatch_words);
 		}
+
+		// Live discovery also reserves at least 10,000 words. The runtime
+		// takes ownership of that vector for the entire game. Retain only
+		// the instructions and recycle its empty buffer on this SPU thread
+		// before publishing anything. Avoid copying already dense programs.
+		static void compact_live(std::vector<std::uint32_t>& data)
+		{
+			if (scratch || data.capacity() < 1024 || data.size() > data.capacity() / 2) return;
+			std::vector<std::uint32_t> compact(data);
+			data.swap(compact);
+			compact.clear();
+			dispatch_words.swap(compact);
+		}
+
 		static void recycle_words(std::vector<std::uint32_t>& data)
 		{
 			if (!scratch) return;
@@ -358,6 +375,20 @@ namespace uwp_spu
 		programs.erase(std::unique(programs.begin(), programs.end()), programs.end());
 	}
 
+	// Saved programs are already sorted largest first. Let medium blocks
+	// use otherwise vacant object slots, but stop before a tie would fill
+	// the pack. Never exclude a block the previous policy could cache.
+	// Speculative cold starts have no known size distribution.
+	template <typename Programs>
+	std::size_t replay_threshold(const Programs& programs)
+	{
+		constexpr std::size_t medium = 32;
+		if (programs.empty()) return object_pack::min_words;
+		if (programs.size() <= object_pack::max_records) return medium;
+		const auto cutoff = programs[object_pack::max_records].data.size();
+		return cutoff >= object_pack::min_words ? object_pack::min_words : std::max(medium, cutoff + 1);
+	}
+
 	// The drained precompile queue is a linked list. Index its immutable sections
 	// once, before launching workers, rather than walking it for every function.
 	template <typename Section>
@@ -396,23 +427,40 @@ namespace uwp_spu
 	template <typename Item, typename Counter>
 	class hot_queue
 	{
-		struct entry { Item* item; const Counter* samples; };
+		struct entry
+		{
+			Item* item;
+			const Counter* samples;
+			std::uint64_t previous{}, last_delta{};
+		};
 		std::vector<entry> pending;
+		unsigned turn{};
 	public:
 		bool empty() const { return pending.empty(); }
 		std::size_t size() const { return pending.size(); }
-		void push(Item* item, const Counter& samples) { pending.push_back({item, &samples}); }
+		void push(Item* item, const Counter& samples) { pending.push_back({item, &samples, samples.load()}); }
 
-		Item* take()
+		Item* take(bool prioritize_live = false)
 		{
 			if (pending.empty()) return nullptr;
 			std::size_t best = 0;
-			std::uint64_t high = 0;
+			std::uint64_t high = 0, recent_high = 0;
+			// The profiler's counts last the whole game. During a large
+			// transition prefer code sampled on the last two dispatches,
+			// before older one-shot work. Keep every fourth pick on the
+			// original cumulative rule, and keep all unsampled work queued.
+			const bool recent_first = prioritize_live && ++turn % 4;
 			for (std::size_t i = 0; i < pending.size(); ++i)
 			{
-				const auto score = pending[i].samples->load();
-				if (score > high)
+				auto& candidate = pending[i];
+				const std::uint64_t score = candidate.samples->load();
+				const std::uint64_t gain = score >= candidate.previous ? score - candidate.previous : 0;
+				const std::uint64_t recent = recent_first ? gain + candidate.last_delta : 0;
+				candidate.previous = score;
+				candidate.last_delta = gain;
+				if (recent > recent_high || (recent == recent_high && score > high))
 				{
+					recent_high = recent;
 					high = score;
 					best = i;
 				}

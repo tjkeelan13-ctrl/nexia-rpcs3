@@ -15,6 +15,7 @@
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_shader_cache.h"
 #include "uwp/app/uwp_pipeline_store.h"
+#include "uwp/app/uwp_spirv_cache.h"
 #include <thread>
 
 namespace uwp_shader
@@ -90,6 +91,7 @@ namespace rsx
 		uwp_shader::recent_descriptors<pipeline_data> descriptor_files;
 		uwp_shader::write_queue<pipeline_data> writes;
 		std::thread writer;
+		std::shared_ptr<uwp_shader::spirv_cache> compiled_shaders;
 
 		bool replace_file(const std::string& path, const void* data, usz size)
 		{
@@ -308,6 +310,8 @@ namespace rsx
 				{
 					root_path = std::move(cache_path) + "shaders_cache/";
 #ifdef RPCS3_UWP
+					if (pipeline_class_name == "vulkan")
+						compiled_shaders = uwp_shader::begin_spirv_cache(Emu.GetTitleID());
 					writer = std::thread([this] { write_shaders(); });
 #endif
 				}
@@ -319,6 +323,9 @@ namespace rsx
 		{
 			if (!writer.joinable()) return;
 			writes.close();
+			// The Vulkan renderer joins its pipeline workers before
+			// destroying this cache. Save local bytecode as raw files drain.
+			if (compiled_shaders) uwp_shader::end_spirv_cache(compiled_shaders);
 			writer.join();
 			const auto stats = writes.report();
 			rsx_log.notice("UWP: shader writer saved %u, failed %u, merged %u, skipped %u, peak backlog %u",

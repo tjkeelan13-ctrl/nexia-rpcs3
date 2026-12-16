@@ -785,7 +785,8 @@ namespace uwp_diagnostics
 		}
 		uwp_spu::reset_startup_report();
 		reports.begin(active_id, millis(), frames.load());
-		uwp_gameplay::reports.begin();
+		uwp_work::scene_ready_us.store(0, std::memory_order_relaxed);
+		uwp_gameplay::reports.begin(reports.session, reports.boot);
 		paused = false;
 		flags = 0;
 		missing_roots = 0;

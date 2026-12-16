@@ -159,6 +159,16 @@ namespace vk
 			explicit pipe_compiler_job(draw_token) : is_graphics_job(true), graphics_modules{}, queued_draw(true) {}
 			glsl::shader* deferred_shaders[2] = {};
 			static inline VkShaderModule s_no_modules[2] = {};
+			// The queue only consults these hints on automatic gameplay draws.
+			bool uwp_inflight_shader() const
+			{
+				return uwp_work::draw_pairs.candidate_busy(uwp_work::shader_pairs::signature(deferred_shaders[0], deferred_shaders[1]));
+			}
+
+			void uwp_claim_shader(unsigned lane) const
+			{
+				uwp_work::draw_pairs.claim(lane, uwp_work::shader_pairs::signature(deferred_shaders[0], deferred_shaders[1]));
+			}
 #endif
 			std::vector<glsl::program_input> inputs;
 

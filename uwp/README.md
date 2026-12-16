@@ -1078,3 +1078,12 @@ For a console comparison, revisit the pod after the first load, then quit the ga
 - Gameplay SPU mode can read previously saved code while preparing the interpreter when memory allows. Startup also avoids unnecessary debug output and extra buffer copies. The first run after updating may have to rebuild some objects.
 - During heavy LittleBigPlanet 2 compilation on automatic settings, some spare graphics workers can briefly yield when several driver calls run long and frames stop advancing. This is a targeted change for the intro transition. A fix for the freeze is still unconfirmed.
 - Update over .88 in Game mode. Keep your existing caches, USB library, graphics settings and online patch. No manual test or log upload is required.
+
+## Xbox beta 0.1.35.90
+
+- Graphics that stay missing across frames get priority in the automatic compiler queue. Equally urgent jobs can favor a different shader pair when workers are already translating the same pair. Older requests keep reserved turns.
+- If the exact pipeline becomes available during the existing thread yield, Nexia can draw the object immediately. Some new effects and scenery may still appear late on first use.
+- A clean game exit can save translated shaders privately on the Xbox. The next launch can reuse matching translations on this build. A mismatch or damaged cache triggers normal compilation. The cache is capped at 8 MiB per game and 96 MiB overall. An empty LocalState/no_spirv_cache file turns this extra cache off.
+- LittleBigPlanet 2 can wake a waiting SPU sooner when repeated late signals hold up the renderer. Gameplay mode also reuses SPU analysis memory and prioritizes recently active code during large compilation bursts.
+- Paired diagnostics now measure frames with skipped draws, consecutive affected frames, pipeline preparation time and cache reuse. They contain counters and timings only. Missing graphics can still have other causes.
+- Update over .89 in **Game** mode. Keep the same caches, library, online patch, audio and graphics settings. The first run on a new build may recompile some code. Exit the game through Nexia to save the new cache. The goal is smoother 30 FPS gameplay with fewer missing objects. Xbox results are still being evaluated.

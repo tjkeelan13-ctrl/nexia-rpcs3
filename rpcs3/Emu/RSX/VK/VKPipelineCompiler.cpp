@@ -475,11 +475,13 @@ namespace vk
 				const bool promote = lane == 0 && !draw_pressure();
 				if (auto job = draws.take(lane, get_system_time(), promote ? &priority : nullptr))
 				{
+					uwp_work::shader_pairs::lease claim(uwp_work::draw_pairs, lane);
 					// A single claim, never a private batch. Return to private
 					// work and check shutdown and memory before each next draw.
 					m_load.reserve();
 					uwp_work::pipeline_load::running account(m_load);
 					run(*job, promote && priority.normal);
+					claim.complete();
 					if (promote && priority.normal) priority.finished(get_system_time());
 					continue;
 				}
@@ -821,6 +823,7 @@ namespace vk
 			g_compiler_index = 0;
 			g_uwp_pipelines_created = 0;
 			uwp_work::graphics.reset();
+			uwp_work::draw_pairs.reset();
 			std::erase_if(g_pending_writes, [](const pending_write& entry)
 			{
 				return static_cast<thread_state>(*entry.worker) == thread_state::finished;

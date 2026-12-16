@@ -16,6 +16,7 @@
 #include "Emu/Cell/timers.hpp"
 #include "uwp/app/uwp_shader_cache.h"
 #include "uwp/app/uwp_compile_work.h"
+#include "uwp/app/uwp_ready_draw.h"
 #include "uwp/app/uwp_fragment_constants.h"
 #include <algorithm>
 #include <vector>
@@ -326,6 +327,25 @@ public:
 	~program_state_cache()
 	{}
 
+#ifdef RPCS3_UWP
+	// Read-only second chance after the normal missed-draw yield. Check
+	// the full render state, including the output mask, exactly as on the
+	// first lookup. No demand update, duplicate compilation or cache I/O.
+	pipeline_type* find_published(const vertex_program_type& vp, const fragment_program_type& fp,
+		const pipeline_properties& properties)
+	{
+		pipeline_key key = {vp.id, fp.id, properties};
+		backend_traits::validate_pipeline_properties(vp, fp, key.properties);
+		reader_lock lock(m_pipeline_mutex);
+		if (auto it = m_storage.find(key); it != m_storage.end() && it->second)
+		{
+			it->second->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
+			return it->second.get();
+		}
+		return nullptr;
+	}
+#endif
+
 	template<typename... Args>
 	pipeline_data_type get_graphics_pipeline(
 		rsx::program_cache_hint_t* cache_hint,
@@ -361,7 +381,7 @@ public:
 			else if (allow_notification)
 			{
 				if (auto pending = m_pending_draws.find(&slot); pending != m_pending_draws.end())
-					pending->second->fetch_add(uwp_work::miss_weight(hud_candidate), std::memory_order_relaxed);
+					pending->second->observe(hud_candidate);
 			}
 		};
 #endif
@@ -411,7 +431,8 @@ public:
 #ifdef RPCS3_UWP
 			if (allow_notification && compile_async)
 			{
-				misses = std::make_shared<std::atomic<std::uint32_t>>(0u);
+				misses = std::make_shared<uwp_work::draw_demand>();
+				misses->requested = get_system_time();
 				m_pending_draws.emplace(&slot, misses);
 			}
 #endif
@@ -440,13 +461,21 @@ public:
 				{
 					std::lock_guard lock(m_pipeline_mutex);
 #ifdef RPCS3_UWP
-					ready->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
+					const auto published = get_system_time();
+					ready->uwp_last_use.store(published, std::memory_order_relaxed);
 #endif
 					auto& slot = m_storage[key];
 #ifdef RPCS3_UWP
-					m_pending_draws.erase(&slot);
+					if (auto pending = m_pending_draws.find(&slot); pending != m_pending_draws.end())
+					{
+						uwp_work::record_ready(pending->second->requested, published);
+						m_pending_draws.erase(pending);
+					}
 #endif
 					slot = std::move(pipeline);
+#ifdef RPCS3_UWP
+					uwp_work::ready_draw::published.fetch_add(1, std::memory_order_release);
+#endif
 				}
 #ifdef RPCS3_UWP
 				// Let the RSX use the finished pipeline while this worker persists

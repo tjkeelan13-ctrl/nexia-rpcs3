@@ -266,6 +266,8 @@ void VKGSRender::queue_swap_request()
 	// Set up a present request for this frame as well
 	present(m_current_frame);
 #ifdef RPCS3_UWP
+	// Count rendered submissions here, independently of the readback worker.
+	uwp_work::scene_frame.fetch_add(1, std::memory_order_relaxed);
 	m_uwp_graphics.next_frame(uwp_pacing::active.load(std::memory_order_relaxed),
 		uwp_graphics::slow_readback.exchange(false, std::memory_order_relaxed));
 #endif

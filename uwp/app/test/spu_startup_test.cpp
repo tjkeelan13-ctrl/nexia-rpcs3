@@ -8,6 +8,86 @@ using namespace uwp_spu;
 
 namespace
 {
+	void live_dispatch_buffers()
+	{
+		using words = std::vector<std::uint32_t>;
+		words block;
+		block.reserve(10'000);
+		const words original{1, 0, 0x12345678u, 0xffccaa11u};
+		block.assign(original.begin(), original.end());
+		const auto prior = block.data();
+		startup_batch::compact_live(block);
+		assert(block == original && block.capacity() < 1024);
+		words saved = std::move(block);
+		words next;
+		startup_batch::borrow_words(next);
+		assert(next.empty() && next.capacity() >= 10'000);
+		next.assign(9391, 0xfefefefeu);
+		assert(next.data() == prior && saved == original);
+		startup_batch::compact_live(next);
+		assert(next.size() == 9391 && next.data() == prior);
+		startup_batch::borrow_words(block);
+		assert(!block.capacity());
+	}
+
+	void live_dispatch_order()
+	{
+		constexpr unsigned count = 2287;
+		hot_queue<unsigned, std::atomic<unsigned>> pending;
+		std::array<unsigned, count> items{};
+		std::array<std::atomic<unsigned>, count> samples{};
+		for (unsigned i = 0; i < count; ++i)
+		{
+			items[i] = i;
+			pending.push(&items[i], samples[i]);
+		}
+		// Hundreds of high totals left over from an intro. New activity
+		// should be recognized even when older totals are much higher.
+		for (unsigned i = 0; i < 500; ++i) samples[i] = 1'000 - i;
+		std::array<bool, count> done{};
+		const auto take = [&]()
+		{
+			const auto item = pending.take(true);
+			assert(item && *item < count && !done[*item]);
+			done[*item] = true;
+			return *item;
+		};
+		assert(take() == 0 && take() == 1);
+		samples[1800] = 12;
+		assert(take() == 1800);
+		samples[1801] = 4;
+		assert(take() == 2); // cumulative pick
+		assert(take() == 1801); // second dispatch retains new demand
+		while (!pending.empty()) take();
+		assert(!pending.take(true));
+		for (bool seen : done) assert(seen);
+		hot_queue<unsigned, std::atomic<unsigned>> classic;
+		classic.push(&items[3], samples[3]);
+		classic.push(&items[1801], samples[1801]);
+		++samples[1801];
+		assert(classic.take() == &items[3]);
+	}
+
+	void archive_coverage()
+	{
+		struct program { std::vector<std::uint32_t> data; };
+		std::vector<program> programs;
+		assert(replay_threshold(programs) == object_pack::min_words);
+		programs.resize(1670);
+		assert(replay_threshold(programs) == 32);
+		programs.resize(object_pack::max_records + 1);
+		programs.back().data.resize(56);
+		assert(replay_threshold(programs) == 57);
+		object_pack pack;
+		startup_batch batch(mode::gameplay, &pack, replay_threshold(programs));
+		startup_batch::binding bind(batch);
+		assert(startup_batch::archive(127) == &pack);
+		assert(startup_batch::archive(57) == &pack);
+		assert(!startup_batch::archive(56));
+		programs.back().data.resize(500);
+		assert(replay_threshold(programs) == object_pack::min_words);
+	}
+
 	void archive_loading()
 	{
 		constexpr auto mib = 1ull << 20;
@@ -128,6 +208,11 @@ namespace
 
 int main()
 {
+	std::thread also(live_dispatch_buffers);
+	live_dispatch_buffers();
+	also.join();
+	live_dispatch_order();
+	archive_coverage();
 	archive_loading();
 	replay_storage();
 	session_measurements();

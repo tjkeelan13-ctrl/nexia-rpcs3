@@ -2156,7 +2156,37 @@ static inline bool uwp_before_park(u32 addr, u64 stamp, atomic_t<u32>& signal, u
 			data_changed();
 	};
 	const auto monitor = [&](u32 duration) { utils::spin_on_cacheline_once(signal, expected, duration); };
-	if (uwp_pacing::check_dispatch(now, addr, audio || uwp_pacing::signal_pending(), changed, [&] { monitor(50); }))
+	// Only pure LR waits carry a worker here. A long sequence of delayed
+	// SPU writes can leave other workers parked on a deferred notifier.
+	// Relay at most one verified handoff before this SPU also parks.
+	bool retarget = false;
+	if (worker && addr && !audio && uwp_pacing::assist_lbp2.load(std::memory_order_relaxed) &&
+		uwp_pacing::writers.pending(now) && uwp_pacing::signal_pending() &&
+		!worker->is_stopped() && !worker->is_paused())
+	{
+		uwp_pacing::writers.relay(now, uwp_pacing::yielded.slots,
+			[](u32 line) { return vm::reservation_acquire(line).load(); },
+			[](u32 line, u32 generation)
+			{
+				if (!uwp_pacing::signal_pending()) return false;
+				if (auto* target = vm::reservation_notifier_notify(line, generation, true))
+				{
+					target->notify_all();
+					return true;
+				}
+				return false;
+			});
+		retarget = uwp_pacing::predicted.credit && uwp_pacing::predicted.matches(now,
+			uwp_pacing::helper.generation.load(std::memory_order_relaxed), addr);
+	}
+	const auto dispatch_probe = [&]
+	{
+		if (!retarget) return monitor(50);
+		auto& generation = vm::reservation_acquire(addr);
+		utils::spin_on_cacheline_once(generation, stamp, 50);
+		uwp_pacing::predicted.finish(uwp_pacing::stamp_changed(stamp, generation.load()));
+	};
+	if (uwp_pacing::check_dispatch(now, addr, audio || uwp_pacing::signal_pending(), changed, dispatch_probe, retarget))
 		return true;
 	if (!worker || !addr || !uwp_pacing::reservation_adaptive() ||
 		!uwp_pacing::signal_pending()) return false;
@@ -6456,6 +6486,15 @@ s64 spu_thread::get_ch_value(u32 ch)
 							uwp_pacing::stamp_changed(_this->rtime, vm::reservation_acquire(_this->raddr).load()))
 						{
 							uwp_pacing::stamp_exits.fetch_add(1, std::memory_order_relaxed);
+							// Do not train on the registration race before the
+							// first host wait or on a different game's thread.
+							if (attempts && uwp_pacing::assist_lbp2.load(std::memory_order_relaxed) &&
+								uwp_pacing::signal_pending())
+							{
+								uwp_pacing::stamp_parks.fetch_add(1, std::memory_order_relaxed);
+								uwp_pacing::predicted.learn(get_system_time(),
+									uwp_pacing::helper.generation.load(std::memory_order_relaxed), _this->raddr);
+							}
 							return false;
 						}
 #endif

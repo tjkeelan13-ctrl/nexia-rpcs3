@@ -12,6 +12,92 @@
 #include "../Program/SPIRVCommon.h"
 
 #ifdef RPCS3_UWP
+#include "Crypto/sha256.h"
+#include "Emu/system_utils.hpp"
+#include "Utilities/File.h"
+#include "rpcs3_version.h"
+#include "uwp/app/uwp_spirv_cache.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+namespace uwp_shader
+{
+	bool replace_cache_file(const std::string& path, const void* data, std::size_t size);
+	static std::mutex session_lock;
+	static std::shared_ptr<spirv_cache> active_spirv;
+
+	static std::shared_ptr<spirv_cache> current_spirv()
+	{
+		std::lock_guard lock(session_lock);
+		return active_spirv;
+	}
+
+	static bool shader_digest(std::string_view bytes, spirv_cache::digest& hash)
+	{
+		return mbedtls_sha256_ret(reinterpret_cast<const u8*>(bytes.data()), bytes.size(), hash.data(), 0) == 0;
+	}
+
+	static bool shader_headroom()
+	{
+		const auto probe = rpcs3::utils::g_uwp_app_memory;
+		u64 limit = 0;
+		const auto used = probe ? probe(&limit) : 0;
+		const auto reserve = (std::max<u64>)(1280, rpcs3::utils::uwp_compile_gate::headroom_mb);
+		return used && limit > used && limit - used >= (reserve << 20) + 2 * spirv_cache::max_file;
+	}
+
+	std::shared_ptr<spirv_cache> begin_spirv_cache(std::string_view title)
+	{
+		spirv_hits = spirv_misses = spirv_added = spirv_invalid = 0;
+		const auto path = spirv_path(spirv_root, title);
+		if (path.empty() || spirv_version.empty() || !shader_headroom() || fs::is_symlink(fs::get_parent_dir(path)) ||
+			fs::is_symlink(path)) return {};
+
+		// SPIRVCommon.cpp uses Vulkan 1.2, SPIR-V 1.5, optimization off.
+		// Bind the exact compiler build too. A change in game code is safe
+		// only if it produces the very same GLSL and execution model.
+		spirv_cache::digest abi{};
+		if (!shader_digest("glslang/vk12/spv15/no-opt/1/" + spirv_version + "/" +
+			rpcs3::get_verbose_version() + "/" + std::string(title), abi)) return {};
+		auto cache = std::make_shared<spirv_cache>(path, abi, shader_digest);
+		if (fs::stat_t stat{}; fs::get_stat(path, stat))
+		{
+			if (stat.is_directory || stat.is_symlink) return {};
+			fs::file input{path};
+			if (input && stat.size > spirv_cache::overhead && stat.size <= spirv_cache::max_file)
+			{
+				std::string bytes(static_cast<usz>(stat.size), 0);
+				DWORD read = 0;
+				if (!ReadFile(input.get_handle(), bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr) ||
+					read != bytes.size() || !cache->restore(bytes)) ++spirv_invalid;
+			}
+			else ++spirv_invalid;
+		}
+		std::lock_guard lock(session_lock);
+		active_spirv = cache;
+		return cache;
+	}
+
+	void end_spirv_cache(const std::shared_ptr<spirv_cache>& session)
+	{
+		{
+			std::lock_guard lock(session_lock);
+			if (active_spirv != session) return;
+			active_spirv.reset();
+		}
+		if (!shader_headroom()) return;
+		const auto bytes = session->snapshot();
+		if (bytes.empty()) return;
+		const auto dir = fs::get_parent_dir(session->path);
+		fs::device_stat st{};
+		if (fs::create_path(dir) && !fs::is_symlink(dir) && fs::statfs(dir, st) &&
+			spirv_cache::fits(bytes.size(), fs::get_dir_size(dir, 4096), st.avail_free))
+			replace_cache_file(session->path, bytes.data(), bytes.size());
+	}
+}
+
 u32 g_uwp_desc_pool_max = 4096;
 // New vertex/fragment programs are only decompiled on the RSX thread; their GLSL -> SPIR-V
 // compile (~12 ms each on the Xbox, dozens at once when a room loads) runs on the pipeline
@@ -122,21 +208,33 @@ namespace vk
 		{
 			ensure(m_handle == VK_NULL_HANDLE);
 
-			if (!spirv::compile_glsl_to_spv(m_compiled, m_source, type, ::glsl::glsl_rules_vulkan))
+			const auto translate = [&]
 			{
+				if (spirv::compile_glsl_to_spv(m_compiled, m_source, type, ::glsl::glsl_rules_vulkan))
+					return true;
 				rsx_log.notice("%s", m_source);
 				fmt::throw_exception("Failed to compile %s shader", to_string(type));
+			};
+			const auto create_module = [&]
+			{
+				VkShaderModuleCreateInfo info{};
+				info.codeSize = m_compiled.size() * sizeof(u32);
+				info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+				info.pCode = m_compiled.data();
+				VkShaderModule module = VK_NULL_HANDLE;
+				if (vkCreateShaderModule(*g_render_device, &info, nullptr, &module) != VK_SUCCESS || !module) return false;
+				m_handle = module;
+				return true;
+			};
+#ifdef RPCS3_UWP
+			if (auto cache = uwp_shader::current_spirv(); cache && (type == glsl_vertex_program || type == glsl_fragment_program))
+			{
+				cache->resolve(type == glsl_vertex_program ? 0u : 4u, m_source, m_compiled, translate, create_module);
+				return m_handle;
 			}
-
-			VkShaderModuleCreateInfo vs_info;
-			vs_info.codeSize = m_compiled.size() * sizeof(u32);
-			vs_info.pNext    = nullptr;
-			vs_info.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-			vs_info.pCode    = m_compiled.data();
-			vs_info.flags    = 0;
-
-			vkCreateShaderModule(*g_render_device, &vs_info, nullptr, &m_handle);
-
+#endif
+			translate();
+			create_module();
 			return m_handle;
 		}
 

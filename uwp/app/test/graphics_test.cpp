@@ -385,20 +385,20 @@ static void test_scene_queue()
 	std::array<uwp_work::demand, 80> signals;
 	for (unsigned i = 0; i < signals.size(); ++i)
 	{
-		signals[i] = std::make_shared<std::atomic<unsigned>>(0);
+		signals[i] = std::make_shared<uwp_work::draw_demand>(0);
 		q.push(signals[i], i);
 	}
 	// New requests can raise the priority of work already in line.
 	for (unsigned i : {20u, 56u, 18u})
 	{
-		*signals[i] = 20;
+		signals[i]->hits = 20;
 		assert(*q.take() == i);
 	}
-	*signals[28] = 100;
-	*signals[79] = 200; // outside the old 64-entry scan
+	signals[28]->hits = 100;
+	signals[79]->hits = 200; // outside the old 64-entry scan
 	assert(*q.take() == 0);
 	assert(*q.take() == 79);
-	++*signals[70]; // recently requested beats stale high demand
+	++signals[70]->hits; // recently requested beats stale high demand
 	assert(*q.take() == 70);
 	assert(*q.take() == 28);
 	assert(*q.take() == 1);
@@ -409,14 +409,14 @@ static void test_scene_queue()
 	// its siblings' priority. Four claims ago the scene changed entirely.
 	for (unsigned i = 0; i < signals.size(); ++i)
 	{
-		*signals[i] = (i >= 10 && i <= 18) ? 1000 - i : 0;
+		signals[i]->hits = (i >= 10 && i <= 18) ? 1000 - i : 0;
 		q.push(signals[i], i);
 	}
 	for (const auto i : {10u, 11u, 12u, 0u})
 		assert(*q.take() == i);
-	*signals[77] = 7;
-	*signals[78] = 6;
-	*signals[79] = 5;
+	signals[77]->hits = 7;
+	signals[78]->hits = 6;
+	signals[79]->hits = 5;
 	for (const auto i : {77u, 78u, 79u, 1u})
 		assert(*q.take() == i);
 	// Cold jobs can still finish in arrival order. Hits from the
@@ -427,7 +427,7 @@ static void test_scene_queue()
 	// More than 256 pending jobs formerly left a permanently unscanned
 	// middle. A hot job there must be noticed without draining either end.
 	for (unsigned i = 0; i < 512; ++i)
-		q.push(std::make_shared<std::atomic<unsigned>>(i == 224), i);
+		q.push(std::make_shared<uwp_work::draw_demand>(i == 224), i);
 	std::array<bool, 512> taken{};
 	for (unsigned i = 0; i < taken.size(); ++i)
 	{
@@ -460,7 +460,7 @@ static void test_scene_queue()
 	for (unsigned i = 0; i < seen.size(); ++i)
 	{
 		q.push(signals[i % signals.size()], i);
-		++*signals[(i + 11) % signals.size()];
+		++signals[(i + 11) % signals.size()]->hits;
 		++ready;
 	}
 	for (auto& worker : consumers) worker.join();
@@ -489,22 +489,22 @@ static void test_scene_queue()
 	std::array<uwp_work::demand, 143> cold;
 	for (unsigned i = 0; i < cold.size(); ++i)
 	{
-		cold[i] = std::make_shared<std::atomic<unsigned>>(0);
+		cold[i] = std::make_shared<uwp_work::draw_demand>(0);
 		q.submit(i % 4, 1, cold[i], i);
 	}
-	*cold[100] += 4 * uwp_work::miss_weight(false);
-	*cold[140] += 20 * uwp_work::miss_weight(false);
-	*cold[142] += uwp_work::miss_weight(true);
+	cold[100]->hits += 4 * uwp_work::miss_weight(false);
+	cold[140]->hits += 20 * uwp_work::miss_weight(false);
+	cold[142]->hits += uwp_work::miss_weight(true);
 	assert(*q.take(6, 1000) == 140);
 	assert(*q.take(6, 1001) == 142);
 	assert(*q.take(6, 1002) == 100);
-	*cold[141] += uwp_work::miss_weight(true);
+	cold[141]->hits += uwp_work::miss_weight(true);
 	assert(*q.take(6, 1003) == 0); // oldest job still gets its turn
 	assert(*q.take(6, 1004) == 141);
 	while (q.take(6, 1005)) {}
 	assert(q.pending() == 31 && q.clear().cold_claims == 112);
 	for (unsigned i = 0; i < 12; ++i)
-		q.submit(0, 0, std::make_shared<std::atomic<unsigned>>(0), i);
+		q.submit(0, 0, std::make_shared<uwp_work::draw_demand>(0), i);
 	assert(*q.take(5) == 0 && !q.take(5));
 	for (unsigned i = 1; i <= 6; ++i) assert(*q.take(4) == i);
 	assert(!q.take(4) && q.pending() == 5);
@@ -541,14 +541,14 @@ static void test_scene_queue()
 	std::array<uwp_work::demand, 192> requests;
 	for (unsigned i = 0; i < requests.size(); ++i)
 	{
-		requests[i] = std::make_shared<std::atomic<unsigned>>(0);
+		requests[i] = std::make_shared<uwp_work::draw_demand>(0);
 		shared.submit(i % 2, i, requests[i], i);
 	}
 	assert(shared.pending() == 192 && shared.assigned(0) == 96 && shared.assigned(1) == 96);
 	assert(!shared.assigned(2) && !shared.assigned(3));
-	++*requests[191];
+	++requests[191]->hits;
 	assert(*shared.take(2, 400) == 191);
-	++*requests[100];
+	++requests[100]->hits;
 	assert(*shared.take(3, 500) == 100);
 	assert(shared.assigned(0) == 95 && shared.assigned(1) == 95);
 	std::array<std::atomic<unsigned>, 192> claimed{};
@@ -572,11 +572,84 @@ static void test_scene_queue()
 	// Bursts above the bounded scan length still see both ends. An
 	// abandoned session cannot leave a ticket or callback for the next.
 	for (unsigned i = 0; i < 400; ++i)
-		shared.submit(1, 0, std::make_shared<std::atomic<unsigned>>(i == 399), i);
+		shared.submit(1, 0, std::make_shared<uwp_work::draw_demand>(i == 399), i);
 	assert(*shared.take(0, 1) == 399);
 	shared.clear();
 	assert(!shared.take() && !shared.assigned(1) && !shared.pending());
 	assert(!shared.clear().claimed);
+}
+
+static void test_persistent_scene()
+{
+	using namespace uwp_work;
+	scene_promotions = 0;
+	// A draw seen 128 times in one frame has not yet persisted. A
+	// once-per-frame material has, including over an unsigned wrap.
+	scene_frame = UINT32_MAX;
+	draw_demand sample;
+	for (unsigned i = 0; i < 128; ++i) sample.observe(false);
+	assert(!sample.persistent(UINT32_MAX));
+	scene_frame = 0;
+	sample.observe(false);
+	assert(sample.persistent(0) && sample.persistent(1) && !sample.persistent(2));
+	scene_frame = 2;
+	sample.observe(true);
+	assert(!sample.persistent(2) && sample.hits == 137);
+
+	// A scene transition queues a burst of one-frame variants followed
+	// by three materials that are still missing on the next frame.
+	// Manual lanes retain the old policy. In either order all 91 jobs
+	// must finish once, and every fourth turn must take the oldest.
+	for (const unsigned lane : {private_lane, 0u})
+	{
+		draw_queue<unsigned> queue;
+		std::array<demand, 91> records;
+		std::array<bool, 91> done{};
+		for (unsigned i = 0; i < records.size(); ++i)
+		{
+			records[i] = std::make_shared<draw_demand>();
+			queue.submit(lane, 1, records[i], i);
+			if (i < 88)
+				for (unsigned n = 0; n < 64; ++n) records[i]->observe(false);
+		}
+		++scene_frame;
+		for (unsigned i = 88; i < 91; ++i) records[i]->observe(i == 90);
+		unsigned first_wave = 0;
+		for (unsigned n = 1; n <= records.size(); ++n)
+		{
+			const auto job = queue.take(lane, 2);
+			assert(job && !done.at(*job));
+			if (n % 4 == 0)
+				for (unsigned i = 0; i < *job; ++i) assert(done[i]);
+			if (n <= 6 && *job >= 88) ++first_wave;
+			if (lane == 0 && n == 1) assert(*job == 90); // HUD weight remains active
+			done[*job] = true;
+		}
+		assert(!queue.pending() && queue.clear().claimed == records.size());
+		assert(first_wave == (lane == 0 ? 3u : 0u));
+		assert(scene_promotions == first_wave);
+	}
+
+	// Across a change of scene, the old streak no longer outranks
+	// material demand from the newly visible scene.
+	draw_queue<unsigned> queue;
+	auto old = std::make_shared<draw_demand>();
+	auto next = std::make_shared<draw_demand>();
+	queue.submit(1, 1, old, 0);
+	queue.submit(1, 1, next, 1);
+	++scene_frame;
+	old->observe(false);
+	scene_frame += 2;
+	next->observe(false);
+	next->observe(false);
+	assert(*queue.take(0) == 1 && *queue.take(0) == 0);
+
+	record_ready(1, 110);
+	record_ready(3, 80);
+	record_ready(30, 20);
+	assert(scene_ready_us.exchange(0) == 109);
+	record_ready(2, UINT64_MAX);
+	assert(scene_ready_us.exchange(0) == UINT32_MAX);
 }
 
 static void test_busy_scenes()
@@ -801,6 +874,7 @@ int main()
 	test_pipeline_burst();
 	test_pipeline_store();
 	test_scene_queue();
+	test_persistent_scene();
 	test_busy_scenes();
 	test_sample_pairs();
 	test_color_rebind();

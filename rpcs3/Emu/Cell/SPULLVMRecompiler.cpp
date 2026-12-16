@@ -4543,7 +4543,7 @@ public:
 				m_jit.add(std::move(_module), m_spurt->get_cache_path() + "llvm/");
 			}
 #if defined(RPCS3_UWP) && defined(ARCH_X64)
-			else if (auto* pack = uwp_spu::startup_batch::archive(); pack && func_size >= uwp_spu::object_pack::min_words)
+			else if (auto* pack = uwp_spu::startup_batch::archive(func_size))
 			{
 				auto& engine = m_jit.get_engine();
 				spu_replay_cache cache(*pack, *_module, *engine.getTargetMachine());

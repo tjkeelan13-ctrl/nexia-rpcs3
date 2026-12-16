@@ -118,9 +118,11 @@ namespace uwp_pacing
 	{
 		us refresh{}, retry_at{};
 		word last_line{}, remaining{};
-		bool take(us now, word address, bool pressure)
+		bool take(us now, word address, bool pressure, bool retarget = false)
 		{
-			if (!pressure || !address || now < retry_at) return false;
+			// A notifier miss does not predict a miss on the reservation
+			// stamp. Both probes draw on the same per-worker time limit.
+			if (!pressure || !address || (!retarget && now < retry_at)) return false;
 			if (now >= refresh)
 			{
 				remaining = 24;
@@ -156,6 +158,99 @@ namespace uwp_pacing
 	// single already waiting SPU recheck registered lines between short
 	// hardware waits. The original notification and LR checks remain final.
 	inline std::atomic<bool> assist_lbp2{};
+	// Cumulative counters. No guest address, generation or thread ID is
+	// exported. A claimed notification need not unblock the guest.
+	inline std::atomic<word> peer_scans{}, peer_wakes{}, stamp_parks{}, stamp_rechecks{}, stamp_hits{};
+
+	// A single slow scene change must not enable assistance. The RSX
+	// samples known non-flip handoffs, and publishes a short deadline to
+	// workers only after several delayed writes in the last eight waits.
+	struct writer_pressure
+	{
+		us previous{};
+		word recent{};
+		std::atomic<us> until{}, next_scan{};
+
+		void reset()
+		{
+			previous = recent = 0;
+			until.store(0, std::memory_order_relaxed);
+			next_scan.store(0, std::memory_order_relaxed);
+		}
+
+		void observe(us now, us before, bool known)
+		{
+			if (now < previous || now - previous > 150'000) recent = 0;
+			previous = now;
+			recent = ((recent << 1) | (known && before >= 20'000 && before <= 100'000)) & 255u;
+			until.store(std::popcount(recent) >= 3 ? now + 100'000 : 0, std::memory_order_relaxed);
+		}
+
+		bool pending(us now) const
+		{
+			const us limit = until.load(std::memory_order_relaxed);
+			return now < limit && limit - now <= 100'000;
+		}
+
+		// A worker already about to wait can relay a committed change to
+		// a parked peer. Inspect only VM metadata, never the guest mapping.
+		// Exactly one generation must have completed, the slot must still
+		// match, and the VM must grant the notifier. No background poller.
+		template<typename Slots, typename Load, typename Notify>
+		void relay(us now, const Slots& slots, Load load, Notify notify)
+		{
+			us due = next_scan.load(std::memory_order_relaxed);
+			if (now < due || !next_scan.compare_exchange_strong(due, now + 50, std::memory_order_relaxed)) return;
+			const word first = peer_scans.fetch_add(1, std::memory_order_relaxed);
+			for (word i = 0; i < slots.size(); ++i)
+			{
+				const auto& slot = slots[(first + i) % slots.size()];
+				const us key = slot.key.load(std::memory_order_acquire);
+				if (!key) continue;
+				const word line = static_cast<word>(key), stamp = static_cast<word>(key >> 32);
+				if (!line || ((line | stamp) & 127u)) continue;
+				if (static_cast<word>(load(line)) != stamp + 128u ||
+					slot.key.load(std::memory_order_acquire) != key) continue;
+				if (notify(line, stamp))
+				{
+					peer_wakes.fetch_add(1, std::memory_order_relaxed);
+					return;
+				}
+			}
+			// If there was nothing to wake, back off across all workers.
+			due = now + 50;
+			next_scan.compare_exchange_strong(due, now + 250, std::memory_order_relaxed);
+		}
+	};
+	alignas(64) inline writer_pressure writers;
+
+	// Keep a local, lossy prediction only. Two recent stamp exits on the
+	// same worker teach its next short probe to watch the generation,
+	// rather than the possibly deferred notification. A miss disarms it.
+	struct stamp_prediction
+	{
+		us until{};
+		word epoch{}, signature{}, credit{};
+		static constexpr word hash(word line) { return ((line >> 7) ^ (line >> 19)) & 4095u; }
+		bool matches(us now, word boot, word line) const
+		{
+			return now < until && until - now <= 100'000 && boot == epoch && signature == hash(line);
+		}
+		void learn(us now, word boot, word line)
+		{
+			credit = matches(now, boot, line) ? 1u : 0u;
+			signature = hash(line);
+			epoch = boot;
+			until = now + 100'000;
+		}
+		void finish(bool hit)
+		{
+			if (!hit) credit = 0;
+			stamp_rechecks.fetch_add(1, std::memory_order_relaxed);
+			if (hit) stamp_hits.fetch_add(1, std::memory_order_relaxed);
+		}
+	};
+	inline thread_local stamp_prediction predicted;
 	// Use the same scheduler for other games when repeated SPU writes
 	// actually hold up the renderer. Only the RSX thread samples history.
 	// Keep the launch policy and recent history in a single atomic word.
@@ -680,7 +775,7 @@ namespace uwp_pacing
 	// conditions after a notification, a write without a stamp, or a
 	// spurious return. No wait callbacks are armed until this returns.
 	template<typename Changed, typename Monitor>
-	inline bool check_dispatch(us now, word line, bool pressure, Changed changed, Monitor monitor)
+	inline bool check_dispatch(us now, word line, bool pressure, Changed changed, Monitor monitor, bool retarget = false)
 	{
 		if (!pressure || !line) return false;
 		if (changed())
@@ -688,7 +783,7 @@ namespace uwp_pacing
 			record(registration_races);
 			return true;
 		}
-		if (!dispatch.take(now, line, pressure)) return false;
+		if (!dispatch.take(now, line, pressure, retarget)) return false;
 		monitor();
 		const bool hit = changed();
 		dispatch.finish(now, line, hit);
@@ -916,6 +1011,7 @@ namespace uwp_pacing
 	inline void end_session()
 	{
 		label_pressure.reset(false, false);
+		writers.reset();
 		active = false;
 		assist_lbp2 = false;
 		watched_label = 0;
@@ -1066,6 +1162,7 @@ namespace uwp_pacing
 			{
 				const us before = now - start - after;
 				label_pressure.observe(before);
+				if (assist_lbp2.load(std::memory_order_relaxed)) writers.observe(now, before, known);
 				auto& w = result.waits;
 				if (!w.observed || before > w.before_max)
 				{

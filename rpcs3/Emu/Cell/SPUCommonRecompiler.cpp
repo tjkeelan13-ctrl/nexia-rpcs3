@@ -1124,7 +1124,7 @@ void spu_cache::initialize(bool build_existing_cache)
 #ifdef RPCS3_UWP
 	const uwp_spu::section_index<spu_cache::precompile_data_t> sections(data_list);
 	uwp_spu::startup_batch dispatch(worker_count ? startup_mode : uwp_spu::mode::standard,
-		archive.empty() ? nullptr : &objects);
+		archive.empty() ? nullptr : &objects, uwp_spu::replay_threshold(func_list));
 	// A soft time budget for cold starts only. Never interrupt LLVM mid-job.
 	const auto compile_start = std::chrono::steady_clock::now();
 	const auto warm_until = compile_start + std::chrono::seconds(6);
@@ -9758,7 +9758,7 @@ struct spu_llvm
 				continue;
 			}
 			worker_index = available;
-			const auto item = enqueued.take();
+			const auto item = enqueued.take(share_cpu && adaptive && enqueued.size() >= uwp_work::burst_threshold);
 			const spu_program& func = item->data;
 			const spu_function_t _old = item->compiled;
 #else
@@ -9881,6 +9881,9 @@ struct spu_fast : public spu_recompiler_base
 		fmt::throw_exception("Fast LLVM recompiler is unimplemented for architectures other than X86-64");
 #endif
 
+#ifdef RPCS3_UWP
+		uwp_spu::startup_batch::compact_live(_func.data);
+#endif
 		const auto add_loc = m_spurt->add_empty(std::move(_func));
 
 		if (!add_loc)

@@ -371,7 +371,7 @@ namespace uwp_diagnostics
 			uwp_gameplay::row counts{};
 			const auto width = std::count(s.begin(), s.end(), ',') + 1;
 			if (width != 30 && width != 42 && width != 60 && width != 78 && width != 92 &&
-				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != static_cast<int>(counts.size())) return false;
+				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != 256 && width != static_cast<int>(counts.size())) return false;
 			for (number j = 0; j < static_cast<number>(width); ++j)
 			{
 				const number max = j == 4 || j == 5 ? 1000 : j == 24 ? 250 : j == 25 || j == 30 || j == 55 ? 1 :
@@ -404,6 +404,10 @@ namespace uwp_diagnostics
 			if (width >= 104 && (counts[102] > counts[101] || counts[102] > counts[78] ||
 				counts[103] > counts[2] || counts[103] > counts[97])) return false;
 			if (width >= 108 && counts[107] > counts[71]) return false;
+			if (width >= 288 && (counts[259] > counts[1] || counts[259] > counts[258] ||
+				counts[260] > counts[259] || counts[262] > counts[2] || counts[262] > counts[259] ||
+				counts[277] > counts[259] || counts[278] > counts[1] || counts[284] > counts[259] ||
+				counts[285] > counts[259] || counts[286] > counts[287] || counts[287] > counts[0])) return false;
 			return counts[0] >= 5000 && counts[1] >= 2 && counts[3] <= counts[2] && counts[2] <= counts[1] &&
 				counts[4] <= counts[5] && (counts[26] == 720 || counts[26] == 1080) &&
 				counts[27] <= counts[2] && counts[28] <= counts[2] && counts[29] != 0 &&

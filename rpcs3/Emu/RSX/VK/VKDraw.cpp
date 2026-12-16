@@ -1341,7 +1341,10 @@ bool VKGSRender::end_draw()
 	if (!load_program())
 	{
 		// Program is not ready, skip drawing this
-		std::this_thread::yield();
+#ifdef RPCS3_UWP
+		if (g_cfg.video.shadermode != shader_mode::async_recompiler)
+#endif
+			std::this_thread::yield();
 		// res()->surface_cache.on_write(); - breaks games for obvious reasons
 		return false;
 	}

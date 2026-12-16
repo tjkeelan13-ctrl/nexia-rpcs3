@@ -17,8 +17,18 @@ namespace uwp_gameplay
 	using wide = std::uint64_t;
 	inline constexpr unsigned series = 156 + uwp_continuity::size;
 	inline constexpr unsigned scheduling = series + 6 * 4;
-	using row = std::array<word, scheduling + uwp_pacing::measure_count>;
-	static_assert(scheduling == 244 && row{}.size() == 256);
+	inline constexpr unsigned scene = scheduling + uwp_pacing::measure_count;
+	using row = std::array<word, scene + 32>;
+	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 288);
+
+	struct scene_sample
+	{
+		wide now{};
+		word ready_us{}, promotions{}, pair_conflicts{}, pair_duplicates{};
+		word hits{}, misses{}, added{}, invalid{};
+		word scans{}, wakes{}, parked{}, rechecks{}, changed{};
+		word gfx_queue{}, spu_queue{}, spu_active{}, deferred{}, recovered{};
+	};
 
 	// Snapshot the work *before* the shell copy on the submitting RSX
 	// thread. It follows that image, including through the fallback path.
@@ -52,8 +62,9 @@ namespace uwp_gameplay
 		word video_decoded{}, video_output{}, extra_checks{}, extra_hits{};
 		uwp_continuity::readings sound{};
 		uwp_pacing::measures dispatch{};
-		// Local trial only: keep the existing 256-word telemetry schema.
+		// These device counters are local trial measurements only.
 		word ring_rejected{}, ring_holds{}, callback_lock_misses{}, engine_glitches{}, engine_queries{};
+		scene_sample loading{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -113,12 +124,66 @@ namespace uwp_gameplay
 	struct window
 	{
 		wide time{}, requested{}, missing{}, queue_sum{};
+		word streak{};
+		wide incomplete_us{};
+
+		void sample_scene(wide us, const counters& prev, const counters& now)
+		{
+			const auto& g = now.rsx.graphics;
+			const auto& a = prev.loading;
+			const auto& b = now.loading;
+			const auto add_count = [&](unsigned col, wide amount) { data[col] = narrow(data[col] + amount); };
+			add_count(258, g.skipped_draws);
+			// A missed draw is an operation, not a missing frame. Count the
+			// time AFTER the first affected frame, through the next delivery.
+			// Each window reports only its own portion of a series.
+			if (prev.rsx.graphics.skipped_draws)
+			{
+				incomplete_us += us;
+				data[261] = std::max(data[261], narrow(incomplete_us));
+			}
+			else incomplete_us = 0;
+			if (g.skipped_draws)
+			{
+				if (!data[259]) data[286] = narrow(time / 1000);
+				data[287] = narrow(time / 1000);
+				++data[259];
+				data[260] = std::max(data[260], ++streak);
+				data[262] += us > 50'000;
+				data[277] += !g.draws;
+				data[284] += now.interrupted > prev.interrupted;
+				data[285] += now.rsx.detail.longest_read >= 20'000;
+			}
+			else streak = 0;
+			add_count(263, g.pipeline_requests);
+			data[264] = std::max(data[264], b.ready_us);
+			add_count(265, delta(b.promotions, a.promotions));
+			add_count(266, delta(b.pair_conflicts, a.pair_conflicts));
+			add_count(267, delta(b.pair_duplicates, a.pair_duplicates));
+			// Session totals include preloads before the first delivery.
+			data[268] = b.hits;
+			data[269] = b.misses;
+			data[270] = b.added;
+			data[271] = b.invalid;
+			add_count(272, delta(b.scans, a.scans));
+			add_count(273, delta(b.wakes, a.wakes));
+			add_count(274, delta(b.parked, a.parked));
+			add_count(275, delta(b.rechecks, a.rechecks));
+			add_count(276, delta(b.changed, a.changed));
+			data[278] += us > 34'000;
+			data[279] = std::max(data[279], b.gfx_queue);
+			data[280] = std::max(data[280], b.spu_queue);
+			data[281] = std::max(data[281], b.spu_active);
+			add_count(282, delta(b.deferred, a.deferred));
+			add_count(283, delta(b.recovered, a.recovered));
+		}
 		row data{};
 		std::array<word, 1001> bins{}; // Ceiling ms, with a final overflow bucket.
 
 		void add(wide us, wide fence, wide copy, const counters& prev, const counters& now)
 		{
 			time += us;
+			sample_scene(us, prev, now);
 			++data[1];
 			++bins[std::min<wide>((us + 999) / 1000, 1000)];
 			const auto& old = prev.rsx.detail;
@@ -339,7 +404,8 @@ namespace uwp_gameplay
 		window current{};
 		counters previous{};
 		std::optional<row> ready;
-		word ready_context{};
+		word ready_context{}, session{};
+		wide boot_ms{};
 		bool first = true, started = false, testing = false;
 
 		void finish(word reason)
@@ -353,9 +419,11 @@ namespace uwp_gameplay
 			testing = false;
 		}
 	public:
-		void begin()
+		void begin(word id = 0, wide now_ms = 0)
 		{
 			std::lock_guard guard(lock);
+			session = id;
+			boot_ms = now_ms;
 			first = true;
 			testing = false;
 			started = false;
@@ -380,6 +448,8 @@ namespace uwp_gameplay
 			if (elapsed && started)
 			{
 				current.data[26] = height;
+				current.data[256] = session;
+				current.data[257] = boot_ms ? narrow(delta(values.loading.now, boot_ms)) : 0;
 				current.add(elapsed, fence, copy, previous, values);
 				if (current.time >= (first || testing ? 30'000'000u : 60'000'000u))
 					finish(testing ? 5 : first ? 1 : 2);

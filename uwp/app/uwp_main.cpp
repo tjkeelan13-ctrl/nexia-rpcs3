@@ -22,6 +22,8 @@
 #include "uwp_heap_guard.h"
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
+#include "uwp_spirv_cache.h"
+#include "uwp_ready_draw.h"
 #include "uwp_ppu_startup.h"
 #include "uwp_compile_work.h"
 #include "uwp_couch.h"
@@ -1078,6 +1080,9 @@ namespace
 			g_local_dir = get_local_state_dir();
 #ifdef RPCS3_XBOX_VERSION
 			uwp_spu::package_version = RPCS3_XBOX_VERSION;
+			uwp_shader::spirv_version = RPCS3_XBOX_VERSION;
+			if (!g_local_dir.empty() && !fs::is_file(g_local_dir + "no_spirv_cache"))
+				uwp_shader::spirv_root = g_local_dir;
 			if (!g_local_dir.empty() && !fs::is_file(g_local_dir + "no_spu_objects"))
 				uwp_spu::private_root = g_local_dir;
 #endif
@@ -2889,7 +2894,20 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 		if (g_state == shell_state::running && !uwp_diagnostics::paused.load() && !uwp_diagnostics::suspended.load())
 		{
 			const u64 now = get_system_time();
-			const auto counts = uwp_gameplay::read(source, uwp_work::pipeline_builds.load(), uwp_diagnostics::spu_queued.load());
+			auto counts = uwp_gameplay::read(source, uwp_work::pipeline_builds.load(), uwp_diagnostics::spu_queued.load());
+			if (uwp_diagnostics::paired())
+			{
+				constexpr auto order = std::memory_order_relaxed;
+				counts.loading = {uwp_diagnostics::millis(),
+					uwp_work::scene_ready_us.exchange(0, order), uwp_work::scene_promotions.load(order),
+					uwp_work::pair_conflicts.load(order), uwp_work::pair_duplicates.load(order),
+					uwp_shader::spirv_hits.load(order), uwp_shader::spirv_misses.load(order),
+					uwp_shader::spirv_added.load(order), uwp_shader::spirv_invalid.load(order),
+					uwp_pacing::peer_scans.load(order), uwp_pacing::peer_wakes.load(order),
+					uwp_pacing::stamp_parks.load(order), uwp_pacing::stamp_rechecks.load(order), uwp_pacing::stamp_hits.load(order),
+					uwp_work::graphics.queued_calls(), uwp_spu::live_pending.load(order), uwp_spu::live_active.load(order),
+					uwp_work::graphics.deferrals(), uwp_work::ready_draw::recovered.load(order)};
+			}
 			const auto last = g_frame_timing.previous;
 			const bool tracing = g_guest_trace.capturing;
 			if (tracing && last && now > last)

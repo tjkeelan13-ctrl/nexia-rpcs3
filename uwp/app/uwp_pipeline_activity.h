@@ -76,6 +76,9 @@ namespace uwp_work
 			completed.fetch_add(1, std::memory_order_relaxed);
 		}
 
+		std::uint32_t deferrals() const { return deferred.load(std::memory_order_relaxed); }
+		std::uint32_t queued_calls() const { return queued.load(std::memory_order_relaxed); }
+
 		void queue_size(std::uint32_t n)
 		{
 			queued.store(n, std::memory_order_relaxed);
@@ -110,6 +113,96 @@ namespace uwp_work
 	};
 
 	inline pipeline_activity graphics;
+	// Count claims rather than candidate comparisons. A duplicate is an
+	// actual overlapping start, not necessarily a driver cache miss.
+	inline std::atomic<std::uint32_t> pair_conflicts{}, pair_duplicates{};
+
+	// Dozen can cache the shader translation independently of blend,
+	// depth and stencil state. Two variants of a new pair started together
+	// can both miss before the first one adds its translation. Use a pair
+	// only to break equal-demand scheduling ties, never to skip a build,
+	// share a Vulkan object or decide whether a driver cache entry is valid.
+	class shader_pairs
+	{
+		using marker = std::atomic<std::uint64_t>;
+		std::array<marker, 7> live{};
+		// Bounded hints for pairs that already had one successful build.
+		// A collision here can only change the order of equal-priority jobs.
+		std::array<marker, 256> done{};
+		bool saw_conflict = false; // only touched under the automatic queue lock
+
+		void finish(unsigned lane, bool success)
+		{
+			if (lane >= live.size()) return;
+			const auto key = live[lane].load(std::memory_order_relaxed);
+			if (key && success)
+				done[key % done.size()].store(key, std::memory_order_relaxed);
+			live[lane].store(0, std::memory_order_relaxed);
+		}
+
+	public:
+		// These host-side scheduling hints never leave the compiler.
+		static std::uint64_t signature(const void* vs, const void* fs)
+		{
+			if (!vs || !fs) return 0;
+			const auto v = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(vs));
+			const auto f = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(fs));
+			const auto bits = (v * 0x9e3779b97f4a7c15ull) ^ (f * 0x94d049bb133111ebull);
+			return bits ^ (bits >> 31);
+		}
+
+		// Queue lock serializes claims. Each automatic worker owns a lane
+		// until its job completes and can release it without taking that lock.
+		void claim(unsigned lane, std::uint64_t key)
+		{
+			if (lane >= live.size()) return;
+			const bool duplicate = pending(key);
+			if (saw_conflict || duplicate) pair_conflicts.fetch_add(1, std::memory_order_relaxed);
+			if (duplicate) pair_duplicates.fetch_add(1, std::memory_order_relaxed);
+			saw_conflict = false;
+			live[lane].store(key, std::memory_order_relaxed);
+		}
+
+		bool candidate_busy(std::uint64_t key)
+		{
+			if (!pending(key)) return false;
+			saw_conflict = true;
+			return true;
+		}
+
+		bool pending(std::uint64_t key) const
+		{
+			if (!key || done[key % done.size()].load(std::memory_order_relaxed) == key) return false;
+			for (const auto& pair : live)
+				if (pair.load(std::memory_order_relaxed) == key) return true;
+			return false;
+		}
+
+		class lease
+		{
+			shader_pairs& pairs;
+			const unsigned lane;
+			bool success = false;
+
+		public:
+			lease(shader_pairs& owner, unsigned index) : pairs(owner), lane(index) {}
+			lease(const lease&) = delete;
+			lease& operator=(const lease&) = delete;
+			void complete() { success = true; }
+			~lease() { pairs.finish(lane, success); }
+		};
+
+		// Called before any worker uses a new Vulkan device.
+		void reset()
+		{
+			for (auto& slot : live) slot.store(0, std::memory_order_relaxed);
+			for (auto& hint : done) hint.store(0, std::memory_order_relaxed);
+			saw_conflict = false;
+			pair_conflicts.store(0, std::memory_order_relaxed);
+			pair_duplicates.store(0, std::memory_order_relaxed);
+		}
+	};
+	inline shader_pairs draw_pairs;
 
 	class graphics_call
 	{

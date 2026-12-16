@@ -24,14 +24,59 @@ namespace uwp_work
 		return key ^ (key >> 31);
 	}
 
-	// The map and its queued job share only this counter. No renderer or
-	// guest pointers have to survive a cache lookup to update priority.
-	using demand = std::shared_ptr<std::atomic<std::uint32_t>>;
-
 	// A score or menu quad may appear only once per frame. Give a repeated
 	// HUD miss the weight of a small batch of scenery. The boost expires
 	// with the other fresh demand and cannot take the oldest job's turn.
 	inline constexpr unsigned miss_weight(bool hud) { return hud ? 8u : 1u; }
+
+	// The renderer advances this at a real swap request, not on menu refresh
+	// or readback completion. Only relative comparisons within a job matter.
+	inline std::atomic<std::uint32_t> scene_frame{}, scene_promotions{}, scene_ready_us{};
+
+	// High water mark since the monitor's last exchange. This is the time
+	// to publish an async pipeline, including queue time, before disk I/O.
+	inline void record_ready(std::uint64_t requested, std::uint64_t published)
+	{
+		if (published <= requested) return;
+		const auto elapsed = published - requested;
+		const auto value = elapsed > UINT32_MAX ? UINT32_MAX : static_cast<std::uint32_t>(elapsed);
+		auto old = scene_ready_us.load(std::memory_order_relaxed);
+		while (old < value && !scene_ready_us.compare_exchange_weak(old, value, std::memory_order_relaxed)) {}
+	}
+
+	// One RSX producer updates this shared record. No renderer or guest
+	// pointers need to survive a cache lookup. Count the initial placeholder
+	// as one appearance but keep .89's weighting for all subsequent misses.
+	struct draw_demand
+	{
+		std::atomic<std::uint32_t> hits{};
+		std::atomic<std::uint64_t> seen{scene_frame.load(std::memory_order_relaxed)};
+		std::uint64_t requested{};
+
+		explicit draw_demand(unsigned initial = 0) : hits(initial) {}
+
+		void observe(bool hud)
+		{
+			const auto frame = scene_frame.load(std::memory_order_relaxed);
+			const auto last = static_cast<std::uint32_t>(seen.load(std::memory_order_relaxed));
+			if (frame != last)
+			{
+				const auto adjacent = std::uint64_t(frame - last == 1u) << 32;
+				seen.store(adjacent | frame, std::memory_order_relaxed);
+			}
+			hits.fetch_add(miss_weight(hud), std::memory_order_release);
+		}
+
+		bool persistent(std::uint32_t frame) const
+		{
+			const auto tag = seen.load(std::memory_order_relaxed);
+			// Allow the previous frame until this one's pass reaches the
+			// material. Unsigned subtraction also handles a counter wrap.
+			return (tag >> 32) && frame - static_cast<std::uint32_t>(tag) <= 1u;
+		}
+	};
+
+	using demand = std::shared_ptr<draw_demand>;
 
 	// Two primary and four spare workers. On LBP1 only, an existing
 	// seventh preload worker can borrow one deep-backlog job at a time.
@@ -224,13 +269,15 @@ namespace uwp_work
 			std::pair<unsigned, std::uint32_t> top{};
 			if (++turn % 4 && waiting.size() > 1)
 			{
-				// A single scan sees multiple pieces of the same model. Leave
-				// unclaimed demand visible to the other workers for one round.
-				// Fresh misses always win. Expired totals cannot starve new
-				// scenes, and every fourth claim still takes the oldest job.
+				// Compare with the old weighted-hit policy during the same
+				// bounded scan. Every fourth claim still takes the oldest job.
+				const auto frame = scene_frame.load(std::memory_order_relaxed);
+				auto by_hits = best;
+				std::pair<unsigned, std::uint32_t> strongest{};
+				bool checked = false, occupied = false;
 				const auto inspect = [&](auto it, bool beyond_first_64)
 				{
-					const auto hits = it->misses->load(std::memory_order_relaxed);
+					const auto hits = it->misses->hits.load(std::memory_order_acquire);
 					const std::uint32_t recent = hits - it->previous;
 					if (recent)
 					{
@@ -238,16 +285,46 @@ namespace uwp_work
 						it->observed = turn;
 						it->active = recent;
 					}
-					else if (!it->active || turn - it->observed >= 4)
-						return;
-					const auto score = std::pair{recent ? 2u : 1u, it->active};
-					if (score > top || (score == top && it->ticket < best->ticket))
+					// Let other workers see a batch of simultaneous misses for
+					// one round. Once expired, it gets no persistence boost.
+					const auto count = turn - it->observed < 4 ? it->active : 0u;
+					auto score = std::pair{recent ? 2u : count ? 1u : 0u, count};
+					if (score > strongest || (score == strongest && it->ticket < by_hits->ticket))
 					{
-						top = score;
-						best = it;
-						active_hits = it->active;
-						deep = beyond_first_64;
+						strongest = score;
+						by_hits = it;
 					}
+					if (lane < private_lane && count && it->misses->persistent(frame))
+						score.first += 2;
+					if (score < top) return;
+					if (score == top)
+					{
+						bool prefer = it->ticket < best->ticket;
+						// On an otherwise equal claim, try independent shader
+						// work. If every candidate is busy the oldest still wins.
+						if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
+						{
+							if (lane < private_lane && it != best)
+							{
+								if (!checked)
+								{
+									occupied = best->job->uwp_inflight_shader();
+									checked = true;
+								}
+								if (prefer || occupied)
+								{
+									const bool busy = it->job->uwp_inflight_shader();
+									if (busy != occupied) prefer = !busy;
+								}
+							}
+						}
+						if (!prefer) return;
+					}
+					top = score;
+					best = it;
+					active_hits = count;
+					deep = beyond_first_64;
+					checked = false;
 				};
 				const auto size = static_cast<unsigned>(waiting.size());
 				auto first = waiting.begin();
@@ -271,6 +348,12 @@ namespace uwp_work
 					for (unsigned i = 0; i < 64 && sweep != last; ++i)
 						inspect(sweep++, true);
 				}
+				if (top.first > 2 && by_hits != best && !by_hits->misses->persistent(frame))
+					scene_promotions.fetch_add(1, std::memory_order_relaxed);
+			}
+			if constexpr (requires(const Job& job) { job.uwp_claim_shader(lane); })
+			{
+				if (lane < private_lane) best->job->uwp_claim_shader(lane);
 			}
 			if (best->lane < private_lane) --queued[best->lane];
 			++totals.claimed;

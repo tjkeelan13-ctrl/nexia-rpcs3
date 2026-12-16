@@ -678,8 +678,100 @@ static void check_heap_monitor()
 	assert(a.line_left == assist::line_credits - assist::heap_cold);
 }
 
+static void check_writer_handoffs()
+{
+	using namespace uwp_pacing;
+	constexpr word line = 0x6000'0080, label = 0x1c80;
+	for (auto id : {"BCUS98148", "BCUS98372", "OTHER"})
+	{
+		begin(id, "");
+		wait_clock clock;
+		timings result;
+		us now = 1'000;
+		const auto write = [&](word duration)
+		{
+			clock.enter(now, false, true, label);
+			now += duration;
+			watched_label = (now << 32) | label;
+			clock.leave(result, now);
+			watched_label = 0;
+		};
+		write(7'000'000); // intro stall
+		write(30'000);
+		write(30'000);
+		assert(!writers.pending(now));
+		write(30'000);
+		assert(writers.pending(now) == assist_lbp2.load());
+		assert(!writers.pending(now + 100'000));
+		for (unsigned i = 0; i < 8; ++i) write(2'000);
+		assert(!writers.pending(now));
+	}
+	end_session();
+
+	writer_pressure local;
+	yield_observer registrations;
+	yield_observer::parked sleeping(registrations, 0, line, 128, true);
+	const auto before = peer_scans.load(), claimed = peer_wakes.load();
+	std::atomic<word> attempts{};
+	const auto wake = [&](word addr, word stamp)
+	{
+		assert(addr == line && stamp == 128);
+		++attempts;
+		return true;
+	};
+	const auto relay = [&](us now, word stamp)
+	{
+		local.relay(now, registrations.slots, [=](word addr) { assert(addr == line); return stamp; }, wake);
+	};
+	relay(100, 128); // no change
+	relay(349, 256); // backed off
+	relay(350, 256 | 64); // held lock
+	relay(600, 384); // stale registration
+	assert(!attempts && peer_scans == before + 3);
+	std::array<std::thread, 6> contenders;
+	for (auto& thread : contenders) thread = std::thread([&] { relay(850, 256); });
+	for (auto& thread : contenders) thread.join();
+	relay(899, 256);
+	assert(attempts == 1 && peer_scans == before + 4 && peer_wakes == claimed + 1);
+	// A registration retired during the metadata load must be ignored.
+	local.relay(900, registrations.slots, [&](word)
+	{
+		registrations.slots[0].key = 0;
+		return 256u;
+	}, wake);
+	assert(attempts == 1);
+	{
+		yield_observer::parked wrapped(registrations, 3, line, 0xffff'ff80, true);
+		local.relay(1'150, registrations.slots, [](word) { return us{1} << 32; },
+			[&](word addr, word stamp)
+			{
+				assert(addr == line && stamp == 0xffff'ff80);
+				++attempts;
+				return false; // VM already notified
+			});
+		assert(attempts == 2 && peer_wakes == claimed + 1);
+	}
+	stamp_prediction hint;
+	hint.learn(100, 1, line);
+	assert(!hint.credit);
+	hint.learn(200, 1, line);
+	assert(hint.credit && hint.matches(201, 1, line));
+	assert(!hint.matches(201, 2, line) && !hint.matches(201, 1, line + 128));
+	assert(!hint.matches(100'200, 1, line) && !hint.matches(199, 1, line));
+	hint.finish(true);
+	assert(hint.credit);
+	hint.finish(false);
+	assert(!hint.credit);
+	dispatch_budget budget;
+	budget.finish(1000, line, false);
+	assert(!budget.take(1001, line, true));
+	for (word i = 0; i < 24; ++i) assert(budget.take(1001 + i, line, true, true));
+	assert(!budget.take(1025, line, true, true)); // no extra monitor slots
+}
+
 int main()
 {
+	check_writer_handoffs();
 	check_heap_monitor();
 	check_line_monitor();
 	check_yield_observer();
