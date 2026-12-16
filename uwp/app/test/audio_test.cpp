@@ -60,6 +60,44 @@ int main()
 {
 	{
 		using namespace uwp_continuity;
+		// At a single producer's first hole, an early advance loses a
+		// late impact. Hold only with device reserve and a proven writer.
+		counters stats;
+		writer_guard source;
+		for (unsigned i = 1; i <= 8; ++i)
+			source.finish(i * 5333, 1, 0, 1, stats);
+		auto recovered = source;
+		assert(recovered.check_single(50'000, 140'000, 1, 1, 0, false, false, stats));
+		assert(recovered.check_single(55'000, 135'000, 1, 1, 0, false, true, stats));
+		assert(recovered.until == 60'000);
+		assert(!recovered.check_single(56'000, 134'000, 1, 0, 0, false, false, stats));
+		recovered.finish(56'000, 1, 0, 1, stats);
+		assert(stats.read()[returned_sound] == 1 && stats.read()[filled_empty] == 1);
+		auto late = source;
+		assert(late.check_single(50'000, 140'000, 1, 1, 0, false, true, stats));
+		assert(!late.check_single(60'000, 130'000, 1, 1, 0, false, true, stats));
+		late.finish(60'000, 1, 1, 0, stats);
+		for (unsigned i = 1; i <= 8; ++i)
+			late.finish(60'000 + i * 5333, 1, 0, 1, stats);
+		assert(!late.check_single(110'000, 140'000, 1, 1, 0, false, true, stats));
+		assert(!source.check_single(50'000, 64'999, 1, 1, 0, false, true, stats));
+		assert(!source.check_single(50'000, 140'000, 1, 1, 1, false, false, stats));
+		assert(!source.check_single(50'000, 140'000, 1, 1, 0, true, false, stats));
+		assert(!source.check_single(50'000, 140'000, 3, 1, 0, false, true, stats));
+		assert(!source.check_single(50'000, 140'000, 1, 0, 0, false, true, stats));
+		auto silent = writer_guard{};
+		for (unsigned i = 1; i <= 20; ++i)
+		{
+			source.finish(45'000 + i * 5333, 1, 0, 0, stats);
+			silent.finish(45'000 + i * 5333, 1, 0, 0, stats);
+		}
+		assert(!silent.check_single(160'000, 140'000, 1, 1, 0, false, false, stats));
+		assert(source.check_single(160'000, 140'000, 1, 1, 0, false, false, stats));
+		source.finish(161'000, 1, 0, 0, stats);
+		assert(!source.check_single(170'000, 140'000, 1, 1, 0, false, false, stats));
+	}
+	{
+		using namespace uwp_continuity;
 		// A recovered independent producer can sustain a new late block
 		// within the former retry window. Vary its arrival deterministically.
 		for (unsigned j = 0; j < 256; ++j)

@@ -201,7 +201,9 @@ namespace uwp_graphics
 
 		us first_draw{};
 		static constexpr word large_upload = 16u << 20;
-		word large_uploads{}, upload_splits{}, combined_splits{};
+		static constexpr word mixed_upload = large_upload / 4;
+		bool previous_stream{}, mixed_sent{};
+		word large_uploads{}, upload_splits{}, combined_splits{}, mixed_splits{};
 		word upload_bytes{};
 		bool single_large_upload{};
 		enum class upload_type { plain, swap, deswizzle };
@@ -249,6 +251,10 @@ namespace uwp_graphics
 			// A single expensive scene change should not alter the spacing.
 			// Count completed frames only. This never enables a submission.
 			dense_frames = enabled && current.draws >= 4096 ? (dense_frames ? 2u : 1u) : 0;
+			// Only use the prior frame as a hint. All byte and draw credit
+			// for a submission must belong to the new command recording.
+			previous_stream = enabled && current.draws >= 384 && current.host_upload_bytes >= mixed_upload;
+			mixed_sent = false;
 			current = {};
 			submitted();
 			if (!enabled) remaining = 0;
@@ -297,9 +303,33 @@ namespace uwp_graphics
 				(pending || (allow_transfer_only && !current.transfer_only_splits));
 		}
 
+		// A scene transition can upload several MiB between passes while
+		// drawing thousands of ranges without ever hitting the 16 MiB
+		// transfer-only threshold. Spend one ordinary slot at a target
+		// change. Repeated streaming can start earlier on the next frame.
+		bool mixed_candidate() const
+		{
+			return upload_bytes >= (previous_stream ? mixed_upload / 2 : mixed_upload) &&
+				!mixed_sent && current.batches < 2 && pending && current.draws >= 384;
+		}
+
+		bool at_mixed_boundary(std::uint64_t recording, word recorded_draws)
+		{
+			if (!mixed_candidate() || !recording || recording != upload_recording || recorded_draws < 96)
+				return false;
+			mixed_sent = true;
+			++mixed_splits;
+			return submit_upload();
+		}
+
 		bool at_upload_boundary(bool allow_transfer_only = false)
 		{
-			if (!upload_ready(allow_transfer_only)) return false;
+			return upload_ready(allow_transfer_only) && submit_upload();
+		}
+
+	private:
+		bool submit_upload()
+		{
 			if (!pending)
 			{
 				++current.transfer_only_splits;
@@ -308,12 +338,13 @@ namespace uwp_graphics
 			plain_splits += plain;
 			swap_splits += swapped;
 			++upload_splits;
-			if (!single_large_upload) ++combined_splits;
+			if (upload_bytes == large_upload && !single_large_upload) ++combined_splits;
 			++current.batches;
 			submitted();
 			return true;
 		}
 
+	public:
 		template<typename Clock>
 		void drew(Clock clock)
 		{
@@ -348,8 +379,9 @@ namespace uwp_graphics
 			// When a large transfer is still accumulating, let the second
 			// split serve it. Only defer a generic hint, never a submission
 			// required by the game, a label wait, or a completed upload.
-			const word threshold = upload_bytes >= large_upload / 4 ? 2048u : 1024u;
-			if (dense_frames >= 2 && current.batches == 1 && pending < threshold && now - first_draw < 12'000)
+			const bool reserve = previous_stream && !mixed_sent;
+			const word threshold = reserve || upload_bytes >= mixed_upload ? 2048u : 1024u;
+			if ((dense_frames >= 2 || reserve) && current.batches == 1 && pending < threshold && now - first_draw < 12'000)
 				return false;
 			++current.batches;
 			submitted();

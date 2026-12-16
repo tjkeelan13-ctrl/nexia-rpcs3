@@ -1584,4 +1584,68 @@ int main()
 	assert(!streaming.at_target_change(4001));
 	assert(!streaming.at_target_change(12000));
 	assert(streaming.at_target_change(12001) && !streaming.upload_bytes);
+
+	// The .97 stall samples reported 10,595,080 and 15,715,848 bytes
+	// respectively. Model one eligible recording, not inferred timings.
+	for (const word bytes : {10'595'080u, 15'715'848u})
+	{
+		scheduler burst;
+		const auto record = [&](word count, us start = 1)
+		{
+			while (count--) burst.drew([&] { return start; });
+		};
+		burst.next_frame(true, false);
+		burst.uploaded(1, bytes, type::plain);
+		record(383);
+		assert(!burst.at_mixed_boundary(1, 383));
+		record(1);
+		assert(!burst.active() && !burst.upload_ready(true) && burst.mixed_candidate());
+		assert(!burst.at_mixed_boundary(0, 384) && !burst.at_mixed_boundary(2, 384));
+		assert(!burst.at_mixed_boundary(1, 95));
+		assert(burst.at_mixed_boundary(1, 96));
+		assert(!burst.upload_bytes && !burst.pending && !burst.current.transfer_only_splits);
+		assert(burst.current.batches == 1 && burst.upload_splits == 1 && burst.plain_splits == 1);
+		assert(burst.mixed_splits == 1 && burst.combined_splits == 0);
+		burst.uploaded(2, bytes, type::plain);
+		record(512);
+		assert(!burst.at_mixed_boundary(2, 512)); // Once a frame
+		assert(burst.at_label_wait(1'000)); // Required dependencies take priority
+		assert(burst.current.batches == 2);
+
+		burst.next_frame(true, true);
+		assert(burst.previous_stream);
+		record(384);
+		assert(burst.at_target_change(4'001));
+		record(1024, 5'000);
+		assert(!burst.at_target_change(9'000)); // Keep last opportunity open
+		burst.uploaded(4, (2u << 20) - 1, type::swap);
+		assert(!burst.at_mixed_boundary(4, 1024));
+		burst.uploaded(4, 1, type::swap);
+		assert(burst.at_mixed_boundary(4, 1024));
+		assert(burst.current.batches == 2 && burst.swap_splits == 1);
+		assert(burst.mixed_splits == 2 && burst.combined_splits == 0);
+		record(512);
+		burst.uploaded(5, bytes, type::plain);
+		assert(!burst.at_mixed_boundary(5, 512));
+		burst.next_frame(true, true);
+		record(384);
+		assert(burst.at_target_change(4'001));
+		record(96, 5'000);
+		assert(!burst.at_target_change(16'999));
+		assert(burst.at_target_change(17'000)); // Never postpone past 12 ms
+		burst.next_frame(true, false);
+		assert(!burst.previous_stream);
+		record(512);
+		burst.uploaded(6, (4u << 20) - 1, type::plain);
+		assert(!burst.at_mixed_boundary(6, 512));
+		burst.uploaded(7, 1, type::plain);
+		assert(!burst.at_mixed_boundary(7, 512) && !burst.pending);
+		burst.uploaded(7, bytes, type::plain);
+		assert(!burst.at_mixed_boundary(7, 512) && !burst.upload_ready(true));
+		record(96);
+		burst.submitted();
+		assert(!burst.at_mixed_boundary(7, 96));
+		burst.next_frame(false, true);
+		assert(!burst.previous_stream && !burst.mixed_candidate());
+	}
 }

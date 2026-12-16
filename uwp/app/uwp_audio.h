@@ -236,6 +236,8 @@ namespace uwp_audio
 		std::atomic<u64_t> queue_us{};
 		std::atomic<u32_t> media_ticks{}, multi_ticks{}, media_limited{}, center_blocks{};
 		std::atomic<u32_t> primary_sound{}, other_sound{}, other_written{}, other_muted{};
+		// Per-port block counts only. No samples or guest identifiers.
+		std::atomic<u32_t> surround_ports{}, side_sound{}, bass_sound{}, bass_only{}, muted_sound{};
 		std::atomic<u32_t> pcm_ready{}, pcm_taken{}, pcm_errors{}, pcm_empty{};
 		std::atomic<bool> stretching{}, recovery{};
 		void output(u32_t requested, u32_t supplied, u32_t rate)

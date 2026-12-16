@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -142,9 +143,9 @@ namespace uwp_shader
 		// A shader can share immutable SPIR-V with the cache until destroy().
 		// No worker performs file I/O or holds the cache lock during hashing,
 		// compilation, driver calls or a copy of a restored module.
-		template <typename Compile, typename Create>
+		template <typename Compile, typename Create, typename Retry = std::true_type>
 		bool resolve(word model, std::string_view source, code& words, Compile compile, Create create,
-			std::shared_ptr<const code>* shared = nullptr)
+			std::shared_ptr<const code>* shared = nullptr, Retry retry = {})
 		{
 			key id{};
 			id.second = model;
@@ -167,11 +168,14 @@ namespace uwp_shader
 						++spirv_hits;
 						return true;
 					}
+					if (shared) shared->reset();
+					words.clear();
+					// Device loss and memory failures say nothing about
+					// the stored SPIR-V. Keep this entry and skip GLSL.
+					if (!retry()) return false;
 					// Retry from GLSL. A concurrent successful replacement
 					// must survive a different worker rejecting the old code.
 					++spirv_invalid;
-					if (shared) shared->reset();
-					words.clear();
 					std::lock_guard lock(mutex);
 					if (auto it = entries.find(id); it != entries.end() && it->second.words == hit)
 					{

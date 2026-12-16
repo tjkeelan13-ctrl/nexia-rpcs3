@@ -159,8 +159,39 @@ namespace uwp_diagnostics
 		bool stalled{}, failed{}, seen_present{}, seen_frame{};
 		std::deque<sample> history;
 		sample current{};
+		sample peak_memory{};
+		bool live{};
 
 		explicit detector(observation baseline = {}) : last(baseline) {}
+
+		// Capture what was active at the poll, even before a two-second
+		// stall is detectable. Activity is context, never a failure flag.
+		sample checkpoint() const
+		{
+			auto row = current;
+			if (!live) return row;
+			auto host = host_context::decode(row[11]);
+			host.fence = last.fence;
+			host.flush = last.flush;
+			host.phase = shell_phase(last.stamps.shell & 7u);
+			host.phase_seconds = last.stamps.age(last.stamps.shell >> 3, 0, row[0] - resume_at);
+			auto ctx = poll_context::decode(row[12]);
+			ctx.waits = last.waits;
+			ctx.saver = last.saver;
+			ctx.retrying = last.retrying;
+			row[11] = host.encode();
+			row[12] = ctx.encode();
+			return row;
+		}
+
+		void remember(const sample& row)
+		{
+			if (!history.empty() && history.back()[0] == row[0])
+				history.back() = row;
+			else
+				history.push_back(row);
+			if (history.size() > 12) history.pop_front();
+		}
 
 		event tick(number now, const observation& o, bool hold, bool crashed)
 		{
@@ -169,6 +200,11 @@ namespace uwp_diagnostics
 			// A suspension that fit entirely between polls should leave its
 			// timing evidence, but it must never be counted as a 90s freeze.
 			const bool boundary = hold || lifecycle_change;
+			// If the monitor itself was descheduled, the ordinary history
+			// may be ten seconds behind. Preserve the poll before the gap.
+			if (live && !boundary && now > current[0] && (o.poll_seconds >= 2 || crashed))
+				remember(checkpoint());
+			live = !boundary;
 			seen_frame |= frame;
 			const bool advanced = last.built != o.built || last.loaded != o.loaded ||
 				last.work.pdone != o.work.pdone || last.work.ptotal != o.work.ptotal ||
@@ -222,6 +258,7 @@ namespace uwp_diagnostics
 				// reading between polls of the same uninterrupted gap.
 				boundary || frame ? 0u : o.pending ? o.pending : current[17], number(hold),
 				o.cached, o.prepared, o.queued, o.optimized, o.packets, o.decoded, o.output, o.errors};
+			if (live && current[7] > peak_memory[7]) peak_memory = checkpoint();
 			const number previous_memory = history.empty() ? 0 : history.back()[7];
 			const number change = o.work.used_mib > previous_memory ? o.work.used_mib - previous_memory : previous_memory - o.work.used_mib;
 			const bool pressure = o.work.limit_mib && std::uint64_t{o.work.used_mib} * 100 >= std::uint64_t{o.work.limit_mib} * 85;
@@ -229,8 +266,7 @@ namespace uwp_diagnostics
 				(now - sampled_at >= 2 && (late || pressure || change >= 128)))
 			{
 				sampled_at = now;
-				history.push_back(current);
-				if (history.size() > 12) history.pop_front();
+				remember(checkpoint());
 			}
 			if (failed) return event::none;
 			if (crashed)
@@ -276,6 +312,100 @@ namespace uwp_diagnostics
 		if (has("UWP stall: frames resumed")) bits |= resumed;
 		if (has("Failed to load module")) bits |= link_error;
 		return bits;
+	}
+
+	// Store the first fatal classification atomically with the fatal bit.
+	// Never send a string, guest address, filename or hash of a message.
+	// Later error categories can accumulate without changing this code.
+	inline constexpr number signature_mask = 0x7fc0'0000u;
+	inline number fatal_signature(std::string_view channel, std::string_view message,
+		std::string_view prefix = {}) noexcept
+	{
+		const auto has = [&](std::string_view token) { return message.find(token) != message.npos; };
+		const auto from = [&](std::string_view token)
+		{
+			return channel.find(token) != channel.npos || prefix.find(token) != prefix.npos;
+		};
+		const auto reason = [&]() -> number
+		{
+			if (has("Unknown STOP code: 0x0 (op=0x0,")) return 1;
+			if (has("Unknown STOP code:")) return 2;
+			if (has("Access violation reading location")) return 3;
+			if (has("Access violation writing location")) return 4;
+			if (has("Access violation executing location")) return 5;
+			if (has("VK_ERROR_OUT_OF_DEVICE_MEMORY")) return 6;
+			if (has("VK_ERROR_OUT_OF_HOST_MEMORY")) return 7;
+			if (has("VK_ERROR_DEVICE_LOST")) return 8;
+			if (has("DXGI_ERROR_DEVICE_REMOVED")) return 9;
+			if (has("DXGI_ERROR_DEVICE_RESET")) return 10;
+			if (has("DXGI_ERROR_DEVICE_HUNG")) return 11;
+			if (has("DMA event did not signal")) return 12;
+			if (has("VK_TIMEOUT")) return 13;
+			if (has("vkCreateShaderModule")) return 14;
+			if (has("vkCreateGraphicsPipelines")) return 15;
+			if (has("vkQueueSubmit")) return 16;
+			if (has("vkWaitForFences")) return 17;
+			if (has("Stopping emulator took too long")) return 18;
+			if (has("Failed to load module")) return 19;
+			if (has("cellSslCertificateLoader")) return 20;
+			if (has("E_OUTOFMEMORY")) return 21;
+			if (has("bad_alloc")) return 22;
+			if (has("allocation failed") || has("out of memory") || has("Out of memory")) return 23;
+			if (has("GPU device was lost")) return 24;
+			if (has("Verification failed") || has("ensure failed")) return 25;
+			if (has("Unimplemented") || has("unimplemented")) return 26;
+			if (has("illegal instruction") || has("Illegal instruction")) return 27;
+			if (has("Unknown syscall")) return 28;
+			if (has("stack overflow")) return 29;
+			if (has("deadlock")) return 30;
+			return 31;
+		}();
+		const number source =
+			from("CellSpursKernel") || has("CellSpursKernel") ? 1 :
+			from("SPU") ? 2 : from("PPU") ? 3 :
+			has("vkCreateShaderModule") || has("vkCreateGraphicsPipelines") ? 4 :
+			from("RSX") ? 5 : from("Vulkan") || has("VK_") ? 6 :
+			from("XAudio") || from("cellAudio") ? 7 : from("cellVdec") ? 8 :
+			from("cellAdec") ? 9 : from("LLVM") ? 10 :
+			from("VM") ? 11 : from("SYS") ? 12 : from("HLE") ? 13 :
+			channel.empty() && prefix.empty() ? 14 : 15;
+		return (source << 27) | (reason << 22);
+	}
+
+	inline void record_fatal(std::string_view channel, std::string_view message,
+		std::string_view prefix, number detail) noexcept
+	{
+		const number mask = fatal | classify(channel) | classify(message) | (detail ? spu : 0u);
+		const number signature = fatal_signature(channel, message, prefix);
+		number observed = flags.load(std::memory_order_relaxed);
+		while (!flags.compare_exchange_weak(observed,
+			observed | mask | ((observed & signature_mask) ? 0u : signature),
+			std::memory_order_release, std::memory_order_relaxed)) {}
+	}
+
+	// Recovery calls this only on the bounded log segment AFTER verifying
+	// its launch marker. Never classify text from the preceding game.
+	struct terminal_evidence
+	{
+		number bits{}, spu_bits{};
+	};
+	inline terminal_evidence recover_first_fatal(std::string_view lines)
+	{
+		while (!lines.empty())
+		{
+			const auto nl = lines.find('\n');
+			const auto line = lines.substr(0, nl);
+			if (line.starts_with("·F ") && line.find("PAT:") == line.npos)
+			{
+				const number detail = spu_failure_context(line);
+				const auto end = line.find("} ");
+				const auto context = line.substr(0, end == line.npos ? 96 : end + 1);
+				return {fatal | classify(line) | fatal_signature({}, line, context) | (detail ? spu : 0u), detail};
+			}
+			if (nl == lines.npos) break;
+			lines.remove_prefix(nl + 1);
+		}
+		return {};
 	}
 
 	// The host exception filter emits a fixed marker to the guard log.
@@ -338,9 +468,27 @@ namespace uwp_diagnostics
 			}
 			result.back() = ';';
 		};
+		// Preserve the highest observed memory sample without inventing
+		// a timestamp or exceeding 12 historical rows plus the final row.
+		const auto& peak = d.peak_memory;
+		const bool include_peak = peak[7] && peak[0] < d.current[0] && peak[7] > d.current[7];
+		bool pending = include_peak;
+		const auto skip = include_peak && d.history.size() == 12 &&
+			d.history.back()[0] < d.current[0] &&
+			std::none_of(d.history.begin(), d.history.end(), [&](const auto& s) { return s[0] == peak[0]; });
 		for (const auto& s : d.history)
-			if (s[0] != d.current[0]) append(s);
-		append(d.current);
+		{
+			if (s[0] == d.current[0] || (skip && &s == &d.history.front())) continue;
+			if (pending && peak[0] <= s[0])
+			{
+				append(peak);
+				pending = false;
+				if (peak[0] == s[0]) continue;
+			}
+			append(s);
+		}
+		if (pending) append(peak);
+		append(d.checkpoint());
 		result.pop_back();
 		return result;
 	}
@@ -383,12 +531,13 @@ namespace uwp_diagnostics
 		number bits = 0;
 		if (!take('|', report_mask, &bits) || (gameplay && (bits & ~certificate_mask)) ||
 			!take('|', gameplay ? 0 : UINT32_MAX)) return false;
+		if ((bits & signature_mask) && (!(bits & fatal) || !(bits >> 27) || !((bits >> 22) & 31u))) return false;
 		if (gameplay)
 		{
 			uwp_gameplay::row counts{};
 			const auto width = std::count(s.begin(), s.end(), ',') + 1;
 			if (width != 30 && width != 42 && width != 60 && width != 78 && width != 92 &&
-				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != 256 && width != 288 && width != 320 && width != static_cast<int>(counts.size())) return false;
+				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != 256 && width != 288 && width != 320 && width != 360 && width != static_cast<int>(counts.size())) return false;
 			for (number j = 0; j < static_cast<number>(width); ++j)
 			{
 				const number max = j == 4 || j == 5 ? 1000 : j == 24 ? 250 : j == 25 || j == 30 || j == 55 ? 1 :
@@ -519,6 +668,7 @@ namespace uwp_diagnostics
 		const auto to = checkpoint.find('|', from);
 		number bits{};
 		std::from_chars(checkpoint.data() + from, checkpoint.data() + to, bits);
+		if (bits & signature_mask) extra &= ~signature_mask;
 		checkpoint.replace(from, to - from, std::to_string(bits | (extra & report_mask)));
 		return checkpoint;
 	}

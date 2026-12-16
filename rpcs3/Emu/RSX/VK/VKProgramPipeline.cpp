@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_compile_work.h"
+#include "uwp/app/uwp_diagnostics.h"
 #include <mutex>
 #endif
 #include "VKProgramPipeline.h"
@@ -215,9 +216,21 @@ namespace vk
 		}
 
 		VkShaderModule shader::compile()
+#ifdef RPCS3_UWP
+		{
+			return compile_module(false);
+		}
+
+		VkShaderModule shader::compile_module(bool deferred)
+#endif
 		{
 			ensure(m_handle == VK_NULL_HANDLE);
 
+#ifdef RPCS3_UWP
+			if (deferred && g_render_device->is_lost()) return VK_NULL_HANDLE;
+			VkResult status = VK_SUCCESS;
+			bool retried = false;
+#endif
 			const auto translate = [&]
 			{
 				if (spirv::compile_glsl_to_spv(m_compiled, m_source, type, ::glsl::glsl_rules_vulkan))
@@ -237,20 +250,58 @@ namespace vk
 				info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
 				info.pCode = words.data();
 				VkShaderModule module = VK_NULL_HANDLE;
-				if (vkCreateShaderModule(*g_render_device, &info, nullptr, &module) != VK_SUCCESS || !module) return false;
+				const auto result = vkCreateShaderModule(*g_render_device, &info, nullptr, &module);
+				if (result != VK_SUCCESS || !module)
+				{
+#ifdef RPCS3_UWP
+					status = result;
+#endif
+					return false;
+				}
 				m_handle = module;
 				return true;
 			};
 #ifdef RPCS3_UWP
 			if (auto cache = uwp_shader::current_spirv(); cache && (type == glsl_vertex_program || type == glsl_fragment_program))
 			{
-				cache->resolve(type == glsl_vertex_program ? 0u : 4u, m_source, m_compiled, translate, create_module, &m_cached_words);
-				return m_handle;
+				const auto retry = [&]
+				{
+					if (status == VK_ERROR_OUT_OF_DEVICE_MEMORY || status == VK_ERROR_OUT_OF_HOST_MEMORY ||
+						status == VK_ERROR_DEVICE_LOST || g_render_device->is_lost()) return false;
+					rsx_log.warning("UWP: vkCreateShaderModule rejected cached %s code (VkResult=%d), retrying from source once",
+						to_string(type), static_cast<s32>(status));
+					retried = true;
+					return true;
+				};
+				if (cache->resolve(type == glsl_vertex_program ? 0u : 4u, m_source, m_compiled, translate, create_module, &m_cached_words, retry))
+					return m_handle;
 			}
-#endif
+			else if (translate() && create_module()) return m_handle;
+
+			// A terminal module error must never reach vkCreateGraphicsPipelines.
+			// Preserve the actual result, including the broken-driver case
+			// where the API reports success but returns a null handle.
+			u32 bits = uwp_diagnostics::graphics;
+			if (status == VK_ERROR_DEVICE_LOST) bits |= uwp_diagnostics::device_lost;
+			if (status == VK_ERROR_OUT_OF_DEVICE_MEMORY || status == VK_ERROR_OUT_OF_HOST_MEMORY)
+				bits |= uwp_diagnostics::memory_error;
+			uwp_diagnostics::flags.fetch_or(bits, std::memory_order_relaxed);
+			const char* reason = status == VK_SUCCESS ? "VK_SUCCESS with null handle" :
+				status == VK_ERROR_OUT_OF_DEVICE_MEMORY ? "VK_ERROR_OUT_OF_DEVICE_MEMORY" :
+				status == VK_ERROR_OUT_OF_HOST_MEMORY ? "VK_ERROR_OUT_OF_HOST_MEMORY" :
+				status == VK_ERROR_DEVICE_LOST ? "VK_ERROR_DEVICE_LOST" : "driver failure";
+			const auto message = fmt::format("UWP: vkCreateShaderModule failed for %s (%s, VkResult=%d, retry=%u)",
+				to_string(type), reason, static_cast<s32>(status), static_cast<u32>(retried));
+			// Compute, overlays and interpreter builds require a real module
+			// immediately. They have no deferred null-result callback.
+			if (!deferred) fmt::throw_exception("%s", message);
+			vk::die_with_error(status == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : status, message);
+			return VK_NULL_HANDLE;
+#else
 			translate();
 			create_module();
 			return m_handle;
+#endif
 		}
 
 #ifdef RPCS3_UWP
@@ -267,14 +318,14 @@ namespace vk
 		VkShaderModule shader::compile_once()
 		{
 			std::lock_guard lock(shader_compile_lock(this));
-			return m_handle ? m_handle : compile();
+			return m_handle ? m_handle : compile_module(true);
 		}
 
 		bool shader::try_compile_once(VkShaderModule& module)
 		{
 			std::unique_lock lock(shader_compile_lock(this), std::try_to_lock);
 			if (!lock) return false;
-			module = m_handle ? m_handle : compile();
+			module = m_handle ? m_handle : compile_module(true);
 			return true;
 		}
 #endif

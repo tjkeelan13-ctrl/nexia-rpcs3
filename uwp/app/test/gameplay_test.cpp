@@ -249,7 +249,7 @@ int main()
 		const auto body = encode();
 		assert(uwp_diagnostics::valid(body) && body.size() < 4096);
 		auto legacy = body;
-		for (int i = 0; i < 40; ++i) legacy.resize(legacy.rfind(','));
+		for (std::size_t i = 320; i < r.size(); ++i) legacy.resize(legacy.rfind(','));
 		assert(uwp_diagnostics::valid(legacy));
 		r[259] = r[258] + 1;
 		assert(!uwp_diagnostics::valid(encode()));
@@ -354,6 +354,11 @@ int main()
 	extra.other_sound = 45;
 	extra.other_written = 46;
 	extra.other_muted = 47;
+	extra.surround_ports = 90;
+	extra.side_sound = 37;
+	extra.bass_sound = 28;
+	extra.bass_only = 9;
+	extra.muted_sound = 6;
 	extra.pcm_ready = 48;
 	extra.pcm_taken = 49;
 	extra.pcm_errors = 50;
@@ -370,6 +375,7 @@ int main()
 	window more;
 	more.add(40'000, 500, 400, before, extra);
 	const auto t = more.summarize(1);
+	assert(t[360] == 90 && t[361] == 37 && t[362] == 28 && t[363] == 9 && t[364] == 6);
 	assert(t[78] == 2 && t[79] == 31000 && t[80] == 2000 && t[81] == 1 && t[82] == 1);
 	assert(t[83] == 3 && t[84] == 2 && t[85] == 1 && t[86] == 1 && !t[87]);
 	assert(t[88] == 2 && t[89] == 3 && t[90] == 4 && t[91] == 5);
@@ -571,7 +577,7 @@ int main()
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
 	assert(sync[317] == 2 && !sync[319]);
-	for (unsigned trailing : {40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	for (unsigned trailing : {5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
 	{
 		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));

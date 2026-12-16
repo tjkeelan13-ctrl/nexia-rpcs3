@@ -624,6 +624,41 @@ int main()
 	assert(!t.failed && !stale && !bad_time && !crossed && t.played == 6631680);
 	a.cfg.uwp_lbp_media = true;
 #ifndef TEST_PREVIOUS
+	// Single and combined channel activity are counted before downmix.
+	// Stereo still follows the ordinary routing and preserves guest mute.
+	{
+		auto& stats = uwp_audio::totals;
+		const auto eight = stats.surround_ports.load();
+		const auto sides = stats.side_sound.load();
+		const auto bass = stats.bass_sound.load();
+		const auto only = stats.bass_only.load();
+		const auto muted = stats.muted_sound.load();
+		a.open(2, 8, 8);
+		assert(!cellAudioPortStart(2));
+		for (unsigned i = 0; i < 4; ++i)
+		{
+			const auto samples = a.get_buffer(p);
+			std::fill_n(samples, p.block_size(), 0.f);
+			samples[3] = .5f; // bass
+			if (i == 1) samples[8 + 6] = .5f; // left rear
+			if (i == 2) samples[8 + 2] = .5f; // center
+			p.level = i == 3 ? 0.f : 1.f;
+			a.count_port_buffer_tags();
+			std::array<float, 512> result{};
+			const auto now = a.m_last_period_end + 5333;
+			const bool mixed = a.mix<AudioChannelCnt::STEREO, AudioChannelCnt::SURROUND_7_1>(result.data(), now);
+			assert(mixed);
+			a.advance(now, mixed);
+			assert(result[0] == 0.f && result[1] == 0.f);
+			if (i == 1) assert(result[2] == .25f && result[3] == 0.f);
+			if (i == 2) assert(result[2] > .35f && result[2] == result[3]);
+		}
+		assert(stats.surround_ports == eight + 4 && stats.side_sound == sides + 1);
+		assert(stats.bass_sound == bass + 3 && stats.bass_only == only + 1);
+		assert(stats.muted_sound == muted + 1);
+		p.level = 1.f;
+		assert(!cellAudioPortStop(t.ppu, 2));
+	}
 	for (u32 channels : {2u, 8u})
 	{
 		a.open(2, channels, 8);

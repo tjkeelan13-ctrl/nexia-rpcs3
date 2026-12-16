@@ -121,6 +121,7 @@ namespace vk
 			std::vector<u32> m_compiled;
 #ifdef RPCS3_UWP
 			std::shared_ptr<const std::vector<u32>> m_cached_words;
+			VkShaderModule compile_module(bool deferred);
 #endif
 
 		public:

@@ -462,9 +462,12 @@ namespace vk
 			{
 #ifdef RPCS3_UWP
 				draw_priority_guard priority_scope(promoted);
-				if (job.deferred_shaders[0])
+				if (job.deferred_shaders[0] && !uwp_work::compile_draw_stages(
+					*job.deferred_shaders[0], *job.deferred_shaders[1], job.graphics_modules))
 				{
-					uwp_work::compile_draw_stages(*job.deferred_shaders[0], *job.deferred_shaders[1], job.graphics_modules);
+					// Still invoke the job callback so prediction and queue
+					// accounting finish. Nothing is published to the draw cache.
+					return std::unique_ptr<glsl::program>{};
 				}
 #endif
 				return int_compile_graphics_pipe(job.graphics_data, job.graphics_modules, job.inputs, {}, job.flags);
@@ -575,6 +578,10 @@ namespace vk
 		const std::vector<glsl::program_input>& fs_inputs,
 		op_flags flags)
 	{
+#ifdef RPCS3_UWP
+		// Includes precompiled module pairs and jobs queued before recovery.
+		if (!modules[0] || !modules[1] || m_device->is_lost()) return {};
+#endif
 		VkPipelineShaderStageCreateInfo shader_stages[2] = {};
 		shader_stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 		shader_stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -686,7 +693,13 @@ namespace vk
 		info.basePipelineHandle = VK_NULL_HANDLE;
 		info.renderPass = vk::get_renderpass(*m_device, create_info.renderpass_key);
 
-		return int_compile_graphics_pipe(info, vs_inputs, fs_inputs, flags);
+		auto linked = int_compile_graphics_pipe(info, vs_inputs, fs_inputs, flags);
+#ifdef RPCS3_UWP
+		// CHECK_RESULT can schedule a renderer replacement and return.
+		// A non-null C++ wrapper does not imply a valid driver pipeline.
+		if (!linked || !linked->value() || m_device->is_lost()) return {};
+#endif
+		return linked;
 	}
 
 	std::unique_ptr<glsl::program> pipe_compiler::int_compile_graphics_pipe(
@@ -778,7 +791,8 @@ namespace vk
 	{
 		if (flags & COMPILE_INLINE)
 		{
-			VkShaderModule modules[] = { vs->compile_once(), fs->compile_once() };
+			VkShaderModule modules[2]{};
+			if (!uwp_work::compile_draw_stages(*vs, *fs, modules)) return {};
 			return int_compile_graphics_pipe(create_info, modules, vs_inputs, fs_inputs, flags);
 		}
 

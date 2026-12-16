@@ -8,6 +8,15 @@ int main(int argc, char**)
 	using namespace uwp_trace_upload;
 	constexpr std::string_view id = "ab12fedc000000000000000000000000";
 	constexpr std::string_view version = "0.1.35.89";
+	// Terminal events have a separate sender. Even when a game exits
+	// right away, recovery and a live fatal must converge on one ID.
+	const auto crash = uwp_diagnostics::encode(uwp_diagnostics::event::failure, id, version, fatal, 0, uwp_diagnostics::detector{});
+	const auto stopped = uwp_diagnostics::encode(uwp_diagnostics::event::interrupted, id, version, 0, 0, uwp_diagnostics::detector{});
+	assert(uwp_diagnostics::valid(crash) && priority_report(crash));
+	assert(uwp_diagnostics::valid(stopped) && priority_report(stopped));
+	assert(crash.substr(2, 32) == id && stopped.substr(2, 32) == id);
+	for (const auto& ordinary : {"", "1|", "2|", "5|", "6|", "7|", "30|", "43|"})
+		assert(!priority_report(ordinary));
 	automatic_reports a;
 	a.begin(id, 1000, 12);
 	assert(a.session == 0xab12fedcu);

@@ -244,6 +244,12 @@ Pairing sends any saved reports plus future incidents to the fork owner's privat
 
 Each row records elapsed seconds, frames, seconds since a frame / compiler change / main loop / overlay / successful Present, used and allowed MiB, completed PPU jobs, linked objects, jobs waiting for the memory gate, jobs compiling, PPU done and total, files done and total, last RSX queue observation (0 unknown, 1 empty, 2 pending), and pause state. Timers start with the watchdog's first sample. The last RSX value comes from the existing limited stall logger and can be stale. The schema and fault bits are defined in uwp_watchdog.h and uwp_diagnostics.h.
 
+### Reviewing diagnostics before each Xbox build
+
+Compare the latest paired reports with the previous build. If a failure still has multiple plausible causes, add a low-cost measurement that distinguishes them across games. Keep collection off the render path where possible. Test recovery after interruption and verify that the receiver still reads earlier reports. Keep raw logs, credentials and game content local.
+
+When the monitor wakes late, the incident history retains its last active observation before the gap. It also preserves the highest sampled memory reading when the timestamps allow. Check the waits on both sides of the gap. A recorded wait indicates activity at that instant. A period when the monitor itself could not sample leaves the intervening work unknown.
+
 ## Branches
 
 - `main` is the base for console-tested changes.
@@ -1143,3 +1149,10 @@ For a console comparison, revisit the pod after the first load, then quit the ga
 - Scene prediction resists switching back to an earlier scene on a single material match. Visible work can supersede queued predictions. With sufficient memory and disk budget, a second shader pack can hold up to 8 MiB of additional translated shaders. Existing packs remain usable.
 - Paired automatic reports now associate the longest final GPU wait in each sample with its draw counts, geometry, uploads and preceding frame. They also separate texture transfer waits from cleanup waits and record why shader entries could not be saved. The longest gap between displayed frames can occur on a different frame.
 - Update over .96 in **Game** mode and keep existing caches. The changes leave image quality, frame limits and game settings unchanged. Compare the first sequence after Start in inFamous, level entry in LittleBigPlanet and the transition from the wooden machine to the planet in LittleBigPlanet 2. A repeat visit after a normal exit helps measure what the caches saved.
+
+## Xbox beta 0.1.35.98
+
+- Paired consoles wake the incident monitor on a fatal error. A dedicated sender handles fatal and interrupted runs ahead of routine gameplay uploads. The report identifies the first recognized error and source using numeric codes. If the app closes before sending, the next launch checks the saved incident and matching log for evidence. A sudden exit can still leave no fatal signal. Raw messages, paths and addresses stay on the console.
+- Reports preserve the last observation before a monitor delay and the highest sampled memory reading when timestamps allow. The audio report now counts eight-channel blocks, surround and bass activity, bass-only blocks and audio suppressed by gain. It never records sound.
+- Games using a single audio port can get up to 10 ms to supply a late block when the output buffer has enough sound. In scenes with heavy drawing, a burst of texture uploads can reach the GPU earlier using an existing submission slot. The shader compiler rejects invalid modules before linking and preserves cached code on memory or device errors.
+- Update over .97 in **Game** mode and keep your caches and pairing. Graphics quality, frame limits and channel routing are unchanged. Check the inFamous opening for impact sounds alongside voices, the LittleBigPlanet 2 wooden-machine cutscene and LittleBigPlanet level entry. If a game returns to the dashboard, reopening Nexia lets it send queued reports.

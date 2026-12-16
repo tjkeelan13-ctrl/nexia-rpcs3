@@ -333,4 +333,86 @@ int main()
 	assert(valid(combined) && combined.find(",2952790018,2147483655,") != combined.npos);
 	assert(valid(with_faults(old, fatal, native_fault::none, caught.spu_detail)));
 	std::cout << fatal_wire << '\n';
+	// Subsequent emulation errors must not obscure the first fatal
+	// operation. Preserve the prior non-fatal evidence independently.
+	flags.store(rsx_queue_busy);
+	record_fatal("SPU", stop_message, prefix, caught.spu_detail);
+	const auto first_failure = flags.load();
+	assert((first_failure >> 27) == 1 && ((first_failure >> 22) & 31) == 1);
+	record_fatal("RSX", "vkCreateShaderModule VK_ERROR_OUT_OF_DEVICE_MEMORY", {}, 0);
+	assert((flags.load() & signature_mask) == (first_failure & signature_mask));
+	assert((flags.load() & (rsx_queue_busy | spu | memory_error | fatal)) == (rsx_queue_busy | spu | memory_error | fatal));
+	const auto report = encode(event::failure, id, "0.1.35.98", flags.load(), 0, incident);
+	assert(valid(report) && report.find("Kernel") == report.npos && report.find("0x") == report.npos);
+	assert(!valid(encode(event::failure, id, "0.1.35.98", first_failure & ~fatal, 0, incident)));
+	assert(!valid(encode(event::failure, id, "0.1.35.98", fatal | (1u << 22), 0, incident)));
+	assert(!valid(encode(event::failure, id, "0.1.35.98", fatal | (1u << 27), 0, incident)));
+	const auto stamped = with_faults(before, first_failure);
+	assert(valid(stamped) && with_faults(stamped, fatal | fatal_signature("RSX", "VK_TIMEOUT")) == stamped);
+	assert(fatal_signature("RSX", "vkCreateShaderModule VK_ERROR_OUT_OF_DEVICE_MEMORY") == ((4u << 27) | (6u << 22)));
+	assert(fatal_signature("PPU", "Access violation writing location 0x123") == ((3u << 27) | (4u << 22)));
+	const auto replay = recover_first_fatal("·E SPU: noise\n·F PAT: bad patch\n"
+		"·F {SPU CellSpursKernel0} Unknown STOP code: 0x0 (op=0x0, Out_MBox=empty)\n·F RSX: VK_ERROR_DEVICE_LOST\n");
+	assert(replay.spu_bits == (zero_stop_seen | spurs_seen));
+	assert(replay.bits == (fatal | spu | (1u << 27) | (1u << 22)));
+	assert(!recover_first_fatal("·E RSX: VK_TIMEOUT\n·F PAT: invalid patch\n").bits);
+	assert(valid(with_faults(before, replay.bits, native_fault::none, replay.spu_bits)));
+	flags.store(0);
+	std::cout << report << '\n';
+
+	// Reproduce the .97 LBP2 timing. The marker jumped from second 449
+	// to 479 even though the final frame arrived around second 458.
+	// Inject synthetic waits and a short memory spike to test retention.
+	detector interrupted_game;
+	observation run{};
+	run.work.limit_mib = 5120;
+	for (number sec = 300; sec <= 458; ++sec)
+	{
+		run.frame = run.present = 11196 + (sec > 449 ? (sec - 449) * 28 : 0);
+		run.main = run.overlay = sec;
+		run.work.used_mib = sec == 365 ? 4179 : 3670;
+		run.waits = sec == 458 ? 5u : 0u;
+		run.flush = sec == 458;
+		run.saver = sec == 458 ? 2u : 0u;
+		const instant ms = sec * 1000ull;
+		run.stamps = {ms, ms, ms, ms, ms, (ms << 3) | number(shell_phase::waiting_frame)};
+		assert(interrupted_game.tick(sec, run, false, false) == event::none);
+	}
+	const auto early = interrupted_game.checkpoint();
+	assert(early[0] == 458 && host_context::decode(early[11]).flush);
+	assert(poll_context::decode(early[12]).waits == 5 && poll_context::decode(early[12]).saver == 2);
+	assert(interrupted_game.current[12] == 0);
+	run.frame = run.present = 11456;
+	run.stamps = {479350, 458100, 459000, 459000, 458100, (459000ull << 3) | number(shell_phase::waiting_frame)};
+	run.work.used_mib = 3663;
+	run.waits = run.saver = 0;
+	run.flush = false;
+	run.poll_seconds = run.longest_seconds = 20;
+	run.longest_stage = poll_stage::sleep;
+	assert(interrupted_game.tick(479, run, false, false) == event::none);
+	const auto end = interrupted_game.checkpoint();
+	assert(end[2] == 21 && end[4] == 20 && end[5] == 20 && end[6] == 21);
+	assert(!host_context::decode(end[11]).flush && !poll_context::decode(end[12]).waits);
+	assert(host_context::decode(end[11]).longest_seconds == 20 && poll_context::decode(end[12]).seconds == 20);
+	const auto capture = encode(event::interrupted, id, "0.1.35.98", rsx_queue_busy, 0, interrupted_game);
+	assert(valid(capture) && std::count(capture.begin(), capture.end(), ';') == 12);
+	assert(capture.find("365,11196,") != capture.npos && capture.find(",4179,5120,") != capture.npos);
+	assert(capture.find(";458,11448,") < capture.find(";479,11456,"));
+	assert(capture.find(";479,11456,") != capture.npos);
+	std::cout << capture << '\n';
+	// A new game, pause or lifecycle change must not import a stale wait.
+	interrupted_game = detector{};
+	run.waits = 31;
+	run.work.used_mib = 1142;
+	run.poll_seconds = run.longest_seconds = 0;
+	run.longest_stage = poll_stage::none;
+	interrupted_game.tick(0, run, true, false);
+	assert(interrupted_game.checkpoint()[12] == 0 && interrupted_game.peak_memory[7] == 0);
+	run.transitions = 3;
+	interrupted_game.tick(1, run, false, false);
+	assert(interrupted_game.checkpoint()[12] == 0);
+	run.waits = 0;
+	interrupted_game.tick(2, run, false, false);
+	const auto clean = encode(event::interrupted, id, "0.1.35.98", 0, 0, interrupted_game);
+	assert(valid(clean) && clean.find("4179,5120") == clean.npos);
 }

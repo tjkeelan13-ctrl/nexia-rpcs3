@@ -1711,6 +1711,8 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 #ifdef RPCS3_UWP
 	m_uwp_sampler_checks = {};
 	m_uwp_geometry = {};
+	m_uwp_graphics.previous_stream = false;
+	m_uwp_graphics.submitted();
 #endif
 	m_vertex_layout.set_context(ctx);
 	m_shader_interpreter.set_context(ctx);
@@ -1760,6 +1762,8 @@ void VKGSRender::on_release_context_resources(rsx::context* ctx)
 			m_uwp_graphics.large_uploads, m_uwp_graphics.upload_splits);
 	if (m_uwp_graphics.combined_splits)
 		rsx_log.notice("UWP texture: %u early submissions from grouped small uploads", m_uwp_graphics.combined_splits);
+	if (m_uwp_graphics.mixed_splits)
+		rsx_log.notice("UWP texture: %u early submissions from mixed draw and upload batches", m_uwp_graphics.mixed_splits);
 	if (m_uwp_graphics.upload_splits)
 		rsx_log.notice("UWP texture: %u submissions included plain uploads, %u included swaps, %u without pending draws",
 			m_uwp_graphics.plain_splits, m_uwp_graphics.swap_splits, m_uwp_graphics.before_draw_splits);
@@ -3112,15 +3116,22 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 	// Only split completed draws at a pass boundary. Keep the normal
 	// submission path, including DMA ordering, label releases and fences.
 	m_uwp_graphics.check_recording(m_current_command_buffer->uwp_recording_id);
+	const bool mixed = m_uwp_graphics.mixed_candidate() && m_current_frame && !m_current_frame->swap_command_buffer &&
+		m_uwp_geometry.same_recording(m_current_command_buffer->uwp_recording_id) && !m_uwp_geometry.feedback &&
+		!m_ctx->cond_render.hw_cond_active && !m_flush_requests.pending() && !(m_queue_status & flush_queue_state::deadlock) &&
+		m_current_command_buffer->is_recording() && !(m_current_command_buffer->flags & vk::command_buffer::cb_load_occluson_task) &&
+		uwp_pacing::active.load(std::memory_order_relaxed) && !RSX(m_ctx)->capture_current_frame;
 	if (!m_uwp_graphics.pending && m_uwp_graphics.upload_ready(true))
 	{
 		uwp_try_submit_uploads();
 	}
-	else if (m_draw_fbo && !layout.ignore_change && (m_uwp_graphics.active() || m_uwp_graphics.upload_ready()) &&
+	else if (m_draw_fbo && !layout.ignore_change && (m_uwp_graphics.active() || mixed || m_uwp_graphics.upload_ready()) &&
 		!m_occlusion_query_active && !vk::is_uninterruptible() && !(m_queue_status & flush_queue_state::flushing) &&
 		!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
 			vk::command_buffer::cb_has_conditional_render | vk::command_buffer::cb_has_dma_transfer)) &&
-		(m_uwp_graphics.at_upload_boundary() || m_uwp_graphics.at_target_change(get_system_time())))
+		(m_uwp_graphics.at_upload_boundary() ||
+			(mixed && m_uwp_graphics.at_mixed_boundary(m_current_command_buffer->uwp_recording_id, m_uwp_geometry.draws)) ||
+			m_uwp_graphics.at_target_change(get_system_time())))
 	{
 		flush_command_queue();
 	}

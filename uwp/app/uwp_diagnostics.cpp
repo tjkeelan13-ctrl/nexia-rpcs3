@@ -55,6 +55,25 @@ namespace uwp_diagnostics
 		number cursor{}, perf_cursor{};
 		progress (*read_work)() = nullptr;
 
+		// Auto-reset events retain a wake across the gap between polling
+		// and waiting. Created once, owned by the lifetime of the workers.
+		// If creation fails the original timed poll and uploader take over.
+		constinit std::atomic<HANDLE> fatal_signal{};
+		static_assert(std::atomic<HANDLE>::is_always_lock_free);
+		HANDLE urgent_signal{};
+		number newest_terminal{}; // queue_mutex
+
+		void wait_or_poll(HANDLE signal, DWORD timeout)
+		{
+			if (!signal || WaitForSingleObjectEx(signal, timeout, FALSE) == WAIT_FAILED)
+				std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+		}
+
+		void wake_terminal()
+		{
+			if (urgent_signal) SetEvent(urgent_signal);
+		}
+
 		std::string random_id()
 		{
 			unsigned char bytes[16]{};
@@ -191,7 +210,8 @@ namespace uwp_diagnostics
 
 		// Extract counters from at most the final 4 MiB of this session's log.
 		// Never open a saved game log belonging to an earlier pairing.
-		std::string log_payload(const log_request& job, const std::string& path, std::string_view version)
+		std::string log_payload(const log_request& job, const std::string& path, std::string_view version,
+			terminal_evidence* recovered = nullptr)
 		{
 			constexpr u64 limit = 4 * 1024 * 1024;
 			if (job.end <= job.start) return {};
@@ -208,6 +228,7 @@ namespace uwp_diagnostics
 				lines.remove_prefix(end + 1);
 			}
 			// No general text, paths, IDs, addresses or chat reach the queue.
+			if (recovered) *recovered = recover_first_fatal(lines);
 			const auto csv = uwp_log_upload::csv(lines, job.exit);
 			return uwp_trace_upload::encode(job.id, version, csv, uwp_trace_upload::format::log_v1);
 		}
@@ -222,7 +243,9 @@ namespace uwp_diagnostics
 			}
 			// Let the normal log writer drain without forcing a gameplay disk sync.
 			// Exit follows sync_all, so earlier captures may be sealed immediately.
-			log_requests.push_back({id, log_begin, 0, exit, clock_type::now() + (exit ? 0ms : 100ms)});
+			log_request job{id, log_begin, 0, exit, clock_type::now() + (exit ? 0ms : 100ms)};
+			if (exit) log_requests.push_front(std::move(job));
+			else log_requests.push_back(std::move(job));
 		}
 
 		// Read from an open handle. Directory metadata may lag an open
@@ -373,6 +396,7 @@ namespace uwp_diagnostics
 				notice = "Could not save a report. Check local storage.";
 				return false;
 			}
+			if (priority_report(body)) newest_terminal = cursor;
 			cursor = (cursor + 1) % slots;
 			save(folder + "last.txt", body);
 			if (!incident_version(body).empty())
@@ -383,13 +407,14 @@ namespace uwp_diagnostics
 			}
 			notice = enabled ? "Report queued." : "Report saved on this Xbox.";
 			wake = true;
+			if (priority_report(body)) wake_terminal();
 			return true;
 		}
 
 		// Startup only, before any threads are started. Consent is recorded
 		// at game boot and revoked on disconnect, pairing change or normal
 		// exit. Never scan RPCS3.game.log for a detailed capture.
-		void recover_counters(const std::string& config, bool rotated, std::string_view checkpoint)
+		void recover_counters(const std::string& config, bool rotated, std::string_view checkpoint, terminal_evidence& evidence)
 		{
 			const auto bookmark = tail(folder + "active-log.txt", 64);
 			if (!clear_bookmark() || !enabled || !rotated || config.empty()) return;
@@ -411,7 +436,7 @@ namespace uwp_diagnostics
 			const auto rest = std::string_view(prefix).substr(after);
 			const auto newline = rest.starts_with("\r\n") ? 2 : rest.starts_with("\n") ? 1 : 0;
 			if (!newline) return;
-			const auto body = log_payload({id, *offset + after + newline, end, true}, path, incident_version(checkpoint));
+			const auto body = log_payload({id, *offset + after + newline, end, true}, path, incident_version(checkpoint), &evidence);
 			if (!body.empty()) save_detail_locked(body, true);
 		}
 
@@ -421,7 +446,8 @@ namespace uwp_diagnostics
 		{
 			const auto marker = folder + "active.txt";
 			const auto checkpoint = tail(marker, 4096);
-			recover_counters(config, rotated.core, checkpoint);
+			terminal_evidence evidence{};
+			recover_counters(config, rotated.core, checkpoint, evidence);
 			if (valid(checkpoint) && checkpoint.front() == '4')
 			{
 				// Preserve the last live sample even if the console terminated us without a callback.
@@ -430,7 +456,13 @@ namespace uwp_diagnostics
 					rotated.core ? tail(config + "RPCS3.prev.log", 256 * 1024, true) : std::string{},
 					rotated.mesa ? tail(local + "mesa.prev.log", 64 * 1024, true) : std::string{},
 					guard);
-				const bool incident_saved = enqueue(with_faults(checkpoint, extra, read_native_fault(guard)));
+				// If the OS stopped us after the failure slot was committed
+				// but before its companion log was sealed, never let a weaker
+				// interruption claim the same ID before the actual fatal.
+				const bool committed = valid(latest_incident) && latest_incident.front() == '3' &&
+					latest_incident.compare(2, 32, checkpoint, 2, 32) == 0;
+				const bool incident_saved = committed || enqueue(with_faults(checkpoint, extra | evidence.bits,
+					read_native_fault(guard), evidence.spu_bits));
 				bool gameplay_saved = true;
 				{
 					std::lock_guard lock(queue_mutex);
@@ -575,8 +607,62 @@ namespace uwp_diagnostics
 			}
 		}
 
-		// Network timeouts never block a checkpoint or the emulator. Check that the file still
-		// holds the acknowledged event before removing it, since the ring may have wrapped.
+		// Separate HTTP lanes keep a first fatal report out of the normal
+		// retry interval and out of any in-flight 15 s trace transaction.
+		// Never hold a lock during HTTP, and recheck the pairing and slot
+		// after a request in case a user disconnected or the ring wrapped.
+		void deliver_reports(bool urgent)
+		{
+			number first{};
+			{
+				std::lock_guard lock(queue_mutex);
+				if (!enabled || suspended) return;
+				if (urgent) first = newest_terminal;
+			}
+			for (number n = 0; n < (urgent ? slots : slots + performance_slots); ++n)
+			{
+				const number i = urgent ? (first + slots - n) % slots : n;
+				std::string key, body;
+				{
+					std::lock_guard lock(queue_mutex);
+					if (!enabled || suspended) return;
+					body = tail(slot(i), 4096);
+					if (!valid(body) || (urgent_signal && priority_report(body) != urgent)) continue;
+					key = token;
+				}
+				std::string response;
+				const long http = post("report", body, key, response);
+				std::lock_guard lock(queue_mutex);
+				if (token != key || !enabled) return;
+				if (http == 200 && response == "saved")
+				{
+					if (tail(slot(i), 4096) == body) fs::remove_file(slot(i));
+					if (body == latest_incident && !incident_version(body).empty())
+					{
+						acknowledged_incident = body;
+						save(folder + "last-incident-ack.txt", body);
+						refresh_incident_notice_locked();
+					}
+					notice = "Last report delivered.";
+					continue;
+				}
+				if (http == 401) pairing_expired_locked();
+				else notice = "Delivery pending. Retrying automatically.";
+				return;
+			}
+		}
+
+		[[noreturn]] void terminal_uploader()
+		{
+			// Also retry persisted failures at startup, including a launch
+			// terminated between committing a report and receiving the ACK.
+			for (;;)
+			{
+				deliver_reports(true);
+				wait_or_poll(urgent_signal, suspended ? 1000u : 60000u);
+			}
+		}
+
 		[[noreturn]] void uploader()
 		{
 			auto next = clock_type::now();
@@ -585,53 +671,22 @@ namespace uwp_diagnostics
 			{
 				std::this_thread::sleep_for(1s);
 				if (!enabled || suspended) continue;
-				// Detail delivery has its own backoff. Acknowledging a trace must
-				// not leave its companion log waiting for the next minute tick.
-				if (!wake.exchange(false) && clock_type::now() < next)
+				if (wake.exchange(false) || clock_type::now() >= next)
 				{
-					upload_detail(next_trace);
-					continue;
-				}
-				next = clock_type::now() + 1min;
-				for (number i = 0; i < slots + performance_slots; ++i)
-				{
-					std::string key, body;
-					{
-						std::lock_guard lock(queue_mutex);
-						if (!enabled || suspended) break;
-						key = token;
-						body = tail(slot(i), 4096);
-					}
-					if (!valid(body)) continue;
-					std::string response;
-					const long http = post("report", body, key, response);
-					std::lock_guard lock(queue_mutex);
-					if (token != key) break;
-					if (http == 200 && response == "saved")
-					{
-						if (tail(slot(i), 4096) == body) fs::remove_file(slot(i));
-						if (!incident_version(body).empty())
-						{
-							acknowledged_incident = body;
-							save(folder + "last-incident-ack.txt", body);
-							refresh_incident_notice_locked();
-						}
-						notice = "Last report delivered.";
-						continue;
-					}
-					if (http == 401) pairing_expired_locked();
-					else notice = "Delivery pending. Retrying automatically.";
-					break;
+					next = clock_type::now() + 1min;
+					deliver_reports(false);
 				}
 				upload_detail(next_trace);
 			}
 		}
 
-		observation observe(number frame_base, number compile_base, number link_base)
+		observation observe(number frame_base, number compile_base, number link_base, const progress* prior = nullptr)
 		{
 			// The memory probe can enter WinRT. Sample all the live atomics
 			// afterwards so a delayed probe cannot mix old and new activity.
-			const auto memory = read_work();
+			// A fatal wake must not block on another call into WinRT. Use
+			// the previous poll's memory and work totals for this session.
+			const auto memory = prior ? *prior : read_work();
 			observation current{frames - frame_base, main_loop, ui, presents, compiled - compile_base, linked - link_base,
 				waiting, compiling, rsx_pending.exchange(0), memory, spu_cached, spu_built, spu_queued, spu_optimized,
 				video_packets, video_decoded, video_output, video_errors, uwp_rsx::active_waits(),
@@ -648,6 +703,7 @@ namespace uwp_diagnostics
 		[[noreturn]] void monitor()
 		{
 			RoInitialize(RO_INIT_MULTITHREADED);
+			const auto signal = fatal_signal.load(std::memory_order_acquire);
 			const auto marker = folder + "active.txt";
 			number seen = 0, base = 0, built = 0, loaded = 0, last_write = 0, last_gameplay = 0;
 			bool tracking = false, held = false;
@@ -657,17 +713,18 @@ namespace uwp_diagnostics
 			while (true)
 			{
 				timer.mark(poll_stage::other);
-				std::this_thread::sleep_for(500ms);
+				wait_or_poll(signal, 500);
 				timer.mark(poll_stage::sleep);
-				if (enabled && !suspended) capture_log();
+				if (enabled && !suspended && ((d.failed && seen == generation) ||
+					(!(flags.load() & fatal) && !native_failure.load()))) capture_log();
 				timer.mark(poll_stage::log);
 				std::unique_lock session_guard(session_mutex);
 				timer.mark(poll_stage::session);
-				if (enabled) queue_gameplay(d.last.work);
-				timer.mark(poll_stage::gameplay);
 				const number session = generation;
 				if (active && native_failure.load(std::memory_order_relaxed)) flags.fetch_or(fatal);
 				const bool crash = (flags.load() & fatal) != 0;
+				if (enabled && !crash) queue_gameplay(d.last.work);
+				timer.mark(poll_stage::gameplay);
 				if (!active && !crash)
 				{
 					if (tracking) fs::remove_file(marker);
@@ -685,20 +742,20 @@ namespace uwp_diagnostics
 					loaded = linked;
 					last_write = last_gameplay = 0;
 					held = false;
-					d = detector(observe(base, built, loaded));
+					d = crash ? detector{} : detector(observe(base, built, loaded));
 				}
 				if (!tracking || d.failed) continue;
 				const bool hold = paused || suspended;
-				auto current = observe(base, built, loaded);
+				auto current = observe(base, built, loaded, crash ? &d.last.work : nullptr);
 				timer.mark(poll_stage::probe);
 				current.finish_poll(timer, first || hold || held);
 				const auto elapsed = static_cast<number>(std::chrono::duration_cast<std::chrono::seconds>(timer.cursor - start).count());
-				if (!hold && enabled) uwp_gameplay::reports.sample_memory(current.work.used_mib);
+				if (!hold && enabled && !crash) uwp_gameplay::reports.sample_memory(current.work.used_mib);
 				const bool transition = d.last.transitions != current.transitions;
 				const bool video_started = !d.last.packets && current.packets;
 				const bool error_seen = d.last.errors != current.errors;
 				const auto kind = d.tick(elapsed, current, hold || held, crash);
-				if (enabled && active)
+				if (enabled && active && !crash)
 				{
 					startup_snapshot();
 					const auto row = reports.tick(current, base + current.frame - reports.frame_base, hold || held, flags.load());
@@ -709,21 +766,25 @@ namespace uwp_diagnostics
 				if (session != generation) continue;
 				if (kind == event::failure)
 				{
-					checkpoint_gameplay(current.work, true);
 					// The terminal report, boot counters and bounded log use the
 					// same launch ID. Nonterminal events keep independent IDs.
 					const auto id = active_id.empty() ? random_id() : active_id;
 					failure_saved = enqueue(encode(kind, id, RPCS3_XBOX_VERSION, flags, gpu_error, d));
-					if (failure_saved)
-						fs::remove_file(marker);
-					else
+					if (!failure_saved)
 						save(marker, encode(event::interrupted, id, RPCS3_XBOX_VERSION, flags, gpu_error, d));
+					// Only after committing the urgent incident touch other
+					// queues. No HTTP or file activity on the failing thread.
+					if (enabled) queue_gameplay(current.work);
+					checkpoint_gameplay(current.work, true);
+					if (active) startup_snapshot();
 					// A fatal screen can remain open forever without on_stop.
 					// Seal once and drain on this monitor outside the session
 					// lock. The fatal listener never touches storage or HTTP.
 					queue_exit_log();
 					session_guard.unlock();
 					capture_log();
+					session_guard.lock();
+					if (session == generation && failure_saved) fs::remove_file(marker);
 					continue;
 				}
 				if (kind != event::none)
@@ -772,9 +833,13 @@ namespace uwp_diagnostics
 			// Never transfer reports from a previous pairing to a new owner.
 			clear_details_locked();
 		}
+		constexpr DWORD access = EVENT_MODIFY_STATE | SYNCHRONIZE;
+		fatal_signal.store(CreateEventExW(nullptr, nullptr, 0, access), std::memory_order_release);
+		urgent_signal = CreateEventExW(nullptr, nullptr, 0, access);
 		recover(local, config, rotated);
 		started = true;
 		std::thread(monitor).detach();
+		if (urgent_signal) std::thread(terminal_uploader).detach();
 		std::thread(uploader).detach();
 	}
 
@@ -880,12 +945,18 @@ namespace uwp_diagnostics
 		}
 	}
 
+	void wake_fatal_monitor() noexcept
+	{
+		if (const auto signal = fatal_signal.load(std::memory_order_acquire)) SetEvent(signal);
+	}
+
 	void signal_fatal(std::string_view channel, std::string_view message, std::string_view prefix)
 	{
 		if (!active) return;
 		const auto detail = spu_failure_context(message, prefix);
 		if (detail) fatal_detail.fetch_or(detail);
-		flags.fetch_or(fatal | classify(channel) | classify(message) | (detail ? spu : 0u));
+		record_fatal(channel, message, prefix, detail);
+		wake_fatal_monitor();
 	}
 
 	bool paired() { return enabled; }
@@ -920,6 +991,7 @@ namespace uwp_diagnostics
 		pending_details = true;
 		retry_details = true;
 		wake = true;
+		wake_terminal();
 	}
 
 	std::string pair(std::string code)
@@ -938,6 +1010,7 @@ namespace uwp_diagnostics
 			if (!save(folder + "pairing", result)) return "Could not save the pairing. Check local storage.";
 			token = result;
 			enabled = true;
+			wake_terminal();
 			notice = "Paired.";
 		}
 		if (!enqueue(encode(event::test, random_id(), RPCS3_XBOX_VERSION, 0, 0, detector{})))

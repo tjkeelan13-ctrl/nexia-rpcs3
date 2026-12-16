@@ -1458,7 +1458,15 @@ void cell_audio_thread::operator()()
 					limited = m_dynamic_period < period;
 					m_dynamic_period = period;
 				}
-				else if (cfg.uwp_lbp_media) uwp_pacing::update_audio(0, false);
+				else if (cfg.uwp_lbp_media)
+				{
+					// A single polling port can also have a late producer.
+					// Use the existing bounded worker hint only for an
+					// actual hole with a recently audible writer.
+					const bool help = m_uwp_polling && (at_risk & m_uwp_missing_mask) &&
+						!m_uwp_near_wrap && !m_uwp_queue_pressure;
+					uwp_pacing::update_audio(help ? get_system_time() : 0, help);
+				}
 				// Do not advance a new hole or an in-progress write early.
 				if (m_dynamic_period < cfg.audio_block_period &&
 					(m_uwp_queue_pressure || (untouched && !dormant) || in_progress || incomplete))
@@ -1602,6 +1610,18 @@ void cell_audio_thread::operator()()
 					}
 				}
 				if (untouched < before) ++uwp_audio::totals.unmarked;
+			}
+			// No MIX listener or other playing port depends on our advance.
+			// Try one short recheck after the unmarked-sample rescue. The
+			// existing writer history backs off after an unsuccessful hold.
+			if (cfg.uwp_lbp_media && m_uwp_polling && !media.active && !g_cfg.audio.disable_sampling_skip &&
+				untouched && !in_progress && writers.check_single(get_system_time(), ringbuffer->get_enqueued_playtime(),
+					m_uwp_open_mask, m_uwp_missing_mask, m_uwp_ahead, m_uwp_queue_pressure || m_uwp_near_wrap,
+					uwp_pacing::signal_pending(), uwp_continuity::totals))
+			{
+				uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_writer, [] { return get_system_time(); });
+				thread_ctrl::wait_for(500);
+				continue;
 			}
 			// A write can resume just after a long scheduling interruption.
 			// The elapsed time since the last MIX is not the time this
@@ -1992,6 +2012,7 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 		// Attribute activity by active port order, without storing samples.
 		const bool other = ordinal++ != 0;
 		bool has_audio = false, center_used = false;
+		bool sides = false, bass = false, other_channels = false, muted_input = false;
 		const auto param = port.level_set.load();
 		auto step_volume = [master_volume, &m, param, increment = param.inc](audio_port& channel) mutable
 		{
@@ -2035,6 +2056,7 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 			{
 				const float clean = uwp_audio::finite_sample(sample);
 				has_audio |= std::abs(clean) > 0.0001f;
+				if (m == 0.f && !muted_input) muted_input = std::abs(uwp_audio::finite_sample(value)) > 0.0001f;
 				return clean;
 			}
 #endif
@@ -2069,6 +2091,14 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 				const float rear_right = scaled(buf[in + 7]);
 
 #ifdef RPCS3_UWP
+				if (cfg.uwp_lbp_media)
+				{
+					if (!sides) sides = std::abs(side_left) > 0.0001f || std::abs(side_right) > 0.0001f ||
+						std::abs(rear_left) > 0.0001f || std::abs(rear_right) > 0.0001f;
+					if (!bass) bass = std::abs(low_freq) > 0.0001f;
+					if (!other_channels) other_channels = sides || std::abs(left) > 0.0001f ||
+						std::abs(right) > 0.0001f || std::abs(center) > 0.0001f;
+				}
 				if constexpr (out_channels == 2 && downmix != AudioChannelCnt::STEREO)
 				{
 					if (cfg.uwp_lbp_media)
@@ -2161,6 +2191,14 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 		if (cfg.uwp_lbp_media)
 		{
 			if (center_used) ++uwp_audio::totals.center_blocks;
+			if (port.num_channels == 8 && !(m_uwp_missing_mask & (1u << port.number)))
+			{
+				++uwp_audio::totals.surround_ports;
+				if (sides) ++uwp_audio::totals.side_sound;
+				if (bass) ++uwp_audio::totals.bass_sound;
+				if (bass && !other_channels) ++uwp_audio::totals.bass_only;
+			}
+			if (muted_input && !has_audio) ++uwp_audio::totals.muted_sound;
 			if (has_audio)
 			{
 				m_uwp_sound_mask |= 1u << port.number;

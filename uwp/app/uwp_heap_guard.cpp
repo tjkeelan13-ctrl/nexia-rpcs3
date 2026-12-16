@@ -141,9 +141,12 @@ extern "C" void uwp_record_native_fault(const EXCEPTION_RECORD* record) noexcept
 		std::uint32_t unset = 0;
 		if (!uwp_diagnostics::native_failure.compare_exchange_strong(unset, category)) return;
 		const HANDLE log = s_log.load();
-		if (!log || log == INVALID_HANDLE_VALUE) return;
-		DWORD written;
-		WriteFile(log, line, static_cast<DWORD>(sizeof(line) - 1), &written, nullptr);
+		if (log && log != INVALID_HANDLE_VALUE)
+		{
+			DWORD written;
+			WriteFile(log, line, static_cast<DWORD>(sizeof(line) - 1), &written, nullptr);
+		}
+		uwp_diagnostics::wake_fatal_monitor();
 	};
 	switch (record->ExceptionCode)
 	{

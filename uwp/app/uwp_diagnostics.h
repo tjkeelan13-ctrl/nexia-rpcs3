@@ -80,7 +80,18 @@ namespace uwp_diagnostics
 		cert_io = 1u << 18, cert_no_buffer = 1u << 19, cert_short = 1u << 20, cert_address = 1u << 21
 	};
 	constexpr std::uint32_t certificate_mask = 0xffu << 14;
-	constexpr std::uint32_t report_mask = certificate_mask | ((1u << 14) - 1);
+	constexpr std::uint32_t report_mask = 0x7fff'ffffu;
+
+	// The server treats repeated incident IDs as one event. The two send
+	// paths must still never race one another to read or delete a slot.
+	inline constexpr bool priority_report(std::string_view body) noexcept
+	{
+		return body.starts_with("3|") || body.starts_with("4|");
+	}
+
+	// The exception filter stores a fixed category and its recovery marker
+	// before notifying the existing monitor. No wait or allocation here.
+	void wake_fatal_monitor() noexcept;
 
 	struct progress
 	{

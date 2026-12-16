@@ -44,16 +44,22 @@ namespace
 		int modules[2] = {-1, -1};
 		stage vertex{first, order, 'V', 12}, fragment{first, order, 'F', 34};
 		// Two different shaders can hash to the same non-recursive mutex.
-		uwp_work::compile_draw_stages(vertex, fragment, modules);
+		assert(uwp_work::compile_draw_stages(vertex, fragment, modules));
 		assert((order == std::vector<char>{'V', 'F'}));
 		assert(modules[0] == 12 && modules[1] == 34);
 
-		// A null result is a completed attempt, never a reason to compile twice.
+		// A failed attempt cannot publish a pair or start a second stage.
 		order.clear();
 		vertex.result = 0;
-		uwp_work::compile_draw_stages(vertex, fragment, modules);
+		assert(!uwp_work::compile_draw_stages(vertex, fragment, modules));
+		assert((order == std::vector<char>{'V'}));
+		assert(!modules[0]);
+		order.clear();
+		vertex.result = 12;
+		fragment.result = 0;
+		assert(!uwp_work::compile_draw_stages(vertex, fragment, modules));
 		assert((order == std::vector<char>{'V', 'F'}));
-		assert(modules[0] == 0 && modules[1] == 34);
+		assert(modules[0] == 12 && !modules[1]);
 
 		// Hold the vertex lock until the independent stage has made progress.
 		order.clear();
@@ -61,13 +67,22 @@ namespace
 		std::atomic<bool> done{};
 		stage independent{second, order, 'F', 78, &done};
 		std::unique_lock busy(first);
-		std::thread worker([&] { uwp_work::compile_draw_stages(vertex, independent, modules); });
+		std::thread worker([&] { assert(uwp_work::compile_draw_stages(vertex, independent, modules)); });
 		const auto timeout = std::chrono::steady_clock::now() + std::chrono::seconds(5);
 		while (!done.load() && std::chrono::steady_clock::now() < timeout) std::this_thread::yield();
 		busy.unlock();
 		worker.join();
 		assert((order == std::vector<char>{'F', 'V'}));
 		assert(modules[0] == 56 && modules[1] == 78);
+
+		// A failed fragment should not block on the occupied vertex stripe.
+		order.clear();
+		independent.result = 0;
+		busy.lock();
+		std::thread rejected([&] { assert(!uwp_work::compile_draw_stages(vertex, independent, modules)); });
+		rejected.join();
+		busy.unlock();
+		assert((order == std::vector<char>{'F'}));
 	}
 }
 

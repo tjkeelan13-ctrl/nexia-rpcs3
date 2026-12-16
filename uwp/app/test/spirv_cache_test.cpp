@@ -183,6 +183,15 @@ namespace
 		assert(pack.resolve(0, "valid", words, translate, ok, &first));
 		assert(first && *first == module(0));
 
+		// Device loss and memory pressure must preserve the warm entry.
+		const auto invalid = spirv_invalid.load(), misses = spirv_misses.load();
+		unsigned failed = 0;
+		assert(!pack.resolve(0, "valid", words, [] { assert(false); return false; },
+			[&] { ++failed; return false; }, &second, [] { return false; }));
+		assert(failed == 1 && !second && spirv_invalid == invalid && spirv_misses == misses);
+		assert(pack.resolve(0, "valid", words, [] { return false; }, ok, &second));
+		assert(first == second);
+
 		// Rejection drops the cache reference only. Existing shader and
 		// replacement keep independent immutable modules.
 		unsigned tries = 0;

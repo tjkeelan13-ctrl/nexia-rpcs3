@@ -18,11 +18,14 @@ namespace uwp_work
 	// owns it, prepare this draw's fragment stage before waiting. Each
 	// call releases its own lock, even when both stages use the same stripe.
 	template <typename Shader, typename Module>
-	void compile_draw_stages(Shader& vertex, Shader& fragment, Module (&modules)[2])
+	bool compile_draw_stages(Shader& vertex, Shader& fragment, Module (&modules)[2])
 	{
 		const bool attempted = vertex.try_compile_once(modules[0]);
+		if (attempted && !modules[0]) return false;
 		modules[1] = fragment.compile_once();
+		if (!modules[1]) return false;
 		if (!attempted) modules[0] = vertex.compile_once();
+		return modules[0] != Module{};
 	}
 
 	// A publication is only a hint to retry the real lookup. Never retain a

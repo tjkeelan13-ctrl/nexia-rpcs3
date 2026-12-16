@@ -249,8 +249,23 @@ namespace uwp_continuity
 			watched &= ~started;
 		}
 
+		// A lone index-driven producer can return a whole batch just after
+		// a stall. Do not advance through the first missing block until
+		// it has had a bounded chance to finish. Never wait for a stream
+		// that needs a MIX event, a ready successor or a shallow queue.
+		bool check_single(us now, us queued, word active, word holes, word ahead, bool pressure_now,
+			bool pending, counters& stats)
+		{
+			if (!active || (active & (active - 1)) || holes != active || queued < 65'000 ||
+				pressure_now || (active & ahead)) return false;
+			// The first miss determines the deadline. Further calls can
+			// only shorten it. Budget one 10 ms device callback at most.
+			return check(now, queued, active, holes, ahead, false, pending, stats, true, now + 10'000, true);
+		}
+
 		bool check(us now, us queued, word active, word holes, word ahead, bool pressure_now,
-			bool pending, counters& stats, bool index_driven = false, us dependency_deadline = 0)
+			bool pending, counters& stats, bool index_driven = false, us dependency_deadline = 0,
+			bool single = false)
 		{
 			// Keep two complete 10 ms device callbacks and a guest block.
 			// Recheck actual consumption instead of assuming the next
@@ -278,9 +293,11 @@ namespace uwp_continuity
 					// A subsequent phrase can arrive just after its deadline.
 					// Only probe an actual hole following a steady writer that
 					// has carried sound. Never wait for written silence itself.
+					if (single && h.complete < 8) continue;
 					if (!h.recent)
 					{
-						if (index_driven && h.onset_armed && h.complete >= 8 && previous && !(holes & previous))
+						if (index_driven && h.onset_armed && h.complete >= 8 &&
+							(single || (previous && !(holes & previous))))
 							possible_start |= bit;
 						continue;
 					}

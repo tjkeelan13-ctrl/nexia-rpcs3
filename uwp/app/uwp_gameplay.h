@@ -19,8 +19,8 @@ namespace uwp_gameplay
 	inline constexpr unsigned series = 156 + uwp_continuity::size;
 	inline constexpr unsigned scheduling = series + 6 * 4;
 	inline constexpr unsigned scene = scheduling + uwp_pacing::measure_count;
-	using row = std::array<word, scene + 104>;
-	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 360);
+	using row = std::array<word, scene + 109>;
+	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 365);
 	static_assert(11 * row{}.size() + 80 <= 4096); // Every uint32 at maximum width.
 
 	struct scene_sample
@@ -61,6 +61,7 @@ namespace uwp_gameplay
 		word stamp_exits{}, short_monitors{}, late_timers{};
 		word media_ticks{}, multi_ticks{}, media_limited{}, center_blocks{};
 		word primary_sound{}, other_sound{}, other_written{}, other_muted{};
+		word surround_ports{}, side_sound{}, bass_sound{}, bass_only{}, muted_sound{};
 		word pcm_ready{}, pcm_taken{}, pcm_errors{}, pcm_empty{};
 		word video_decoded{}, video_output{}, extra_checks{}, extra_hits{};
 		uwp_continuity::readings sound{};
@@ -90,6 +91,8 @@ namespace uwp_gameplay
 			uwp_pacing::short_monitors.load(), uwp_pacing::late_timers.load(),
 			a.media_ticks.load(), a.multi_ticks.load(), a.media_limited.load(), a.center_blocks.load(),
 			a.primary_sound.load(), a.other_sound.load(), a.other_written.load(), a.other_muted.load(),
+			a.surround_ports.load(std::memory_order_relaxed), a.side_sound.load(std::memory_order_relaxed), a.bass_sound.load(std::memory_order_relaxed),
+			a.bass_only.load(std::memory_order_relaxed), a.muted_sound.load(std::memory_order_relaxed),
 			a.pcm_ready.load(), a.pcm_taken.load(), a.pcm_errors.load(), a.pcm_empty.load(),
 			uwp_diagnostics::video_decoded.load(), uwp_diagnostics::video_output.load(),
 			uwp_pacing::extra_checks.load(), uwp_pacing::extra_hits.load(), uwp_continuity::totals.read(), uwp_pacing::read_measures(),
@@ -406,6 +409,11 @@ namespace uwp_gameplay
 			data[145] += narrow(delta(now.other_sound, prev.other_sound));
 			data[146] += narrow(delta(now.other_written, prev.other_written));
 			data[147] += narrow(delta(now.other_muted, prev.other_muted));
+			data[360] += narrow(delta(now.surround_ports, prev.surround_ports));
+			data[361] += narrow(delta(now.side_sound, prev.side_sound));
+			data[362] += narrow(delta(now.bass_sound, prev.bass_sound));
+			data[363] += narrow(delta(now.bass_only, prev.bass_only));
+			data[364] += narrow(delta(now.muted_sound, prev.muted_sound));
 			data[148] += narrow(delta(now.pcm_ready, prev.pcm_ready));
 			data[149] += narrow(delta(now.pcm_taken, prev.pcm_taken));
 			data[150] += narrow(delta(now.pcm_errors, prev.pcm_errors));
