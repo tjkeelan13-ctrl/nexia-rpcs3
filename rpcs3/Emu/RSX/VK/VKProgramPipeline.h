@@ -129,6 +129,8 @@ namespace vk
 #ifdef RPCS3_UWP
 			// compile() once, from any thread (a pipeline compiler thread for deferred shaders).
 			VkShaderModule compile_once();
+			// False means the lock was busy. A failed compile still counts as an attempt.
+			bool try_compile_once(VkShaderModule& module);
 #endif
 
 			void destroy();

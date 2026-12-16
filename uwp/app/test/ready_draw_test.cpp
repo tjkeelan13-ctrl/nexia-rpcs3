@@ -1,9 +1,79 @@
 #include "uwp_ready_draw.h"
 #include <cassert>
+#include <chrono>
 #include <map>
+#include <mutex>
+#include <vector>
+
+namespace
+{
+	struct stage
+	{
+		std::mutex& stripe;
+		std::vector<char>& order;
+		char name;
+		int result;
+		std::atomic<bool>* done = nullptr;
+
+		int compile()
+		{
+			order.push_back(name);
+			if (done) done->store(true);
+			return result;
+		}
+
+		int compile_once()
+		{
+			std::lock_guard guard(stripe);
+			return compile();
+		}
+
+		bool try_compile_once(int& module)
+		{
+			std::unique_lock guard(stripe, std::try_to_lock);
+			if (!guard) return false;
+			module = compile();
+			return true;
+		}
+	};
+
+	void stage_order()
+	{
+		std::mutex first, second;
+		std::vector<char> order;
+		int modules[2] = {-1, -1};
+		stage vertex{first, order, 'V', 12}, fragment{first, order, 'F', 34};
+		// Two different shaders can hash to the same non-recursive mutex.
+		uwp_work::compile_draw_stages(vertex, fragment, modules);
+		assert((order == std::vector<char>{'V', 'F'}));
+		assert(modules[0] == 12 && modules[1] == 34);
+
+		// A null result is a completed attempt, never a reason to compile twice.
+		order.clear();
+		vertex.result = 0;
+		uwp_work::compile_draw_stages(vertex, fragment, modules);
+		assert((order == std::vector<char>{'V', 'F'}));
+		assert(modules[0] == 0 && modules[1] == 34);
+
+		// Hold the vertex lock until the independent stage has made progress.
+		order.clear();
+		vertex.result = 56;
+		std::atomic<bool> done{};
+		stage independent{second, order, 'F', 78, &done};
+		std::unique_lock busy(first);
+		std::thread worker([&] { uwp_work::compile_draw_stages(vertex, independent, modules); });
+		const auto timeout = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (!done.load() && std::chrono::steady_clock::now() < timeout) std::this_thread::yield();
+		busy.unlock();
+		worker.join();
+		assert((order == std::vector<char>{'F', 'V'}));
+		assert(modules[0] == 56 && modules[1] == 78);
+	}
+}
 
 int main()
 {
+	stage_order();
 	using uwp_work::ready_draw;
 	int yields = 0, checks = 0;
 	std::map<int,int> live;

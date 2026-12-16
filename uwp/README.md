@@ -1104,3 +1104,10 @@ For a console comparison, revisit the pod after the first load, then quit the ga
 - **SPU startup** can fill spare cache space with short blocks previously compiled each time. Larger blocks have priority. The first launch populates new entries for subsequent launches. The reviewed .90 and .91 objects and shader translations remain eligible.
 - **Paired diagnostics** now flag inactive buffer transfers, track skipped input draws, display sources and MLAA status, and distinguish synchronization from presentation delays on frames over 34 through 50 ms. The last gameplay interval goes into the local queue before a clean exit. Only numeric measurements are sent. No screenshots or raw logs are collected.
 - Automated checks cover the data paths. Correct particle direction, the tutorial image and sustained 30 FPS still need Xbox confirmation.
+
+## Xbox beta 0.1.35.93
+
+- **LittleBigPlanet and LittleBigPlanet 2 Special Edition** (BCUS98148 and BCUS98372) can put spare graphics workers to use sooner when several new materials appear together. Automatic mode counts graphics jobs already running as well as those waiting. It keeps the existing worker limits, memory checks, audio handoffs and LBP2 stall protection.
+- Menu-like draws receive priority on their first request, including in LBP2. The renderer recognizes a common draw pattern that can also occur outside Popit. A pipeline still missing across consecutive frames can receive a temporary priority boost even at the end of a short queue. LBP1 keeps its vertex refresh, glass and particle fixes.
+- On Xbox, when another worker is preparing a shared vertex shader, a worker can start its own fragment shader first. The renderer still requires the matching shaders and render state. Resolution, effects, audio settings and existing cache formats are unchanged.
+- Update over .92 in **Game** mode and keep your caches. Check the first Popit open and a new area, then revisit both. Some effects can still appear late while the driver compiles them for the first time. Console timing is unverified.

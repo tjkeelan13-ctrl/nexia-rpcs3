@@ -1684,7 +1684,7 @@ void VKGSRender::on_release_context_resources(rsx::context* ctx)
 
 	const auto resources = res(ctx);
 #ifdef RPCS3_UWP
-	if (const auto& hud = resources->texture_cache.uwp_reflections.hud; hud.enabled && hud.draws)
+	if (const auto& hud = resources->texture_cache.uwp_reflections.hud; hud.draws)
 		rsx_log.notice("UWP HUD: candidate draws=%u skipped for pipeline=%u vertex refreshes=%u bytes=%llu",
 			hud.draws, hud.skipped, hud.refreshed, static_cast<u64>(hud.refreshed_bytes));
 	if (const auto& r = resources->texture_cache.uwp_reflections; r.enabled)
@@ -2197,15 +2197,15 @@ bool VKGSRender::load_program()
 		res()->texture_cache.uwp_writes_input(m_ctx->fb.layout.color_write_enabled);
 	const u32 pair_ctrl = pair.candidate
 		? pair.draw(REGS(m_ctx)->msaa_sample_mask(), REGS(m_ctx)->msaa_alpha_to_coverage_enabled()) : 0;
-	if (glass.hud.enabled)
+	const auto classify_hud = [&]
 	{
-		// Classify before any pipeline fast return. A later draw may reuse the
-		// same shader while changing its textures, blend state or depth mask.
 		const auto& state = m_ctx->draw_state;
 		glass.hud.draw(m_draw_buffers.size() == 1, m_ctx->program.fp_metadata.referenced_textures_mask,
 			(state.blend.enable_mask & 1u) != 0, state.depth_stencil.depth_test_enabled && state.depth_stencil.depth_write_enabled,
 			!pair.wide || uwp_rsx::sample_pair::lanes(pair_ctrl) == 3);
-	}
+	};
+	// LBP1 vertex refresh needs the current state even on a fast return.
+	if (glass.hud.enabled) classify_hud();
 	if ((fp.ctrl & uwp_rsx::sample_pair::bits) != pair_ctrl)
 	{
 		fp.ctrl = (fp.ctrl & ~uwp_rsx::sample_pair::bits) | pair_ctrl;
@@ -2330,6 +2330,9 @@ bool VKGSRender::load_program()
 			!(fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE);
 
 #ifdef RPCS3_UWP
+		// LBP2 only needs the hint when looking up a pipeline. Avoid
+		// classifying draws that reuse the currently bound program.
+		if (glass.hud.queue_only) classify_hud();
 		const uwp_work::ready_draw publication;
 		const auto previous_requests = glass.pipelines.requests;
 		const auto previous_spares = glass.pipelines.spare_jobs;
@@ -2344,7 +2347,7 @@ bool VKGSRender::load_program()
 #ifdef RPCS3_UWP
 			// A matching job may already be queued from another pass.
 			// Give that key the existing priority boost without relinking.
-			, glass.hud.candidate || input_producer, &glass.pipelines
+			, glass.hud.prioritize || input_producer, &glass.pipelines
 #endif
 		);
 
@@ -2436,7 +2439,7 @@ bool VKGSRender::load_program()
 			++uwp_rsx::inputs.producer.skipped;
 			uwp_rsx::inputs.missed.fetch_add(1, std::memory_order_relaxed);
 		}
-		glass.hud.skipped += glass.hud.candidate;
+		glass.hud.skipped += glass.hud.prioritize;
 		if (pair.wide)
 			++glass.pipelines.skipped[uwp_rsx::sample_pair::lanes(pair_ctrl)];
 		else

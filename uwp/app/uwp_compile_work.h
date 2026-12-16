@@ -24,8 +24,8 @@ namespace uwp_work
 		return key ^ (key >> 31);
 	}
 
-	// A score or menu quad may appear only once per frame. Give a repeated
-	// HUD miss the weight of a small batch of scenery. The boost expires
+	// A score or menu quad may appear only once per frame. Give its first
+	// miss the same weight as subsequent misses. The boost expires
 	// with the other fresh demand and cannot take the oldest job's turn.
 	inline constexpr unsigned miss_weight(bool hud) { return hud ? 8u : 1u; }
 
@@ -45,8 +45,8 @@ namespace uwp_work
 	}
 
 	// One RSX producer updates this shared record. No renderer or guest
-	// pointers need to survive a cache lookup. Count the initial placeholder
-	// as one appearance but keep .89's weighting for all subsequent misses.
+	// pointers need to survive a cache lookup. The first frame is remembered
+	// even for unweighted placeholders so an adjacent repeat can be detected.
 	struct draw_demand
 	{
 		std::atomic<std::uint32_t> hits{};
@@ -88,6 +88,37 @@ namespace uwp_work
 	{
 		return lane == 4 ? 6u : lane == 5 ? 12u : lane == cold_lane ? 32u : 1u;
 	}
+
+	// Four occupied compilers and one waiting material can cost an entire
+	// driver compile. Count only this queue's live gameplay claims. The
+	// seventh (deep backlog) helper keeps its original threshold.
+	inline constexpr bool short_burst(unsigned lane, unsigned waiting, unsigned running)
+	{
+		return lane >= 2 && lane <= 5 && waiting && waiting + running > lane;
+	}
+
+	inline constexpr bool wake_helper(unsigned lane, unsigned assigned, unsigned waiting, unsigned running, bool lbp)
+	{
+		if (lbp && short_burst(lane, waiting, running)) return true;
+		if (lane == 2) return assigned >= 2 || waiting >= 3;
+		if (lane == 3) return assigned >= 3 || waiting >= 6;
+		return waiting >= minimum_queue(lane);
+	}
+
+	// One per automatic LBP worker iteration. Register the claim under the
+	// queue lock, before publishing the shorter queue. Release it after the
+	// callback, including on early return. Preload and private jobs never
+	// count towards a burst.
+	class draw_flight
+	{
+		template<typename> friend class draw_queue;
+		std::atomic<unsigned>* count = nullptr;
+	public:
+		draw_flight() = default;
+		draw_flight(const draw_flight&) = delete;
+		draw_flight& operator=(const draw_flight&) = delete;
+		~draw_flight() { if (count) count->fetch_sub(1, std::memory_order_relaxed); }
+	};
 
 	inline constexpr bool assist(unsigned lane, unsigned free_mib, bool pressure = false)
 	{
@@ -187,11 +218,13 @@ namespace uwp_work
 		bool normal = false;
 		std::uint64_t eligible = 0;
 
-		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now)
+		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now,
+			bool persistent = false)
 		{
-			// Boost only visible work still missing after a frame. Waiting
-			// for sixteen jobs missed nearly all short material bursts.
-			normal = !normal && lane == 0 && depth >= 3 && recent >= 2 && age >= 33'333 && now >= eligible;
+			// Even the last item can still be missing on screen. Require
+			// consecutive frame demand for the small-queue exception.
+			normal = !normal && lane == 0 && age >= 33'333 && now >= eligible &&
+				((depth >= 3 && recent >= 2) || persistent);
 		}
 
 		void finished(std::uint64_t now) { eligible = now + 350'000; }
@@ -216,7 +249,7 @@ namespace uwp_work
 		std::uint64_t sequence{};
 		unsigned turn{};
 		std::atomic<unsigned> queued[private_lane]{};
-		std::atomic<unsigned> depth{};
+		std::atomic<unsigned> depth{}, in_flight{};
 		pipeline_activity* const activity = nullptr;
 
 	public:
@@ -225,7 +258,7 @@ namespace uwp_work
 
 		struct stats
 		{
-			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{}, cold_claims{};
+			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{}, cold_claims{}, early_helpers{};
 			std::uint64_t longest_us{};
 		};
 
@@ -238,6 +271,13 @@ namespace uwp_work
 		// the scene has stopped making new pipeline requests.
 		unsigned assigned(unsigned lane) const { return queued[lane].load(std::memory_order_relaxed); }
 		unsigned pending() const { return depth.load(std::memory_order_acquire); }
+		unsigned running() const { return in_flight.load(std::memory_order_relaxed); }
+
+		bool eligible(unsigned lane, unsigned waiting_count, bool lbp) const
+		{
+			return waiting_count >= minimum_queue(lane) ||
+				(lbp && short_burst(lane, waiting_count, running()));
+		}
 
 		template<typename... Args>
 		unsigned submit(unsigned lane, std::uint64_t now, demand misses, Args&&... args)
@@ -259,10 +299,12 @@ namespace uwp_work
 			submit(private_lane, 0, std::move(misses), std::forward<Args>(args)...);
 		}
 
-		std::unique_ptr<Job> take(unsigned lane = private_lane, std::uint64_t now = 0, draw_priority* priority = nullptr)
+		std::unique_ptr<Job> take(unsigned lane = private_lane, std::uint64_t now = 0, draw_priority* priority = nullptr,
+			draw_flight* flight = nullptr)
 		{
 			std::lock_guard guard(lock);
-			if (waiting.size() < minimum_queue(lane)) return {};
+			const auto waiting_count = static_cast<unsigned>(waiting.size());
+			if ((flight && flight->count) || !eligible(lane, waiting_count, flight != nullptr)) return {};
 			auto best = waiting.begin();
 			bool deep = false;
 			unsigned active_hits = 0;
@@ -364,8 +406,16 @@ namespace uwp_work
 			if (age > totals.longest_us) totals.longest_us = age;
 			if (priority)
 			{
-				priority->select(lane, static_cast<unsigned>(waiting.size()), active_hits, age, now);
+				// Include single-item and FIFO turns, which skip the score scan.
+				const bool visible = flight && best->misses->persistent(scene_frame.load(std::memory_order_relaxed));
+				priority->select(lane, waiting_count, active_hits, age, now, visible);
 				totals.promoted += priority->normal;
+			}
+			if (flight)
+			{
+				flight->count = &in_flight;
+				in_flight.fetch_add(1, std::memory_order_relaxed);
+				totals.early_helpers += waiting_count < minimum_queue(lane);
 			}
 			auto job = std::move(best->job);
 			if (sweep == best) ++sweep;

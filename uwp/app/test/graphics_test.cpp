@@ -316,7 +316,7 @@ static void test_hud_streams()
 		r.begin("BCUS98148", true, 100);
 		assert(hud.enabled && !hud.candidate && !hud.refreshed && !hud.draws);
 		hud.draw(true, 8, true, false, true);
-		assert(hud.candidate && hud.draws == 1);
+		assert(hud.candidate && hud.prioritize && !hud.queue_only && hud.draws == 1);
 		cache.old.uv = 12;
 		const auto* cached = cache.find_vertex_range(0x1000, 128);
 		const unsigned current_uv = cached ? cached->uv : 24;
@@ -341,9 +341,28 @@ static void test_hud_streams()
 		assert(cache.find_vertex_range(0x1000, 128));
 		assert(hud.refreshed == 2 && hud.draws == 1);
 	}
-	r.begin("BCUS98245", true, 100);
+	// LBP2 uses the same draw shape only for priority. The normal
+	// vertex cache must still hit even when a menu pipeline is absent.
+	r.begin("BCUS98372", true, 100);
+	assert(hud.queue_only && !hud.enabled && !hud.candidate && !hud.prioritize);
+	for (unsigned bit = 0; bit < 16; ++bit)
+	{
+		hud.draw(true, 1u << bit, true, false, true);
+		assert(hud.prioritize && !hud.candidate && cache.find_vertex_range(0x1000, 128));
+		hud.draw(true, 1u << bit, true, true, true);
+		assert(!hud.prioritize);
+	}
+	static_assert(!streams::matches(true, 0, true, false, true));
+	static_assert(!streams::matches(true, 9, true, false, true));
+	static_assert(!streams::matches(false, 8, true, false, true));
+	static_assert(!streams::matches(true, 8, false, false, true));
+	static_assert(!streams::matches(true, 8, true, false, false));
 	hud.draw(true, 8, true, false, true);
-	assert(!hud.enabled && !hud.draws && !hud.refreshed && !hud.refreshed_bytes);
+	assert(hud.prioritize && hud.draws == 17 && !hud.refreshed && !hud.refreshed_bytes);
+	r.begin("BCUS98245", true, 100);
+	assert(!hud.queue_only && !hud.prioritize);
+	hud.draw(true, 8, true, false, true);
+	assert(!hud.enabled && !hud.prioritize && !hud.draws && !hud.refreshed && !hud.refreshed_bytes);
 	assert(cache.find_vertex_range(0x1000, 128));
 }
 

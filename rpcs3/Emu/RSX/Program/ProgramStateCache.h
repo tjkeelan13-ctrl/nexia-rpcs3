@@ -431,7 +431,9 @@ public:
 #ifdef RPCS3_UWP
 			if (allow_notification && compile_async)
 			{
-				misses = std::make_shared<uwp_work::draw_demand>();
+				// Give a new menu draw its weight before a worker scans the
+				// queue, even when the game only submits the quad once.
+				misses = std::make_shared<uwp_work::draw_demand>(hud_candidate ? uwp_work::miss_weight(true) : 0u);
 				misses->requested = get_system_time();
 				m_pending_draws.emplace(&slot, misses);
 			}

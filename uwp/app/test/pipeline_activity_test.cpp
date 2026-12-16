@@ -101,6 +101,75 @@ static void test_visible_queue()
 	assert(!activity.snapshot(10).peak_queued);
 }
 
+static void test_short_bursts()
+{
+	using namespace uwp_work;
+	// One enqueue per worker, with all previous jobs still in progress.
+	// The fourth through sixth worker get a wake even with depth one.
+	static_assert(!wake_helper(3, 0, 1, 3, false));
+	static_assert(!wake_helper(4, 0, 1, 3, true));
+	static_assert(!wake_helper(5, 0, 1, 4, true));
+	static_assert(!wake_helper(6, 0, 1, 6, true));
+	static_assert(wake_helper(6, 0, 32, 0, true));
+	static_assert(wake_helper(4, 0, 6, 0, false));
+	static_assert(wake_helper(5, 0, 12, 0, false));
+	static_assert(!short_burst(5, 0, 6));
+	draw_queue<unsigned> q;
+	std::array<std::optional<draw_flight>, 6> flights;
+	for (unsigned i = 0; i < flights.size(); ++i)
+	{
+		auto depth = q.submit(0, 1, std::make_shared<draw_demand>(), i);
+		assert(depth == 1 && q.running() == i);
+		if (i >= 2) assert(wake_helper(i, 0, depth, q.running(), true));
+		if (i >= 4) assert(!q.take(i)); // ordinary threshold still applies
+		assert(q.eligible(i, depth, true));
+		auto job = q.take(i, 2, nullptr, &flights[i].emplace());
+		assert(job && *job == i && !q.pending());
+	}
+	assert(q.running() == 6);
+	flights[5].reset();
+	q.submit(1, 3, std::make_shared<draw_demand>(), 6);
+	assert(q.eligible(5, q.pending(), true));
+	flights[1].reset(); // A job finished between wake and claim.
+	draw_flight spare;
+	assert(!q.take(5, 4, nullptr, &spare) && q.pending() == 1);
+	assert(!q.take(4, 4, nullptr, &*flights[4])); // only one job per flight
+	for (auto& f : flights) f.reset();
+	assert(!q.running() && *q.take(0) == 6);
+	const auto stats = q.clear();
+	assert(stats.claimed == 7 && stats.early_helpers == 2 && stats.peak == 1);
+
+	// First-use HUD priority requires no second lookup. Repeated scenery
+	// still becomes eligible for the guarded primary on a one-job tail.
+	scene_frame = 10;
+	auto scenery = std::make_shared<draw_demand>();
+	q.submit(0, 1, scenery, 0);
+	q.submit(1, 2, std::make_shared<draw_demand>(miss_weight(true)), 1);
+	assert(*q.take(1, 3) == 1);
+	++scene_frame;
+	scenery->observe(false);
+	draw_priority priority;
+	{
+		draw_flight primary;
+		assert(*q.take(0, 40'000, &priority, &primary) == 0);
+		assert(priority.normal && q.running() == 1);
+		priority.finished(100'000);
+	}
+	assert(!q.running() && q.clear().promoted == 1);
+	for (unsigned i = 0; i < 4; ++i)
+	{
+		auto material = std::make_shared<draw_demand>();
+		q.submit(0, 1, material, i);
+		++scene_frame;
+		material->observe(true);
+		if (i == 2) scene_frame += 2; // stale after a scene change
+		draw_flight primary;
+		assert(*q.take(0, i < 2 ? 200'000 : 600'000, &priority, &primary) == i);
+		assert(priority.normal == (i == 3)); // fourth, oldest-first turn
+	}
+	assert(!q.running() && q.clear().promoted == 1);
+}
+
 static void test_pair_hints()
 {
 	using namespace uwp_work;
@@ -196,8 +265,11 @@ static void test_pair_concurrency()
 	{
 		workers[lane] = std::thread([&, lane]
 		{
-			while (auto job = queue.take(lane, 1))
+			for (;;)
 			{
+				draw_flight flight;
+				auto job = queue.take(lane, 1, nullptr, &flight);
+				if (!job) break;
 				shader_pairs::lease claim(draw_pairs, lane);
 				++built.at(job->index);
 				std::this_thread::yield();
@@ -206,6 +278,7 @@ static void test_pair_concurrency()
 		});
 	}
 	for (auto& thread : workers) thread.join();
+	assert(!queue.running() && !queue.pending());
 	for (const auto& once : built) assert(once == 1);
 	assert(pair_conflicts <= built.size() && pair_duplicates <= pair_conflicts);
 }
@@ -215,6 +288,7 @@ int main()
 	test_live_ages();
 	test_live_pressure();
 	test_visible_queue();
+	test_short_bursts();
 	test_pair_hints();
 	for (unsigned lanes : {6u, 7u})
 	{

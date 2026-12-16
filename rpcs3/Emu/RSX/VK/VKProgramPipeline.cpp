@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_compile_work.h"
+#include <mutex>
 #endif
 #include "VKProgramPipeline.h"
 #include "VKResourceManager.h"
@@ -237,15 +238,28 @@ namespace vk
 		}
 
 #ifdef RPCS3_UWP
-		VkShaderModule shader::compile_once()
+		static std::mutex& shader_compile_lock(const shader* stage)
 		{
 			// Programs are shared by many pipelines; whichever compiler thread gets there first compiles.
 			// Fold allocator page bits into the index. Distinct programs
 			// at equal offsets on different pages need not serialize GLSL.
 			static std::mutex s_locks[256];
-			const uptr addr = reinterpret_cast<uptr>(this);
-			std::lock_guard lock(s_locks[((addr >> 6) ^ (addr >> 14)) % 256]);
+			const uptr addr = reinterpret_cast<uptr>(stage);
+			return s_locks[((addr >> 6) ^ (addr >> 14)) % 256];
+		}
+
+		VkShaderModule shader::compile_once()
+		{
+			std::lock_guard lock(shader_compile_lock(this));
 			return m_handle ? m_handle : compile();
+		}
+
+		bool shader::try_compile_once(VkShaderModule& module)
+		{
+			std::unique_lock lock(shader_compile_lock(this), std::try_to_lock);
+			if (!lock) return false;
+			module = m_handle ? m_handle : compile();
+			return true;
 		}
 #endif
 

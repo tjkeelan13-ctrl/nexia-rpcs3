@@ -6,6 +6,17 @@
 
 namespace uwp_work
 {
+	// Many new materials can share one vertex stage. If another worker
+	// owns it, prepare this draw's fragment stage before waiting. Each
+	// call releases its own lock, even when both stages use the same stripe.
+	template <typename Shader, typename Module>
+	void compile_draw_stages(Shader& vertex, Shader& fragment, Module (&modules)[2])
+	{
+		const bool attempted = vertex.try_compile_once(modules[0]);
+		modules[1] = fragment.compile_once();
+		if (!attempted) modules[0] = vertex.compile_once();
+	}
+
 	// A publication is only a hint to retry the real lookup. Never retain a
 	// raw pipeline across retirement or try to match just a shader pair.
 	struct ready_draw

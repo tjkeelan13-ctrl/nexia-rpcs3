@@ -107,7 +107,7 @@ namespace uwp_rsx
 	struct hud_streams
 	{
 		static constexpr unsigned max_bytes = 16 * 1024;
-		bool enabled{}, candidate{};
+		bool enabled{}, candidate{}, queue_only{}, prioritize{};
 		unsigned draws{}, skipped{}, refreshed{};
 		std::uint64_t refreshed_bytes{};
 
@@ -116,11 +116,20 @@ namespace uwp_rsx
 			return title == "BCUS98148";
 		}
 
+		static constexpr bool matches(bool single_target, unsigned texture_mask, bool blend, bool depth_writes, bool full_mask)
+		{
+			return single_target && texture_mask && !(texture_mask & (texture_mask - 1)) &&
+				blend && !depth_writes && full_mask;
+		}
+
 		void draw(bool single_target, unsigned texture_mask, bool blend, bool depth_writes, bool full_mask)
 		{
-			candidate = enabled && single_target && texture_mask && !(texture_mask & (texture_mask - 1)) &&
-				blend && !depth_writes && full_mask;
-			draws += candidate;
+			// LBP2 can borrow the menu heuristic for scheduling. Only LBP1
+			// needs to refresh the vertices of a matching draw.
+			prioritize = (enabled || queue_only) && matches(single_target, texture_mask, blend, depth_writes, full_mask);
+			candidate = enabled && prioritize;
+			// LBP2 counts only candidates that reach a pipeline lookup.
+			draws += prioritize;
 		}
 	};
 
@@ -236,6 +245,7 @@ namespace uwp_rsx
 			*this = {};
 			enabled = title == "BCUS98148" && single_sample && scale == 100;
 			hud.enabled = hud_streams::supports(title);
+			hud.queue_only = title == "BCUS98372";
 		}
 
 		// Only replace the expanded copy for a complete, read-only color

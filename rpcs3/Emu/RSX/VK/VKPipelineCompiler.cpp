@@ -16,6 +16,7 @@
 #include "Crypto/sha256.h"
 #include "Emu/system_utils.hpp"
 #include "uwp/app/uwp_rsx_transfer.h"
+#include "uwp/app/uwp_ready_draw.h"
 #include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_shader_cache.h"
 #include "uwp/app/uwp_driver_cache_keys.h"
@@ -322,6 +323,8 @@ namespace vk
 				stats.claimed, stats.helpers, stats.deep, stats.promoted, stats.peak, stats.longest_us / 1000.);
 		if (stats.cold_claims)
 			rsx_log.notice("UWP: LBP1 cold pipeline helper claimed %u jobs", stats.cold_claims);
+		if (stats.early_helpers)
+			rsx_log.notice("UWP: short graphics bursts used spare workers for %u jobs below the usual queue thresholds", stats.early_helpers);
 	}
 
 	// scoped_priority restores normal on destruction, so nesting it would
@@ -345,6 +348,11 @@ namespace vk
 		return uwp_work::memory_waiters.load(std::memory_order_relaxed) || uwp_pacing::audio_pending(get_system_time());
 	}
 
+	static bool short_draw_bursts()
+	{
+		return uwp_rsx::lbp1_glass || uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+	}
+
 	static unsigned draw_assist_delay(unsigned lane, uwp_work::draw_relief& relief, u64 initial_frame)
 	{
 		// Recheck on the helper, not the submitting RSX thread. The last
@@ -366,17 +374,16 @@ namespace vk
 			uwp_diagnostics::millis(), uwp_work::graphics);
 	}
 
-	static void wake_draw_workers(unsigned lane, unsigned depth)
+	static void wake_draw_workers(unsigned lane, unsigned depth, unsigned running)
 	{
 		// Only the submitting renderer accesses the group, never a worker
 		// during teardown. thread_ctrl::notify latches until the next wait.
 		const auto workers = g_pipe_compilers->begin();
 		thread_ctrl::notify(workers[0]);
 		thread_ctrl::notify(workers[1]);
-		if (lane >= 2 || depth >= 3) thread_ctrl::notify(workers[2]);
-		if (lane >= 3 || depth >= 6) thread_ctrl::notify(workers[3]);
-		for (unsigned i = 4; i < uwp_work::draw_lanes(uwp_rsx::lbp1_glass); ++i)
-			if (depth >= uwp_work::minimum_queue(i)) thread_ctrl::notify(workers[i]);
+		const bool lbp = short_draw_bursts();
+		for (unsigned i = 2; i < uwp_work::draw_lanes(uwp_rsx::lbp1_glass); ++i)
+			if (uwp_work::wake_helper(i, lane, depth, running, lbp)) thread_ctrl::notify(workers[i]);
 	}
 #endif
 
@@ -428,8 +435,7 @@ namespace vk
 				draw_priority_guard priority_scope(promoted);
 				if (job.deferred_shaders[0])
 				{
-					job.graphics_modules[0] = job.deferred_shaders[0]->compile_once();
-					job.graphics_modules[1] = job.deferred_shaders[1]->compile_once();
+					uwp_work::compile_draw_stages(*job.deferred_shaders[0], *job.deferred_shaders[1], job.graphics_modules);
 				}
 #endif
 				return int_compile_graphics_pipe(job.graphics_data, job.graphics_modules, job.inputs, {}, job.flags);
@@ -460,7 +466,8 @@ namespace vk
 #ifdef RPCS3_UWP
 			auto& draws = uwp_work::shared_draws<pipe_compiler_job>;
 			const unsigned lane = m_load.lane.load(std::memory_order_acquire);
-			if (lane < uwp_work::private_lane && draws.pending() >= uwp_work::minimum_queue(lane))
+			const bool lbp = lane < uwp_work::private_lane && short_draw_bursts();
+			if (lane < uwp_work::private_lane && draws.eligible(lane, draws.pending(), lbp))
 			{
 				if (thread_ctrl::state() == thread_state::aborting) return;
 				if (const auto delay = lane >= 2 ? draw_assist_delay(lane, relief, initial_frame) : 0u)
@@ -473,7 +480,8 @@ namespace vk
 				// Only one primary can run at normal priority. Leave the
 				// previous cooldown intact if the mixer or LLVM needs time.
 				const bool promote = lane == 0 && !draw_pressure();
-				if (auto job = draws.take(lane, get_system_time(), promote ? &priority : nullptr))
+				uwp_work::draw_flight flight;
+				if (auto job = draws.take(lane, get_system_time(), promote ? &priority : nullptr, lbp ? &flight : nullptr))
 				{
 					uwp_work::shader_pairs::lease claim(uwp_work::draw_pairs, lane);
 					// A single claim, never a private batch. Return to private
@@ -695,7 +703,7 @@ namespace vk
 		{
 			const auto depth = uwp_work::shared_draws<pipe_compiler_job>.submit(lane, get_system_time(),
 				std::move(misses), create_info, modules, vs_inputs, fs_inputs, flags, std::move(callback));
-			wake_draw_workers(lane, depth);
+			wake_draw_workers(lane, depth, uwp_work::shared_draws<pipe_compiler_job>.running());
 			return {};
 		}
 		m_load.reserve();
@@ -733,7 +741,7 @@ namespace vk
 		{
 			const auto depth = uwp_work::shared_draws<pipe_compiler_job>.submit(lane, get_system_time(),
 				std::move(misses), create_info, shaders, vs_inputs, fs_inputs, flags, std::move(callback));
-			wake_draw_workers(lane, depth);
+			wake_draw_workers(lane, depth, uwp_work::shared_draws<pipe_compiler_job>.running());
 			return {};
 		}
 		m_load.reserve();
