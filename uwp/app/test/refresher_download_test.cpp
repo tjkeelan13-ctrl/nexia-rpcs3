@@ -91,13 +91,15 @@ int main()
 {
 	assert(destination(home) == target);
 	assert(destination("E:\\RPCS3\\dev_hdd0\\") == target);
+	assert(destination("F:/RPCS3/dev_hdd0/") == "F:/RPCS3/Refresher-2.3.4-Windows.zip");
 	assert(archive_size == 5104781 && archive_hash == "b13b4fd8357de5cdd0194a5da3fc68e33de98bcdd12095d5cfd1ac66fcc676c5");
-	for (const char* hdd : {"", "C:/RPCS3/dev_hdd0/", "D:/LocalState/rpcs3/dev_hdd0/", "E:/other/dev_hdd0/",
+	for (const char* hdd : {"", "C:/RPCS3/dev_hdd0/", "D:/RPCS3/dev_hdd0/", "D:\\RPCS3\\dev_hdd0\\",
+		"d:/RPCS3/dev_hdd0/", "D:/LocalState/rpcs3/dev_hdd0/", "E:/other/dev_hdd0/",
 		"E:/RPCS3/../dev_hdd0/", "E:/RPCS3/dev_hdd0/sub/", "//host/RPCS3/dev_hdd0/"})
 	{
 		storage disk;
 		transport net;
-		assert(!run(disk, net, hdd) && !net.calls && !disk.writes);
+		assert(!run(disk, net, hdd) && !net.calls && !disk.checks && !disk.writes);
 	}
 	for (long first : {200, 301, 302, 303, 307, 308})
 	{

@@ -29,7 +29,7 @@ The first XMB launch compiles required PPU code locally with LLVM. Later starts 
   diagnostics; deprioritised behind Watch Dogs performance.
 - Game mode gives the app 5 GB of RAM (App mode only 1 GB). Big games hit that limit; see PR #9.
 - The XMB "Corrupted Data" entry is normal (same on RPCS3 for PC).
-- Keep the same writable cache drive connected for repeat launches. Automatic selection prefers an existing cache, remembers its location in `LocalState/cache_home` and tries other writable drives if needed. The `storage` override takes precedence. Switching drives preserves any previous LocalState cache.
+- Keep the same writable cache drive connected for repeat launches. Automatic selection follows the game drive, normally `E:/RPCS3/`, and records the cache location in `LocalState/cache_home`. If the drive is unavailable the cache can fall back to LocalState. The `storage` override takes precedence. Switching drives preserves any previous LocalState cache.
 - If the app data is reset, re-check that the renderer is Vulkan (since b92d610 it is forced).
 - RPCN (online play) is set up from Settings > RPCN account; not yet tested on the console.
 - The Xbox GPU only exposes D3D12 feature level 11_0 / SM 6.4 to apps.
@@ -150,7 +150,7 @@ After reinstalling, connect the game drive, select the same RPCN server and choo
 
 ### Choosing game storage
 
-After confirming a QR link or choosing a shared file, select **USB** or **Xbox local**. The menu shows reported free space and usable space after a 128 MiB reserve. **Refresh storage** checks again. The transfer rechecks the destination and never switches drives automatically. ISO downloads and single-disc ZIP contents stay in USB PS3ISO or LocalState/games and appear in **Games**. Uninstalling the app removes local copies. Keep your existing drive connected for saved data, updates and play. For a PKG, the choice is temporary download space. The package installs into the mounted PS3 system drive so games, patches and DLC share the same installation.
+After confirming a QR link or choosing a shared file, select **USB** or **Xbox local**. The menu shows reported free space and usable space after a 128 MiB reserve. **Refresh storage** checks again. The transfer rechecks the destination and never switches drives automatically. ISO downloads and single-disc ZIP contents stay in `E:/PS3ISO/` on the default USB drive or `LocalState/games/` on Xbox. The Games tab identifies `D:` as Xbox internal developer storage. Existing installations on other letters keep their saved paths. Uninstalling the app removes local copies. Keep your existing drive connected for saved data, updates and play. For a PKG, the choice is temporary download space. The package installs into the mounted PS3 system drive so games, patches and DLC share the same installation.
 
 ### Local diagnostics
 
@@ -1056,3 +1056,10 @@ Install over the current beta on the same drive. Leave your saves and caches in 
 - LBP1 (BCUS98148) can borrow another graphics worker during large backlogs when memory and audio allow, prioritizes repeated HUD requests and adjusts long waits in the pod. Resolution and effects stay the same. After a game update, new code may still need a first compile. PPU startup now schedules branch-heavy jobs earlier and records cache hits and phase timings in the local log.
 
 For a console comparison, revisit the pod after the first load, then quit the game normally and launch it again. Compare the second load and one minute standing still in the pod.
+
+## Xbox beta 0.1.35.87
+
+- USB disc downloads default to **E:/PS3ISO/**. Games on D: are labeled **Xbox internal D:**. If E: is missing, selecting USB will never send downloads to D:.
+- If you moved your games, connect the USB drive before opening Nexia. Keep **RPCS3/dev_hdd0** and **PS3ISO** at the root of E:. Nexia recognizes an existing profile with installed game data or saves on E: and follows it when the previous D: library is gone or empty. No file edits are needed.
+- When both libraries contain game data, Nexia keeps the previously selected library and leaves the other copy intact. Reconnect a missing saved drive and restart Nexia before playing. Confirm your player profile and game version before saving.
+- In **Games → Menu → LittleBigPlanet Online → How to patch on PC**, verify the active PS3 folder. Back up the data and fully quit Nexia before moving the drive. Select the USB's **RPCS3/dev_hdd0** folder in Refresher on Windows. Reconnect the drive and choose **Check this game’s patch**.

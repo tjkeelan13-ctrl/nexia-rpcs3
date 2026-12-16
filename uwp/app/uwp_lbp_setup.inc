@@ -2,6 +2,14 @@
 // No Xbox code modifies the game executable or submits a Beacon login.
 void lbp_drive_steps(const std::string& hdd)
 {
+	if (uwp_lbp::refresher::destination(hdd).empty())
+	{
+		show_modal("Patch with Refresher on Windows",
+			"Active PS3 folder\n" + hdd + "\n\n"
+			"Use Download Refresher to get the Windows tool on your PC. Update the game, quit Nexia and back up this folder. "
+			"Choose Patch LBP1/2/3 for RPCS3 and select a working copy of dev_hdd0 on your PC.");
+		return;
+	}
 	show_modal("Patch with Refresher on Windows",
 		"1. Update the game, back up its data and fully quit Nexia before moving the USB drive.\n"
 		"2. On your PC extract the Refresher ZIP from RPCS3. Run Refresher and choose Patch LBP1/2/3 for RPCS3.\n"
@@ -23,7 +31,7 @@ void prepare_lbp_drive(const std::string& hdd, const std::string& id)
 	const auto path = uwp_lbp::refresher::destination(hdd);
 	if (path.empty())
 	{
-		show_modal("Refresher", "Connect your Nexia USB game drive or use Download Refresher for your computer.");
+		lbp_drive_steps(hdd);
 		return;
 	}
 	show_modal("Save Refresher to USB?", "Download the official Windows x64 portable ZIP (5.1 MB) from GitHub to\n" +
@@ -95,8 +103,9 @@ void open_lbp_online()
 		};
 		const auto add_prepare = [&]
 		{
-			items.push_back({"Prepare Refresher on USB", "Get the Windows tool on your game drive. Finish patching on a PC.",
-				[hdd, id] { prepare_lbp_drive(hdd, id); }});
+			if (!uwp_lbp::refresher::destination(hdd).empty())
+				items.push_back({"Prepare Refresher on USB", "Get the Windows tool on your game drive. Finish patching on a PC.",
+					[hdd, id] { prepare_lbp_drive(hdd, id); }});
 			items.push_back({"How to patch on PC", "Set up Patchwork to choose Beacon, Bonsai (Refresh) or Infinite on Xbox.",
 				[hdd] { lbp_drive_steps(hdd); }});
 		};

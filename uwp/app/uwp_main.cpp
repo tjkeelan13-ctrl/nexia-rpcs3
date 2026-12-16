@@ -36,6 +36,7 @@
 #include "uwp_yield.h"
 #include "uwp_localized.h"
 #include "uwp_storage.h"
+#include "uwp_game_location.h"
 #include "uwp_xaml.h"
 
 #include "Emu/System.h"
@@ -268,8 +269,42 @@ namespace
 		rsx::overlays::queue_message(std::string("Screenshot saved to " + path));
 	}
 
-	// The app's LocalState is often nearly full. Reuse a writable external cache before choosing another drive.
-	std::string choose_cache_dir()
+	bool save_storage_path(const std::string& path, const std::string& value)
+	{
+		fs::pending_file out(path);
+		return out.file && uwp_storage::write_all(out.file, value.data(), value.size()) && out.commit();
+	}
+
+	// The emulator also creates an empty directory structure on first boot.
+	// Look for an installed title or a save before following a moved library.
+	bool has_ps3_library(const std::string& hdd)
+	{
+		if (fs::is_symlink(fs::get_parent_dir(hdd)) || fs::is_symlink(hdd.substr(0, hdd.size() - 1)) ||
+			!fs::is_dir(hdd + "home") || !fs::is_dir(hdd + "game") ||
+			fs::is_symlink(hdd + "home") || fs::is_symlink(hdd + "game")) return false;
+
+		for (const auto& user : fs::dir(hdd + "home/"))
+		{
+			if (!user.is_directory || user.is_symlink || user.name.size() != 8 ||
+				user.name.find_first_not_of("0123456789") != std::string::npos) continue;
+			const auto profile = hdd + "home/" + user.name + "/";
+			if (!fs::is_file(profile + "localusername") && !fs::is_dir(profile + "savedata")) continue;
+			for (const auto& save : fs::dir(profile + "savedata/"))
+			{
+				if (save.is_directory && !save.is_symlink && save.name != "." && save.name != "..") return true;
+			}
+			for (const auto& title : fs::dir(hdd + "game/"))
+			{
+				if (title.is_directory && !title.is_symlink && title.name.size() == 9 &&
+					fs::is_file(hdd + "game/" + title.name + "/PARAM.SFO")) return true;
+			}
+		}
+		return false;
+	}
+
+	// Select the PS3 disk before choosing a cache. A stale cache on developer
+	// storage must never redirect a moved USB library back to D:.
+	std::string choose_cache_dir(const std::string& selected_hdd)
 	{
 		g_android_cache_dir = g_local_dir + "rpcs3/cache/";
 		std::string note;
@@ -287,85 +322,49 @@ namespace
 				override_dir += '/';
 		}
 
-		struct drive
-		{
-			std::string dir;
-			u64 free;
-			bool has_cache;
-		};
-		std::vector<drive> drives;
 		const std::string marker = g_local_dir + "cache_home";
 		std::string preferred;
-		bool saved = false;
-		if (!override_dir.empty())
+		if (fs::file f{marker})
+			preferred = fmt::trim(f.to_string(), " \t\r\n");
+		std::string candidate = override_dir;
+		if (candidate.empty())
 		{
-			drives.push_back({override_dir, 0, false});
-		}
-		else
-		{
-			if (fs::file f{marker})
-			{
-				preferred = f.to_string();
-				saved = !preferred.empty() && preferred.front() >= 'D' && preferred.front() <= 'Z'
-					&& std::string_view(preferred).substr(1) == ":/RPCS3/";
-			}
-			// Existing installations recorded their original cache drive in hdd_home.
-			if (!saved)
-			{
-				if (fs::file f{g_local_dir + "hdd_home"})
-				{
-					const std::string hdd = fmt::trim(f.to_string(), " \t\r\n");
-					constexpr std::string_view suffix = "dev_hdd0/";
-					if (hdd.ends_with(suffix))
-						preferred = hdd.substr(0, hdd.size() - suffix.size());
-				}
-			}
-			for (char d = 'D'; d <= 'Z'; d++)
-			{
-				const std::string root = fmt::format("%c:/", d);
-				if (root[0] == g_local_dir[0] || !fs::is_dir(root) || !fs::statfs(root, st) || st.avail_free <= (2ull << 30))
-					continue;
-				const std::string dir = root + "RPCS3/";
-				drives.push_back({dir, st.avail_free, fs::is_dir(dir + "cache/")});
-			}
-			std::stable_sort(drives.begin(), drives.end(), [&](const drive& a, const drive& b)
-			{
-				if (a.has_cache != b.has_cache)
-					return a.has_cache;
-				if ((a.dir == preferred) != (b.dir == preferred))
-					return a.dir == preferred;
-				return a.free > b.free;
-			});
+			// Explicit cache overrides still win. For an automatic selection,
+			// only reuse a known mount, never probe unrelated system drives.
+			constexpr std::string_view suffix = "dev_hdd0/";
+			if (selected_hdd.ends_with(suffix) && selected_hdd.substr(1) == ":/RPCS3/dev_hdd0/")
+				candidate = selected_hdd.substr(0, selected_hdd.size() - suffix.size());
+			else if (selected_hdd.empty() && !preferred.empty() && preferred.front() > 'E' &&
+				preferred.front() <= 'Z' && preferred.substr(1) == ":/RPCS3/" && fs::is_dir(preferred + "dev_hdd0/home"))
+				candidate = preferred;
+			else
+				candidate = uwp_game_location::usb_data;
+
+			const std::string root = candidate.substr(0, 3);
+			if (root.front() == g_local_dir.front() || !fs::is_dir(root) ||
+				!fs::statfs(root, st) || st.avail_free <= (2ull << 30) ||
+				(!selected_hdd.empty() && !fs::is_dir(selected_hdd + "home")))
+				return note + "; PS3 drive unavailable or low on space, cache in LocalState";
 		}
 
-		for (const drive& candidate : drives)
 		{
-			const std::string dir = candidate.dir + "cache/";
+			const std::string dir = candidate + "cache/";
 			if (!fs::create_path(dir))
-				continue;
+				return note + "; cache folder unavailable, cache in LocalState";
 			// A private temporary file avoids overwriting an existing file on the user's drive.
 			fs::pending_file probe(dir + "write_test");
 			if (!uwp_storage::write_all(probe.file, "ok", 2))
 			{
-				note += "; write failed on " + dir;
-				continue;
+				return note + "; cache write failed on " + dir + ", cache in LocalState";
 			}
 			g_android_cache_dir = dir;
-			g_storage_root = candidate.dir;
-			rpcs3::utils::g_uwp_savestates_dir = candidate.dir + "savestates/";
-			// A temporary fallback must not displace a disconnected drive.
-			if (override_dir.empty() && !saved)
-			{
-				// An interrupted preference write is ignored and reconstructed from hdd_home on next launch.
-				const fs::file home(marker, fs::rewrite);
-				if (!uwp_storage::write_all(home, candidate.dir.data(), candidate.dir.size()))
-					note += "; could not remember cache drive";
-			}
+			g_storage_root = candidate;
+			rpcs3::utils::g_uwp_savestates_dir = candidate + "savestates/";
+			if (override_dir.empty() && preferred != candidate && !save_storage_path(marker, candidate))
+				note += "; could not remember cache drive";
 			return note + "; cache on " + dir;
 		}
-		return note + "; no eligible writable drive, cache in LocalState";
 	}
-
 
 	// Shown as a loading screen while place_hdd moves dev_hdd0 (the menu is not up yet).
 	atomic_t<bool> g_hdd_moving{false};
@@ -426,7 +425,7 @@ namespace
 	// LocalState/storage "local" allows LocalState on purpose. dev_hdd1 (a scratch cache) follows
 	// the cache drive. The mounts are written to vfs.yml, which Emu.Init reads on every boot.
 	std::string g_no_storage;
-	std::string place_hdd()
+	std::string place_hdd(const std::string& remembered, std::string home)
 	{
 		const std::string local_hdd0 = g_android_config_dir + "dev_hdd0/";
 		const std::string local_hdd1 = g_android_config_dir + "dev_hdd1/";
@@ -435,15 +434,14 @@ namespace
 		if (fs::file f{g_local_dir + "storage"})
 			local_wanted = fmt::trim(f.to_string(), " \t\r\n") == "local";
 
-		std::string home;
-		if (fs::file f{home_file})
-			home = fmt::trim(f.to_string(), " \t\r\n");
 		if (home.empty() && !g_storage_root.empty())
 			home = g_storage_root + "dev_hdd0/";
 
 		std::string note;
 		bool use_home = !home.empty();
-		if (use_home && !fs::is_dir(home.substr(0, 3)))
+		const bool initialized = use_home && fs::is_dir(home + "home");
+		if (use_home && uwp_game_location::missing_home(home, fs::is_dir(home.substr(0, 3)),
+			initialized || remembered.empty()))
 		{
 			note = fmt::format("dev_hdd0 is on %s, which is not connected", home);
 			use_home = false;
@@ -453,15 +451,23 @@ namespace
 			note = "no drive with 2 GB free for dev_hdd0";
 		}
 
-		if (use_home && fs::is_dir(local_hdd0))
+		// A disconnected boot can leave a blank profile in LocalState. Never
+		// merge it into an existing library or overwrite the user's profiles.
+		const std::string copy_marker = g_local_dir + "hdd_copy_target";
+		bool resume_copy = false;
+		if (fs::file f{copy_marker})
+			resume_copy = f.to_string() == home;
+		if (use_home && (!initialized || resume_copy) && fs::is_dir(local_hdd0))
 		{
 			u64 files = 0, bytes = 0;
 			sys_log.always()("UWP: moving dev_hdd0 from LocalState to %s", home);
 			g_hdd_moving = true;
-			const bool copied = copy_tree(local_hdd0, home, files, bytes);
+			const bool copied = (resume_copy || save_storage_path(copy_marker, home)) &&
+				copy_tree(local_hdd0, home, files, bytes);
 			g_hdd_moving = false;
 			if (copied)
 			{
+				fs::remove_file(copy_marker);
 				fs::remove_all(local_hdd0, true, true);
 				note = fmt::format("moved dev_hdd0 from LocalState to %s (%llu files, %llu MB)", home, files, bytes >> 20);
 			}
@@ -472,21 +478,25 @@ namespace
 			}
 		}
 
-		if (use_home && !fs::is_file(home_file))
-			fs::write_file(home_file, fs::rewrite, home);
+		if (use_home && !initialized && !fs::create_path(home + "home/"))
+		{
+			note = "Unable to prepare the PS3 home folder on " + home;
+			use_home = false;
+		}
+		if (use_home && home != remembered && !save_storage_path(home_file, home))
+		{
+			note = "Unable to remember the PS3 game drive";
+			use_home = false;
+		}
 
 		if (!use_home && !local_wanted)
 		{
-			g_no_storage = "Games need a USB drive (or external hard drive) connected to the Xbox. "
-				"The app's own storage is far too small for games and saves.\n\n"
-				"Connect the drive and restart the app.";
+			g_no_storage = "Connect your USB game drive and restart Nexia. USB defaults to E:.";
 			if (!home.empty())
-				g_no_storage += fmt::format(" Your games and saves are on %s.", home.substr(0, 2));
+				g_no_storage += "\n\nCheck the PS3 folder and free space at " + home;
 		}
 
 		// Emu.Init refuses (fatal) a VFS path that isn't the default and doesn't exist yet.
-		if (use_home)
-			fs::create_path(home);
 		if (!g_storage_root.empty())
 			fs::create_path(g_storage_root + "dev_hdd1/");
 
@@ -1088,7 +1098,16 @@ namespace
 			}
 			g_android_executable_dir = get_package_dir();
 			g_android_config_dir = g_local_dir + "rpcs3/";
-			const std::string storage_note = choose_cache_dir();
+			std::string remembered;
+			if (fs::file f{g_local_dir + "hdd_home"})
+				remembered = fmt::trim(f.to_string(), " \t\r\n");
+			const bool check_usb = (remembered.empty() || remembered == uwp_game_location::internal_hdd) &&
+				!fs::is_file(g_local_dir + "storage") && !g_local_dir.starts_with("E:");
+			const bool usb_library = check_usb && has_ps3_library(uwp_game_location::usb_hdd);
+			const bool internal_library = check_usb && (usb_library || remembered.empty()) &&
+				has_ps3_library(uwp_game_location::internal_hdd);
+			const auto selected_hdd = uwp_game_location::select_home(remembered, usb_library, internal_library);
+			const std::string storage_note = choose_cache_dir(selected_hdd);
 			uwp_firmware::set_storage(g_local_dir, g_storage_root);
 			fs::create_path(g_android_config_dir);
 			fs::create_path(g_android_cache_dir);
@@ -1138,7 +1157,7 @@ namespace
 			// a TTY-heavy test program until the app was killed, and slowly in every game.
 			logs::set_init({});
 			sys_log.always()("UWP: %s", storage_note);
-			sys_log.always()("UWP: %s", place_hdd());
+			sys_log.always()("UWP: %s", place_hdd(remembered, selected_hdd));
 
 			// Any fatal log line (e.g. a dying RSX thread, which doesn't stop the emulator) turns the screen red.
 			// Except the patch engine's (PAT): it logs a broken user patch.yml as fatal, skips that file and the

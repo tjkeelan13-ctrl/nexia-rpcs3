@@ -28,7 +28,7 @@ namespace uwp_lbp::patchwork::eboot
 			return backup ? "Missing EBOOT.BIN. Refresher may use an old .ORIG backup. Check the game update first."
 				: "No HDD EBOOT.BIN for this game. Check the game installation and latest update.";
 		case result::unreadable:
-			return "Could not read this game's files. Check the USB drive and try again.";
+			return "Could not read this game's files. Check the game drive and try again.";
 		case result::no_patch:
 			return backup ? "No patch detected. Refresher may reuse an old EBOOT.BIN.ORIG after an update. Check it first."
 				: "No Patchwork loader detected for this game. Update the game before using Refresher.";

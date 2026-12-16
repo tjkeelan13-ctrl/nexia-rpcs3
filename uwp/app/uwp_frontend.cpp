@@ -953,10 +953,12 @@ namespace uwp_frontend
 			}
 
 			const std::string hdd_game = rpcs3::utils::get_hdd0_dir() + "game/";
+			const std::string hdd_label = hdd_game.starts_with(g_host.local_dir) ? "Xbox local" :
+				uwp_game_location::drive_label(hdd_game.front());
 			for (const auto& e : fs::dir(hdd_game))
 			{
 				if (e.is_directory && e.name != "." && e.name != "..")
-					add_game_folder(games, hdd_game + e.name, "installed");
+					add_game_folder(games, hdd_game + e.name, hdd_label);
 			}
 
 			for (const auto& e : fs::dir(boot_dir))
@@ -985,7 +987,7 @@ namespace uwp_frontend
 				if (!fs::is_dir(root))
 					continue;
 				ui_log.notice("UI: drive %s is accessible", root);
-				const std::string drive = fmt::format("USB %c:", d);
+				const std::string drive = uwp_game_location::drive_label(d);
 
 				for (const std::string& dir : {root + "GAMES/", root + "PS3ISO/", root})
 				{
@@ -1874,7 +1876,7 @@ namespace uwp_frontend
 			const auto path = uwp_rpcn_record::recovery_path(rpcs3::utils::get_hdd0_dir(), g_host.local_dir);
 			if (path.empty() || !g_host.no_storage.empty())
 			{
-				show_modal("RPCN recovery", "Connect the external game drive with the RPCS3 folder and reopen Nexia.");
+				show_modal("RPCN recovery", "Connect the game drive with the RPCS3 folder and reopen Nexia.");
 				return;
 			}
 			const bool exists = fs::is_file(path);
@@ -1947,7 +1949,7 @@ namespace uwp_frontend
 				if (acc.legacy)
 					items.push_back({"Retry local encryption", "Keep the existing login and retry Xbox protection.", [] { account_job("Protect RPCN", uwp_rpcn::protect_again); }});
 				if (acc.has_password)
-					items.push_back({"Back up RPCN login", "Save an encrypted recovery file on the external game drive.", [] { rpcn_backup(false); }});
+					items.push_back({"Back up RPCN login", "Save an encrypted recovery file on the game drive.", [] { rpcn_backup(false); }});
 				items.push_back({"Restore RPCN login", "Recover a login using the game drive and your recovery phrase.", [] { rpcn_backup(true); }});
 				if (acc.locked) return items;
 				if (!acc.npid.empty())
@@ -3071,7 +3073,7 @@ namespace uwp_frontend
 			{
 				const auto& target = *game.removal;
 				const auto location = target.root == g_host.local_dir ?
-					"Xbox local  /  " + game.path.substr(target.root.size()) : "USB  " + game.path;
+					"Xbox local  /  " + game.path.substr(target.root.size()) : uwp_game_location::drive_label(target.root.front()) + "  " + game.path;
 				dialog->title = "Uninstall this copy?";
 				dialog->text = game.title + "  ·  " + game.title_id + "\n" + location + "\n\n";
 				dialog->text += target.kind == uwp_game_uninstall::format::image ?
@@ -3514,8 +3516,7 @@ namespace uwp_frontend
 				for (const bool external : {true, false})
 				{
 					const auto& dest = external ? usb : local;
-					std::string label = external ? "USB" : "Xbox local";
-					if (external && !dest.root.empty()) label += " " + dest.root.substr(0, 2);
+					std::string label = external ? (dest.root.empty() ? "USB E:" : drive_label(dest.root.front())) : "Xbox local";
 					fs::device_stat space{};
 					const bool known = !dest.root.empty() && !fs::is_symlink(dest.folder) &&
 						fs::statfs(fs::is_dir(dest.folder) ? dest.folder : dest.root, space);
@@ -3542,7 +3543,7 @@ namespace uwp_frontend
 						for (const auto& entry : choices)
 						{
 							const char* note = !entry.available ? "Connect a drive or free space, then refresh." :
-								entry.dest.kind == target::local ? "Local games are erased if you uninstall Nexia." : "Keep the drive connected during download and play.";
+								entry.dest.kind == target::local ? "LocalState/games/  ·  Removed if you uninstall Nexia." : entry.dest.folder.c_str();
 							rows.push_back({entry.label, note, [entry, url, key_url]()
 							{
 								if (!entry.available)
@@ -4344,7 +4345,7 @@ namespace uwp_frontend
 				cv.text(tx + cv.text_width("LB / RB    ", 26), margin_y + 78, "Settings > Nexia updates", 24, col_warn, 420);
 			if (g_scanning_usb)
 			{
-				constexpr std::string_view usb_hint = "Reading USB drives...";
+				constexpr std::string_view usb_hint = "Reading game drives...";
 				cv.text(canvas_width - margin_x - cv.text_width(usb_hint, 28), margin_y + 78, usb_hint, 28, col_warn);
 			}
 
@@ -4544,14 +4545,16 @@ namespace uwp_frontend
 		// The drive was there when the app started, but it can be unplugged (or go to sleep) later. Emu.Init
 		// then stops with "Cannot use 'E:/RPCS3/dev_hdd1/' for Virtual File System because it does not exist",
 		// which reached the player as a crash. Check the PS3 drives again before every boot.
-		for (const std::string dir : {g_cfg_vfs.get(g_cfg_vfs.dev_hdd0), g_cfg_vfs.get(g_cfg_vfs.dev_hdd1)})
+		const std::string hdd = g_cfg_vfs.get(g_cfg_vfs.dev_hdd0);
+		for (const std::string& dir : {hdd, g_cfg_vfs.get(g_cfg_vfs.dev_hdd1)})
 		{
-			if (dir.empty() || fs::is_dir(dir) || fs::create_path(dir))
+			// Only the scratch cache can be recreated after a disk swap.
+			if (dir.empty() || (dir == hdd ? fs::is_dir(dir + "home") : (fs::is_dir(dir) || fs::create_path(dir))))
 				continue;
 
 			ui_log.error("UWP: not booting '%s': %s is not reachable (%s)", path, dir, fs::g_tls_error);
-			set_status("Connect the USB drive to play", col_err);
-			post_modal("USB drive not found",
+			set_status("Connect the game drive to play", col_err);
+			post_modal("Game drive not found",
 				fmt::format("The app can't reach %s. Your games and saves are on that drive.\n\n"
 					"Connect the drive again and restart the app.", dir.substr(0, 2)));
 			return false;

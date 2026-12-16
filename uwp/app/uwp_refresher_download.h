@@ -27,7 +27,9 @@ namespace uwp_lbp::refresher
 	inline std::string destination(std::string hdd)
 	{
 		std::replace(hdd.begin(), hdd.end(), '\\', '/');
-		if (hdd.empty() || hdd.front() < 'D' || hdd.front() > 'Z' ||
+		// D: is Xbox developer storage. Never prepare an unrelated USB drive
+		// when the active PS3 installation is still on the console.
+		if (hdd.empty() || hdd.front() < 'E' || hdd.front() > 'Z' ||
 			hdd.substr(1) != ":/RPCS3/dev_hdd0/") return {};
 		return hdd.substr(0, 3) + "RPCS3/Refresher-2.3.4-Windows.zip";
 	}
@@ -68,7 +70,8 @@ namespace uwp_lbp::refresher
 	std::string save(const std::string& hdd, Disk& disk, Request request, Hash hash)
 	{
 		const auto path = destination(hdd);
-		if (path.empty() || !disk.ready(path))
+		if (path.empty()) return "Use Download Refresher to get the Windows tool on your PC.";
+		if (!disk.ready(path))
 			return "Connect the USB drive holding your PS3 data and try again.";
 
 		const auto verified = [&](const std::string& bytes)
