@@ -312,6 +312,9 @@ namespace vk
 #endif
 				VkGraphicsPipelineCreateInfo create_info = *p_graphics_info;
 				create_info.layout = m_pipeline_layout;
+#ifdef RPCS3_UWP
+				uwp_work::graphics_call driver_call;
+#endif
 				CHECK_RESULT(vkCreateGraphicsPipelines(m_device, pipeline_cache, 1, &create_info, nullptr, &m_pipeline));
 			}
 			else

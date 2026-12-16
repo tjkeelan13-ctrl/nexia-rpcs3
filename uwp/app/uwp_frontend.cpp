@@ -2255,8 +2255,8 @@ namespace uwp_frontend
 			menu->header = []()
 			{
 				return uwp_diagnostics::status() + "\n\n"
-					"Pairing sends crash reports, frame timings and audio counters to the project owner’s private inbox. "
-					"Each test sends a detailed frame trace. Tests and game exits also send numeric game log diagnostics for ChatGPT review. "
+					"Pairing automatically sends crash, frame, audio, SPU startup and stall counters to the project owner’s private inbox. "
+					"Tests include a frame trace. Tests and exits send log counters for ChatGPT review. "
 					"No game files, URLs, keys or raw logs.";
 			};
 			menu->build = []()

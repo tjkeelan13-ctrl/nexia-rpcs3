@@ -49,6 +49,7 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
 #include <llvm/Config/llvm-config.h>
 #include <llvm/ExecutionEngine/ObjectCache.h>
 #include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
 #endif
 #include <llvm/ADT/PostOrderIterator.h>
@@ -107,6 +108,43 @@ void spu_llvm_set_compile_context(spu_llvm_compile_context* context) noexcept
 #if defined(RPCS3_UWP) && defined(ARCH_X64)
 namespace
 {
+	// Hash the same complete LLVM text as before, in bounded chunks. Each
+	// worker can avoid building and re-reading a module-sized string.
+	class spu_ir_digest final : public llvm::raw_ostream
+	{
+		mbedtls_sha256_context context{};
+		std::uint64_t offset = 0;
+		bool ok;
+
+		void write_impl(const char* data, std::size_t size) override
+		{
+			if (ok) ok = mbedtls_sha256_update_ret(&context, reinterpret_cast<const u8*>(data), size) == 0;
+			offset += size;
+		}
+
+		std::uint64_t current_pos() const override { return offset; }
+
+	public:
+		spu_ir_digest()
+		{
+			mbedtls_sha256_init(&context);
+			ok = mbedtls_sha256_starts_ret(&context, 0) == 0;
+			SetBufferSize(4096);
+		}
+
+		~spu_ir_digest() override
+		{
+			flush();
+			mbedtls_sha256_free(&context);
+		}
+
+		bool finish(uwp_spu::object_pack::key& id)
+		{
+			flush();
+			return ok && mbedtls_sha256_finish_ret(&context, id.data()) == 0;
+		}
+	};
+
 	// Run the ordinary SPU analyser, IR transforms, verifier and symbol setup
 	// on every boot. Cache only LLVM's relocatable output. MCJIT applies the
 	// current dispatcher, branch patchpoints and other external mappings.
@@ -124,21 +162,24 @@ namespace
 			// Full optimized IR includes all immediates, even embedded host
 			// addresses and timer constants. A changed literal must miss.
 			static const std::string build = uwp_spu::package_version + "/" + rpcs3::get_verbose_version();
-			std::string ir;
-			llvm::raw_string_ostream out(ir);
+			spu_ir_digest out;
 			out << "xbox-spu-gameplay-v1\n" << build << '\n' << LLVM_VERSION_STRING << '\n'
 				<< target.getTargetCPU() << '\n' << target.getTargetFeatureString() << '\n';
 			source.print(out, nullptr);
-			out.flush();
-			valid = mbedtls_sha256_ret(reinterpret_cast<const u8*>(ir.data()), ir.size(), id.data(), 0) == 0;
+			valid = out.finish(id);
 		}
 
 		std::unique_ptr<llvm::MemoryBuffer> getObject(const llvm::Module* source) override
 		{
 			if (!valid || source != module) return nullptr;
-			const auto bytes = objects.lookup(id);
-			if (bytes.empty()) return nullptr;
-			return llvm::MemoryBuffer::getMemBufferCopy(llvm::StringRef(bytes.data(), bytes.size()), source->getName());
+			std::unique_ptr<llvm::WritableMemoryBuffer> buffer;
+			if (!objects.lookup_into(id, [&](std::size_t size) -> std::span<char>
+			{
+				buffer = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(size, source->getName());
+				if (!buffer) return {};
+				return {buffer->getBufferStart(), buffer->getBufferSize()};
+			})) return nullptr;
+			return buffer;
 		}
 
 		void notifyObjectCompiled(const llvm::Module* source, llvm::MemoryBufferRef image) override
@@ -4955,11 +4996,18 @@ public:
 		std::string llvm_log;
 		raw_string_ostream out(llvm_log);
 
-		fmt::append(llvm_log, "LLVM IR (interpreter):\n");
-		out << *_module; // print IR
-		out << "\n\n";
+		// This module is built on every launch, before any replay workers
+		// start. Keep verification unconditional and defer only the dump.
+		std::string verify_log;
+		raw_string_ostream verify_out(verify_log);
+		const bool invalid = verifyModule(*_module, &verify_out);
+		if (invalid || g_cfg.core.spu_debug)
+		{
+			fmt::append(llvm_log, "LLVM IR (interpreter):\n");
+			out << *_module << "\n\n" << verify_out.str();
+		}
 
-		if (verifyModule(*_module, &out))
+		if (invalid)
 		{
 			out.flush();
 			spu_log.error("LLVM: Verification failed:\n%s", llvm_log);

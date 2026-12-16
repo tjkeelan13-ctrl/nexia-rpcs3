@@ -4,6 +4,8 @@
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_pacing.h"
+#include "uwp/app/uwp_rsx_progress.h"
+#include <optional>
 #endif
 
 #include "Emu/System.h"
@@ -226,8 +228,12 @@ static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1
 		return true;
 	}
 
+	constexpr u64 vblank_event_flags = (SYS_RSX_EVENT_VBLANK | SYS_RSX_EVENT_SECOND_VBLANK_BASE | SYS_RSX_EVENT_SECOND_VBLANK_BASE * 2);
 	auto error = sys_event_port_send(ctx->fw.rsx_event_port, data1, event_flags, data3);
 #ifdef RPCS3_UWP
+	if (!error)
+		uwp_rsx_progress::delivered();
+	std::optional<uwp_rsx_progress::retry_scope> progress;
 	sys_rsx_internal::blank_pressure pressure{};
 #endif
 
@@ -235,6 +241,11 @@ static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1
 	{
 #ifdef RPCS3_UWP
 		uwp_diagnostics::event_retry retrying;
+		constexpr u64 flip_event_flags = SYS_RSX_EVENT_FLIP_BASE | SYS_RSX_EVENT_FLIP_BASE * 2;
+		if (!progress)
+			progress.emplace(uwp_diagnostics::millis(), uwp_rsx_progress::classify(event_flags, vblank_event_flags, flip_event_flags));
+		else
+			progress->again();
 #endif
 		auto cpu = get_current_cpu_thread();
 
@@ -263,13 +274,22 @@ static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1
 			sys_rsx.notice("UWP: released RSX context lock to let a full event queue drain");
 #endif
 		if (!sys_rsx_internal::wait_for_event_space(ctx, lock, wait,
-			[render](auto& guard) { return _sys_rsx_lock_context_calls(render, guard); },
+			[&](auto& guard)
+			{
+#ifdef RPCS3_UWP
+				progress->mark(uwp_rsx_progress::stage::relock);
+#endif
+				return _sys_rsx_lock_context_calls(render, guard);
+			},
 			[render](u32 id) { return _sys_rsx_get_lv2_context(render, id); }))
 		{
 			// Shutdown or the original context disappeared while unlocked.
 			return false;
 		}
 
+#ifdef RPCS3_UWP
+		progress->mark(uwp_rsx_progress::stage::check_state);
+#endif
 		if (cpu && cpu->get_class() == thread_class::rsx)
 			cpu->cpu_wait({});
 
@@ -279,13 +299,19 @@ static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1
 			break;
 		}
 
+#ifdef RPCS3_UWP
+		progress->mark(uwp_rsx_progress::stage::port_send);
+#endif
 		error = sys_event_port_send(ctx->fw.rsx_event_port, data1, event_flags, data3);
+#ifdef RPCS3_UWP
+		if (!error)
+			uwp_rsx_progress::delivered();
+#endif
 	}
 
 	if (error + 0u == CELL_EAGAIN)
 	{
 		// Thread has aborted when sending event (VBLANK duplicates are allowed)
-		constexpr u64 vblank_event_flags = (SYS_RSX_EVENT_VBLANK | SYS_RSX_EVENT_SECOND_VBLANK_BASE | SYS_RSX_EVENT_SECOND_VBLANK_BASE * 2);
 		ensure((ctx->fw.unsent_gcm_events.fetch_or(event_flags) & event_flags & ~vblank_event_flags) == 0);
 		return false;
 	}

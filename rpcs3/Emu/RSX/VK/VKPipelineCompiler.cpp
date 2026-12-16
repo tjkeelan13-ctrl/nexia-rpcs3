@@ -20,6 +20,7 @@
 #include "uwp/app/uwp_shader_cache.h"
 #include "uwp/app/uwp_driver_cache_keys.h"
 #include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_spu_startup_report.h"
 #include <array>
 #include <windows.h>
 // Stencil masks and depth bias are baked into the pipelines instead of being dynamic state
@@ -344,7 +345,7 @@ namespace vk
 		return uwp_work::memory_waiters.load(std::memory_order_relaxed) || uwp_pacing::audio_pending(get_system_time());
 	}
 
-	static unsigned draw_assist_delay(unsigned lane)
+	static unsigned draw_assist_delay(unsigned lane, uwp_work::draw_relief& relief, u64 initial_frame)
 	{
 		// Recheck on the helper, not the submitting RSX thread. The last
 		// dispatch can precede the final claim by many seconds.
@@ -354,8 +355,15 @@ namespace vk
 		if (!usage || limit <= usage) return 500'000;
 		const auto available = static_cast<unsigned>((limit - usage) >> 20);
 		if (lane >= 4 && available < rpcs3::utils::uwp_compile_gate::headroom_mb) return 500'000;
-		return uwp_work::assist_delay(lane, available, uwp_work::memory_waiters.load(std::memory_order_relaxed) != 0,
-			lane >= 4 && uwp_pacing::audio_pending(get_system_time()), uwp_rsx::lbp1_glass || uwp_pacing::assist_lbp2.load(std::memory_order_relaxed));
+		const bool lbp2 = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+		const auto delay = uwp_work::assist_delay(lane, available, uwp_work::memory_waiters.load(std::memory_order_relaxed) != 0,
+			lane >= 4 && uwp_pacing::audio_pending(get_system_time()), uwp_rsx::lbp1_glass || lbp2);
+		if (delay || !lbp2 || lane < 3) return delay;
+		const bool playing = !uwp_diagnostics::paused.load(std::memory_order_relaxed) &&
+			!uwp_diagnostics::suspended.load(std::memory_order_relaxed);
+		return relief.delay_us(lane, playing, uwp_spu::live_pending.load(std::memory_order_relaxed),
+			uwp_spu::live_active.load(std::memory_order_relaxed), initial_frame, uwp_diagnostics::frame_beat.read(),
+			uwp_diagnostics::millis(), uwp_work::graphics);
 	}
 
 	static void wake_draw_workers(unsigned lane, unsigned depth)
@@ -395,6 +403,8 @@ namespace vk
 
 #ifdef RPCS3_UWP
 		uwp_work::draw_priority priority;
+		uwp_work::draw_relief relief;
+		const auto initial_frame = uwp_diagnostics::frame_beat.read();
 #endif
 		const auto run = [this](pipe_compiler_job& job, [[maybe_unused]] bool promoted = false)
 		{
@@ -453,7 +463,7 @@ namespace vk
 			if (lane < uwp_work::private_lane && draws.pending() >= uwp_work::minimum_queue(lane))
 			{
 				if (thread_ctrl::state() == thread_state::aborting) return;
-				if (const auto delay = lane >= 2 ? draw_assist_delay(lane) : 0u)
+				if (const auto delay = lane >= 2 ? draw_assist_delay(lane, relief, initial_frame) : 0u)
 				{
 					// Allow headroom to recover even if no new draws arrive.
 					// Mailbox work or an abort interrupts this bounded wait.
@@ -810,6 +820,7 @@ namespace vk
 #ifdef RPCS3_UWP
 			g_compiler_index = 0;
 			g_uwp_pipelines_created = 0;
+			uwp_work::graphics.reset();
 			std::erase_if(g_pending_writes, [](const pending_write& entry)
 			{
 				return static_cast<thread_state>(*entry.worker) == thread_state::finished;

@@ -2,13 +2,16 @@
 
 #include "uwp_compile_work.h"
 #include "uwp_spu_objects.h"
+#include "uwp_spu_startup_report.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace uwp_spu
@@ -78,6 +81,58 @@ namespace uwp_spu
 	// A newly selected manual limit is distinguishable via this preference.
 	inline std::atomic<bool> use_llvm_limit{false};
 
+	inline std::uint32_t startup_ms(std::chrono::steady_clock::duration duration)
+	{
+		return static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
+	}
+
+	// A pack can be held twice while parsing. Leave the interpreter its own
+	// job budget and keep the normal compiler reserve intact. An unavailable
+	// memory sample selects the serial read path.
+	inline constexpr bool overlap_pack_read(std::uint64_t usage, std::uint64_t limit,
+		std::uint32_t headroom_mb, std::uint32_t job_mb)
+	{
+		const auto reserve = std::max<std::uint64_t>(1280, headroom_mb) + std::max<std::uint64_t>(128, job_mb);
+		return usage && usage < limit && limit - usage >= (reserve << 20) + 2 * object_pack::max_file;
+	}
+
+	// The private archive is independent of interpreter generation. Join
+	// before sizing compiler workers or allowing access to any object.
+	template <typename Read>
+	class pack_reader
+	{
+		using clock = std::chrono::steady_clock;
+		Read read;
+		clock::duration elapsed{};
+		std::thread worker;
+		bool pending;
+
+		void run()
+		{
+			const auto start = clock::now();
+			read();
+			elapsed = clock::now() - start;
+		}
+
+	public:
+		pack_reader(bool enabled, bool parallel, Read load) : read(load), pending(enabled)
+		{
+			if (pending && parallel) worker = std::thread([this] { run(); });
+		}
+		~pack_reader() { if (worker.joinable()) worker.join(); }
+
+		void finish(startup_report& report)
+		{
+			if (!pending) return;
+			const auto start = clock::now();
+			if (worker.joinable()) worker.join();
+			else run();
+			report.pack_wait_ms = startup_ms(clock::now() - start);
+			report.pack_ms = startup_ms(elapsed);
+			pending = false;
+		}
+	};
+
 	// Called only while rebuilding a game's saved SPU programs. Leave small
 	// batches, cold starts, manual caps and Standard on the original path.
 	inline constexpr std::uint32_t startup_workers(mode policy, bool limited, std::size_t saved,
@@ -109,6 +164,7 @@ namespace uwp_spu
 		static constexpr unsigned word_count = (1u << 20) / 64;
 		std::vector<std::atomic<std::uint64_t>> dirty;
 		static inline thread_local startup_batch* current = nullptr;
+		static inline thread_local std::vector<std::uint32_t>* scratch = nullptr;
 		const mode policy;
 		object_pack* const objects;
 
@@ -124,8 +180,14 @@ namespace uwp_spu
 		struct binding
 		{
 			startup_batch* previous = current;
-			explicit binding(startup_batch& batch) { current = batch.dirty.empty() ? nullptr : &batch; }
-			~binding() { current = previous; }
+			std::vector<std::uint32_t>* previous_scratch = scratch;
+			std::vector<std::uint32_t> words;
+			explicit binding(startup_batch& batch)
+			{
+				current = batch.dirty.empty() ? nullptr : &batch;
+				scratch = current ? &words : nullptr;
+			}
+			~binding() { scratch = previous_scratch; current = previous; }
 			binding(const binding&) = delete;
 			binding& operator=(const binding&) = delete;
 		};
@@ -133,6 +195,19 @@ namespace uwp_spu
 		// Dispatch batching and pass reuse are independent of LLVM's code quality.
 		static bool batched() { return current != nullptr; }
 		static bool quick() { return current && current->policy == mode::quick; }
+
+		// The analyzer reserves 10,000 words. A validated replay installs the
+		// original compact vector and leaves that scratch buffer on its worker.
+		static void borrow_words(std::vector<std::uint32_t>& data)
+		{
+			if (scratch) data.swap(*scratch);
+		}
+		static void recycle_words(std::vector<std::uint32_t>& data)
+		{
+			if (!scratch) return;
+			data.clear();
+			data.swap(*scratch);
+		}
 
 		static bool defer(std::uint32_t instruction)
 		{
@@ -204,6 +279,31 @@ namespace uwp_spu
 			while (prev < count && !peak.compare_exchange_weak(prev, count)) {}
 		}
 		~compile_job() { --active; }
+	};
+
+	// Registration is counted before the work is made visible. A canceled
+	// pending batch can be cleared by shutdown before the last worker leaves.
+	struct optimizer_job
+	{
+		const std::uint32_t session = startup_generation();
+
+		static void release_one(std::atomic<std::uint32_t>& gauge)
+		{
+			auto n = gauge.load(std::memory_order_relaxed);
+			while (n && !gauge.compare_exchange_weak(n, n - 1, std::memory_order_relaxed)) {}
+		}
+
+		optimizer_job()
+		{
+			release_one(live_pending);
+			live_active.fetch_add(1, std::memory_order_relaxed);
+		}
+		~optimizer_job()
+		{
+			if (startup_generation() == session) release_one(live_active);
+		}
+		optimizer_job(const optimizer_job&) = delete;
+		optimizer_job& operator=(const optimizer_job&) = delete;
 	};
 
 	// Batch the tiny header/payload reads without mapping a potentially large USB cache.

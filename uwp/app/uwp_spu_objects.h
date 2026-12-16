@@ -5,6 +5,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -40,7 +41,7 @@ namespace uwp_spu
 		static constexpr std::size_t max_records = 4096;
 		static constexpr std::size_t min_words = 128;
 		using encoder = std::string (*)(std::string_view);
-		using decoder = bool (*)(std::string_view, std::string&);
+		using decoder = bool (*)(std::string_view, std::span<char>);
 	private:
 		static constexpr std::string_view magic = "NSPUOBJ2";
 		static constexpr std::size_t overhead = sizeof(key) + 2 * sizeof(std::uint32_t);
@@ -57,6 +58,7 @@ namespace uwp_spu
 		std::mutex mutex;
 		const encoder compress;
 		const decoder expand;
+		bool read_only = false;
 	public:
 		explicit object_pack(encoder encode = nullptr, decoder decode = nullptr)
 			: compress(encode), expand(decode) {}
@@ -66,7 +68,7 @@ namespace uwp_spu
 
 		// Validate the complete archive before exposing any bytes to LLVM.
 		template<typename Hash>
-		bool load(std::string_view input, Hash hash)
+		bool load(std::string_view input, Hash hash, bool preserve = false)
 		{
 			if (!records.empty() || input.size() > max_file || input.size() <= magic.size() + sizeof(key) ||
 				!input.starts_with(magic)) return false;
@@ -92,23 +94,35 @@ namespace uwp_spu
 				input.remove_prefix(size);
 			}
 			records.swap(checked);
+			// A speculative pass can read a good pack but won't replace it.
+			// Only a successful load changes the policy, before workers start.
+			read_only = preserve;
 			return true;
 		}
 
-		std::string lookup(const key& id)
+		// Allocate only on a match. The caller owns the destination and must
+		// discard it if an incomplete or damaged frame fails to decode.
+		template<typename Allocate>
+		bool lookup_into(const key& id, Allocate&& allocate)
 		{
 			std::unique_lock lock(mutex);
 			const auto it = records.find(id);
 			if (it == records.end())
 			{
 				++misses;
-				return {};
+				return false;
 			}
 			auto& item = it->second;
 			// Stable map nodes, no erasure or mutation of payloads. Expand
 			// only on a key match, outside the lock, up to 2 MiB per job.
 			lock.unlock();
-			std::string result(item.original, '\0');
+			const std::span<char> result = allocate(item.original);
+			if (result.size() != item.original)
+			{
+				lock.lock();
+				++misses;
+				return false;
+			}
 			if (item.original == item.bytes.size())
 				std::memcpy(result.data(), item.bytes.data(), result.size());
 			else if (!expand(item.bytes, result))
@@ -116,7 +130,7 @@ namespace uwp_spu
 				lock.lock();
 				++invalid;
 				++misses;
-				return {};
+				return false;
 			}
 			lock.lock();
 			if (!item.used && !item.fresh)
@@ -126,12 +140,23 @@ namespace uwp_spu
 				occupied += overhead + item.bytes.size();
 			}
 			++hits;
+			return true;
+		}
+
+		std::string lookup(const key& id)
+		{
+			std::string result;
+			if (!lookup_into(id, [&](std::size_t size) -> std::span<char>
+			{
+				result.resize(size);
+				return result;
+			})) return {};
 			return result;
 		}
 
 		void insert(const key& id, std::string_view object)
 		{
-			if (object.empty() || object.size() > max_object)
+			if (read_only || object.empty() || object.size() > max_object)
 			{
 				std::lock_guard lock(mutex);
 				++skipped;

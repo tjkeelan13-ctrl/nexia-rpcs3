@@ -1,5 +1,7 @@
 #pragma once
 
+#include "uwp_pipeline_activity.h"
+
 #include <atomic>
 #include <cstddef>
 #include <list>
@@ -71,6 +73,40 @@ namespace uwp_work
 			(last_frame > initial_frame && now_ms >= last_frame && now_ms - last_frame >= 100));
 	}
 
+	// Only defer a new, unclaimed automatic gameplay draw. Two primaries
+	// and the first spare keep taking work even during prolonged stalls.
+	// Use live competing work: neither lifetime queue totals nor a previous
+	// slow pipeline should slow down a fresh scene or a warm cache hit.
+	struct draw_relief
+	{
+		std::uint64_t since = 0;
+
+		unsigned delay_us(unsigned lane, bool playing_lbp2, unsigned pending_spu, unsigned active_spu,
+			std::uint64_t initial_frame, std::uint64_t frame, std::uint64_t now, pipeline_activity& activity)
+		{
+			if (playing_lbp2 && lane >= 3 && lane < cold_lane && active_spu &&
+				stalled_burst(pending_spu, initial_frame, frame, now, false))
+			{
+				const auto live = activity.snapshot(now);
+				if (live.active >= 3 && live.oldest_ms >= 250)
+				{
+					// Even if the frame never advances, periodically admit a
+					// job. Stagger the three helpers to avoid a joint restart.
+					if (!since) since = now;
+					const unsigned limit = 250 + (lane - 3) * 125;
+					if (now >= since && now - since < limit)
+					{
+						activity.defer();
+						const auto left = limit - static_cast<unsigned>(now - since);
+						return (left < 16 ? left : 16) * 1000;
+					}
+				}
+			}
+			since = 0;
+			return 0;
+		}
+	};
+
 	// During gameplay the two primary pipeline workers can run alongside
 	// normal SPU optimization. When helpers join, aim for seven background
 	// jobs, six while the RSX needs a guest write or the mixer needs data.
@@ -136,8 +172,12 @@ namespace uwp_work
 		unsigned turn{};
 		std::atomic<unsigned> queued[private_lane]{};
 		std::atomic<unsigned> depth{};
+		pipeline_activity* const activity = nullptr;
 
 	public:
+		draw_queue() = default;
+		explicit draw_queue(pipeline_activity& monitor) : activity(&monitor) {}
+
 		struct stats
 		{
 			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{}, cold_claims{};
@@ -164,6 +204,7 @@ namespace uwp_work
 			if (size > totals.peak) totals.peak = size;
 			if (lane < private_lane) ++queued[lane];
 			depth.store(size, std::memory_order_release);
+			if (activity) activity->queue_size(size);
 			return size;
 		}
 
@@ -247,6 +288,7 @@ namespace uwp_work
 			if (sweep == best) ++sweep;
 			waiting.erase(best);
 			depth.store(static_cast<unsigned>(waiting.size()), std::memory_order_release);
+			if (activity) activity->queue_size(static_cast<unsigned>(waiting.size()));
 			return job;
 		}
 
@@ -259,13 +301,14 @@ namespace uwp_work
 			turn = 0;
 			for (auto& count : queued) count = 0;
 			depth = 0;
+			if (activity) activity->queue_size(0);
 			return std::exchange(totals, stats{});
 		}
 	};
 
 	// Automatic draws use no per-worker tokens. Preserve the token queue for
 	// manual settings independently so no wake can consume the wrong job.
-	template<typename Job> inline draw_queue<Job> shared_draws;
+	template<typename Job> inline draw_queue<Job> shared_draws{graphics};
 
 	// A worker can be busy with a private batch even when its public queue is empty.
 	template <typename Load>

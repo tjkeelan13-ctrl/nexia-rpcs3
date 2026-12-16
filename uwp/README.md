@@ -1070,3 +1070,11 @@ For a console comparison, revisit the pod after the first load, then quit the ga
 - A background writer saves shader data so compiler workers can handle new graphics while disk writes finish. If the queue fills, a shader can stay usable in memory without being saved for next launch.
 - Nexia can reuse compatible local Vulkan caches after moving a game library between internal storage and USB. It checks the game executable and driver identity and ignores empty snapshots. The renderer also checks fragment constant bounds before copying data.
 - Install over .87 in Game mode with the same drive connected. Keep the existing caches, online patch and graphics settings for the first comparison. Skip the narrated LBP2 movie once and check whether the game reaches playable movement.
+
+## Xbox beta 0.1.35.89
+
+- Already paired under **Settings → Crash reports**? Nexia now sends SPU startup timings and automatic snapshots when guest frames stop for about 3, 10 and 30 seconds. It also records when frames resume. The monitor ignores normal pauses, suspend transitions and time before the first game frame. A slow load can trigger a snapshot.
+- Snapshots include numeric wait categories, graphics and SPU activity, video progress and memory usage. A random ID groups each launch. No player names, game files, raw logs, URLs or guest addresses are included. Delivery retries in the background. Disconnect in Crash reports to turn uploads off.
+- Gameplay SPU mode can read previously saved code while preparing the interpreter when memory allows. Startup also avoids unnecessary debug output and extra buffer copies. The first run after updating may have to rebuild some objects.
+- During heavy LittleBigPlanet 2 compilation on automatic settings, some spare graphics workers can briefly yield when several driver calls run long and frames stop advancing. This is a targeted change for the intro transition. A fix for the freeze is still unconfirmed.
+- Update over .88 in Game mode. Keep your existing caches, USB library, graphics settings and online patch. No manual test or log upload is required.

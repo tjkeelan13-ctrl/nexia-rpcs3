@@ -26,6 +26,7 @@
 #include "uwp_compile_work.h"
 #include "uwp_couch.h"
 #include "uwp_frame_timing.h"
+#include "uwp_guest_progress.h"
 #include "uwp_guest_trace.h"
 #include "Emu/RSX/uwp_rsx_sampler.h"
 #include "uwp_output.h"
@@ -158,7 +159,7 @@ namespace
 	// First fatal log line since the last boot, shown on the error screen (guarded by g_frame_mutex).
 	std::string g_fatal_text;
 	void start_background_precompile(u32 ticks);
-	void report_stall(u32 ticks);
+	void report_stall();
 	void flush_completed_trace();
 	bool start_autotest();
 	void run_autotest();
@@ -899,6 +900,7 @@ namespace
 
 		g_emu_callbacks.on_run = [](bool)
 		{
+			uwp_guest_progress::reset();
 			uwp_pacing::begin(Emu.GetTitleID(), Emu.GetTitle());
 			{
 				std::lock_guard lock(g_frame_mutex);
@@ -917,6 +919,7 @@ namespace
 		{
 			std::lock_guard lock(g_frame_mutex);
 			uwp_diagnostics::paused = true;
+			uwp_guest_progress::reset();
 			uwp_guest_trace::stop();
 			uwp_gameplay::reports.boundary(false);
 		};
@@ -967,6 +970,7 @@ namespace
 			uwp_spu_images::current = uwp_spu_images::result::absent;
 			flush_completed_trace();
 			uwp_diagnostics::stop();
+			uwp_guest_progress::reset();
 			{
 				std::lock_guard spare_lock(g_frame_spare_mutex);
 				std::lock_guard lock(g_frame_mutex);
@@ -1510,7 +1514,7 @@ namespace
 				if (g_state == shell_state::booting || g_state == shell_state::running)
 				{
 					watch_app_memory(ticks);
-					report_stall(ticks);
+					report_stall();
 				}
 			}
 		}
@@ -1924,17 +1928,20 @@ namespace
 		}
 	}
 
-	// Startup stall diagnosis: while emulation runs and no new frame arrived for a second, log
-	// once a second (up to 20 times per stall) where each PPU thread is.
-	void report_stall(u32 ticks)
+	// Keep the first 20 detailed samples local. Continue the numeric observations
+	// through the monitor's 30 s capture. Measure actual elapsed time because
+	// one main-loop iteration can take considerably longer than Sleep(10).
+	void report_stall()
 	{
-		static u64 last_serial = 0;
-		static u32 last_change = 0;
-		static u32 reports = 0;
+		static uwp_guest_progress::observer guest;
+		static u64 last_serial{}, last_change{}, last_sample{};
+		static u32 reports{}, last_epoch{};
+		const u32 epoch = uwp_guest_progress::generation.load();
 
-		if (Emu.IsStopped(true) || !Emu.IsRunning())
+		if (Emu.IsStopped(true) || !Emu.IsRunning() || uwp_diagnostics::paused.load() || uwp_diagnostics::suspended.load())
 		{
-			last_change = ticks;
+			if (reports) uwp_guest_progress::publish(epoch, {});
+			last_change = 0;
 			reports = 0;
 			return;
 		}
@@ -1946,38 +1953,59 @@ namespace
 			serial = g_frame_serial;
 		}
 
-		if (serial != last_serial || !last_change)
+		const u64 now = uwp_diagnostics::millis();
+		if (serial != last_serial || !last_change || epoch != last_epoch)
 		{
-			if (reports)
-				sys_log.always()("UWP stall: frames resumed after %.2fs", (ticks - last_change) / 100.0);
+			if (reports && epoch == last_epoch)
+			{
+				uwp_guest_progress::publish(epoch, {});
+				sys_log.always()("UWP stall: frames resumed after %.2fs", (now - last_change) / 1000.0);
+			}
+			last_epoch = epoch;
 			last_serial = serial;
-			last_change = ticks;
+			last_sample = last_change = now;
 			reports = 0;
 			return;
 		}
 
-		const u32 idle = ticks - last_change;
-		if (idle < 100 || idle % 100 != 0 || reports >= 20)
+		if (now - last_sample < 1000 || reports >= 31)
 			return;
 
-		reports++;
-		std::string out = fmt::format("UWP stall: no new frame for %.0fs (frame %u):", idle / 100.0, serial);
-		idm::select<named_thread<ppu_thread>>([&](u32, ppu_thread& ppu)
+		last_sample = now;
+		guest.begin(++reports);
+		const bool detail = reports <= 20;
+		std::string out;
+		if (detail) out = fmt::format("UWP stall: no new frame for %.0fs (frame %u):", (now - last_change) / 1000.0, serial);
+		const auto blocked = cpu_flag::wait + cpu_flag::pause + cpu_flag::suspend;
+		idm::select<named_thread<ppu_thread>>([&](u32 id, ppu_thread& ppu)
 		{
-			const char* func = ppu.current_function;
-			fmt::append(out, "\n  %s: cia=0x%x state=%s func=%s last=%s", ppu.get_name(), ppu.cia, +ppu.state,
-				func ? func : "-", ppu.last_function ? ppu.last_function : "-");
+			const auto flags = +ppu.state;
+			const auto pc = atomic_storage<u32>::load(ppu.cia);
+			const char* func = atomic_storage<const char*>::load(ppu.current_function);
+			if (!is_stopped(flags)) guest.ppu(id, pc, !!(flags & blocked), func);
+			if (!detail) return;
+			const char* last = atomic_storage<const char*>::load(ppu.last_function);
+			fmt::append(out, "\n  %s: cia=0x%x state=%s func=%s last=%s", ppu.get_name(), pc, flags,
+				func ? func : "-", last ? last : "-");
 		});
-		idm::select<named_thread<spu_thread>>([&](u32, spu_thread& spu)
+		idm::select<named_thread<spu_thread>>([&](u32 id, spu_thread& spu)
 		{
-			fmt::append(out, "\n  %s: pc=0x%x state=%s", spu.get_name(), spu.pc, +spu.state);
+			const auto flags = +spu.state;
+			const auto pc = atomic_storage<u32>::load(spu.pc);
+			if (!is_stopped(flags)) guest.spu(id, pc, !!(flags & blocked));
+			if (detail) fmt::append(out, "\n  %s: pc=0x%x state=%s", spu.get_name(), pc, flags);
 		});
 		if (const auto render = rsx::get_current_renderer(); render && render->ctrl)
 		{
-			uwp_diagnostics::rsx_pending = +render->ctrl->get != +render->ctrl->put ? 2u : 1u;
-			fmt::append(out, "\n  RSX: get=0x%x put=0x%x last semaphore 0x%x (cmd at 0x%x)", +render->ctrl->get, +render->ctrl->put,
+			const u32 get = +render->ctrl->get, put = +render->ctrl->put;
+			guest.fifo(get, put);
+			if (detail) fmt::append(out, "\n  RSX: get=0x%x put=0x%x last semaphore 0x%x (cmd at 0x%x)", get, put,
 				render->last_sema_addr, render->last_sema_cmd);
 		}
+		const auto summary = guest.result();
+		uwp_diagnostics::rsx_pending = summary.rsx;
+		uwp_guest_progress::publish(epoch, summary);
+		if (!detail) return;
 		fmt::append(out, "\n  GPU waits: DMA=%u submit=%u readback=%u shell-copy=%u Present=%u",
 			uwp_rsx::dma_waits.load(std::memory_order_relaxed), uwp_rsx::queue_submits.load(std::memory_order_relaxed),
 			uwp_rsx::readback_waits.load(std::memory_order_relaxed), uwp_rsx::shell_copies.load(std::memory_order_relaxed),
@@ -2717,6 +2745,7 @@ namespace
 		h.suspending = []()
 		{
 			uwp_diagnostics::suspended = true;
+			uwp_guest_progress::reset();
 			uwp_diagnostics::lifecycle_edge(true);
 			// Capture the OS request even if the main thread cannot finish pausing.
 			sys_log.notice("UWP: suspend requested (frames %u, presents %u, DMA %u, submit %u, readback %u, shell copy %u, Present %u)",

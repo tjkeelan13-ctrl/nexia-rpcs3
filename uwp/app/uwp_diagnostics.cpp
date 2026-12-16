@@ -4,6 +4,7 @@
 #include "uwp_storage.h"
 #include "uwp_tls.h"
 #include "uwp_trace_upload.h"
+#include "uwp_automatic_reports.h"
 #include "util/logs.hpp"
 
 #include <bcrypt.h>
@@ -24,7 +25,9 @@ namespace uwp_diagnostics
 		using clock_type = std::chrono::steady_clock;
 		constexpr number slots = 8, performance_slots = 4;
 		// Separate quotas: neither game exits nor tests evict a queued trace.
-		constexpr number trace_slots = 8, log_slots = 16, details = trace_slots + log_slots;
+		constexpr number trace_slots = 8, log_slots = 16, auto_start = trace_slots + log_slots;
+		constexpr number boot_start = auto_start + 16, details = boot_start + 4;
+		automatic_reports reports;
 		constexpr char endpoint[] = "https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/api/";
 		std::string folder;
 		std::mutex queue_mutex;
@@ -98,7 +101,9 @@ namespace uwp_diagnostics
 		std::string detail_slot(number index)
 		{
 			if (index < trace_slots) return folder + "pending-trace-" + std::to_string(index) + ".txt";
-			return folder + "pending-log-" + std::to_string(index - trace_slots) + ".txt";
+			if (index < auto_start) return folder + "pending-log-" + std::to_string(index - trace_slots) + ".txt";
+			if (index < boot_start) return folder + "pending-gap-" + std::to_string(index - auto_start) + ".txt";
+			return folder + "pending-boot-" + std::to_string(index - boot_start) + ".txt";
 		}
 
 		bool clear_bookmark()
@@ -133,7 +138,7 @@ namespace uwp_diagnostics
 		bool save_detail_locked(const std::string& body, bool log)
 		{
 			auto& status = log ? log_notice : trace_notice;
-			for (number i = log ? trace_slots : 0; i < (log ? details : trace_slots); ++i)
+			for (number i = log ? trace_slots : 0; i < (log ? auto_start : trace_slots); ++i)
 			{
 				const auto path = detail_slot(i);
 				if (fs::is_file(path)) continue;
@@ -148,6 +153,39 @@ namespace uwp_diagnostics
 			}
 			status = log ? "Log queue full. Game log stays local." : "Trace queue full. Latest CSV stays local.";
 			return false;
+		}
+
+		// Called under session_mutex only on a snapshot or a completed
+		// startup. Upload, retry and deletion use the existing private queue.
+		bool save_automatic(uwp_trace_upload::format kind, const std::string& csv)
+		{
+			if (csv.empty() || !enabled || active_id.empty()) return false;
+			const bool boot = kind == uwp_trace_upload::format::boot_v1;
+			const auto body = uwp_trace_upload::encode(boot ? active_id : random_id(), RPCS3_XBOX_VERSION, csv, kind);
+			if (body.empty()) return false;
+			std::lock_guard lock(queue_mutex);
+			if (!enabled || !paired_at_boot) return false;
+			for (number i = boot ? boot_start : auto_start; i < (boot ? details : boot_start); ++i)
+			{
+				const auto path = detail_slot(i);
+				if (fs::is_file(path)) continue;
+				if (!save(path, body))
+				{
+					log_notice = "Could not queue automatic counters.";
+					return false;
+				}
+				pending_details = true;
+				return true;
+			}
+			log_notice = "Automatic counter queue full.";
+			return false;
+		}
+
+		void startup_snapshot()
+		{
+			if (reports.published || !enabled) return;
+			const auto row = reports.startup(uwp_spu::read_startup_report());
+			if (!row.empty()) reports.published = save_automatic(uwp_trace_upload::format::boot_v1, row);
 		}
 
 		// Extract counters from at most the final 4 MiB of this session's log.
@@ -477,8 +515,11 @@ namespace uwp_diagnostics
 					const auto candidate = detail_slot(index);
 					if (!fs::is_file(candidate)) continue;
 					body = tail(candidate, uwp_trace_upload::max_bytes);
+					using format = uwp_trace_upload::format;
 					if (!uwp_trace_upload::valid(body, &kind) ||
-						(index >= trace_slots) != (kind == uwp_trace_upload::format::log_v1))
+						(index >= trace_slots && index < auto_start) != (kind == format::log_v1) ||
+						(index >= auto_start && index < boot_start) != (kind == format::gap_v1) ||
+						(index >= boot_start) != (kind == format::boot_v1))
 					{
 						(index >= trace_slots ? log_notice : trace_notice) = "Invalid report retained locally.";
 						continue;
@@ -495,7 +536,7 @@ namespace uwp_diagnostics
 				}
 				key = token;
 			}
-			const bool log = kind == uwp_trace_upload::format::log_v1;
+			const bool log = kind == uwp_trace_upload::format::log_v1 || uwp_trace_upload::automatic(kind);
 			std::string response;
 			const long capability = post("trace", std::string(uwp_trace_upload::probe(kind)), key, response);
 			{
@@ -518,12 +559,12 @@ namespace uwp_diagnostics
 			if (http == 200 && response == "saved")
 			{
 				if (tail(path, uwp_trace_upload::max_bytes) == body) fs::remove_file(path);
-				status = log ? "Log counters delivered." : "Trace delivered.";
+				status = log ? "Counters delivered." : "Trace delivered.";
 				next = clock_type::now() + 1s;
 			}
 			else
 			{
-				status = log ? "Log counters pending." : "Trace pending.";
+				status = log ? "Counters pending." : "Trace pending.";
 				next = clock_type::now() + 1min;
 			}
 		}
@@ -650,6 +691,12 @@ namespace uwp_diagnostics
 				const bool video_started = !d.last.packets && current.packets;
 				const bool error_seen = d.last.errors != current.errors;
 				const auto kind = d.tick(elapsed, current, hold || held, crash);
+				if (enabled && active)
+				{
+					startup_snapshot();
+					const auto row = reports.tick(current, base + current.frame - reports.frame_base, hold || held, flags.load());
+					if (!row.empty()) save_automatic(uwp_trace_upload::format::gap_v1, row);
+				}
 				const bool changed = held != hold;
 				held = hold;
 				if (session != generation) continue;
@@ -736,6 +783,8 @@ namespace uwp_diagnostics
 				save(folder + "active-log.txt", active_id + "|" + std::to_string(log_begin)))
 				incident_log.always()("Session %s", active_id);
 		}
+		uwp_spu::reset_startup_report();
+		reports.begin(active_id, millis(), frames.load());
 		uwp_gameplay::reports.begin();
 		paused = false;
 		flags = 0;
@@ -772,6 +821,7 @@ namespace uwp_diagnostics
 	void stop()
 	{
 		std::lock_guard session_guard(session_mutex);
+		if (started && active) startup_snapshot();
 		uwp_gameplay::reports.boundary(true);
 		active = false;
 		paused = false;
@@ -812,7 +862,7 @@ namespace uwp_diagnostics
 	{
 		std::lock_guard lock(queue_mutex);
 		if (!enabled || !paired_at_boot) return;
-		request_log_locked(random_id(), true);
+		request_log_locked(active_id.empty() ? random_id() : active_id, true);
 		seal_logs_locked();
 		paired_at_boot = false;
 	}
@@ -844,7 +894,7 @@ namespace uwp_diagnostics
 		}
 		if (!enqueue(encode(event::test, random_id(), RPCS3_XBOX_VERSION, 0, 0, detector{})))
 			return "Paired, but the test could not be saved. Check local storage.";
-		return "Paired. Private reports include test traces and numeric game-log counters from the next launch. Raw logs stay on this Xbox.";
+		return "Paired. Automatic startup and stall reports begin on the next launch. Raw logs stay on this Xbox.";
 	}
 
 	void disconnect()

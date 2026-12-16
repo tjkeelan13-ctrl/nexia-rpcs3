@@ -1,6 +1,7 @@
 #include "uwp_spu_cache.h"
 #include <cassert>
 #include <random>
+#include <thread>
 #include <utility>
 
 int main()
@@ -209,10 +210,10 @@ int main()
 	{
 		return data.find_first_not_of(data.front()) == data.npos ? std::string(1, data.front()) : std::string{};
 	};
-	const auto decode = +[](std::string_view packed, std::string& output)
+	const auto decode = +[](std::string_view packed, std::span<char> output)
 	{
 		if (packed.size() != 1) return false;
-		output.assign(output.size(), packed.front());
+		std::fill(output.begin(), output.end(), packed.front());
 		return true;
 	};
 	object_pack compressed(encode, decode), warm(encode, decode);
@@ -222,7 +223,60 @@ int main()
 	const auto image = compressed.save(hash);
 	assert(image.size() < 200 && warm.load(image, hash));
 	assert(warm.lookup(a) == runs && warm.lookup(b) == bytes);
-	object_pack unusable(encode, [](std::string_view, std::string&) { return false; });
+	// While preserving a prior pack, a miss must not even invoke the encoder.
+	object_pack speculative([](std::string_view) -> std::string { assert(false); return {}; }, decode);
+	assert(speculative.load(image, hash, true) && speculative.lookup(a) == runs);
+	const auto extra = hash("new");
+	assert(speculative.lookup(extra).empty());
+	speculative.insert(extra, runs);
+	assert(speculative.skipped == 1 && !speculative.added && speculative.save(hash).empty());
+	object_pack damaged(encode, decode);
+	assert(!damaged.load("truncated", hash, true));
+	damaged.insert(extra, runs);
+	assert(damaged.added == 1 && !damaged.save(hash).empty());
+	// The direct path writes both raw and compressed objects into the
+	// caller's buffer. No output allocation on a miss and no short writes.
+	std::vector<char> target;
+	unsigned allocations = 0;
+	const auto allocate = [&](std::size_t size) -> std::span<char>
+	{
+		++allocations;
+		target.assign(size + 2, '!');
+		return {target.data() + 1, size};
+	};
+	assert(!warm.lookup_into(hash("absent"), allocate) && !allocations);
+	for (const auto& key : {a, b})
+	{
+		assert(warm.lookup_into(key, allocate));
+		assert(target.front() == '!' && target.back() == '!');
+		assert(std::string_view(target.data() + 1, target.size() - 2) == (key == a ? runs : bytes));
+	}
+	assert(allocations == 2);
+	assert(!warm.lookup_into(a, [](std::size_t) { return std::span<char>{}; }));
+	assert(!warm.lookup_into(b, [&](std::size_t n) { return std::span<char>{target.data(), n - 1}; }));
+	assert(warm.hits == 4 && warm.misses == 3 && !warm.invalid);
+
+	// Distinct workers can read the same stored object into separate buffers.
+	std::array<std::thread, 6> readers;
+	for (auto& reader : readers)
+		reader = std::thread([&]
+		{
+			std::vector<char> dest(runs.size());
+			for (unsigned i = 0; i < 50; ++i)
+			{
+				assert(warm.lookup_into(a, [&](std::size_t) { return std::span<char>(dest); }));
+				assert(std::string_view(dest.data(), dest.size()) == runs);
+				dest.front() = '?';
+			}
+		});
+	for (auto& reader : readers) reader.join();
+	assert(warm.hits == 304 && warm.misses == 3 && !warm.invalid);
+
+	object_pack unusable(encode, [](std::string_view, std::span<char> output)
+	{
+		output.front() = '?'; // Simulate a partial decode.
+		return false;
+	});
 	assert(unusable.load(image, hash));
 	assert(unusable.lookup(a).empty() && unusable.invalid == 1 && unusable.misses == 1);
 	assert(unusable.lookup(b) == bytes);
