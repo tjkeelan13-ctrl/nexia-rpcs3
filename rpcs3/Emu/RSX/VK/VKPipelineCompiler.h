@@ -253,6 +253,7 @@ namespace vk
 		static uwp_work::draw_queue<pipe_compiler_job> s_draws;
 		uwp_work::pipeline_load m_load;
 		friend pipe_compiler* get_pipe_compiler(uwp_rsx::pipeline_burst*);
+		friend bool can_predict_draw();
 #endif
 		VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
 
@@ -285,6 +286,8 @@ namespace vk
 	void resize_pipe_compiler(int num_worker_threads = 0);
 	void destroy_pipe_compiler();
 #ifdef RPCS3_UWP
+	// RSX thread only. The worker rechecks load and memory before starting.
+	bool can_predict_draw();
 	pipe_compiler* get_pipe_compiler(uwp_rsx::pipeline_burst* burst = nullptr);
 #else
 	pipe_compiler* get_pipe_compiler();

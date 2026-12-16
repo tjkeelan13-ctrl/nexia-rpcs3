@@ -973,10 +973,10 @@ namespace
 				sys_log.notice("UWP M2MF: %u small local-to-main transfers, %u from known ranges",
 					trace.copies_to_main.load(), trace.matched_copies.load());
 			}
-			if (auto& watches = uwp_rsx::texture_watches; watches.enabled.exchange(false))
+			if (auto& watches = uwp_rsx::texture_watches; watches.end())
 			{
-				sys_log.notice("UWP LBP2: immediate read-only protections=%u overlapping flushes=%u",
-					watches.immediate.load(), watches.conflicts.load());
+				sys_log.notice("UWP RSX: immediate read-only protections=%u overlapping flushes=%u masks=%u other rewrites=%u",
+					watches.immediate.load(), watches.conflicts.load(), watches.masks.load(), watches.rewrites.load());
 			}
 			// Finish telemetry before retiring the last frame and its trace.
 			uwp_pacing::end_session();

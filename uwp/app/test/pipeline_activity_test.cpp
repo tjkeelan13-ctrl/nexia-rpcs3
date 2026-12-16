@@ -209,6 +209,113 @@ static void test_pair_hints()
 	assert(pairs.pending(key));
 }
 
+static void test_borrowed_workers()
+{
+	using namespace uwp_work;
+	static_assert(!wake_helper(6, 0, 15, 6, true) && wake_helper(6, 0, 16, 0, true));
+	static_assert(!wake_helper(7, 0, 31, 7, true) && wake_helper(7, 0, 32, 0, true));
+	static_assert(!wake_helper(private_lane, 0, 64, 8, true));
+	static_assert(borrow_worker(6, 63, 1, false, false) && !borrow_worker(6, 64, 1, false, false));
+	static_assert(!borrow_worker(6, 1, 2, false, false) && !borrow_worker(7, 1, 0, false, false));
+	static_assert(!borrow_worker(7, 0, 1, false, false) && borrow_worker(7, 0, 0, false, false));
+	for (unsigned lane : {6u, 7u})
+	{
+		assert(!borrow_worker(lane, 0, 0, true, false));
+		assert(!borrow_worker(lane, 0, 0, false, true));
+		assert(assist_delay(lane, 4096, false, true, true, true) == 16'000);
+		assert(assist_delay(lane, 4096, true, false, true, true) == 32'000);
+		assert(assist_delay(lane, 1301, false, false, true, true) == 500'000);
+	}
+	// A queued burst can fill all slots without handing any job out
+	// twice. The final slot stops taking work as soon as depth falls.
+	draw_queue<unsigned> q;
+	for (unsigned i = 0; i < 39; ++i)
+		q.submit(i % draw_lanes, 1, std::make_shared<draw_demand>(), i);
+	{
+		std::array<draw_flight, draw_lanes> active;
+		for (unsigned lane = 0; lane < draw_lanes; ++lane)
+		{
+			auto job = q.take(lane, 2, nullptr, &active[lane], true);
+			assert(job && *job == lane && q.running() == lane + 1);
+		}
+		assert(q.pending() == 31 && !q.take(7, 3));
+		assert(!q.assigned(private_lane));
+	}
+	assert(!q.running());
+	const auto stats = q.clear();
+	assert(stats.claimed == 8 && stats.helpers == 6 && stats.cold_claims == 1 && stats.final_claims == 1);
+}
+
+static void test_opening()
+{
+	using namespace uwp_work;
+	draw_queue<unsigned> q;
+	draw_priority priority;
+	const auto claim = [&](unsigned now, bool pressure, bool stale)
+	{
+		q.submit(0, now, std::make_shared<draw_demand>(), 11);
+		if (stale) scene_frame += 2;
+		draw_flight flight;
+		auto job = q.take(0, now + 1, pressure ? nullptr : &priority, &flight, true);
+		assert(job && *job == 11);
+		if (pressure || !priority.normal) return false;
+		priority.finished(now + 2);
+		return true;
+	};
+	assert(claim(1, false, false)); // initial scene, no 33 ms wait
+	assert(!claim(500'001, false, false)); // never twice in a row
+	assert(!claim(900'001, false, false)); // less than 500 ms quiet
+	assert(!claim(1'400'001, true, false)); // pressure
+	assert(!claim(1'900'001, false, true)); // old scene
+	assert(claim(2'400'001, false, false));
+	const auto stats = q.clear();
+	assert(stats.promoted == 2 && stats.openings == 2);
+}
+
+static void test_predicted()
+{
+	using namespace uwp_work;
+	pipeline_activity activity;
+	draw_queue<unsigned> queue(activity);
+	auto hint = std::make_shared<draw_demand>(1000);
+	hint->speculative = true;
+	assert(!queue.submit(1, 1, hint, 42));
+	assert(queue.has_prediction() && !queue.pending() && !queue.assigned(1));
+	assert(!queue.submit(1, 2, hint, 43)); // one slot
+	assert(!queue.take(0) && !queue.take(1));
+	for (unsigned i = 0; i < 48; ++i)
+		queue.submit(0, 3, std::make_shared<draw_demand>(), i);
+	for (unsigned i = 0; i < 48; ++i)
+	{
+		assert(!queue.take_prediction()); // even when a FIFO turn is due
+		draw_flight flight;
+		auto job = queue.take(1, 4, nullptr, &flight, true);
+		assert(job && *job == i && !queue.take_prediction());
+	}
+	auto job = queue.take_prediction();
+	assert(job && *job == 42 && !queue.has_prediction() && !queue.take_prediction());
+	assert(activity.snapshot(1).peak_queued == 48);
+	auto stats = queue.clear();
+	assert(stats.peak == 48 && stats.claimed == 48 && stats.longest_us == 1);
+	queue.submit(0, 5, std::make_shared<draw_demand>(), 1);
+	assert(!queue.submit(1, 6, hint, 99) && !queue.has_prediction()); // lost enqueue race
+	queue.clear();
+	queue.submit(1, 7, hint, 55);
+	assert(queue.has_prediction() && !queue.clear().claimed && !queue.has_prediction());
+	assert(!queue.take_prediction());
+
+	graphics.reset();
+	{
+		prediction_scope scope;
+		graphics_call predicted_call;
+		assert(predicting_draw && !graphics.snapshot(0).active);
+		std::thread visible([] { assert(!predicting_draw); graphics_call real; });
+		visible.join();
+	}
+	assert(!predicting_draw && graphics.snapshot(0).completed == 1);
+	graphics.reset();
+}
+
 // Compare two schedules, not wall time. All first-use jobs have equal
 // demand. Driver state variants are adjacent and every slot in the wave
 // starts before any of them finish. Every draw must be built exactly once.
@@ -339,6 +446,27 @@ static void test_changing_scene()
 	assert(job && job->index == 1 && !pair_duplicates);
 }
 
+static void test_independent_pairs()
+{
+	using namespace uwp_work;
+	draw_pairs.reset();
+	draw_pairs.claim(7, 141);
+	shader_pairs::lease busy(draw_pairs, 7);
+	for (unsigned variant_hits : {31u, 63u, 127u})
+	{
+		draw_queue<pair_job> q;
+		q.submit(0, 1, std::make_shared<draw_demand>(variant_hits), pair_job{0, 141, true});
+		q.submit(1, 2, std::make_shared<draw_demand>(12), pair_job{1, 142, true});
+		draw_flight flight;
+		auto job = q.take(0, 3, nullptr, &flight, true);
+		shader_pairs::lease claim(draw_pairs, 0);
+		// Choose independent work even in a two-job queue, unless a
+		// busy pair's demand is more than two hit bands ahead.
+		assert(job && job->index == (variant_hits == 127 ? 0u : 1u));
+	}
+	assert(pair_conflicts == 3 && pair_duplicates == 1);
+}
+
 int main()
 {
 	test_live_ages();
@@ -346,7 +474,10 @@ int main()
 	test_visible_queue();
 	test_short_bursts();
 	test_pair_hints();
-	for (unsigned lanes : {6u, 7u})
+	test_borrowed_workers();
+	test_opening();
+	test_predicted();
+	for (unsigned lanes : {6u, 7u, 8u})
 	{
 		assert(!overlap_count(lanes, 1, true));
 		const auto fifo = overlap_count(lanes, 4, false);
@@ -355,6 +486,7 @@ int main()
 	}
 	test_pair_concurrency();
 	test_changing_scene();
+	test_independent_pairs();
 	{
 		uwp_work::graphics_call call;
 		assert(uwp_work::graphics.snapshot(uwp_diagnostics::millis()).active == 1);

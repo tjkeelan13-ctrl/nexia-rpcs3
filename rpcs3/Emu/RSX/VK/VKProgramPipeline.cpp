@@ -441,10 +441,14 @@ namespace vk
 				const u64 n = ++s_count, total = s_us += us;
 #ifdef RPCS3_UWP
 				g_uwp_pipelines_created++;
-				++uwp_work::pipeline_builds;
+				if (!uwp_work::predicting_draw) ++uwp_work::pipeline_builds;
 #endif
 
-				if (us >= 50'000 || (n & (n - 1)) == 0)
+				if (
+#ifdef RPCS3_UWP
+					!uwp_work::predicting_draw &&
+#endif
+					(us >= 50'000 || (n & (n - 1)) == 0))
 					rsx_log.always()("VK: %s pipeline took %.3fs (%u pipelines, %.3fs total)", is_graphics_pipe ? "graphics" : "compute", us / 1e6, n, total / 1e6);
 			}
 

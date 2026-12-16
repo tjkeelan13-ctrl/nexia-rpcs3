@@ -235,6 +235,20 @@ static void test_input_trace()
 
 static void test_texture_protection()
 {
+	using watch = uwp_rsx::texture_upload_watch;
+	using reason = watch::reason;
+	constexpr auto mask = watch::classify(true, 1, 1024, 1024, 1u << 20, true, false);
+	constexpr auto rewrite = watch::classify(true, 1, 512, 512, 1u << 20, false, true);
+	static_assert(mask == reason::mask && rewrite == reason::rewrite);
+	static_assert(watch::classify(true, 1, 512, 512, 1u << 20, false, false) == reason::ordinary);
+	static_assert(watch::classify(false, 1, 128, 128, 16384, true, true) == reason::ordinary);
+	static_assert(watch::classify(true, 2, 128, 128, 20480, true, true) == reason::ordinary);
+	static_assert(watch::classify(true, 1, 1025, 128, 131200, true, true) == reason::ordinary);
+	static_assert(watch::classify(true, 1, 128, 1025, 131200, true, true) == reason::ordinary);
+	static_assert(watch::classify(true, 1, 512, 512, (1u << 20) + 1, true, true) == reason::ordinary);
+	static_assert(watch::classify(true, 1, 64, 64, 4095, true, true) == reason::ordinary);
+	static_assert(watch::classify(true, 1, 64, 64, 4096, true, false) == reason::mask);
+
 	uwp_rsx::texture_protection p;
 	unsigned searches = 0, writes = 0;
 	std::vector<unsigned> queue{1, 2, 3, 4};
@@ -248,12 +262,46 @@ static void test_texture_protection()
 			},
 			[&] { assert(queue.size() == 1 && queue.front() == 4); ++writes; });
 	};
+	{
+		const watch first_bind(mask);
+		assert(!apply(3) && !searches);
+	}
+	p.begin("BCUS98148");
 	assert(!apply(3) && !searches);
+	{
+		const watch first_bind(mask);
+		// A concurrent unrelated protection must not inherit this hint.
+		std::thread other([&] { assert(!apply(3)); });
+		other.join();
+		assert(!searches && apply(3));
+		{
+			const watch nested(reason::ordinary);
+			assert(!apply(0));
+		}
+		assert(apply(0));
+	}
+	assert(!apply(0));
+	{
+		const watch dirty(rewrite);
+		assert(apply(0));
+	}
+	assert(p.immediate == 3 && p.conflicts == 1 && p.masks == 2 && p.rewrites == 1);
+	assert(searches == 3 && writes == 3);
+	assert(p.end() && !p.end());
+
+	// Preserve LBP2's earlier behavior even with no hint. No state carries
+	// into an unrelated title on the next boot.
 	p.begin("BCUS98372");
+	assert(!p.immediate && !p.conflicts && !p.masks && !p.rewrites);
+	searches = writes = 0;
+	queue = {1, 2, 3, 4};
 	assert(apply(3) && apply(0));
 	assert(p.immediate == 2 && p.conflicts == 1 && searches == 2 && writes == 2);
-	p.begin("BCUS98148");
+	p.begin("OTHER");
 	assert(!apply(0) && !p.immediate && !p.conflicts && searches == 2 && writes == 2);
+	const watch first_bind(mask);
+	assert(apply(0) && p.masks == 1);
+	assert(p.end() && !apply(0) && searches == 3);
 }
 
 static void test_color_rebind()
@@ -527,9 +575,15 @@ static void test_scene_queue()
 	static_assert(!uwp_work::assist(4, 1279) && uwp_work::assist(4, 1280));
 	static_assert(!uwp_work::assist(5, 1407) && uwp_work::assist(5, 1408));
 	static_assert(!uwp_work::assist(4, 4096, true) && !uwp_work::assist(5, 4096, true));
-	static_assert(uwp_work::draw_lanes(false) == 6 && uwp_work::draw_lanes(true) == 7);
+	static_assert(uwp_work::draw_lanes == 8 && uwp_work::private_lane >= uwp_work::draw_lanes);
+	static_assert(uwp_work::shared_pool(true, 2, 8) && !uwp_work::shared_pool(false, 2, 8));
+	static_assert(!uwp_work::shared_pool(true, 2, 7) && !uwp_work::shared_pool(true, 8, 8));
 	static_assert(!uwp_work::assist(6, 1791) && uwp_work::assist(6, 1792));
 	static_assert(!uwp_work::assist(6, 4096, true));
+	static_assert(!uwp_work::assist(7, 2047) && uwp_work::assist(7, 2048));
+	static_assert(!uwp_work::assist(7, 4096, true));
+	static_assert(uwp_work::assist(4, 1301) && !uwp_work::assist(5, 1301) &&
+		!uwp_work::assist(6, 1301) && !uwp_work::assist(7, 1301));
 	static_assert(uwp_work::assist_delay(6, 1792, false, false, true) == 0);
 	static_assert(uwp_work::assist_delay(6, 1792, false, true, true) == 16'000);
 	static_assert(uwp_work::assist_delay(6, 1792, true, true, true) == 500'000);
@@ -555,7 +609,7 @@ static void test_scene_queue()
 	assert(*q.take(6, 1003) == 0); // oldest job still gets its turn
 	assert(*q.take(6, 1004) == 141);
 	while (q.take(6, 1005)) {}
-	assert(q.pending() == 31 && q.clear().cold_claims == 112);
+	assert(q.pending() == 15 && q.clear().cold_claims == 128);
 	for (unsigned i = 0; i < 12; ++i)
 		q.submit(0, 0, std::make_shared<uwp_work::draw_demand>(0), i);
 	assert(*q.take(5) == 0 && !q.take(5));
@@ -607,7 +661,7 @@ static void test_scene_queue()
 	std::array<std::atomic<unsigned>, 192> claimed{};
 	++claimed[191];
 	++claimed[100];
-	std::array<std::thread, 6> lanes;
+	std::array<std::thread, uwp_work::draw_lanes> lanes;
 	for (unsigned lane = 0; lane < lanes.size(); ++lane)
 		lanes[lane] = std::thread([&, lane]
 		{
@@ -753,12 +807,13 @@ static void test_pipeline_burst()
 	queue[4] = queue[5] = 1;
 	jobs.select(0, 2, 8, true, load);
 	assert(jobs.peak_outstanding == 8);
-	uwp_rsx::lbp1_glass = true;
-	queue[6] = 1;
+	queue[6] = queue[7] = 1;
 	jobs.select(0, 2, 8, true, load);
-	assert(jobs.peak_outstanding == 9);
-	uwp_rsx::lbp1_glass = false;
-
+	assert(jobs.peak_outstanding == 10);
+	// A manual selection or undersized pool cannot read borrowed slots.
+	auto limited = [](unsigned i) { assert(i < 2); return i; };
+	assert(jobs.select(0, 2, 7, true, limited) == 0);
+	assert(jobs.select(0, 2, 8, false, limited) == 0);
 
 	// Model the 89-job first scene with no completions between submissions.
 	queue = {};
@@ -1254,6 +1309,68 @@ int main()
 	draw(1, 0);
 	assert(!s.at_label_wait(120'000));
 
+	// Two consecutive dense frames can spread out the second generic
+	// submission, without creating any extra submission opportunities.
+	{
+		scheduler dense;
+		auto record = [&](unsigned count, us start)
+		{
+			while (count--) dense.drew([&] { return start; });
+		};
+		auto first_pass = [&]
+		{
+			record(96, 1);
+			assert(dense.at_target_change(4'001));
+			assert(dense.current.batches == 1 && !dense.pending);
+		};
+		record(10'000, 1);
+		dense.next_frame(true, true);
+		first_pass();
+		record(96, 5'000);
+		assert(dense.at_target_change(9'000)); // one large frame is insufficient
+		record(4096 - 192, 10'000);
+		dense.next_frame(true, true);
+		first_pass();
+		record(1023, 5'000);
+		assert(!dense.at_target_change(9'000));
+		record(1, 9'000);
+		assert(dense.at_target_change(9'000));
+		record(10'000, 10'000);
+		assert(!dense.at_target_change(30'000) && dense.current.batches == 2);
+		dense.next_frame(true, true);
+		first_pass();
+		record(1023, 5'000);
+		dense.submitted(); // a required flush consumes the previous work
+		record(96, 9'000);
+		assert(!dense.at_target_change(20'999));
+		assert(dense.at_target_change(21'000)); // bounded on slower passes
+		record(10'000, 22'000);
+		dense.next_frame(true, true);
+		first_pass();
+		record(96, 5'000);
+		assert(!dense.at_target_change(9'000));
+		assert(dense.at_label_wait(1'000) && dense.current.batches == 2);
+		record(10'000, 10'000);
+		dense.next_frame(true, true);
+		first_pass();
+		record(96, 5'000);
+		assert(!dense.at_target_change(9'000));
+		dense.deswizzled(8u << 20, true);
+		dense.deswizzled(8u << 20, true);
+		assert(dense.at_upload_boundary() && dense.combined_splits == 1);
+		assert(dense.current.batches == 2);
+		dense.next_frame(true, true); // previous frame was light
+		first_pass();
+		record(96, 5'000);
+		assert(dense.at_target_change(9'000));
+		record(10'000, 10'000);
+		dense.next_frame(false, true);
+		record(10'000, 1);
+		assert(!dense.at_target_change(30'000));
+		dense.next_frame(true, false);
+		assert(!dense.active());
+	}
+
 	// Mark large inline GPU conversions only. The trigger waits for a
 	// completed draw and shares both existing early-submit opportunities.
 	scheduler uploads_in_pass;
@@ -1287,7 +1404,7 @@ int main()
 	issue();
 	assert(!u.upload_ready() && u.upload_splits == 1 && !u.combined_splits);
 
-	// LBP2 also groups smaller primary uploads. A normal submission, frame
+	// Group small primary uploads in low latency mode. A normal submission, frame
 	// boundary or discarded list must not transfer its credit to the next.
 	constexpr auto half = scheduler::large_upload / 2;
 	static_assert(!scheduler::track_upload(0, true));

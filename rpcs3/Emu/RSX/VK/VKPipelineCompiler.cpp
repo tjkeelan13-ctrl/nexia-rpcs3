@@ -321,8 +321,9 @@ namespace vk
 		if (stats.peak)
 			rsx_log.notice("UWP: gameplay pipeline queue: %u claimed, %u by helpers, %u from beyond first 64, %u normal priority, peak %u waiting, longest queue wait %.1f ms",
 				stats.claimed, stats.helpers, stats.deep, stats.promoted, stats.peak, stats.longest_us / 1000.);
-		if (stats.cold_claims)
-			rsx_log.notice("UWP: LBP1 cold pipeline helper claimed %u jobs", stats.cold_claims);
+		if (stats.cold_claims || stats.final_claims || stats.openings)
+			rsx_log.notice("UWP: graphics helpers 7 and 8 claimed %u and %u jobs, %u priority starts after idle",
+				stats.cold_claims, stats.final_claims, stats.openings);
 		if (stats.early_helpers)
 			rsx_log.notice("UWP: short graphics bursts used spare workers for %u jobs below the usual queue thresholds", stats.early_helpers);
 		if (stats.scene_claims)
@@ -347,12 +348,20 @@ namespace vk
 
 	static bool draw_pressure()
 	{
-		return uwp_work::memory_waiters.load(std::memory_order_relaxed) || uwp_pacing::audio_pending(get_system_time());
+		return uwp_work::memory_waiters.load(std::memory_order_relaxed) || uwp_pacing::audio_pending(get_system_time()) ||
+			uwp_pacing::signal_pending() || uwp_spu::live_active.load(std::memory_order_relaxed) > 1 ||
+			uwp_spu::live_pending.load(std::memory_order_relaxed) >= uwp_work::burst_threshold ||
+			uwp_diagnostics::paused.load(std::memory_order_relaxed) || uwp_diagnostics::suspended.load(std::memory_order_relaxed) ||
+			uwp_diagnostics::event_retries.load(std::memory_order_relaxed);
 	}
 
-	static bool short_draw_bursts()
+	bool can_predict_draw()
 	{
-		return uwp_rsx::lbp1_glass || uwp_pacing::prioritize_scene.load(std::memory_order_relaxed);
+		if (!g_pipe_compilers || !uwp_work::shared_pool(!g_cfg.video.shader_compiler_threads_count,
+			g_num_pipe_compilers, g_pipe_compilers->size())) return false;
+		const auto& draws = uwp_work::shared_draws<pipe_compiler::pipe_compiler_job>;
+		return !draws.pending() && !draws.running() && !draws.has_prediction() &&
+			!uwp_work::busy.load(std::memory_order_relaxed) && !draw_pressure();
 	}
 
 	static unsigned draw_assist_delay(unsigned lane, uwp_work::draw_relief& relief, u64 initial_frame)
@@ -365,29 +374,45 @@ namespace vk
 		if (!usage || limit <= usage) return 500'000;
 		const auto available = static_cast<unsigned>((limit - usage) >> 20);
 		if (lane >= 4 && available < rpcs3::utils::uwp_compile_gate::headroom_mb) return 500'000;
-		const bool lbp2 = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
-		const bool scene = uwp_pacing::prioritize_scene.load(std::memory_order_relaxed);
 		const auto delay = uwp_work::assist_delay(lane, available, uwp_work::memory_waiters.load(std::memory_order_relaxed) != 0,
-			lane >= 4 && uwp_pacing::audio_pending(get_system_time()), uwp_rsx::lbp1_glass || scene,
-			scene && uwp_work::graphics.queued_calls() >= 16);
-		if (delay || !lbp2 || lane < 3) return delay;
+			lane >= 4 && uwp_pacing::audio_pending(get_system_time()), true, uwp_work::graphics.queued_calls() >= 16);
+		if (delay || lane < 3) return delay;
+		if (lane < uwp_work::cold_lane && !uwp_pacing::assist_lbp2.load(std::memory_order_relaxed)) return 0;
 		const bool playing = !uwp_diagnostics::paused.load(std::memory_order_relaxed) &&
 			!uwp_diagnostics::suspended.load(std::memory_order_relaxed);
-		return relief.delay_us(lane, playing, uwp_spu::live_pending.load(std::memory_order_relaxed),
-			uwp_spu::live_active.load(std::memory_order_relaxed), initial_frame, uwp_diagnostics::frame_beat.read(),
-			uwp_diagnostics::millis(), uwp_work::graphics);
+		const auto pending = uwp_spu::live_pending.load(std::memory_order_relaxed);
+		const auto active = uwp_spu::live_active.load(std::memory_order_relaxed);
+		const auto frame = uwp_diagnostics::frame_beat.read();
+		const auto now = uwp_diagnostics::millis();
+		if (lane >= uwp_work::cold_lane)
+		{
+			const bool stalled = !playing || uwp_diagnostics::event_retries.load(std::memory_order_relaxed) ||
+				(frame > initial_frame && now >= frame && now - frame >= 100);
+			if (!uwp_work::borrow_worker(lane, pending, active, uwp_pacing::signal_pending(), stalled))
+			{
+				uwp_work::graphics.defer();
+				return 16'000;
+			}
+			return 0;
+		}
+		return relief.delay_us(lane, playing, pending, active, initial_frame, frame, now, uwp_work::graphics);
 	}
 
 	static void wake_draw_workers(unsigned lane, unsigned depth, unsigned running)
 	{
 		// Only the submitting renderer accesses the group, never a worker
 		// during teardown. thread_ctrl::notify latches until the next wait.
+		if (g_pipe_compilers->size() < uwp_work::draw_lanes) return;
 		const auto workers = g_pipe_compilers->begin();
+		if (!depth)
+		{
+			thread_ctrl::notify(workers[1]); // Only this worker services predictions.
+			return;
+		}
 		thread_ctrl::notify(workers[0]);
 		thread_ctrl::notify(workers[1]);
-		const bool lbp = short_draw_bursts();
-		for (unsigned i = 2; i < uwp_work::draw_lanes(uwp_rsx::lbp1_glass); ++i)
-			if (uwp_work::wake_helper(i, lane, depth, running, lbp)) thread_ctrl::notify(workers[i]);
+		for (unsigned i = 2; i < uwp_work::draw_lanes; ++i)
+			if (uwp_work::wake_helper(i, lane, depth, running, true)) thread_ctrl::notify(workers[i]);
 	}
 #endif
 
@@ -470,8 +495,7 @@ namespace vk
 #ifdef RPCS3_UWP
 			auto& draws = uwp_work::shared_draws<pipe_compiler_job>;
 			const unsigned lane = m_load.lane.load(std::memory_order_acquire);
-			const bool lbp = lane < uwp_work::private_lane && short_draw_bursts();
-			if (lane < uwp_work::private_lane && draws.eligible(lane, draws.pending(), lbp))
+			if (lane < uwp_work::private_lane && draws.eligible(lane, draws.pending(), true))
 			{
 				if (thread_ctrl::state() == thread_state::aborting) return;
 				if (const auto delay = lane >= 2 ? draw_assist_delay(lane, relief, initial_frame) : 0u)
@@ -485,8 +509,7 @@ namespace vk
 				// previous cooldown intact if the mixer or LLVM needs time.
 				const bool promote = lane == 0 && !draw_pressure();
 				uwp_work::draw_flight flight;
-				if (auto job = draws.take(lane, get_system_time(), promote ? &priority : nullptr, lbp ? &flight : nullptr,
-					uwp_pacing::prioritize_scene.load(std::memory_order_relaxed)))
+				if (auto job = draws.take(lane, get_system_time(), promote ? &priority : nullptr, &flight, true))
 				{
 					uwp_work::shader_pairs::lease claim(uwp_work::draw_pairs, lane);
 					// A single claim, never a private batch. Return to private
@@ -498,6 +521,26 @@ namespace vk
 					if (promote && priority.normal) priority.finished(get_system_time());
 					continue;
 				}
+			}
+			if (lane == 1 && draws.has_prediction())
+			{
+				if (thread_ctrl::state() == thread_state::aborting) return;
+				if (draws.pending()) continue;
+				// Recheck admission on the background worker, using the same
+				// headroom as the fifth compiler even though this lane is idle.
+				if (draws.running() || draw_pressure() || draw_assist_delay(4, relief, initial_frame))
+				{
+					thread_ctrl::wait_on_custom<1>([&](auto& list) { list.template set<0>(m_work_queue); }, 16'000);
+					continue;
+				}
+				if (auto job = draws.take_prediction())
+				{
+					uwp_work::prediction_scope background;
+					m_load.reserve();
+					uwp_work::pipeline_load::running account(m_load);
+					run(*job);
+				}
+				continue;
 			}
 #endif
 			thread_ctrl::wait_on(m_work_queue);
@@ -1073,11 +1116,11 @@ namespace vk
 		// Automatic mode drops from eight preload workers to two at game
 		// startup. Enroll the primary, ordinary and burst workers here, and
 		// only once their device and cache have both been initialized.
-		const bool shared = burst && active == 2 && g_pipe_compilers->size() >= 8 &&
-			!g_cfg.video.shader_compiler_threads_count;
+		const bool shared = burst && uwp_work::shared_pool(!g_cfg.video.shader_compiler_threads_count,
+			active, g_pipe_compilers->size());
 		if (shared && workers[0].m_load.lane.load(std::memory_order_relaxed) == uwp_work::private_lane)
 		{
-			for (unsigned i = 0; i < uwp_work::draw_lanes(uwp_rsx::lbp1_glass); ++i)
+			for (unsigned i = 0; i < uwp_work::draw_lanes; ++i)
 				workers[i].m_load.lane.store(i, std::memory_order_release);
 		}
 		const auto load = [workers, shared](u32 i)

@@ -1063,7 +1063,7 @@ namespace uwp_pacing
 		const bool low_latency = adaptive || id == "BCUS98148" || (!id.empty() && !standard.load());
 		active = low_latency;
 		assist_lbp2 = adaptive;
-		prioritize_scene = adaptive || (low_latency && uwp_spu::is_infamous(id));
+		prioritize_scene = low_latency;
 		label_pressure.reset(adaptive, low_latency && !adaptive, id == "BCUS98148");
 	}
 

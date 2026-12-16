@@ -269,6 +269,7 @@ void VKGSRender::queue_swap_request()
 #ifdef RPCS3_UWP
 	// Count rendered submissions here, independently of the readback worker.
 	uwp_work::scene_frame.fetch_add(1, std::memory_order_relaxed);
+	m_uwp_blits.next_frame();
 	m_uwp_graphics.next_frame(uwp_pacing::active.load(std::memory_order_relaxed),
 		uwp_graphics::slow_readback.exchange(false, std::memory_order_relaxed));
 #endif
@@ -551,8 +552,20 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		const u32 batch = target ? 48 : (adjustable && normal > 512 ? 24 : 0);
 		const auto retired = m_prog_buffer->evict_idle_pipelines(target ? target : normal,
 			target ? 30'000'000 : 10'000'000, m_program, m_prev_program,
-			[](std::unique_ptr<vk::glsl::program>& prog) { vk::get_gc()->dispose(prog); }, batch);
+			[](std::unique_ptr<vk::glsl::program>& prog) { vk::get_gc()->dispose(prog); }, batch,
+			adjustable && !pressure && !target);
 		budget.evicted += retired;
+		// Use spare capacity only after real demand has subsided. Never
+		// evict a working pipeline just to make room for a prediction.
+		if (info.emu_flip && adjustable && !retired && !target && m_prog_buffer->predictions().pending() &&
+			uwp_shader::predict_when_idle(budget.free_mib, gate::headroom_mb, usage_frame.pipeline_requests,
+				pressure, uwp_pacing::audio_pending(now), usage_frame.skipped_draws ||
+				uwp_graphics::slow_readback.load(std::memory_order_relaxed), m_prog_buffer->pipeline_count(), normal))
+		{
+			uwp_rsx::pipeline_burst background{};
+			background.free_mib = budget.free_mib;
+			m_prog_buffer->warm_next(normal, &background, vk::can_predict_draw);
+		}
 		if (target)
 			rsx_log.notice("UWP optimizer: %u waiting, no compiler running, target %u, retired %llu cold pipelines", waiting, target, static_cast<u64>(retired));
 	}

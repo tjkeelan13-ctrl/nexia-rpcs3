@@ -277,7 +277,7 @@ static void check_lbp2_assist()
 		begin("BCUS98372", "");
 		assert(active && assist_lbp2 && reservation_adaptive() && prioritize_scene);
 		begin("BCUS98148", "");
-		assert(active && !assist_lbp2 && !reservation_adaptive() && !prioritize_scene);
+		assert(active && !assist_lbp2 && !reservation_adaptive() && prioritize_scene);
 		begin("BCUS98119", "");
 		assert(!active && !assist_lbp2 && !prioritize_scene);
 		begin("BCUS98362", "LittleBigPlanet 3");
@@ -291,7 +291,7 @@ static void check_lbp2_assist()
 	end_session();
 	assert(!prioritize_scene);
 	begin("OTHER", "");
-	assert(!prioritize_scene);
+	assert(active && prioritize_scene && !assist_lbp2);
 	begin("BCUS98372", "");
 	assert(active && assist_lbp2 && !signal_pending());
 

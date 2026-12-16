@@ -53,6 +53,7 @@ namespace uwp_work
 		std::atomic<std::uint32_t> hits{};
 		std::atomic<std::uint64_t> seen{scene_frame.load(std::memory_order_relaxed)};
 		std::uint64_t requested{};
+		bool speculative = false; // Immutable once handed to a worker.
 
 		explicit draw_demand(unsigned initial = 0) : hits(initial) {}
 
@@ -90,34 +91,38 @@ namespace uwp_work
 
 	using demand = std::shared_ptr<draw_demand>;
 
-	// Two primary and four spare workers. On LBP1 only, an existing
-	// seventh preload worker can borrow one deep-backlog job at a time.
+	// Two primaries, four ordinary spares and two borrowed workers.
+	// Only enroll the full pool after automatic startup has finished.
 	inline constexpr unsigned cold_lane = 6;
-	inline constexpr unsigned private_lane = cold_lane + 1;
-	inline constexpr unsigned draw_lanes(bool lbp1) { return lbp1 ? private_lane : cold_lane; }
+	inline constexpr unsigned private_lane = draw_lanes;
+	inline constexpr bool shared_pool(bool automatic, unsigned active, std::size_t pool)
+	{
+		return automatic && active == 2 && pool >= draw_lanes;
+	}
 
 	inline constexpr unsigned minimum_queue(unsigned lane)
 	{
-		return lane == 4 ? 6u : lane == 5 ? 12u : lane == cold_lane ? 32u : 1u;
+		return lane == 4 ? 6u : lane == 5 ? 12u : lane == cold_lane ? 16u : lane == 7 ? 32u : 1u;
 	}
 
 	// Four occupied compilers and one waiting material can cost an entire
 	// driver compile. Count only this queue's live gameplay claims. The
-	// seventh (deep backlog) helper keeps its original threshold.
+	// last two helpers still require a real backlog.
 	inline constexpr bool short_burst(unsigned lane, unsigned waiting, unsigned running)
 	{
 		return lane >= 2 && lane <= 5 && waiting && waiting + running > lane;
 	}
 
-	inline constexpr bool wake_helper(unsigned lane, unsigned assigned, unsigned waiting, unsigned running, bool lbp)
+	inline constexpr bool wake_helper(unsigned lane, unsigned assigned, unsigned waiting, unsigned running, bool automatic)
 	{
-		if (lbp && short_burst(lane, waiting, running)) return true;
+		if (lane >= draw_lanes || !waiting) return false;
+		if (automatic && short_burst(lane, waiting, running)) return true;
 		if (lane == 2) return assigned >= 2 || waiting >= 3;
 		if (lane == 3) return assigned >= 3 || waiting >= 6;
 		return waiting >= minimum_queue(lane);
 	}
 
-	// One per automatic LBP worker iteration. Register the claim under the
+	// One per automatic worker iteration. Register the claim under the
 	// queue lock, before publishing the shorter queue. Release it after the
 	// callback, including on early return. Preload and private jobs never
 	// count towards a burst.
@@ -137,19 +142,30 @@ namespace uwp_work
 		if (lane < 4)
 			return lane < 2 || (lane == 2 && free_mib >= 960) || (lane == 3 && free_mib >= 1152);
 		return !pressure && ((lane == 4 && free_mib >= 1280) || (lane == 5 && free_mib >= 1408) ||
-			(lane == cold_lane && free_mib >= 1792));
+			(lane == cold_lane && free_mib >= 1792) || (lane == 7 && free_mib >= 2048));
+	}
+
+	// Don't fill the final two CPU slots if the guest or optimizer needs
+	// them. Re-evaluate before each claim. Six workers remain independent
+	// of this gate, so a sustained backlog of SPU work cannot stop progress.
+	inline constexpr bool borrow_worker(unsigned lane, unsigned pending_spu, unsigned active_spu,
+		bool guest_wait, bool stalled)
+	{
+		if (guest_wait || stalled) return false;
+		return (lane == cold_lane && active_spu <= 1 && pending_spu < 64) ||
+			(lane == 7 && !active_spu && !pending_spu);
 	}
 
 	// The mixer requests a 6 ms handoff. A single handoff should not park
 	// an otherwise eligible helper for an entire 500 ms memory retry.
-	inline constexpr unsigned assist_delay(unsigned lane, unsigned free_mib, bool memory, bool audio, bool lbp,
+	inline constexpr unsigned assist_delay(unsigned lane, unsigned free_mib, bool memory, bool audio, bool fast_retry,
 		bool deep_scene = false)
 	{
 		// Never bypass the memory gate. A temporary LLVM waiter can clear
 		// in a frame, so recheck sooner if the actual headroom is sufficient.
-		if (deep_scene && memory && (lane == 4 || lane == 5) && assist(lane, free_mib)) return 32'000;
+		if (deep_scene && memory && lane >= 4 && assist(lane, free_mib)) return 32'000;
 		if (!assist(lane, free_mib, memory)) return 500'000;
-		if (lane >= 4 && audio) return lbp ? 16'000 : 500'000;
+		if (lane >= 4 && audio) return fast_retry ? 16'000 : 500'000;
 		return 0;
 	}
 
@@ -226,8 +242,8 @@ namespace uwp_work
 		return false;
 	}
 
-	// Only the primary worker can borrow normal priority, only for one
-	// repeatedly missed pipeline in a sustained backlog. Its next job runs
+	// Only the primary worker can borrow normal priority for the start
+	// of a scene or a persistent miss. Its next job runs
 	// low even after a very long compile, and a fast hit cannot retrigger it.
 	struct draw_priority
 	{
@@ -235,12 +251,12 @@ namespace uwp_work
 		std::uint64_t eligible = 0;
 
 		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now,
-			bool persistent = false)
+			bool persistent = false, bool opening = false)
 		{
 			// Even the last item can still be missing on screen. Require
 			// consecutive frame demand for the small-queue exception.
-			normal = !normal && lane == 0 && age >= 33'333 && now >= eligible &&
-				((depth >= 3 && recent >= 2) || persistent);
+			normal = !normal && lane == 0 && now >= eligible &&
+				(opening || (age >= 33'333 && ((depth >= 3 && recent >= 2) || persistent)));
 		}
 
 		void finished(std::uint64_t now) { eligible = now + 350'000; }
@@ -261,8 +277,13 @@ namespace uwp_work
 		};
 		std::mutex lock;
 		std::list<entry> waiting;
+		// A speculative rebuild has no FIFO position or visible ticket.
+		// Keep one separate slot so even a forced oldest-first turn serves
+		// a real draw. The producer owns admission and cancellation.
+		std::unique_ptr<Job> prediction;
+		std::atomic<bool> predicted{};
 		typename std::list<entry>::iterator sweep = waiting.end();
-		std::uint64_t sequence{};
+		std::uint64_t sequence{}, last_request{}, opening{};
 		unsigned turn{};
 		std::atomic<unsigned> queued[private_lane]{};
 		std::atomic<unsigned> depth{}, in_flight{};
@@ -274,7 +295,7 @@ namespace uwp_work
 
 		struct stats
 		{
-			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{}, cold_claims{}, early_helpers{}, scene_claims{};
+			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{}, cold_claims{}, final_claims{}, early_helpers{}, scene_claims{}, openings{};
 			std::uint64_t longest_us{};
 		};
 
@@ -285,14 +306,23 @@ namespace uwp_work
 		// Nominal lanes support load balancing and diagnostics. No worker
 		// owns a queued job. An idle helper can take the next one even when
 		// the scene has stopped making new pipeline requests.
-		unsigned assigned(unsigned lane) const { return queued[lane].load(std::memory_order_relaxed); }
+		unsigned assigned(unsigned lane) const { return lane < draw_lanes ? queued[lane].load(std::memory_order_relaxed) : 0; }
 		unsigned pending() const { return depth.load(std::memory_order_acquire); }
 		unsigned running() const { return in_flight.load(std::memory_order_relaxed); }
 
-		bool eligible(unsigned lane, unsigned waiting_count, bool lbp) const
+		bool has_prediction() const { return predicted.load(std::memory_order_acquire); }
+		std::unique_ptr<Job> take_prediction()
+		{
+			std::lock_guard guard(lock);
+			if (!waiting.empty() || running() || !prediction) return {};
+			predicted.store(false, std::memory_order_release);
+			return std::move(prediction);
+		}
+
+		bool eligible(unsigned lane, unsigned waiting_count, bool automatic) const
 		{
 			return waiting_count >= minimum_queue(lane) ||
-				(lbp && short_burst(lane, waiting_count, running()));
+				(automatic && short_burst(lane, waiting_count, running()));
 		}
 
 		template<typename... Args>
@@ -300,6 +330,18 @@ namespace uwp_work
 		{
 			auto next = std::make_unique<Job>(std::forward<Args>(args)...);
 			std::lock_guard guard(lock);
+			if (lane < private_lane && misses->speculative)
+			{
+				if (!prediction && waiting.empty() && !running())
+				{
+					prediction = std::move(next);
+					predicted.store(true, std::memory_order_release);
+				}
+				return 0;
+			}
+			if (lane < private_lane && waiting.empty() && !running())
+				opening = !last_request || (now >= last_request && now - last_request >= 500'000) ? now : 0;
+			last_request = now;
 			waiting.push_back({std::move(misses), std::move(next), lane, 0, now, sequence++});
 			const auto size = static_cast<unsigned>(waiting.size());
 			if (size > totals.peak) totals.peak = size;
@@ -327,8 +369,8 @@ namespace uwp_work
 			std::pair<unsigned, std::uint32_t> top{};
 			// Reserve an oldest-first turn even under continuous demand.
 			// Give a moving scene seven of eight claims in deep bursts.
-			const bool scene = prioritize_scene && flight && lane < private_lane && waiting_count >= 16;
-			if (++turn % (scene ? 8u : 4u) && waiting.size() > 1)
+			const bool scene = prioritize_scene && flight && lane < private_lane;
+			if (++turn % (scene && waiting_count >= 16 ? 8u : 4u) && waiting.size() > 1)
 			{
 				// Compare with weighted hits during the same bounded scan.
 				const auto frame = scene_frame.load(std::memory_order_relaxed);
@@ -359,10 +401,15 @@ namespace uwp_work
 						const auto visible = it->misses->visibility(frame);
 						if (visible)
 						{
-							// Avoid starting two variants of an uncached shader
-							// pair if an independent draw has similar demand.
-							// Keep the original hit count as the final tie break.
+							// Prefer independent driver translations within two
+							// hit bands. A persistent draw always outranks a
+							// one-frame variant, even if its pair is already busy.
 							score.first = 4u + visible * 64u + std::bit_width(count);
+							if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
+							{
+								if (score.first >= top.first && it->job->uwp_inflight_shader())
+									score.first -= 2;
+							}
 						}
 					}
 					else if (lane < private_lane && count && it->misses->persistent(frame))
@@ -432,16 +479,22 @@ namespace uwp_work
 			++totals.claimed;
 			totals.helpers += lane >= 2 && lane < private_lane;
 			totals.cold_claims += lane == cold_lane;
+			totals.final_claims += lane == 7;
 			totals.deep += deep;
 			const auto age = now >= best->queued ? now - best->queued : 0;
 			if (age > totals.longest_us) totals.longest_us = age;
 			if (priority)
 			{
 				// Include single-item and FIFO turns, which skip the score scan.
-				const bool visible = flight && best->misses->persistent(scene_frame.load(std::memory_order_relaxed));
-				priority->select(lane, waiting_count, active_hits, age, now, visible);
+				const auto frame = scene_frame.load(std::memory_order_relaxed);
+				const bool visible = flight && best->misses->persistent(frame);
+				const bool first = scene && opening && now >= opening && now - opening < 33'333 &&
+					best->misses->visibility(frame);
+				priority->select(lane, waiting_count, active_hits, age, now, visible, first);
 				totals.promoted += priority->normal;
+				totals.openings += first && priority->normal;
 			}
+			if (!lane) opening = 0;
 			if (flight)
 			{
 				flight->count = &in_flight;
@@ -460,8 +513,10 @@ namespace uwp_work
 		{
 			std::lock_guard guard(lock);
 			waiting.clear();
+			prediction.reset();
+			predicted.store(false, std::memory_order_release);
 			sweep = waiting.end();
-			sequence = 0;
+			sequence = last_request = opening = 0;
 			turn = 0;
 			for (auto& count : queued) count = 0;
 			depth = 0;

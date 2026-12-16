@@ -213,6 +213,8 @@ namespace vk
 #ifdef RPCS3_UWP
 			// Last lookup time (us), for evicting programs that have not been used for a while (Xbox memory budget).
 			std::atomic<u64> uwp_last_use{};
+			u64 uwp_hint{}; // Immutable after publication. Never a key for drawing.
+			bool uwp_observed{}, uwp_predicted{}; // RSX producer only after publication.
 #endif
 		private:
 			VkDevice m_device = VK_NULL_HANDLE;

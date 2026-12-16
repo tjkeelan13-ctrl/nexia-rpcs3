@@ -17,6 +17,7 @@
 #include "uwp/app/uwp_shader_cache.h"
 #include "uwp/app/uwp_compile_work.h"
 #include "uwp/app/uwp_ready_draw.h"
+#include "uwp/app/uwp_scene_prediction.h"
 #include "uwp/app/uwp_fragment_constants.h"
 #include <algorithm>
 #include <vector>
@@ -227,6 +228,18 @@ protected:
 	atomic_t<usz> m_next_id = 0;
 #ifdef RPCS3_UWP
 	uwp_shader::pipeline_expiry m_expiry;
+	// Stages are owned by node-based maps until the compiler pool is
+	// joined. Retain only exact validated keys already linked this session.
+	struct warm_recipe
+	{
+		pipeline_key key;
+		const vertex_program_type* vp;
+		const fragment_program_type* fp;
+	};
+	uwp_shader::scene_plan m_plan;
+	std::unordered_map<u64, warm_recipe> m_recipes;
+	std::weak_ptr<uwp_work::draw_demand> m_prediction;
+	unsigned m_cooldown{};
 	// Node addresses survive unordered_map rehash. Pending nodes are
 	// excluded from eviction and are removed here on publication.
 	std::unordered_map<const pipeline_storage_type*, uwp_work::demand> m_pending_draws;
@@ -374,10 +387,19 @@ public:
 		backend_traits::validate_pipeline_properties(vertex_program, fragment_program, key.properties);
 
 		uwp_work::demand misses;
+		u64 hint = 0;
 		auto observe = [&](const pipeline_storage_type& slot)
 		{
 			if (slot)
+			{
 				slot->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
+				if (allow_notification && slot->uwp_hint && !slot->uwp_observed)
+				{
+					slot->uwp_observed = true;
+					m_plan.observe(slot->uwp_hint);
+					if (slot->uwp_predicted) ++m_plan.ready_hits;
+				}
+			}
 			else if (allow_notification)
 			{
 				if (auto pending = m_pending_draws.find(&slot); pending != m_pending_draws.end())
@@ -429,6 +451,21 @@ public:
 			auto& slot = m_storage[key];
 			slot = std::move(__null_pipeline_handle);
 #ifdef RPCS3_UWP
+			if (m_plan.enabled)
+			{
+				// Only on insertion, never hash guest code per draw. A hint
+				// collision can change ordering, never the key used for a draw.
+				const usz stages = rpcs3::hash64(program_hash_util::vertex_program_storage_hash{}(vertex_shader),
+					program_hash_util::fragment_program_storage_hash{}(fragment_shader));
+				hint = rpcs3::hash64(stages, rpcs3::hash_struct<decltype(key.properties)>(key.properties));
+				if (m_plan.known(hint))
+				{
+					auto [it, inserted] = m_recipes.try_emplace(hint, warm_recipe{key, &vertex_program, &fragment_program});
+					if (!inserted && allow_notification && pipeline_key_compare{}(it->second.key, key))
+						++m_plan.reclaims;
+				}
+				if (allow_notification) m_plan.observe(hint);
+			}
 			if (allow_notification && compile_async)
 			{
 				// Give a new menu draw its weight before a worker scans the
@@ -447,7 +484,11 @@ public:
 
 		if (allow_notification)
 		{
-			callback = [this, vertex_shader, fragment_shader_ = RSXFragmentProgram::clone(fragment_shader), key]
+			callback = [this, vertex_shader, fragment_shader_ = RSXFragmentProgram::clone(fragment_shader), key
+#ifdef RPCS3_UWP
+				, hint
+#endif
+			]
 			(pipeline_storage_type& pipeline) -> pipeline_type*
 			{
 				if (!pipeline)
@@ -465,6 +506,8 @@ public:
 #ifdef RPCS3_UWP
 					const auto published = get_system_time();
 					ready->uwp_last_use.store(published, std::memory_order_relaxed);
+					ready->uwp_hint = hint;
+					ready->uwp_observed = true;
 #endif
 					auto& slot = m_storage[key];
 #ifdef RPCS3_UWP
@@ -489,7 +532,11 @@ public:
 		}
 		else
 		{
-			callback = [this, key](pipeline_storage_type& pipeline) -> pipeline_type*
+			callback = [this, key
+#ifdef RPCS3_UWP
+				, hint
+#endif
+			](pipeline_storage_type& pipeline) -> pipeline_type*
 			{
 				if (!pipeline)
 				{
@@ -501,6 +548,7 @@ public:
 				pipe_result = std::move(pipeline);
 #ifdef RPCS3_UWP
 				pipe_result->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
+				pipe_result->uwp_hint = hint;
 #endif
 				return pipe_result.get();
 			};
@@ -549,12 +597,56 @@ public:
 	}
 
 #ifdef RPCS3_UWP
+	uwp_shader::scene_plan& predictions() { return m_plan; }
+
+	// Called on a game flip. A prediction NEVER reserves a null cache slot.
+	// Even a synchronous producer racing this compile must be able to build
+	// the exact state immediately. Losers are unused and can be destroyed.
+	template <typename Burst, typename Idle>
+	void warm_next(unsigned limit, Burst* burst, Idle idle)
+	{
+		if (!m_plan.pending() || !m_prediction.expired()) return;
+		if (m_cooldown) { --m_cooldown; return; }
+		if (!idle()) return;
+		u64 token = 0;
+		const warm_recipe* recipe = nullptr;
+		{
+			reader_lock lock(m_pipeline_mutex);
+			if (!m_pending_draws.empty() || m_storage.size() >= limit) return;
+			token = m_plan.next([&](u64 id)
+			{
+				auto it = m_recipes.find(id);
+				if (it == m_recipes.end() || m_storage.contains(it->second.key)) return false;
+				recipe = &it->second;
+				return true;
+			});
+		}
+		if (!token) return;
+		auto job = std::make_shared<uwp_work::draw_demand>();
+		job->speculative = true;
+		m_prediction = job;
+		m_cooldown = 3;
+		++m_plan.scheduled;
+		auto complete = [this, token, key = recipe->key, job, limit](pipeline_storage_type& result) -> pipeline_type*
+		{
+			if (!result || !job->speculative) return nullptr;
+			std::lock_guard lock(m_pipeline_mutex);
+			if (m_storage.size() >= limit || m_storage.contains(key)) return nullptr;
+			result->uwp_hint = token;
+			result->uwp_predicted = true;
+			result->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
+			return m_storage.emplace(key, std::move(result)).first->second.get();
+		};
+		backend_traits::build_pipeline(*recipe->vp, *recipe->fp, recipe->key.properties, true,
+			std::move(complete), std::move(job), burst);
+	}
+
 	// Xbox memory budget: every live pipeline costs host memory in the D3D12 translation layer, and RPCS3
 	// keeps them all. When more than max_live exist, hand the least recently used ones that have not been
 	// looked up for min_idle_us to dispose (deferred destruction) until 7/8 of max_live are left. They are
 	// rebuilt from their (kept) shaders when needed again. Returns how many were evicted.
 	template <typename Disposer>
-	usz evict_idle_pipelines(usz max_live, u64 min_idle_us, const pipeline_type* keep1, const pipeline_type* keep2, Disposer&& dispose, usz max_retired = 0)
+	usz evict_idle_pipelines(usz max_live, u64 min_idle_us, const pipeline_type* keep1, const pipeline_type* keep2, Disposer&& dispose, usz max_retired = 0, bool predict = false)
 	{
 		if (!max_live) return 0;
 
@@ -562,7 +654,8 @@ public:
 		{
 			std::lock_guard lock(m_pipeline_mutex);
 			if (m_storage.size() <= max_live) return 0;
-			retired = m_expiry.collect(m_storage, max_live, min_idle_us, get_system_time(), keep1, keep2, max_retired);
+			retired = m_expiry.collect(m_storage, max_live, min_idle_us, get_system_time(), keep1, keep2, max_retired,
+				[&](const auto& program) { return predict ? m_plan.rank(program.uwp_hint) : 0u; });
 		}
 		// Defer destruction through Vulkan GC without blocking new pipeline publication.
 		for (auto& pipeline : retired) dispose(pipeline);
@@ -587,6 +680,10 @@ public:
 #ifdef RPCS3_UWP
 		m_pending_draws.clear();
 		m_expiry = {};
+		m_recipes.clear();
+		m_prediction.reset();
+		m_plan = {};
+		m_cooldown = 0;
 #endif
 	}
 };

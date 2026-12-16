@@ -41,6 +41,7 @@
 #define NOMINMAX
 #endif
 #include "uwp/app/uwp_storage.h"
+#include "Crypto/sha256.h"
 #include "../rsx_cache.h"
 
 bool uwp_shader::replace_cache_file(const std::string& path, const void* data, std::size_t size)
@@ -713,6 +714,33 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	);
 
 	m_shaders_cache = std::make_unique<vk::shader_cache>(*m_prog_buffer, "vulkan", "v1.95");
+#ifdef RPCS3_UWP
+	// This optional per-executable sidecar never supplies programs, only
+	// reuse order. Avoid opening anything during a draw or loading screen.
+	if (shadermode == shader_mode::async_recompiler && !g_cfg.video.shader_compiler_threads_count &&
+		!g_cfg.video.disable_on_disk_shader_cache && !g_uwp_pipeline_cache_path.empty() &&
+		!uwp_work::custom_pipeline_limit)
+	{
+		auto& plan = m_prog_buffer->predictions();
+		// Avoid removable storage on the renderer shutdown path.
+		m_uwp_order_path = uwp_shader::driver_cache::path(fs::get_config_dir(), g_uwp_pipeline_cache_path,
+			[](std::string_view source, auto& key)
+			{
+				return mbedtls_sha256_ret(reinterpret_cast<const u8*>(source.data()), source.size(), key.data(), 0) == 0;
+			});
+		plan.enabled = !m_uwp_order_path.empty() && !fs::is_symlink(fs::get_parent_dir(m_uwp_order_path));
+		if (plan.enabled) m_uwp_order_path += ".order";
+		const auto& path = m_uwp_order_path;
+		if (fs::stat_t stat{}; plan.enabled && fs::get_stat(path, stat) && !stat.is_directory && !stat.is_symlink &&
+			stat.size && stat.size <= plan.max_bytes && stat.size % sizeof(u64) == 0)
+		{
+			fs::file file{path};
+			std::vector<uwp_shader::scene_plan::id> words(stat.size / sizeof(u64));
+			if (file && file.read(words.data(), stat.size) == stat.size)
+				plan.restore(words);
+		}
+	}
+#endif
 
 	for (u32 i = 0; i < m_swapchain->get_swap_image_count(); ++i)
 	{
@@ -762,7 +790,7 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	}
 
 #ifdef RPCS3_UWP
-	m_uwp_blits.begin(Emu.GetTitleID());
+	m_uwp_blits.begin(Emu.GetTitleID(), uwp_pacing::active.load(std::memory_order_relaxed));
 	rsx_log.notice("UWP transparency diagnostics: MSAA mode=%u alpha-to-one=%u hardware MSAA resolve=%u color writeback=%u resolution scale=%u",
 		static_cast<u32>(g_cfg.video.antialiasing_level.get()), static_cast<u32>(m_device->get_alpha_to_one_support()),
 		static_cast<u32>(!!g_cfg.video.force_hw_MSAA_resolve), static_cast<u32>(!!g_cfg.video.write_color_buffers),
@@ -951,6 +979,21 @@ VKGSRender::~VKGSRender()
 	// Shaders
 	vk::destroy_pipe_compiler();        // Ensure no pending shaders being compiled
 #ifdef RPCS3_UWP
+	if (auto& plan = m_prog_buffer->predictions(); plan.enabled)
+	{
+		const auto data = plan.save();
+		if (!data.empty())
+		{
+			const auto dir = fs::get_parent_dir(m_uwp_order_path);
+			const auto bytes = data.size() * sizeof(data[0]);
+			fs::device_stat info{};
+			if (fs::create_path(dir) && !fs::is_symlink(dir) && fs::statfs(dir, info) &&
+				uwp_shader::driver_cache::fits(bytes, fs::get_dir_size(dir, 4096), info.avail_free))
+				uwp_shader::replace_cache_file(m_uwp_order_path, data.data(), bytes);
+		}
+		rsx_log.notice("UWP: scene order %u previous, %u observed, %u predicted requests, %u ready before use, %u repeat misses",
+			plan.previous(), plan.recorded(), plan.scheduled, plan.ready_hits, plan.reclaims);
+	}
 	// Producers have stopped. Drain the renderer's own writer and join it.
 	m_shaders_cache.reset();
 #endif

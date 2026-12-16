@@ -132,7 +132,7 @@ namespace uwp_graphics
 		pipeline_budget pipelines{};
 		word remaining{}, pending{};
 		us previous_submit{}, previous_idle{};
-		word busy_frames{};
+		word busy_frames{}, dense_frames{};
 
 		// A fast final readback does not mean recording the scene was fast.
 		// Use submission intervals only to open the existing target-change
@@ -163,6 +163,9 @@ namespace uwp_graphics
 
 		void next_frame(bool enabled, bool late)
 		{
+			// A single expensive scene change should not alter the spacing.
+			// Count completed frames only. This never enables a submission.
+			dense_frames = enabled && current.draws >= 4096 ? (dense_frames ? 2u : 1u) : 0;
 			current = {};
 			submitted();
 			if (!enabled) remaining = 0;
@@ -176,9 +179,9 @@ namespace uwp_graphics
 		// A host texture upload can fill the primary list with a large
 		// compute conversion without using the RSX blit engine. Never
 		// submit under the texture lock. Coalesce until a pass boundary.
-		static constexpr bool track_upload(word bytes, bool lbp2)
+		static constexpr bool track_upload(word bytes, bool group_small)
 		{
-			return bytes >= large_upload || (lbp2 && bytes);
+			return bytes >= large_upload || (group_small && bytes);
 		}
 
 		void deswizzled(word bytes, bool enabled)
@@ -189,7 +192,7 @@ namespace uwp_graphics
 				++large_uploads;
 				single_large_upload = true;
 			}
-			// Only LBP2 forwards smaller inputs. Saturate before adding so
+			// Group eligible primary uploads. Saturate before adding so
 			// even a long pass blocked by queries cannot wrap the counter.
 			upload_bytes = bytes >= large_upload - upload_bytes ? large_upload : upload_bytes + bytes;
 		}
@@ -237,6 +240,11 @@ namespace uwp_graphics
 		bool at_target_change(us now)
 		{
 			if (!active() || pending < 96 || now < first_draw || now - first_draw < 4'000) return false;
+			// In a long run of draws, keep the second opportunity available
+			// for a later pass. Uploads and label waits can still use it
+			// immediately. Never wait or submit in the middle of a pass.
+			if (dense_frames >= 2 && current.batches == 1 && pending < 1024 && now - first_draw < 12'000)
+				return false;
 			++current.batches;
 			submitted();
 			return true;

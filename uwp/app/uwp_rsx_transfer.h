@@ -168,13 +168,13 @@ namespace uwp_rsx
 			++requests;
 			// Automatic on Series X retains the startup workers after reducing
 			// the normal gameplay selection to two. Leave manual limits alone.
-			if (!automatic || active != 2 || pool < 8)
+			if (!automatic || active != 2 || pool < uwp_work::draw_lanes)
 				return uwp_work::least_loaded(start, active, load);
 
 			const unsigned counts[4] = { load(0), load(1), load(2), load(3) };
 			// Count borrowed jobs too, while keeping assignments on lanes 0–3.
 			auto outstanding = counts[0] + counts[1] + counts[2] + counts[3];
-			for (unsigned i = 4; i < uwp_work::draw_lanes(lbp1_glass); ++i)
+			for (unsigned i = 4; i < uwp_work::draw_lanes; ++i)
 				outstanding += load(i);
 			if (outstanding > peak_outstanding) peak_outstanding = outstanding;
 
@@ -339,19 +339,24 @@ namespace uwp_rsx
 		static constexpr std::uint64_t limit = 16u << 20;
 		std::uint64_t bytes{};
 		unsigned splits{};
-		bool enabled{};
+		bool enabled{}, limited{}, used{};
 
-		void begin(std::string_view title)
+		void begin(std::string_view title, bool low_latency = false)
 		{
 			*this = {};
-			enabled = title == "BCUS98372" || title == "BCUS98148";
+			limited = title != "BCUS98372" && title != "BCUS98148";
+			enabled = !limited || low_latency;
 		}
+
+		void next_frame() { used = false; }
 
 		bool record(unsigned width, unsigned height, unsigned bpp, bool safe)
 		{
-			if (!enabled) return false;
-			bytes += std::uint64_t(width) * height * bpp;
+			if (!enabled || (limited && used) || !width || !height || !bpp) return false;
+			const auto pixels = std::uint64_t(width) * height;
+			bytes = pixels > (limit - bytes) / bpp ? limit : bytes + pixels * bpp;
 			if (!safe || bytes < limit) return false;
+			used = true;
 			++splits;
 			return true;
 		}

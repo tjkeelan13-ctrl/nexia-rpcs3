@@ -7,6 +7,7 @@
 
 #include "util/asm.hpp"
 #ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_protection.h"
 #include "uwp/app/uwp_rsx_transfer.h"
 #include "uwp/app/uwp_rsx_inputs.h"
 #include "uwp/app/uwp_scanout.h"
@@ -1140,6 +1141,12 @@ namespace vk
 		const bool allow_dirty = (context != rsx::texture_upload_context::framebuffer_storage);
 		cached_texture_section& region = *find_cached_texture(rsx_range, search_desc, true, true, allow_dirty);
 		ensure(!region.is_locked());
+#ifdef RPCS3_UWP
+		// Capture the old section before async uploads can replace its image
+		// and before set_dirty(false) clears evidence of a guest rewrite.
+		const bool rewritten = region.exists() && region.is_dirty() &&
+			region.get_context() == rsx::texture_upload_context::shader_read && region.matches(rsx_range);
+#endif
 
 		vk::viewable_image* image = nullptr;
 		if (region.exists())
@@ -1272,9 +1279,18 @@ namespace vk
 		{
 		case rsx::texture_upload_context::shader_read:
 		case rsx::texture_upload_context::blit_engine_src:
+		{
+#ifdef RPCS3_UWP
+			const bool sampled_2d = context == rsx::texture_upload_context::shader_read &&
+				type == rsx::texture_dimension_extended::texture_dimension_2d && image->aspect() == VK_IMAGE_ASPECT_COLOR_BIT;
+			const uwp_rsx::texture_upload_watch watch(uwp_rsx::texture_upload_watch::classify(
+				sampled_2d, mipmaps, width, height, rsx_range.length(),
+				gcm_format == CELL_GCM_TEXTURE_B8 || gcm_format == CELL_GCM_TEXTURE_G8B8, rewritten));
+#endif
 			region.protect(utils::protection::ro);
 			read_only_range = region.get_min_max(read_only_range, rsx::section_bounds::locked_range);
 			break;
+		}
 		case rsx::texture_upload_context::blit_engine_dst:
 			region.set_unpack_swap_bytes(true);
 			no_access_range = region.get_min_max(no_access_range, rsx::section_bounds::locked_range);

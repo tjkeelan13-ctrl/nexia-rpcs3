@@ -7,6 +7,10 @@
 
 namespace uwp_work
 {
+	// The Series X automatic playback pool can reuse all eight preload
+	// workers. The mailbox-only sentinel must stay outside the slot array.
+	inline constexpr unsigned draw_lanes = 8;
+
 	// Only the graphics driver call is timed. GLSL compilation, time
 	// waiting for a worker, compute pipelines and callbacks are separate.
 	struct pipeline_sample
@@ -120,14 +124,14 @@ namespace uwp_work
 	// Dozen can cache the shader translation independently of blend,
 	// depth and stencil state. Two variants of a new pair started together
 	// can both miss before the first one adds its translation. Use a pair
-	// only to break equal-demand scheduling ties, never to skip a build,
+	// only to order similar live work, never to skip a build,
 	// share a Vulkan object or decide whether a driver cache entry is valid.
 	class shader_pairs
 	{
 		using marker = std::atomic<std::uint64_t>;
-		std::array<marker, 7> live{};
+		std::array<marker, draw_lanes> live{};
 		// Bounded hints for pairs that already had one successful build.
-		// A collision here can only change the order of equal-priority jobs.
+		// A collision here can only change scheduling order.
 		std::array<marker, 256> done{};
 		bool saw_conflict = false; // only touched under the automatic queue lock
 
@@ -204,6 +208,19 @@ namespace uwp_work
 	};
 	inline shader_pairs draw_pairs;
 
+	// A predicted rebuild uses the same Vulkan path. Count its CPU load
+	// and keep the saver away, without charging it to a visible miss.
+	inline thread_local bool predicting_draw = false;
+	class prediction_scope
+	{
+		const bool previous = predicting_draw;
+	public:
+		prediction_scope() { predicting_draw = true; }
+		prediction_scope(const prediction_scope&) = delete;
+		prediction_scope& operator=(const prediction_scope&) = delete;
+		~prediction_scope() { predicting_draw = previous; }
+	};
+
 	class graphics_call
 	{
 		static std::uint64_t millis()
@@ -211,11 +228,12 @@ namespace uwp_work
 			using namespace std::chrono;
 			return static_cast<std::uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 		}
-		const pipeline_activity::ticket token = graphics.enter(millis());
+		const bool record = !predicting_draw;
+		const pipeline_activity::ticket token = record ? graphics.enter(millis()) : pipeline_activity::ticket{};
 
 	public:
 		graphics_call() = default;
 		graphics_call(const graphics_call&) = delete;
-		~graphics_call() { graphics.leave(token, millis()); }
+		~graphics_call() { if (record) graphics.leave(token, millis()); }
 	};
 }

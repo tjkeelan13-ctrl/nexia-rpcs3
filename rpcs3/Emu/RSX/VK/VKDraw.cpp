@@ -136,6 +136,9 @@ void VKGSRender::begin_render_pass()
 
 void VKGSRender::close_render_pass()
 {
+#ifdef RPCS3_UWP
+	m_uwp_draw_state.invalidate();
+#endif
 	vk::end_renderpass(*m_current_command_buffer);
 }
 
@@ -184,13 +187,24 @@ void VKGSRender::update_draw_state()
 		vkCmdSetLineWidth(*m_current_command_buffer, actual_line_width);
 	}
 
-	if (blend.enable_mask)
+#ifdef RPCS3_UWP
+	// New passes, overlay draws and viewport changes request a reload.
+	// A recycled command buffer also starts a new recording.
+	const auto [set_blend, set_stencil] = m_uwp_draw_state.prepare(
+		m_current_command_buffer->uwp_recording_id, m_program->value(),
+		(m_current_command_buffer->flags & vk::command_buffer::cb_reload_dynamic_state) != 0,
+		g_uwp_static_pipeline_state, blend, depth_stencil);
+#else
+	const bool set_blend = !!blend.enable_mask;
+	const bool set_stencil = depth_stencil.stencil_test_enabled;
+#endif
+	if (set_blend)
 	{
 		// Update blend constants
 		vkCmdSetBlendConstants(*m_current_command_buffer, blend.constant_color.data());
 	}
 
-	if (depth_stencil.stencil_test_enabled)
+	if (set_stencil)
 	{
 		const bool two_sided_stencil = depth_stencil.two_sided_stencil_test_enabled;
 		VkStencilFaceFlags face_flag = (two_sided_stencil) ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FRONT_AND_BACK;

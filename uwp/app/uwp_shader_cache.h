@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -89,9 +90,9 @@ namespace uwp_shader
 			return resident - (limit - limit / 8);
 		}
 
-		template <typename Map, typename Pipeline>
+		template <typename Map, typename Pipeline, typename Rank = std::nullptr_t>
 		auto collect(Map& storage, std::size_t limit, std::uint64_t idle_us, std::uint64_t now,
-			const Pipeline* current, const Pipeline* previous, std::size_t max_retired = 0)
+			const Pipeline* current, const Pipeline* previous, std::size_t max_retired = 0, Rank rank = nullptr)
 		{
 			std::vector<typename Map::mapped_type> retired;
 			if (!limit || storage.size() <= limit || (now < next_scan && previous_limit == limit)) return retired;
@@ -99,7 +100,8 @@ namespace uwp_shader
 			std::size_t ready = 0;
 
 			next_scan = now + idle_us;
-			std::vector<std::pair<std::uint64_t, typename Map::iterator>> idle;
+			using order = std::pair<unsigned, std::uint64_t>;
+			std::vector<std::pair<order, typename Map::iterator>> idle;
 			for (auto it = storage.begin(); it != storage.end(); ++it)
 			{
 				const auto* program = it->second.get();
@@ -111,7 +113,11 @@ namespace uwp_shader
 				else if (program == current || program == previous)
 					next_scan = std::min(next_scan, now + 100'000); // Binding may change.
 				else
-					idle.emplace_back(last, it);
+				{
+					unsigned weight = 0;
+					if constexpr (!std::is_same_v<Rank, std::nullptr_t>) weight = rank(*program);
+					idle.emplace_back(order{weight, last}, it);
+				}
 			}
 
 			// Pending entries reserve keys, not resident driver objects. During a

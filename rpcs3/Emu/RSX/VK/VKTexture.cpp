@@ -1461,7 +1461,7 @@ namespace vk
 			// scratch_offset is the size of the uploaded input across mip
 			// levels, excluding temporary output and scratch heap slack.
 			if (opt.require_deswizzle &&
-				uwp_graphics::scheduler::track_upload(scratch_offset, uwp_pacing::assist_lbp2.load(std::memory_order_relaxed)) &&
+				uwp_graphics::scheduler::track_upload(scratch_offset, uwp_pacing::active.load(std::memory_order_relaxed)) &&
 				&cmd2 == &cmd && layer_count == 1 && dst_image->aspect() == VK_IMAGE_ASPECT_COLOR_BIT &&
 				!(image_setup_flags & source_is_gpu_resident) && !rsx::is_compressed_host_format(caps, format))
 			{

@@ -17,6 +17,7 @@
 #include "VKProgramBuffer.h"
 #include "VKFramebuffer.h"
 #ifdef RPCS3_UWP
+#include "uwp/app/uwp_draw_state.h"
 #include "uwp/app/uwp_graphics.h"
 #include "uwp/app/uwp_rsx_transfer.h"
 #endif
@@ -108,8 +109,10 @@ private:
 
 	std::unique_ptr<vk::swapchain_base> m_swapchain;
 #ifdef RPCS3_UWP
+	uwp_draw::dynamic_state<VkPipeline> m_uwp_draw_state;
 	uwp_graphics::scheduler m_uwp_graphics;
 	uwp_rsx::blit_batch m_uwp_blits;
+	std::string m_uwp_order_path;
 	u64 m_uwp_next_trim_check = 0;
 #endif
 	vk::instance m_instance;
