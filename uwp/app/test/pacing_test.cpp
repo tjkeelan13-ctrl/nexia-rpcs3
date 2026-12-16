@@ -1358,7 +1358,10 @@ int main()
 	assert(!snapshot(5000).waits.count);
 
 	record_read(1999);
-	assert(!snapshot(6000).longest_read);
+	record_read(13);
+	const auto brief = snapshot(6000);
+	assert(!brief.longest_read && brief.small_reads == 2 && brief.small_us == 2012);
+	assert(!snapshot(6001).small_reads);
 	std::thread reader([] { record_read(21'000); });
 	record_read(2'000);
 	reader.join();

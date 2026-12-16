@@ -6,12 +6,42 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <functional>
+#include <string_view>
 
 namespace uwp_audio
 {
 	using u32_t = std::uint32_t;
 	using u64_t = std::uint64_t;
 	inline constexpr u32_t default_ms = 100;
+
+	// MIX intervals vary during recovery. Subtracting a nominal period
+	// from the most recent timestamp would move an already consumed tag
+	// whenever a later block was early or late. Keep one full 32-slot
+	// port of committed guest timestamps under the existing audio mutex.
+	struct tag_history
+	{
+		static constexpr u32_t capacity = 32;
+		std::array<u64_t, capacity> stamps{};
+		u64_t latest{};
+		u32_t valid{};
+
+		void clear() { valid = 0; }
+
+		void commit(u64_t tag, u64_t guest_time)
+		{
+			if (tag != latest + 1 || !tag) clear();
+			stamps[tag % capacity] = guest_time;
+			latest = tag;
+			valid = std::min(valid + 1, capacity);
+		}
+
+		const u64_t* find(u64_t tag) const
+		{
+			if (tag > latest || latest - tag >= valid) return nullptr;
+			return &stamps[tag % capacity];
+		}
+	};
 
 	// The mixer lock protects the target for the entire block. Keep sample
 	// steps monotonic on fades in either direction, including a reversal.
@@ -238,6 +268,10 @@ namespace uwp_audio
 		std::atomic<u32_t> primary_sound{}, other_sound{}, other_written{}, other_muted{};
 		// Per-port block counts only. No samples or guest identifiers.
 		std::atomic<u32_t> surround_ports{}, side_sound{}, bass_sound{}, bass_only{}, muted_sound{};
+		std::atomic<u32_t> front_active{}, center_active{}, stereo_difference{};
+		std::atomic<u32_t> tag_hits{}, tag_corrections{}, repeat_blocks{};
+		std::atomic<u32_t> tag_correction_peak{}, repeat_peak{};
+		std::atomic<u32_t> phrase_repeats{}, phrase_lag{};
 		std::atomic<u32_t> pcm_ready{}, pcm_taken{}, pcm_errors{}, pcm_empty{};
 		std::atomic<bool> stretching{}, recovery{};
 		void output(u32_t requested, u32_t supplied, u32_t rate)
@@ -262,6 +296,84 @@ namespace uwp_audio
 		record_peak(peak, static_cast<u32_t>(std::min<u64_t>(elapsed, UINT32_MAX)));
 		if (long_count && elapsed >= 30'000) long_count->fetch_add(1, std::memory_order_relaxed);
 	}
+
+	// Compare fully supplied, audible MIXes before host conversion.
+	// Keep one transient block and a bounded signature history only on
+	// the mixer thread. A match may be intentional (e.g. a music loop).
+	// Never suppress or replace the samples or publish their signatures.
+	struct mix_comparison
+	{
+		std::array<float, 256 * 8> previous{};
+		u32_t size{}, mask{}, run{};
+		static constexpr u32_t span = 8, max_lag = 375; // 2 s at 48 kHz
+		static constexpr u32_t capacity = span + max_lag;
+		std::array<std::size_t, capacity> signatures{};
+		u32_t next{}, used{}, distinct{};
+
+		void reset()
+		{
+			if (size) std::fill_n(previous.data(), size, 0.f);
+			if (used) signatures.fill(0);
+			next = used = distinct = 0;
+			size = mask = run = 0;
+		}
+
+		std::size_t back(u32_t distance) const
+		{
+			return signatures[(next + capacity - 1 - distance) % capacity];
+		}
+
+		void phrase(std::size_t key, stats& out)
+		{
+			// Track the longest suffix of different blocks, capped at eight.
+			// Constant tones and shorter cycles don't qualify as a phrase.
+			u32_t prior = 0;
+			while (prior < distinct && prior + 1 < span && back(prior) != key) ++prior;
+			distinct = prior + 1;
+			signatures[next] = key;
+			next = (next + 1) % capacity;
+			used = std::min(used + 1, capacity);
+			if (distinct < span) return;
+
+			// Count this block once at its nearest matching period, even
+			// if several earlier repetitions are still in the window.
+			for (u32_t lag = span; lag + span <= used; ++lag)
+			{
+				if (back(lag) != key) continue;
+				u32_t i = 1;
+				while (i < span && back(i) == back(lag + i)) ++i;
+				if (i != span) continue;
+				out.phrase_repeats.fetch_add(1, std::memory_order_relaxed);
+				record_peak(out.phrase_lag, lag);
+				break;
+			}
+		}
+
+		void observe(const float* samples, u32_t count, u32_t supplied, stats& out)
+		{
+			if (!samples || !supplied || !count || count > previous.size())
+			{
+				reset();
+				return;
+			}
+			const auto bytes = count * sizeof(float);
+			if (size != count || mask != supplied) reset();
+			if (size && !std::memcmp(previous.data(), samples, bytes))
+			{
+				phrase(back(0), out);
+				if (run != UINT32_MAX) ++run;
+				out.repeat_blocks.fetch_add(1, std::memory_order_relaxed);
+				record_peak(out.repeat_peak, run);
+				return;
+			}
+			const std::string_view block{reinterpret_cast<const char*>(samples), bytes};
+			phrase(std::hash<std::string_view>{}(block), out);
+			std::memcpy(previous.data(), samples, bytes);
+			size = count;
+			mask = supplied;
+			run = 0;
+		}
+	};
 
 	// One writer on the mixer thread. Preserve streaks that cross frames.
 	struct run_length

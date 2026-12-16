@@ -572,12 +572,64 @@ int main()
 	assert(sync[56] == meter.trial.sync_max && sync[57] == meter.trial.single_max && sync[58] == meter.trial.sync_misses);
 	using namespace uwp_diagnostics;
 	const std::string id(32, 'a');
+	{
+		collector tail;
+		tail.begin(42, 1000);
+		counters now{};
+		now.loading.now = 1000;
+		tail.frame(0, 0, 0, now, 720);
+		now.mixed = now.quiet = 7;
+		now.loading.now = 1040;
+		tail.frame(40'000, 20, 0, now, 720);
+		now.mixed += 15;
+		now.tag_hits = 2;
+		now.tag_corrections = 1;
+		now.tag_correction_peak = 68'968;
+		now.repeat_blocks = now.repeat_peak = 3;
+		now.phrase_repeats = 8;
+		now.phrase_lag = 187;
+		now.front_active = 15;
+		now.center_active = 4;
+		now.stereo_difference = 14;
+		now.rsx.detail.small_reads = 9;
+		now.rsx.detail.small_us = 7'100;
+		now.rsx.graphics.batches = now.rsx.graphics.mixed_splits = 1;
+		now.loading.now = 1120;
+		tail.frame(80'000, 1000, 0, now, 720);
+		tail.monitor_gap({20'000,19'995,0,0,0,0,0,0,4,31});
+		tail.monitor_gap({2'000,0,0,0,0,0,0,0,1,0});
+		assert(!tail.checkpoint());
+		const auto saved = tail.checkpoint(nullptr, true).value();
+		assert(saved[0] == 120 && saved[1] == 2 && saved[29] == 4 && saved[257] == 120);
+		assert(saved[365] == 2 && saved[366] == 1 && saved[367] == 68'968 && saved[368] == 3 && saved[369] == 3);
+		assert(saved[376] == 1 && saved[379] == 2 && saved[380] == 6000 && saved[381] == 1 && saved[382] == 1);
+		assert(saved[383] == 9 && saved[384] == 7100 && saved[385] == 1 && saved[386] == 1);
+		assert(saved[387] == 20000 && saved[395] == 4 && saved[396] == 31);
+		assert(saved[400] == 8 && saved[401] == 187);
+		assert(saved[397] == 15 && saved[398] == 4 && saved[399] == 14);
+		auto encode_short = [&](row r) { return encode_gameplay(id, "0.1.35.99", r); };
+		assert(valid(encode_short(saved)));
+		for (const auto& [key,value] : {std::pair{29, 2}, {378, 1}, {379, 32}, {381, 3}, {382, 2}, {385, 2}, {386, 2}, {395, 8}, {396, 32}, {401, 376}})
+		{
+			auto invalid = saved;
+			invalid[key] = value;
+			assert(!valid(encode_short(invalid)));
+		}
+		row maximum{};
+		maximum.fill(UINT32_MAX);
+		const auto fallback = encode_short(maximum);
+		assert(fallback.size() <= 4096 && std::count(fallback.begin(),fallback.end(),',') == 364);
+		tail.boundary(true);
+		assert(tail.take().value() == saved);
+		tail.begin(43, 2000);
+		assert(!tail.checkpoint(nullptr, true));
+	}
 	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.50", values); };
 	const auto body = encode_row(*data);
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
 	assert(sync[317] == 2 && !sync[319]);
-	for (unsigned trailing : {5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	for (unsigned trailing : {37, 5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
 	{
 		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));

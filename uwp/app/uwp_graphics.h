@@ -115,6 +115,9 @@ namespace uwp_graphics
 		std::uint64_t geometry_units{}, geometry_peak{};
 		word host_upload_bytes{}, transfer_only_splits{};
 		word dma_event_us{}, dma_submit_us{}, dma_event_attempts{}, dma_submit_attempts{}, display_source{};
+		// These three causes plus overlapped (a label) account for batches.
+		// Clause and transfer-only submissions are disjoint subsets of large.
+		word target_splits{}, mixed_splits{}, large_splits{}, clause_upload_splits{};
 		word preload_reclaims{}, reclaims{}, unseen_retired{}, new_states{}, new_stages{}, predicted_ready{};
 	};
 
@@ -202,11 +205,12 @@ namespace uwp_graphics
 		us first_draw{};
 		static constexpr word large_upload = 16u << 20;
 		static constexpr word mixed_upload = large_upload / 4;
-		bool previous_stream{}, mixed_sent{};
+		bool previous_stream{};
 		word large_uploads{}, upload_splits{}, combined_splits{}, mixed_splits{};
 		word upload_bytes{};
 		bool single_large_upload{};
 		enum class upload_type { plain, swap, deswizzle };
+		enum class upload_point { blit_or_wait, after_clause, before_draw };
 		word plain_splits{}, swap_splits{}, before_draw_splits{};
 		bool plain{}, swapped{};
 		std::uint64_t upload_recording{};
@@ -254,7 +258,6 @@ namespace uwp_graphics
 			// Only use the prior frame as a hint. All byte and draw credit
 			// for a submission must belong to the new command recording.
 			previous_stream = enabled && current.draws >= 384 && current.host_upload_bytes >= mixed_upload;
-			mixed_sent = false;
 			current = {};
 			submitted();
 			if (!enabled) remaining = 0;
@@ -310,21 +313,38 @@ namespace uwp_graphics
 		bool mixed_candidate() const
 		{
 			return upload_bytes >= (previous_stream ? mixed_upload / 2 : mixed_upload) &&
-				!mixed_sent && current.batches < 2 && pending && current.draws >= 384;
+				!current.mixed_splits && current.batches < 2 && pending && current.draws >= 384;
 		}
 
 		bool at_mixed_boundary(std::uint64_t recording, word recorded_draws)
 		{
 			if (!mixed_candidate() || !recording || recording != upload_recording || recorded_draws < 96)
 				return false;
-			mixed_sent = true;
 			++mixed_splits;
+			++current.mixed_splits;
 			return submit_upload();
 		}
 
 		bool at_upload_boundary(bool allow_transfer_only = false)
 		{
-			return upload_ready(allow_transfer_only) && submit_upload();
+			if (!upload_ready(allow_transfer_only)) return false;
+			++current.large_splits;
+			return submit_upload();
+		}
+
+		// A blit or a texture load can end a pass without changing targets.
+		// Never force it closed for an upload. Only a new framebuffer bind
+		// before the first draw command may run inside guest BEGIN/END.
+		bool at_closed_upload(std::uint64_t recording, upload_point point, bool in_draw, bool pass_open)
+		{
+			check_recording(recording);
+			if (!recording || recording != upload_recording || pass_open ||
+				(in_draw && point != upload_point::before_draw) ||
+				(point == upload_point::before_draw && pending) ||
+				(point == upload_point::after_clause && !pending)) return false;
+			if (!at_upload_boundary(true)) return false;
+			if (point == upload_point::after_clause) ++current.clause_upload_splits;
+			return true;
 		}
 
 	private:
@@ -373,16 +393,14 @@ namespace uwp_graphics
 		bool at_target_change(us now)
 		{
 			if (!active() || pending < 96 || now < first_draw || now - first_draw < 4'000) return false;
-			// In a long run of draws, keep the second opportunity available
-			// for a later pass. Uploads and label waits can still use it
-			// immediately. Never wait or submit in the middle of a pass.
-			// When a large transfer is still accumulating, let the second
-			// split serve it. Only defer a generic hint, never a submission
-			// required by the game, a label wait, or a completed upload.
-			const bool reserve = previous_stream && !mixed_sent;
-			const word threshold = reserve || upload_bytes >= mixed_upload ? 2048u : 1024u;
+			// A burst can start after a light frame. Keep the last slot
+			// for later work even after the first upload cleared its byte
+			// count. Only defer generic hints, never labels or transfers.
+			const bool reserve = previous_stream || current.mixed_splits || current.large_splits || upload_bytes >= mixed_upload;
+			const word threshold = reserve ? 2048u : 1024u;
 			if ((dense_frames >= 2 || reserve) && current.batches == 1 && pending < threshold && now - first_draw < 12'000)
 				return false;
+			++current.target_splits;
 			++current.batches;
 			submitted();
 			return true;

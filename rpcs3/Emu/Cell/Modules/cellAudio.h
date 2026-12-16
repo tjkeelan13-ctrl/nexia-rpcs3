@@ -9,6 +9,9 @@
 #include "Emu/Audio/AudioDumper.h"
 #include "Emu/Audio/audio_resampler.h"
 #include "Emu/system_config_types.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_audio.h"
+#endif
 
 struct lv2_event_queue;
 struct lv2_memory;
@@ -475,6 +478,8 @@ public:
 	// the tag scan so that mix, clear and advance see the same lifetime.
 	u32 m_uwp_pending_starts{}, m_uwp_starts_seen{};
 	void prepare_lbp_port(audio_port& port, bool clear);
+	// Transient history, deliberately outside the bitwise-serialized port.
+	std::array<uwp_audio::tag_history, AUDIO_PORT_COUNT> m_uwp_tags{};
 
 	// Written and read exclusively by the mixer during the same tag check.
 	u32 m_uwp_open_mask{}, m_uwp_sound_mask{};

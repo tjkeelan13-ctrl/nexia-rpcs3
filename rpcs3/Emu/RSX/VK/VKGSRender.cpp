@@ -2110,21 +2110,28 @@ void VKGSRender::uwp_note_upload(const vk::command_buffer& cmd, u32 bytes, uwp_g
 	}
 }
 
-// Completed blits and idle label waits can precede the first draw. Only
-// submit after the transfer methods have returned and released their locks.
-// A DMA readback or a requested flush keeps its own required ordering.
-bool VKGSRender::uwp_try_submit_uploads()
+// Only submit after transfer methods have returned and released their
+// locks. A DMA readback or a requested flush keeps its own ordering.
+bool VKGSRender::uwp_try_submit_uploads(upload_point point)
 {
 	if (!m_uwp_graphics.upload_ready(true)) return false;
 	auto* cmd = m_current_command_buffer;
-	if (!cmd || !cmd->is_recording() || m_ctx->in_begin_end || m_occlusion_query_active ||
-		vk::is_uninterruptible() || m_flush_requests.pending() || (m_queue_status & flush_queue_state::flushing) ||
+	if (!cmd || !cmd->is_recording() || m_occlusion_query_active) return false;
+	const bool pass_open = vk::is_renderpass_open(*cmd);
+	if (pass_open || vk::is_uninterruptible() || m_flush_requests.pending() || (m_queue_status & flush_queue_state::flushing) ||
 		(m_queue_status & flush_queue_state::deadlock) ||
 		(cmd->flags & (vk::command_buffer::cb_has_open_query | vk::command_buffer::cb_has_conditional_render |
-			vk::command_buffer::cb_has_dma_transfer)) || vk::is_renderpass_open(*cmd))
+			vk::command_buffer::cb_has_dma_transfer)))
 		return false;
-	m_uwp_graphics.check_recording(cmd->uwp_recording_id);
-	if (!m_uwp_graphics.at_upload_boundary(true)) return false;
+	if (point != upload_point::blit_or_wait &&
+		(!m_current_frame || m_current_frame->swap_command_buffer || m_ctx->cond_render.hw_cond_active ||
+			(cmd->flags & vk::command_buffer::cb_load_occluson_task) ||
+			(m_ctx->program.fragment_program.ctrl & (RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING | RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)) ||
+			!uwp_pacing::active.load(std::memory_order_relaxed) || RSX(m_ctx)->capture_current_frame ||
+			RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested)))
+		return false;
+	if (!m_uwp_graphics.at_closed_upload(cmd->uwp_recording_id, point, m_ctx->in_begin_end, pass_open))
+		return false;
 	flush_command_queue();
 	return true;
 }
@@ -2261,12 +2268,18 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 #ifdef RPCS3_UWP
 			// post_draw_hook raised this interrupt after the entire guest
 			// clause, including subdraws and conditional rendering, ended.
-			// Normal requests take precedence. The ordinary submission path
-			// stores attachments and the next draw reopens the pass with LOAD.
-			if (m_uwp_geometry.ready(m_uwp_graphics.current, m_uwp_graphics.dense_frames, m_uwp_graphics.remaining) &&
+			// A completed upload can use a regular slot if the pass already
+			// ended. Leave an open pass alone until its normal boundary.
+			if (m_uwp_graphics.upload_ready())
+			{
+				if (state == rsx::FIFO::state::running && m_current_command_buffer && !m_uwp_geometry.feedback &&
+					m_uwp_geometry.same_recording(m_current_command_buffer->uwp_recording_id))
+					uwp_try_submit_uploads(upload_point::after_clause);
+			}
+			else if (m_uwp_geometry.ready(m_uwp_graphics.current, m_uwp_graphics.dense_frames, m_uwp_graphics.remaining) &&
 				state == rsx::FIFO::state::running && m_current_command_buffer && m_current_frame &&
 				m_uwp_geometry.same_recording(m_current_command_buffer->uwp_recording_id) &&
-				m_current_command_buffer->is_recording() && m_uwp_graphics.pending && !m_uwp_graphics.upload_ready(true) &&
+				m_current_command_buffer->is_recording() && m_uwp_graphics.pending &&
 				uwp_pacing::active.load(std::memory_order_relaxed) && !m_flush_requests.pending() &&
 				!m_current_frame->swap_command_buffer && !m_occlusion_query_active && !m_ctx->cond_render.hw_cond_active &&
 				!(m_ctx->program.fragment_program.ctrl & (RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING | RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)) &&
@@ -3123,7 +3136,11 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 		uwp_pacing::active.load(std::memory_order_relaxed) && !RSX(m_ctx)->capture_current_frame;
 	if (!m_uwp_graphics.pending && m_uwp_graphics.upload_ready(true))
 	{
-		uwp_try_submit_uploads();
+		// The core sets in_begin_end before binding a new target and
+		// calls begin_draw afterwards. Only transfer-only work is eligible.
+		const bool before_draw = m_ctx->in_begin_end && !layout.ignore_change &&
+			m_ctx->fb.current_context == rsx::framebuffer_creation_context::context_draw;
+		uwp_try_submit_uploads(before_draw ? upload_point::before_draw : upload_point::blit_or_wait);
 	}
 	else if (m_draw_fbo && !layout.ignore_change && (m_uwp_graphics.active() || mixed || m_uwp_graphics.upload_ready()) &&
 		!m_occlusion_query_active && !vk::is_uninterruptible() && !(m_queue_status & flush_queue_state::flushing) &&

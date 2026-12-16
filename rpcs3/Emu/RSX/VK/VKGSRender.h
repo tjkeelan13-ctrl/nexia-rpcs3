@@ -114,7 +114,8 @@ private:
 	uwp_draw::geometry_batch m_uwp_geometry;
 	uwp_graphics::sampler_checks m_uwp_sampler_checks;
 	uwp_graphics::scheduler m_uwp_graphics;
-	bool uwp_try_submit_uploads();
+	using upload_point = uwp_graphics::scheduler::upload_point;
+	bool uwp_try_submit_uploads(upload_point point = upload_point::blit_or_wait);
 	uwp_rsx::blit_batch m_uwp_blits;
 	std::string m_uwp_order_path;
 	u64 m_uwp_next_trim_check = 0;

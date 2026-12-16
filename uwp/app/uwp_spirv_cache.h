@@ -39,6 +39,7 @@ namespace uwp_shader
 		using code = std::vector<word>;
 		using digest = std::array<std::uint8_t, 32>;
 		using hash_fn = bool (*)(std::string_view, digest&);
+		static constexpr unsigned max_packs = 3;
 		static constexpr std::size_t max_file = 8u << 20, max_module = 512u << 10, max_count = 2048;
 		static constexpr std::uint64_t max_total = 96u << 20, reserve = 256u << 20;
 		static constexpr std::string_view magic = "NSPIRV01";
@@ -46,20 +47,28 @@ namespace uwp_shader
 		static constexpr std::size_t prefix = sizeof(digest) + 2 * sizeof(word);
 		const std::string path;
 
-		// The original file remains readable by older releases. A second
-		// pack accepts overflow only when both packs plus one temporary
-		// read buffer fit without spending the compiler's reserve.
+		// Keep the compiler's reserve and room for one temporary read buffer.
+		// Loading and saving one pack at a time keeps that buffer bounded.
 		static constexpr unsigned pack_limit(std::uint64_t available, std::uint64_t reserve_bytes)
 		{
-			if (available < reserve_bytes || available - reserve_bytes < 2 * max_file) return 0;
-			return available - reserve_bytes >= 3 * max_file ? 2u : 1u;
+			if (available < reserve_bytes) return 0;
+			for (unsigned count = max_packs; count; --count)
+				if (available - reserve_bytes >= (count + 1) * max_file) return count;
+			return 0;
 		}
 
-		spirv_cache(std::string file, digest build, hash_fn hash, bool overflow = false)
-			: path(std::move(file)), abi(build), sha256(hash), pack_count(overflow ? 2u : 1u) {}
+		spirv_cache(std::string file, digest build, hash_fn hash, unsigned extra_packs = 0)
+			: path(std::move(file)), abi(build), sha256(hash),
+			  pack_count(extra_packs >= max_packs ? max_packs : 1 + extra_packs) {}
 
 		unsigned packs() const { return pack_count; }
-		std::string filename(unsigned bank) const { return bank ? path + ".extra" : path; }
+		static std::string pack_path(const std::string& base, unsigned bank)
+		{
+			// A downgrade can still read both original files unchanged.
+			if (!bank) return base;
+			return bank == 1 ? base + ".extra" : base + ".extra" + std::to_string(bank);
+		}
+		std::string filename(unsigned bank) const { return pack_path(path, bank); }
 
 		static constexpr bool fits(std::uint64_t bytes, std::uint64_t used, std::uint64_t free)
 		{
@@ -203,8 +212,10 @@ namespace uwp_shader
 				++spirv_duplicate;
 				return true;
 			}
-			const unsigned bank = bytes <= max_file - occupied[0] ? 0u : 1u;
-			if (bank >= pack_count || bytes > max_file - occupied[bank] || entries.size() >= max_count)
+			// Backfill smaller holes before using any overflow storage.
+			unsigned bank = 0;
+			while (bank < pack_count && bytes > max_file - occupied[bank]) ++bank;
+			if (bank == pack_count || entries.size() >= max_count)
 			{
 				++spirv_full;
 				return true;
@@ -260,13 +271,15 @@ namespace uwp_shader
 			unsigned bank;
 		};
 		std::map<key, record> entries;
-		std::array<std::size_t, 2> occupied{overhead, overhead};
-		std::array<bool, 2> dirty{};
+		std::array<std::size_t, max_packs> occupied{overhead, overhead, overhead};
+		std::array<bool, max_packs> dirty{};
 
 		void report_size() const
 		{
-			const auto size = [](std::size_t n) { return n == overhead ? 0u : static_cast<word>(n); };
-			spirv_bytes.store(size(occupied[0]) + size(occupied[1]), std::memory_order_relaxed);
+			word size = 0;
+			for (const auto n : occupied)
+				if (n > overhead) size += static_cast<word>(n);
+			spirv_bytes.store(size, std::memory_order_relaxed);
 		}
 	};
 

@@ -25,6 +25,7 @@ enum class AudioChannelCnt : u32
 enum : u32
 {
 	AUDIO_PORT_COUNT = 8,
+	AUDIO_MAX_BLOCK_COUNT = 32,
 	CELL_AUDIO_EVENTFLAG_NOMIX = 1,
 #include "constants.inc"
 };
@@ -111,13 +112,17 @@ namespace cpu_flag
 constexpr int wait = 1;
 }
 u64 get_system_time() { return 50'000'000; }
-u64 get_guest_system_time(u64 host) { return host - 49'000'000; }
+u64 guest_offset = 49'000'000, guest_scale = 100;
+u64 get_guest_system_time(u64 host) { return host * guest_scale / 100 - guest_offset; }
 template <class T> T narrow(u64 n) { return T(n); }
 struct cell_audio_thread
 {
 	bool init = true;
 	std::mutex mutex;
 	std::array<audio_port, 8> ports{};
+#if defined(TEST_PORT_HANDOFF) && !defined(TEST_PREVIOUS)
+	std::array<uwp_audio::tag_history, AUDIO_PORT_COUNT> m_uwp_tags{};
+#endif
 	struct
 	{
 		bool buffering_enabled = true, uwp_lbp_media = true, uwp_recovery_enabled = true;
@@ -280,6 +285,109 @@ struct experiment
 		receive(pos);
 	}
 };
+#if defined(TEST_PORT_HANDOFF) && !defined(TEST_PREVIOUS)
+// A measured 74,301 us MIX interval followed by half-period catch-up.
+// Both ports advance together, even across a pause and a clock change.
+static void test_committed_tags(experiment& t)
+{
+	auto& a = t.a;
+	auto& stats = uwp_audio::totals;
+	auto& p = a.ports[2];
+	a.open(2, 8, 8);
+	assert(!cellAudioPortStart(2));
+	const u64 first = a.m_counter;
+	u64 now = a.m_last_period_end;
+	std::array<u64, 65> expected{};
+	u64 value{};
+	const auto hits = stats.tag_hits.load();
+	const auto corrections = stats.tag_corrections.load();
+	assert(!cellAudioGetPortTimestamp(2, first, &value) && value == get_guest_system_time(now));
+	assert(stats.tag_hits == hits); // Open/start is not a completed MIX.
+	const auto before = t.failed;
+	for (u32 j = 0; j < expected.size(); ++j)
+	{
+		if (j == 31)
+		{
+			now += 1'000'000;
+			guest_offset += 1'000'000;
+		}
+		if (j == 40) guest_scale = 125;
+		now += j == 1 ? 74'301 : (j > 1 && j < 28) ? 2'666 : 5'333;
+		expected[j] = get_guest_system_time(now);
+		const u32 position = 1'000'000 + j * 256;
+		t.fill(0, position);
+		t.inspect();
+		t.mix(now);
+		t.advance(now);
+		t.receive(position);
+		assert(p.global_counter == first + j);
+		assert(cellAudioGetPortTimestamp(2, first + j + 1, &value) == CELL_AUDIO_ERROR_TAG_NOT_FOUND);
+		for (u32 i = j > 31 ? j - 31 : 0; i <= j; ++i)
+		{
+			assert(!cellAudioGetPortTimestamp(2, first + i, &value) && value == expected[i]);
+			assert(!cellAudioGetPortTimestamp(0, first + i, &value) && value == expected[i]);
+		}
+		if (j == 1)
+		{
+			assert(stats.tag_hits == hits + 6 && stats.tag_corrections == corrections + 2);
+			assert(stats.tag_correction_peak == 68'968);
+		}
+	}
+	assert(t.failed == before);
+	// Expired and restored tags use the previous estimate. A port stop
+	// leaves completed tags queryable until a new stream starts.
+	auto count = stats.tag_hits.load();
+	assert(!cellAudioGetPortTimestamp(2, first, &value) && stats.tag_hits == count);
+	assert(value == get_guest_system_time(now - 64 * a.cfg.audio_block_period));
+	assert(!cellAudioPortStop(t.ppu, 2));
+	assert(!cellAudioGetPortTimestamp(2, first + 34, &value) && value == expected[34]);
+	assert(!cellAudioPortStart(2));
+	count = stats.tag_hits.load();
+	assert(!cellAudioGetPortTimestamp(2, first + 34, &value) && stats.tag_hits == count);
+	assert(!cellAudioPortStop(t.ppu, 2));
+	p.state = audio_port_state::closed;
+	assert(cellAudioGetPortTimestamp(2, first, &value) == CELL_AUDIO_ERROR_PORT_NOT_OPEN);
+	a.open(2, 2, 16);
+	assert(!cellAudioGetPortTimestamp(2, first + 34, &value) && stats.tag_hits == count);
+	p.state = audio_port_state::closed;
+	guest_scale = 100;
+	guest_offset = 49'000'000;
+	std::puts("Historical MIX timestamps stable across a 74,301 us interval, catch-up, wrap, pause and clock scaling.");
+}
+
+// Repeat 512 ms of changing audio three times over a steady background.
+// Inspect the real mixer result, then verify the original signal at the
+// XAudio callback, including every sample of both repeated phrases.
+static void test_phrase_meter(experiment& t)
+{
+	auto& a = t.a;
+	uwp_audio::mix_comparison meter;
+	uwp_audio::stats counters;
+	const auto before = t.failed;
+	constexpr u32 length = 96;
+	a.open(2, 8, 16);
+	assert(!cellAudioPortStart(2));
+	for (u32 j = 0; j < 3 * length; ++j)
+	{
+		const u32 position = 2'000'000 + j % length * 256;
+		const auto now = a.m_last_period_end + 5333;
+		t.fill(0, position);
+		t.inspect();
+		auto* output = t.ring.buffer[t.ring.cur_pos].get();
+		const bool consumed = a.mix<AudioChannelCnt::STEREO, AudioChannelCnt::SURROUND_7_1>(output, now);
+		assert(consumed && !a.m_uwp_missing_mask && a.m_uwp_started_mask == 5);
+		assert(!uwp_audio::quiet_mix(output, 512));
+		meter.observe(output, 512, a.m_uwp_started_mask, counters);
+		t.ring.enqueue();
+		a.advance(now, consumed);
+		t.receive(position);
+	}
+	assert(t.failed == before && counters.repeat_blocks == 0);
+	assert(counters.phrase_repeats == 2 * length - 7 && counters.phrase_lag == length);
+	assert(!cellAudioPortStop(t.ppu, 2));
+	std::puts("Repeated 96-block phrases detected without changing any of 73,728 stereo frames.");
+}
+#endif
 #ifdef TEST_PORT_HANDOFF
 // An index-polling guest, a steady background on the left, a silent port,
 // and bursts of unique right-channel samples separated by *written* zeros.
@@ -633,6 +741,7 @@ int main()
 		const auto bass = stats.bass_sound.load();
 		const auto only = stats.bass_only.load();
 		const auto muted = stats.muted_sound.load();
+		const auto center = stats.center_active.load();
 		a.open(2, 8, 8);
 		assert(!cellAudioPortStart(2));
 		for (unsigned i = 0; i < 4; ++i)
@@ -656,7 +765,42 @@ int main()
 		assert(stats.surround_ports == eight + 4 && stats.side_sound == sides + 1);
 		assert(stats.bass_sound == bass + 3 && stats.bass_only == only + 1);
 		assert(stats.muted_sound == muted + 1);
+		assert(stats.center_active == center + 1);
 		p.level = 1.f;
+		assert(!cellAudioPortStop(t.ppu, 2));
+	}
+	// Count post-gain activity once per supplied port, independent of
+	// layout. Identical front channels are not stereo differences.
+	{
+		auto& stats = uwp_audio::totals;
+		const auto front = stats.front_active.load();
+		const auto center = stats.center_active.load();
+		const auto different = stats.stereo_difference.load();
+		a.open(2, 8, 8);
+		assert(!cellAudioPortStart(2));
+		for (u32 j = 0; j < 3; ++j)
+		{
+			for (const auto id : {0u, 2u})
+			{
+				auto& port = a.ports[id];
+				auto* samples = a.get_buffer(port);
+				std::fill_n(samples, port.block_size(), 0.f);
+				samples[0] = samples[1] = .25f;
+				samples[port.num_channels] = .25f;
+				samples[port.num_channels + 1] = j ? -.25f : .25f;
+				if (id == 2) samples[2] = .25f;
+				port.level = j == 2 ? 0.f : 1.f;
+			}
+			a.count_port_buffer_tags();
+			std::array<float, 2048> result{};
+			const auto now = a.m_last_period_end + 5333;
+			const bool mixed = a.mix<AudioChannelCnt::SURROUND_7_1, AudioChannelCnt::SURROUND_7_1>(result.data(), now);
+			assert(mixed && result[2] == (j == 2 ? 0.f : .25f));
+			a.advance(now, mixed);
+		}
+		assert(stats.front_active == front + 4 && stats.center_active == center + 2);
+		assert(stats.stereo_difference == different + 2);
+		p.level = a.ports[0].level = 1.f;
 		assert(!cellAudioPortStop(t.ppu, 2));
 	}
 	for (u32 channels : {2u, 8u})
@@ -678,6 +822,10 @@ int main()
 #endif
 	for (u32 prime : {30u, 19u})
 		for (u32 delayed : {0u, 55u, 109u}) test_phrases(t, prime, delayed);
+#ifndef TEST_PREVIOUS
+	test_committed_tags(t);
+	test_phrase_meter(t);
+#endif
 #else
 	assert(start_loss == 29184 && restart_loss == 29184 && !control_loss && stale == 10 && bad_time == 10 &&
 		   crossed == 10 && t.failed == 63488);

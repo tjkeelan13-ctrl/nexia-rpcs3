@@ -59,6 +59,89 @@ namespace
 int main()
 {
 	{
+		// A restored port has no recorded block times. Reused counters,
+		// gaps and wrap must not recover stamps from another lifetime.
+		uwp_audio::tag_history tags;
+		assert(!tags.find(0));
+		tags.commit(0, 0);
+		assert(tags.find(0) && *tags.find(0) == 0);
+		tags.commit(1, 5'333);
+		assert(!tags.find(2) && tags.find(0));
+		tags.commit(3, 9'111);
+		assert(!tags.find(1) && !tags.find(2));
+		tags.commit(UINT64_MAX, 100'400);
+		tags.commit(0, 105'733);
+		assert(!tags.find(UINT64_MAX) && *tags.find(0) == 105'733);
+		tags.clear();
+		assert(!tags.find(0));
+	}
+	{
+		// A single changed rear sample breaks an otherwise identical
+		// sequence. Never count through silence, a hole or a restart.
+		uwp_audio::stats stats;
+		uwp_audio::mix_comparison repeats;
+		std::array<float, 2048> mix{};
+		mix[0] = .25f;
+		const auto original = mix;
+		for (unsigned i = 0; i < 4; ++i)
+			repeats.observe(mix.data(), mix.size(), 3, stats);
+		assert(mix == original && stats.repeat_blocks == 3 && stats.repeat_peak == 3);
+		mix.back() = .125f;
+		repeats.observe(mix.data(), mix.size(), 3, stats);
+		repeats.observe(nullptr, mix.size(), 3, stats);
+		repeats.observe(mix.data(), mix.size(), 3, stats);
+		repeats.observe(mix.data(), mix.size(), 0, stats);
+		repeats.observe(mix.data(), mix.size(), 3, stats);
+		repeats.reset();
+		repeats.observe(mix.data(), mix.size(), 3, stats);
+		repeats.observe(mix.data(), mix.size(), 1, stats);
+		repeats.observe(mix.data(), 512, 1, stats);
+		assert(stats.repeat_blocks == 3 && stats.repeat_peak == 3);
+		repeats.observe(mix.data(), 512, 1, stats);
+		assert(stats.repeat_blocks == 4 && stats.repeat_peak == 3);
+	}
+	{
+		using meter = uwp_audio::mix_comparison;
+		std::array<float, 2048> signal{};
+		signal[0] = .125f;
+		for (unsigned length : {1u, 2u, 7u, 8u, 9u, 96u, 375u, 376u})
+		{
+			meter detector;
+			uwp_audio::stats stats;
+			const bool eligible = length >= 8 && length <= 375;
+			for (unsigned i = 0; i < 1200; ++i)
+			{
+				// Only the final rear-channel sample distinguishes blocks.
+				signal.back() = static_cast<float>(i % length) / 512.f;
+				detector.observe(signal.data(), signal.size(), 5, stats);
+				const bool match = eligible && i >= length + 7;
+				assert(stats.phrase_repeats == (match ? i - length - 6 : 0));
+				assert(stats.phrase_lag.exchange(0) == (match ? length : 0));
+			}
+		}
+		for (unsigned reason = 0; reason < 6; ++reason)
+		{
+			meter detector;
+			uwp_audio::stats stats;
+			auto phrase = [&](bool second)
+			{
+				for (unsigned i = 0; i < 8; ++i)
+				{
+					signal[1] = (i + 1) * .0625f;
+					signal.back() = second && reason == 5 && i == 2 ? .125f : 0.f;
+					detector.observe(signal.data(), second && reason == 4 ? 512 : signal.size(),
+						second && reason == 3 ? 3 : 5, stats);
+				}
+			};
+			phrase(false);
+			if (reason == 0) detector.reset(); // pause or port restart
+			if (reason == 1) detector.observe(nullptr, signal.size(), 5, stats); // quiet
+			if (reason == 2) detector.observe(signal.data(), signal.size(), 0, stats); // partial
+			phrase(true);
+			assert(!stats.phrase_repeats && !stats.phrase_lag);
+		}
+	}
+	{
 		using namespace uwp_continuity;
 		// At a single producer's first hole, an early advance loses a
 		// late impact. Hold only with device reserve and a proven writer.

@@ -63,7 +63,9 @@ namespace uwp_shader
 		// only if it produces the very same GLSL and execution model.
 		spirv_cache::digest abi{};
 		if (!shader_digest("glslang/vk12/spv15/no-opt/1/" + spirv_abi + "/" + std::string(title), abi)) return {};
-		auto cache = std::make_shared<spirv_cache>(path, abi, shader_digest, limit > 1 && !fs::is_symlink(path + ".extra"));
+		unsigned packs = 1;
+		while (packs < limit && !fs::is_symlink(spirv_cache::pack_path(path, packs))) ++packs;
+		auto cache = std::make_shared<spirv_cache>(path, abi, shader_digest, packs - 1);
 		for (unsigned bank = 0; bank < cache->packs(); ++bank)
 		{
 			const auto file = cache->filename(bank);

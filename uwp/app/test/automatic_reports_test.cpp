@@ -17,6 +17,28 @@ int main(int argc, char**)
 	assert(crash.substr(2, 32) == id && stopped.substr(2, 32) == id);
 	for (const auto& ordinary : {"", "1|", "2|", "5|", "6|", "7|", "30|", "43|"})
 		assert(!priority_report(ordinary));
+	{
+		const poll_activity before{420000, 187000, 0, 100, 350, 720, 852, 8963, 2};
+		poll_activity after{440000, 187000, 0, 100, 350, 720, 852, 8963, 2};
+		const thread_stamps stopped_at{440000, 420001, 420160, 420000, 419990, (420111ull << 3) | 4};
+		const auto stopped_io = after.difference(before, stopped_at);
+		assert(stopped_io[0] == 20000 && stopped_io[1] == 19999 && stopped_io[9] == 31 && stopped_io[8] == 4);
+		assert(!stopped_io[2] && !stopped_io[4] && !stopped_io[6]);
+		after.requested += 20'000'000;
+		after.missing += 600;
+		after.mixed += 3750;
+		after.retries += 3200;
+		after.sent += 20;
+		after.completed += 5;
+		auto moving = stopped_at;
+		moving.main = 439997;
+		const auto audio = after.difference(before, moving);
+		assert(audio[2] == 20'000'000 && audio[3] == 600 && audio[4] == 3750);
+		assert(audio[5] == 3200 && audio[6] == 20 && audio[7] == 5 && audio[9] == 29);
+		after.transitions++;
+		assert(!after.difference(before, moving)[0]);
+		assert(!before.difference(after, stopped_at)[0]);
+	}
 	automatic_reports a;
 	a.begin(id, 1000, 12);
 	assert(a.session == 0xab12fedcu);

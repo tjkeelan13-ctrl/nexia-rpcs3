@@ -48,6 +48,9 @@ namespace uwp_pacing
 		return demand_driven(mode) ? (risk & holes) != 0 || writing : risk != 0;
 	}
 	inline std::atomic<word> read_peak{};
+	// Count short reads in the same atomic as their aggregate duration.
+	// A submission cannot take the duration and leave its count behind.
+	inline std::atomic<us> short_reads{};
 	// Cumulative counters. Sample differences on submission as with audio.
 	inline std::atomic<word> stamp_exits{}, short_monitors{}, late_timers{};
 	inline std::atomic<word> extra_checks{}, extra_hits{};
@@ -1048,6 +1051,7 @@ namespace uwp_pacing
 	{
 		end_session();
 		read_peak = 0;
+		short_reads = 0;
 		label_signals = 0;
 		probes = probe_hits = 0;
 		reservation_wakes = 0;
@@ -1123,6 +1127,7 @@ namespace uwp_pacing
 		word longest_read{};
 		bool enabled{};
 		wait_stats waits{};
+		word small_reads{}, small_us{};
 	};
 
 	struct wait_clock
@@ -1234,13 +1239,22 @@ namespace uwp_pacing
 		// The two .42 extended probe fields remain zero for wire compatibility.
 		// The .43 pre-emptive worker count remains zero as well.
 		report.longest_read = read_peak.exchange(0, std::memory_order_relaxed);
+		const us brief = short_reads.exchange(0, std::memory_order_relaxed);
+		report.small_reads = static_cast<word>(brief >> 32);
+		report.small_us = static_cast<word>(brief);
 		report.enabled = active.load(std::memory_order_relaxed);
 		return report;
 	}
 
 	inline void record_read(us duration)
 	{
-		if (duration < 2000) return;
+		if (duration < 2000)
+		{
+			auto before = short_reads.load(std::memory_order_relaxed);
+			while ((before >> 32) < UINT32_MAX && static_cast<word>(before) <= UINT32_MAX - duration &&
+				!short_reads.compare_exchange_weak(before, before + (us{1} << 32) + duration, std::memory_order_relaxed)) {}
+			return;
+		}
 		const word elapsed = duration > UINT32_MAX ? UINT32_MAX : static_cast<word>(duration);
 		auto prev = read_peak.load(std::memory_order_relaxed);
 		while (prev < elapsed && !read_peak.compare_exchange_weak(prev, elapsed, std::memory_order_relaxed)) {}

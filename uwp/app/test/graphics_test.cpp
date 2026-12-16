@@ -1127,8 +1127,113 @@ static void test_sampler_checks()
 	reject([](auto&) {}, false);
 }
 
+static void test_upload_boundaries()
+{
+	using namespace uwp_graphics;
+	using point = scheduler::upload_point;
+	using type = scheduler::upload_type;
+	constexpr word limit = scheduler::large_upload;
+	scheduler s;
+	const auto draw = [&](word count, us start)
+	{
+		while (count--) s.drew([&] { return start; });
+	};
+	const auto check = [&]
+	{
+		const auto& f = s.current;
+		assert(f.batches <= 2 && f.batches == f.target_splits + f.mixed_splits + f.large_splits + f.overlapped);
+		assert(f.transfer_only_splits + f.clause_upload_splits <= f.large_splits);
+		assert(f.transfer_only_splits <= 1 && f.mixed_splits <= 1 && !f.dense_splits);
+	};
+
+	// A synthetic distribution of the 77,437,441-byte transition. A
+	// target bind can follow guest BEGIN before the first draw is recorded.
+	s.next_frame(true, false);
+	s.uploaded(1, limit - 1, type::deswizzle);
+	assert(!s.at_closed_upload(1, point::before_draw, true, false));
+	s.uploaded(1, 1, type::plain);
+	assert(!s.at_closed_upload(1, point::after_clause, false, false));
+	assert(!s.at_closed_upload(1, point::blit_or_wait, true, false));
+	assert(!s.at_closed_upload(1, point::before_draw, true, true));
+	assert(s.at_closed_upload(1, point::before_draw, true, false));
+	assert(s.current.transfer_only_splits == 1 && s.current.batches == 1);
+	check();
+	s.uploaded(2, 2 * limit, type::swap);
+	assert(!s.at_closed_upload(2, point::before_draw, true, false));
+	draw(32, 1);
+	assert(!s.at_closed_upload(2, point::before_draw, true, false));
+	assert(!s.at_closed_upload(2, point::after_clause, true, false));
+	assert(!s.at_closed_upload(2, point::after_clause, false, true));
+	assert(s.pending == 32 && s.upload_ready());
+	assert(s.at_closed_upload(2, point::after_clause, false, false));
+	assert(!s.pending && !s.upload_bytes && s.current.clause_upload_splits == 1);
+	s.uploaded(3, 77'437'441 - 3 * limit, type::deswizzle);
+	draw(603, 2);
+	assert(!s.at_closed_upload(3, point::after_clause, false, false));
+	assert(s.current.draws == 635 && s.current.host_upload_bytes == 77'437'441);
+	assert(s.current.batches == 2 && s.current.large_splits == 2);
+	check();
+
+	// An ordinary flush, a DMA restart or an invalid command recording
+	// must never leave byte credit available on the next recording.
+	s.next_frame(true, false);
+	check();
+	for (std::uint64_t next : {0u, 5u})
+	{
+		s.uploaded(4, limit, type::plain);
+		draw(96, 3);
+		assert(!s.at_closed_upload(next, point::after_clause, false, false));
+		assert(!s.upload_ready(true) && !s.pending && !s.current.batches);
+	}
+	s.uploaded(6, limit, type::plain);
+	s.submitted();
+	assert(!s.at_closed_upload(6, point::before_draw, true, false));
+	check();
+
+	// An isolated 15 MiB burst should not consume both opportunities
+	// on two nearby passes. No prior stream or dense history is required.
+	s.next_frame(true, false);
+	s.next_frame(true, true);
+	assert(!s.previous_stream && !s.dense_frames);
+	s.uploaded(7, 15'715'848, type::plain);
+	draw(384, 1);
+	assert(s.at_mixed_boundary(7, 384));
+	draw(96, 5'000);
+	assert(!s.at_target_change(9'000));
+	draw(1'951, 10'000);
+	assert(!s.at_target_change(16'999));
+	draw(1, 16'999);
+	assert(s.at_target_change(16'999));
+	draw(5'740 - 384 - 2'048, 17'000);
+	assert(!s.at_target_change(40'000));
+	assert(s.current.mixed_splits == 1 && s.current.target_splits == 1);
+	check();
+
+	// The same reservation expires by 12 ms. Labels and large
+	// transfers remain immediate even while the second hint is held.
+	for (unsigned mode = 0; mode < 3; ++mode)
+	{
+		s.next_frame(true, true);
+		s.uploaded(8, limit, type::plain);
+		draw(1, 1);
+		assert(s.at_closed_upload(8, point::after_clause, false, false));
+		draw(96, 2);
+		assert(!s.at_target_change(12'001));
+		if (!mode) assert(s.at_target_change(12'002));
+		else if (mode == 1) assert(s.at_label_wait(1'000));
+		else
+		{
+			s.uploaded(9, limit, type::plain);
+			assert(s.at_upload_boundary());
+		}
+		assert(s.current.batches == 2);
+		check();
+	}
+}
+
 int main()
 {
+	test_upload_boundaries();
 	test_sampler_checks();
 	test_spu_images();
 	test_lbp2_mlaa_alternates();

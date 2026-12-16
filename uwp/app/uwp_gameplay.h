@@ -19,9 +19,10 @@ namespace uwp_gameplay
 	inline constexpr unsigned series = 156 + uwp_continuity::size;
 	inline constexpr unsigned scheduling = series + 6 * 4;
 	inline constexpr unsigned scene = scheduling + uwp_pacing::measure_count;
-	using row = std::array<word, scene + 109>;
-	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 365);
-	static_assert(11 * row{}.size() + 80 <= 4096); // Every uint32 at maximum width.
+	using row = std::array<word, scene + 146>;
+	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 402);
+	inline constexpr unsigned compatible_width = 365;
+	static_assert(11 * compatible_width + 80 <= 4096); // Guaranteed fallback even with all uint32 at maximum width.
 
 	struct scene_sample
 	{
@@ -66,9 +67,11 @@ namespace uwp_gameplay
 		word video_decoded{}, video_output{}, extra_checks{}, extra_hits{};
 		uwp_continuity::readings sound{};
 		uwp_pacing::measures dispatch{};
-		// These device counters are local trial measurements only.
+		// Available to both local trials and paired numeric summaries.
 		word ring_rejected{}, ring_holds{}, callback_lock_misses{}, engine_glitches{}, engine_queries{};
 		scene_sample loading{};
+		word tag_hits{}, tag_corrections{}, tag_correction_peak{}, repeat_blocks{}, repeat_peak{};
+		word front_active{}, center_active{}, stereo_difference{}, phrase_repeats{}, phrase_lag{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -96,7 +99,9 @@ namespace uwp_gameplay
 			a.pcm_ready.load(), a.pcm_taken.load(), a.pcm_errors.load(), a.pcm_empty.load(),
 			uwp_diagnostics::video_decoded.load(), uwp_diagnostics::video_output.load(),
 			uwp_pacing::extra_checks.load(), uwp_pacing::extra_hits.load(), uwp_continuity::totals.read(), uwp_pacing::read_measures(),
-			a.ring_rejected.load(), a.ring_holds.load(), a.callback_lock_misses.load(), a.engine_glitches.load(), a.engine_queries.load()};
+			a.ring_rejected.load(), a.ring_holds.load(), a.callback_lock_misses.load(), a.engine_glitches.load(), a.engine_queries.load(), {},
+			a.tag_hits.load(), a.tag_corrections.load(), a.tag_correction_peak.exchange(0), a.repeat_blocks.load(), a.repeat_peak.exchange(0),
+			a.front_active.load(), a.center_active.load(), a.stereo_difference.load(), a.phrase_repeats.load(), a.phrase_lag.exchange(0)};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -132,6 +137,38 @@ namespace uwp_gameplay
 		wide time{}, requested{}, missing{}, queue_sum{};
 		word streak{};
 		wide incomplete_us{};
+		bool supplied_quiet{};
+
+		// Timings are aggregate correlations, never a claim about which sound played.
+		void sample_audio(wide us, const counters& prev, const counters& now)
+		{
+			const auto add = [&](unsigned field, word a, word b) { data[field] = narrow(wide{data[field]} + delta(a, b)); };
+			add(365, now.tag_hits, prev.tag_hits);
+			add(366, now.tag_corrections, prev.tag_corrections);
+			data[367] = std::max(data[367], now.tag_correction_peak);
+			add(368, now.repeat_blocks, prev.repeat_blocks);
+			data[369] = std::max(data[369], now.repeat_peak);
+			add(370, now.ring_rejected, prev.ring_rejected);
+			add(371, now.ring_holds, prev.ring_holds);
+			add(372, now.callback_lock_misses, prev.callback_lock_misses);
+			add(373, now.engine_glitches, prev.engine_glitches);
+			add(374, now.engine_queries, prev.engine_queries);
+			add(397, now.front_active, prev.front_active);
+			add(398, now.center_active, prev.center_active);
+			add(399, now.stereo_difference, prev.stereo_difference);
+			add(400, now.phrase_repeats, prev.phrase_repeats);
+			data[401] = std::max(data[401], now.phrase_lag);
+			const auto blocks = delta(now.mixed, prev.mixed);
+			const auto quiet = delta(now.quiet, prev.quiet);
+			if (supplied_quiet && blocks > quiet)
+			{
+				++data[381];
+				data[382] += us > 50'000;
+			}
+			if (blocks || now.empty != prev.empty)
+				supplied_quiet = blocks && blocks == quiet && now.empty == prev.empty && now.partial == prev.partial;
+			data[386] += us > 50'000 && now.repeat_blocks > prev.repeat_blocks;
+		}
 
 		void sample_scene(wide us, const counters& prev, const counters& now)
 		{
@@ -193,6 +230,8 @@ namespace uwp_gameplay
 			const auto& prior = prev.rsx.graphics;
 			if (narrow(fence) > data[63])
 			{
+				data[379] = (g.target_splits ? 1u : 0u) | (g.mixed_splits ? 2u : 0u) | (g.large_splits ? 4u : 0u) |
+					(g.clause_upload_splits ? 8u : 0u) | (g.overlapped ? 16u : 0u);
 				data[320] = narrow(time / 1000);
 				data[321] = narrow(us);
 				data[322] = prev.rsx.time ? narrow(delta(now.rsx.time, prev.rsx.time)) : 0;
@@ -225,6 +264,10 @@ namespace uwp_gameplay
 				data[342] = g.dma_submit_us;
 				data[343] = g.dma_submit_attempts;
 			}
+			data[375] = narrow(wide{data[375]} + g.target_splits);
+			data[376] = narrow(wide{data[376]} + g.mixed_splits);
+			data[377] = narrow(wide{data[377]} + g.large_splits);
+			data[378] = narrow(wide{data[378]} + g.clause_upload_splits);
 			data[344] = narrow(wide{data[344]} + g.dense_splits);
 			data[345] = narrow(wide{data[345]} + g.transfer_only_splits);
 			data[346] += g.display_source == 3;
@@ -252,6 +295,14 @@ namespace uwp_gameplay
 		{
 			time += us;
 			sample_scene(us, prev, now);
+			sample_audio(us, prev, now);
+			// Counts include parallel readers. Never add their time to the frame.
+			if (us > 34'000 && now.rsx.detail.small_us > data[384])
+			{
+				data[383] = now.rsx.detail.small_reads;
+				data[384] = now.rsx.detail.small_us;
+			}
+			data[385] += us > 50'000 && now.rsx.detail.small_us >= 5'000;
 			sample_gpu(us, fence, prev, now);
 			++data[1];
 			++bins[std::min<wide>((us + 999) / 1000, 1000)];
@@ -265,6 +316,7 @@ namespace uwp_gameplay
 			// none of the original >50 ms hitch counters fire.
 			if (us > 34'000 && us <= 50'000)
 			{
+				data[380] = narrow(wide{data[380]} + us - 34'000);
 				data[317] += semaphore >= (us + 1) / 2;
 				data[318] += waits.slept >= (us + 1) / 2;
 				data[319] += fence >= (us + 1) / 2;
@@ -494,7 +546,8 @@ namespace uwp_gameplay
 
 		void finish(word reason)
 		{
-			if (current.time < 5'000'000 || current.data[1] < 2) return;
+			// A clean stop right after a pause may cover just a handful of frames.
+			if (current.time < (reason == 4 ? 1'000u : 5'000'000u) || current.data[1] < (reason == 4 ? 1u : 2u)) return;
 			ready = current.summarize(reason);
 			uwp_rsx::check_input_progress(*ready, last_complete);
 			last_complete = *ready;
@@ -557,15 +610,26 @@ namespace uwp_gameplay
 		{
 			std::lock_guard guard(lock);
 			if (end || current.time >= 30'000'000) finish(end ? 4 : 3);
+			current.supplied_quiet = false;
 			started = false;
+		}
+
+		// Attach polling holes to this window only. Avoid overwriting a
+		// decisive long interruption with a smaller delay during recovery.
+		void monitor_gap(const std::array<word, 10>& gap)
+		{
+			if (!gap[0]) return;
+			std::lock_guard guard(lock);
+			if (started && gap[0] > current.data[387])
+				std::copy(gap.begin(), gap.end(), current.data.begin() + 387);
 		}
 
 		// Non-consuming crash checkpoint using the existing session-end
 		// schema. A periodic snapshot must not reset a manual benchmark.
-		std::optional<row> checkpoint(word* context = nullptr)
+		std::optional<row> checkpoint(word* context = nullptr, bool allow_short = false)
 		{
 			std::lock_guard guard(lock);
-			if (current.time < 5'000'000 || current.data[1] < 2) return {};
+			if (current.time < (allow_short ? 1'000u : 5'000'000u) || current.data[1] < (allow_short ? 1u : 2u)) return {};
 			if (context) *context = uwp_diagnostics::flags.load() & uwp_diagnostics::certificate_mask;
 			auto snapshot = current.summarize(4);
 			uwp_rsx::check_input_progress(snapshot, last_complete);

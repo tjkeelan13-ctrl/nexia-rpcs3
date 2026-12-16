@@ -1987,7 +1987,9 @@ namespace
 			return;
 		}
 
-		if (now - last_sample < 1000 || reports >= 31)
+		// Keep long sign-in and streaming stalls fresh after the first 31
+		// observations, without extending the local detailed logging burst.
+		if (now - last_sample < (reports >= 31 ? 5000u : 1000u))
 			return;
 
 		last_sample = now;

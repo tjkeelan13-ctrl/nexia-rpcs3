@@ -801,6 +801,9 @@ bool cell_audio_thread::current_port(const audio_port& port) const
 // that producer can prepare the following segment. Never tag over PCM.
 void cell_audio_thread::prepare_lbp_port(audio_port& port, bool clear)
 {
+	// A stopped port can still be queried until its next start. A fresh
+	// allocation must never see timestamps from the previous owner.
+	if (!clear) m_uwp_tags[port.number].clear();
 	m_periods_without_tag[port.number] = 0;
 	m_front_only_port[port.number] = false;
 	for (u32 i = 0; i < port.num_blocks; i++)
@@ -851,6 +854,12 @@ bool cell_audio_thread::consume_ports(u64 timestamp)
 	reset_ports(0);
 
 	be_t<u64>* indices = nullptr;
+#ifdef RPCS3_UWP
+	static_assert(uwp_audio::tag_history::capacity >= AUDIO_MAX_BLOCK_COUNT);
+	// Convert once at consumption so a later pause or clock adjustment
+	// cannot change the guest time reported for a completed block.
+	const auto guest_time = cfg.uwp_lbp_media ? get_guest_system_time(timestamp) : 0;
+#endif
 
 	for (audio_port& port : ports)
 	{
@@ -859,6 +868,9 @@ bool cell_audio_thread::consume_ports(u64 timestamp)
 		port.global_counter = m_counter;
 		port.active_counter++;
 		port.timestamp = timestamp;
+#ifdef RPCS3_UWP
+		if (cfg.uwp_lbp_media) m_uwp_tags[port.number].commit(m_counter, guest_time);
+#endif
 
 		port.cur_pos = port.position(1);
 
@@ -1074,6 +1086,11 @@ void cell_audio_thread::update_config(bool backend_changed)
 	ringbuffer.reset(new audio_ringbuffer(cfg));
 
 	// Reset thread state
+#ifdef RPCS3_UWP
+	// A reconfiguration reuses block numbers. Invalidate the prior
+	// timeline here, while holding mutex. New threads start empty.
+	for (auto& history : m_uwp_tags) history.clear();
+#endif
 	reset_counters();
 }
 
@@ -1122,13 +1139,16 @@ void cell_audio_thread::operator()()
 	uwp_continuity::writer_guard writers;
 	uwp_audio::partial_write_guard partial_write;
 	uwp_audio::output_admission output_gate;
+	uwp_audio::mix_comparison repeats;
 	bool limited = false;
 	u32 previous_missing = 0;
 	u32 restarted = 0;
-	const auto finish_media = [&](u32 sound)
+	const auto finish_media = [&](u32 sound, const float* audible_mix = nullptr)
 	{
 		if (!cfg.uwp_lbp_media) return;
 		const u32 missing = m_uwp_missing_mask & m_uwp_open_mask;
+		if (restarted) repeats.reset();
+		repeats.observe(audible_mix, cfg.audio_buffer_length, missing ? 0 : m_uwp_started_mask, uwp_audio::totals);
 		if (m_uwp_polling) uwp_pacing::record(uwp_pacing::poll_blocks);
 		if (writers.held && writers.short_probe) uwp_pacing::record(uwp_pacing::short_holds);
 		if (missing && !sound)
@@ -1237,6 +1257,7 @@ void cell_audio_thread::operator()()
 		// mixed for the paused scene, including the end of the last line.
 		if (emu_paused && cfg.uwp_lbp_media && !m_backend_failed && ringbuffer->get_operational_status())
 		{
+			repeats.reset();
 			uwp_pacing::update_audio(0, false);
 			ringbuffer->suspend_playback();
 			m_audio_should_restart = true;
@@ -1297,6 +1318,7 @@ void cell_audio_thread::operator()()
 					writers = {};
 					partial_write = {};
 					output_gate = {};
+					repeats.reset();
 					previous_missing = 0;
 					restarted = 0;
 					uwp_pacing::update_audio(0, false);
@@ -1564,6 +1586,7 @@ void cell_audio_thread::operator()()
 				mixer_clock = {};
 				writers = {};
 				partial_write = {};
+				repeats.reset();
 				previous_missing = 0;
 				uwp_pacing::update_audio(0, false);
 				empty_run = quiet_run = partial_run = {};
@@ -1836,8 +1859,8 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 		if (cfg.buffering_enabled)
 		{
-			finish_media(m_uwp_sound_mask);
 			const bool quiet = uwp_audio::quiet_mix(buf, cfg.audio_buffer_length);
+			finish_media(m_uwp_sound_mask, quiet ? nullptr : buf);
 			if (quiet && m_uwp_missing_mask) ++uwp_audio::totals.partial_quiet;
 			quiet_run.record(quiet, uwp_audio::totals.quiet_peak);
 			if (quiet) ++uwp_audio::totals.quiet_blocks;
@@ -2012,7 +2035,13 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 		// Attribute activity by active port order, without storing samples.
 		const bool other = ordinal++ != 0;
 		bool has_audio = false, center_used = false;
-		bool sides = false, bass = false, other_channels = false, muted_input = false;
+		bool sides = false, bass = false, muted_input = false;
+		bool front = false, center_active = false, different = false;
+		const auto measure_front = [&](float left, float right)
+		{
+			if (!front) front = std::abs(left) > 0.0001f || std::abs(right) > 0.0001f;
+			if (front && !different) different = std::abs(left - right) > 0.0001f;
+		};
 		const auto param = port.level_set.load();
 		auto step_volume = [master_volume, &m, param, increment = param.inc](audio_port& channel) mutable
 		{
@@ -2071,6 +2100,9 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 
 				const float left  = scaled(buf[in + 0]);
 				const float right = scaled(buf[in + 1]);
+#ifdef RPCS3_UWP
+				if (cfg.uwp_lbp_media) measure_front(left, right);
+#endif
 				out_buffer[out + 0] += left;
 				out_buffer[out + 1] += right;
 			}
@@ -2096,14 +2128,14 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 					if (!sides) sides = std::abs(side_left) > 0.0001f || std::abs(side_right) > 0.0001f ||
 						std::abs(rear_left) > 0.0001f || std::abs(rear_right) > 0.0001f;
 					if (!bass) bass = std::abs(low_freq) > 0.0001f;
-					if (!other_channels) other_channels = sides || std::abs(left) > 0.0001f ||
-						std::abs(right) > 0.0001f || std::abs(center) > 0.0001f;
+					measure_front(left, right);
+					if (!center_active) center_active = std::abs(center) > 0.0001f;
 				}
 				if constexpr (out_channels == 2 && downmix != AudioChannelCnt::STEREO)
 				{
 					if (cfg.uwp_lbp_media)
 					{
-						center_used |= std::abs(center) > 0.0001f;
+						center_used = center_active;
 						out_buffer[out + 0] += uwp_audio::stereo_fold(left, center, side_left, rear_left);
 						out_buffer[out + 1] += uwp_audio::stereo_fold(right, center, side_right, rear_right);
 						continue;
@@ -2179,6 +2211,9 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 				step_volume(port);
 
 				const float sample = scaled(buf[in]);
+#ifdef RPCS3_UWP
+				if (cfg.uwp_lbp_media && !front) front = std::abs(sample) > 0.0001f;
+#endif
 				out_buffer[out + 0] += sample;
 				out_buffer[out + 1] += sample;
 			}
@@ -2191,12 +2226,19 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 		if (cfg.uwp_lbp_media)
 		{
 			if (center_used) ++uwp_audio::totals.center_blocks;
-			if (port.num_channels == 8 && !(m_uwp_missing_mask & (1u << port.number)))
+			const bool supplied = !(m_uwp_missing_mask & (1u << port.number));
+			if (supplied && has_audio)
+			{
+				if (front) uwp_audio::totals.front_active.fetch_add(1, std::memory_order_relaxed);
+				if (center_active) uwp_audio::totals.center_active.fetch_add(1, std::memory_order_relaxed);
+				if (different) uwp_audio::totals.stereo_difference.fetch_add(1, std::memory_order_relaxed);
+			}
+			if (port.num_channels == 8 && supplied)
 			{
 				++uwp_audio::totals.surround_ports;
 				if (sides) ++uwp_audio::totals.side_sound;
 				if (bass) ++uwp_audio::totals.bass_sound;
-				if (bass && !other_channels) ++uwp_audio::totals.bass_only;
+				if (bass && !front && !center_active && !sides) ++uwp_audio::totals.bass_only;
 			}
 			if (muted_input && !has_audio) ++uwp_audio::totals.muted_sound;
 			if (has_audio)
@@ -2574,6 +2616,7 @@ error_code cellAudioPortStart(u32 portNum)
 #ifdef RPCS3_UWP
 		if (g_audio.cfg.uwp_lbp_media)
 		{
+			g_audio.m_uwp_tags[port.number].clear();
 			g_audio.m_uwp_pending_starts |= 1u << port.number;
 			port.timestamp = g_audio.m_last_period_end;
 			port.global_counter = g_audio.m_counter;
@@ -2698,8 +2741,26 @@ error_code cellAudioGetPortTimestamp(u32 portNum, u64 tag, vm::ptr<u64> stamp)
 	const u64 delta_tag = port.global_counter - tag;
 	const u64 delta_tag_stamp = delta_tag * g_audio.cfg.audio_block_period;
 
-	// Apparently no error is returned if stamp is null
-	*stamp = get_guest_system_time(port.timestamp - delta_tag_stamp);
+	// Keep the original estimate before the first commit, after restoring
+	// a save, and for older tags outside the recorded window.
+	u64 result = get_guest_system_time(port.timestamp - delta_tag_stamp);
+#ifdef RPCS3_UWP
+	if (g_audio.cfg.uwp_lbp_media)
+	{
+		if (const auto* committed = g_audio.m_uwp_tags[portNum].find(tag))
+		{
+			auto& stats = uwp_audio::totals;
+			stats.tag_hits.fetch_add(1, std::memory_order_relaxed);
+			if (result != *committed)
+			{
+				stats.tag_corrections.fetch_add(1, std::memory_order_relaxed);
+				uwp_audio::record_delay(stats.tag_correction_peak, result > *committed ? result - *committed : *committed - result);
+				result = *committed;
+			}
+		}
+	}
+#endif
+	*stamp = result;
 
 	return CELL_OK;
 }

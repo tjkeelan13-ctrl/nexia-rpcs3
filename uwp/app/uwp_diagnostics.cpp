@@ -370,12 +370,12 @@ namespace uwp_diagnostics
 			if (!enabled) return false;
 			const auto path = folder + "active-gameplay.txt";
 			number context = 0;
-			if (auto pending = uwp_gameplay::reports.checkpoint(&context))
+			if (auto pending = uwp_gameplay::reports.checkpoint(&context, true))
 			{
 				(*pending)[7] = memory.used_mib;
 				(*pending)[8] = memory.limit_mib;
 				const auto body = encode_gameplay(random_id(), RPCS3_XBOX_VERSION, *pending, context);
-				if (valid(body)) save(path, body);
+				if (valid(body) && !save(path, body) && !failure) return false;
 			}
 			if (failure && save_gameplay_locked(tail(path, 4096))) fs::remove_file(path);
 			return true;
@@ -707,6 +707,7 @@ namespace uwp_diagnostics
 			const auto marker = folder + "active.txt";
 			number seen = 0, base = 0, built = 0, loaded = 0, last_write = 0, last_gameplay = 0;
 			bool tracking = false, held = false;
+			poll_activity baseline{};
 			auto start = clock_type::now();
 			detector d;
 			poll_timer timer;
@@ -755,6 +756,25 @@ namespace uwp_diagnostics
 				const bool video_started = !d.last.packets && current.packets;
 				const bool error_seen = d.last.errors != current.errors;
 				const auto kind = d.tick(elapsed, current, hold || held, crash);
+				const bool late = current.poll_seconds >= 2 && !transition && !first && !hold && !held;
+				if (enabled && !hold)
+				{
+					const auto sampled = poll_activity::read(current);
+					if (late)
+					{
+						// Save before optional reporting or log work. The process
+						// may get just this one poll after a long scheduling gap.
+						if (!crash)
+						{
+							const auto body = encode(event::interrupted, active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d);
+							if (valid(body) && save(marker, body)) last_write = elapsed;
+						}
+						uwp_gameplay::reports.monitor_gap(sampled.difference(baseline, current.stamps));
+						if (!crash && checkpoint_gameplay(current.work, false)) last_gameplay = elapsed;
+					}
+					baseline = sampled;
+				}
+				else baseline = {};
 				if (enabled && active && !crash)
 				{
 					startup_snapshot();
@@ -800,14 +820,17 @@ namespace uwp_diagnostics
 				const bool busy = current.busy || current.gated || current.pending || d.current[2] >= 2;
 				// Continue fast samples during loading and high memory use.
 				timer.mark(poll_stage::other);
-				if (first || changed || transition || current.poll_seconds || video_started || error_seen || kind == event::recovery ||
+				if (first || changed || transition || (current.poll_seconds && last_write != elapsed) || video_started || error_seen || kind == event::recovery ||
 					elapsed - last_write >= (elapsed <= 180 || pressure || busy ? 1u : 5u))
 				{
 					const auto body = encode(event::interrupted, active_id.empty() ? random_id() : active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d);
 					if (valid(body) && save(marker, body)) last_write = elapsed;
 				}
 				timer.mark(poll_stage::marker);
-				if (enabled && (elapsed - last_gameplay >= 5 || video_started || error_seen) &&
+				// Preserve very short windows following the first 30 s report or
+				// a periodic boundary, as well as the normal five-second cadence.
+				if (enabled && ((late && last_gameplay != elapsed) || elapsed - last_gameplay >= 5 ||
+					(elapsed != last_gameplay && d.current[2] == 2) || video_started || error_seen) &&
 					checkpoint_gameplay(current.work, false))
 					last_gameplay = elapsed;
 				timer.mark(poll_stage::gameplay);

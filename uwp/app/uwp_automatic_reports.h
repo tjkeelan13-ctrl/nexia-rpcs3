@@ -10,6 +10,46 @@
 
 namespace uwp_diagnostics
 {
+	// Keep a separate baseline for the monitor itself. The ordinary GAP
+	// detector deliberately discards polling holes. Sample production,
+	// playback, and work across those holes without inferring their cause.
+	struct poll_activity
+	{
+		instant at{}, requested{}, missing{};
+		number mixed{}, retries{}, sent{}, completed{}, frames{}, transitions{};
+
+		static poll_activity read(const observation& o)
+		{
+			const auto ev = uwp_rsx_progress::read(o.stamps.now);
+			auto& a = uwp_audio::totals;
+			constexpr auto order = std::memory_order_relaxed;
+			return {o.stamps.now, a.requested_us.load(order), a.missing_us.load(order),
+				a.mixed_blocks.load(order), ev.retries, ev.sent,
+				uwp_work::graphics.snapshot(o.stamps.now).completed, o.frame, o.transitions};
+		}
+
+		// [387..396] Duration, frame age, requested and missing audio us,
+		// mixed blocks, retry/send and compiler deltas, shell phase, stale
+		// heartbeat mask. Unknown timestamps are not evidence of a stop.
+		using evidence = std::array<number, 10>;
+		evidence difference(const poll_activity& before, const thread_stamps& st) const
+		{
+			if (!before.at || at <= before.at || transitions != before.transitions ||
+				at - before.at < 2000 || frames < before.frames) return {};
+			using uwp_gameplay::narrow;
+			using uwp_gameplay::delta;
+			const auto stale = [&](instant stamp) { return stamp && stamp <= before.at + 1000; };
+			const auto flags = (frames == before.frames && stale(st.frame) ? 1u : 0u) |
+				(stale(st.main) ? 2u : 0u) | (stale(st.overlay) ? 4u : 0u) |
+				(stale(st.present) ? 8u : 0u) | (stale(st.shell >> 3) ? 16u : 0u);
+			return {narrow(at - before.at), st.frame ? narrow(delta(at, st.frame)) : 0u,
+				narrow(delta(requested, before.requested)), narrow(delta(missing, before.missing)),
+				narrow(delta(mixed, before.mixed)), narrow(delta(retries, before.retries)),
+				narrow(delta(sent, before.sent)), narrow(delta(completed, before.completed)),
+				number(st.shell & 7), flags};
+		}
+	};
+
 	// Owned by session_mutex. The half-second monitor never traverses game
 	// threads or waits for compiler workers. The session number is the first
 	// eight hex digits of a fresh random ID, never a device or title ID.

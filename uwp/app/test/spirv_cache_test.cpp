@@ -102,6 +102,9 @@ namespace
 		static_assert(cache::pack_limit(reserve + cache::max_file * 2, reserve) == 1);
 		static_assert(cache::pack_limit(reserve + cache::max_file * 3 - 1, reserve) == 1);
 		static_assert(cache::pack_limit(reserve + cache::max_file * 3, reserve) == 2);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 4 - 1, reserve) == 2);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 4, reserve) == 3);
+		static_assert(cache::pack_limit(~std::uint64_t{}, reserve) == 3);
 
 		// Synthetic workload sized to fit 299 of 523 distinct modules in
 		// the original pack. No driver is involved in this framing test.
@@ -166,6 +169,82 @@ namespace
 			for (unsigned i = total; i <= 2 * initial; ++i) use(reload, i);
 			assert(!owner && spirv_full.load() - prior == total - initial + 1);
 			assert(spirv_bytes <= cache::max_file * 2);
+		}
+	}
+
+	void third_pack()
+	{
+		using namespace uwp_shader;
+		// Model 188 retained and 33 skipped translations with synthetic
+		// equal-sized modules. No actual game code or driver timings.
+		constexpr unsigned count = 22298;
+		constexpr auto per_bank = (cache::max_file - cache::overhead) / (cache::prefix + count * sizeof(word));
+		static_assert(per_bank == 94);
+		constexpr unsigned saved = 2 * per_bank, total = saved + 33;
+		unsigned compiled = 0;
+		auto use = [&](cache& pack, unsigned i)
+		{
+			code words;
+			std::shared_ptr<const code> owner;
+			assert(pack.resolve(4, std::to_string(i), words, [&]
+			{
+				++compiled;
+				words = module(4);
+				words.resize(count, 0x00010000);
+				words[2] = i;
+				return true;
+			}, [&]
+			{
+				const auto& blob = owner ? *owner : words;
+				return blob.size() == count && blob[2] == i;
+			}, &owner));
+			return !!owner;
+		};
+		const unsigned before = spirv_full.load();
+		std::string primary, extra, last;
+		{
+			cache old("private", {}, hash, 1);
+			for (unsigned i = 0; i < total; ++i) assert(use(old, i) == (i < saved));
+			assert(compiled == total && spirv_full == before + 33);
+			primary = old.snapshot();
+			extra = old.snapshot(1);
+			assert(old.snapshot(2).empty());
+		}
+		{
+			cache next("private", {}, hash, 2);
+			assert(next.packs() == 3 && next.filename(2) == "private.extra2");
+			assert(next.restore(primary) && next.restore(extra, 1));
+			assert(next.snapshot(2).empty());
+			compiled = 0;
+			for (unsigned i = 0; i < total; ++i) assert(use(next, i));
+			assert(compiled == 33 && spirv_full == before + 33);
+			assert(next.snapshot().empty() && next.snapshot(1).empty());
+			last = next.snapshot(2);
+			assert(!last.empty() && last.size() <= cache::max_file);
+			assert(spirv_bytes == primary.size() + extra.size() + last.size());
+		}
+		{
+			cache low("private", {}, hash, 1);
+			assert(low.restore(primary) && low.restore(extra, 1) && !low.restore(last, 2));
+			compiled = 0;
+			for (unsigned i = 0; i < total; ++i) assert(use(low, i) == (i < saved));
+			assert(compiled == 33 && spirv_full == before + 66);
+		}
+		{
+			cache warm("private", {}, hash, ~0u);
+			assert(warm.packs() == 3 && !warm.restore(last, 3));
+			assert(warm.restore(primary) && warm.restore(extra, 1));
+			last.back() ^= 1;
+			assert(!warm.restore(last, 2));
+			assert(spirv_bytes == primary.size() + extra.size());
+			last.back() ^= 1;
+			assert(warm.restore(last, 2));
+			compiled = 0;
+			for (unsigned i = 0; i < total; ++i) assert(use(warm, i));
+			assert(!compiled && warm.snapshot(2).empty());
+			for (unsigned i = total; i < 3 * per_bank; ++i) assert(use(warm, i));
+			assert(!use(warm, 3 * per_bank) && spirv_full == before + 67);
+			assert(spirv_bytes <= cache::max_file * 3);
 		}
 	}
 
@@ -256,6 +335,7 @@ int main()
 	round_trip();
 	malformed();
 	spill();
+	third_pack();
 	shared_rejection_and_duplicate();
 	concurrent();
 }
