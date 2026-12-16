@@ -11,22 +11,23 @@ namespace
 	void live_dispatch_buffers()
 	{
 		using words = std::vector<std::uint32_t>;
+		static thread_local words scratch;
 		words block;
 		block.reserve(10'000);
 		const words original{1, 0, 0x12345678u, 0xffccaa11u};
 		block.assign(original.begin(), original.end());
 		const auto prior = block.data();
-		startup_batch::compact_live(block);
+		startup_batch::compact_live(block, scratch);
 		assert(block == original && block.capacity() < 1024);
 		words saved = std::move(block);
 		words next;
-		startup_batch::borrow_words(next);
+		startup_batch::borrow_words(next, &scratch);
 		assert(next.empty() && next.capacity() >= 10'000);
 		next.assign(9391, 0xfefefefeu);
 		assert(next.data() == prior && saved == original);
-		startup_batch::compact_live(next);
+		startup_batch::compact_live(next, scratch);
 		assert(next.size() == 9391 && next.data() == prior);
-		startup_batch::borrow_words(block);
+		startup_batch::borrow_words(block, &scratch);
 		assert(!block.capacity());
 	}
 

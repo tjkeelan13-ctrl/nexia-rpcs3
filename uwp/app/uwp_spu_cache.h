@@ -165,7 +165,6 @@ namespace uwp_spu
 		std::vector<std::atomic<std::uint64_t>> dirty;
 		static inline thread_local startup_batch* current = nullptr;
 		static inline thread_local std::vector<std::uint32_t>* scratch = nullptr;
-		static inline thread_local std::vector<std::uint32_t> dispatch_words;
 		const mode policy;
 		object_pack* const objects;
 		const std::size_t minimum;
@@ -200,17 +199,17 @@ namespace uwp_spu
 
 		// The analyzer reserves 10,000 words. A validated replay installs the
 		// original compact vector and leaves that scratch buffer on its worker.
-		static void borrow_words(std::vector<std::uint32_t>& data)
+		static void borrow_words(std::vector<std::uint32_t>& data, std::vector<std::uint32_t>* dispatch_words = nullptr)
 		{
 			if (scratch) data.swap(*scratch);
-			else if (dispatch_words.capacity()) data.swap(dispatch_words);
+			else if (dispatch_words && dispatch_words->capacity()) data.swap(*dispatch_words);
 		}
 
 		// Live discovery also reserves at least 10,000 words. The runtime
 		// takes ownership of that vector for the entire game. Retain only
 		// the instructions and recycle its empty buffer on this SPU thread
 		// before publishing anything. Avoid copying already dense programs.
-		static void compact_live(std::vector<std::uint32_t>& data)
+		static void compact_live(std::vector<std::uint32_t>& data, std::vector<std::uint32_t>& dispatch_words)
 		{
 			if (scratch || data.capacity() < 1024 || data.size() > data.capacity() / 2) return;
 			std::vector<std::uint32_t> compact(data);

@@ -3270,12 +3270,22 @@ struct block_reg_info
 	}
 };
 
+#ifdef RPCS3_UWP
+// Keep initialization and destruction in this translation unit. The Xbox
+// linker cannot resolve a dynamically initialized inline TLS vector.
+static std::vector<u32>& uwp_dispatch_words()
+{
+	static thread_local std::vector<u32> buffer;
+	return buffer;
+}
+#endif
+
 spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, std::map<u32, std::vector<u32>>* out_target_list)
 {
 	// Result: addr + raw instruction data
 	spu_program result;
 #ifdef RPCS3_UWP
-	if (!out_target_list) uwp_spu::startup_batch::borrow_words(result.data);
+	if (!out_target_list) uwp_spu::startup_batch::borrow_words(result.data, &uwp_dispatch_words());
 #endif
 	result.data.reserve(10000);
 	result.entry_point = entry_point;
@@ -9882,7 +9892,7 @@ struct spu_fast : public spu_recompiler_base
 #endif
 
 #ifdef RPCS3_UWP
-		uwp_spu::startup_batch::compact_live(_func.data);
+		uwp_spu::startup_batch::compact_live(_func.data, uwp_dispatch_words());
 #endif
 		const auto add_loc = m_spurt->add_empty(std::move(_func));
 
