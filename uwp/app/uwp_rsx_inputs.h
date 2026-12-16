@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
@@ -33,10 +34,30 @@ namespace uwp_rsx
 		std::atomic<word> copies_to_main{}, matched_copies{};
 		word dropped{};
 
+		// RSX-thread totals, consumed after shutdown. Keep these independent
+		// of the finite range trace and overlapping blit ownership.
+		struct producer_stats
+		{
+			word binds{}, aliases{}, rearms{}, lookups{}, inline_ready{}, unavailable{}, skipped{};
+			std::uint64_t max_inline_us{};
+
+			void lookup(bool missed, bool ready, std::uint64_t elapsed)
+			{
+				++lookups;
+				if (!ready) ++unavailable;
+				else if (missed)
+				{
+					++inline_ready;
+					if (elapsed > max_inline_us) max_inline_us = elapsed;
+				}
+			}
+		} producer{};
+
 		// Called before launching any render or guest workers.
 		void begin(std::string_view title)
 		{
 			enabled = false;
+			producer = {};
 			if (title != "BCUS98148") return;
 			serial = dropped = 0;
 			copies_to_main = matched_copies = 0;
@@ -124,10 +145,29 @@ namespace uwp_rsx
 				base >= 0x10000u && base <= 0x40000000u - 512 * 72;
 		}
 
+		// The guest may change its color mask without rebinding. Only the
+		// real attachment slots protected in this pass can produce an input.
+		template <std::size_t N>
+		static constexpr bool writes_input(const std::array<bool, N>& writable,
+			const std::array<std::uint8_t, N>& slots, word count)
+		{
+			for (word i = 0; i < count; ++i)
+				if (writable[slots[i]]) return true;
+			return false;
+		}
+
 		bool writeback(word base, word w, word h, word pitch, word bpp, word format)
 		{
-			if (!enabled.load(std::memory_order_relaxed) ||
-				!shared_input(base, w, h, pitch, bpp, format)) return false;
+			if (!enabled.load(std::memory_order_relaxed)) return false;
+			// X8R8G8B8 variants are diagnostic candidates only. No extra
+			// protection, readback or synchronous compilation for them.
+			if (!shared_input(base, w, h, pitch, bpp, format))
+			{
+				if ((format == 4 || format == 5) && shared_input(base, w, h, pitch, bpp, 8))
+					++producer.aliases;
+				return false;
+			}
+			++producer.binds;
 			if (auto* t = color_range(base, pitch * h, pitch); t && t->base == base && t->bytes == pitch * h)
 				t->protected_binds.fetch_add(1, std::memory_order_relaxed);
 			return true;

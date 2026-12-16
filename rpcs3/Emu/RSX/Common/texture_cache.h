@@ -10,6 +10,7 @@
 #include "texture_cache_blit_helpers.h"
 
 #ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_inputs.h"
 #include "uwp/app/uwp_rsx_transfer.h"
 #endif
 
@@ -684,7 +685,17 @@ namespace rsx
 		// RSX thread only, owned by the same context as the attachment.
 		// Remember exact ranges, never pointers into recycled cache storage.
 		address_range32 m_uwp_inputs[rsx::limits::color_buffers_count]{};
+		std::array<u8, rsx::limits::color_buffers_count> m_uwp_input_slots{};
 		u32 m_uwp_input_count = 0;
+
+		// Publish just the queued page protections covering this input.
+		// This does not submit GPU work or wait for a readback.
+		static void uwp_publish_input_protection(const address_range32& range)
+		{
+			const auto host = utils::address_range64::start_length(
+				reinterpret_cast<u64>(vm::base(range.start)), range.length());
+			rsx::mm_flush({ host });
+		}
 #endif
 		u64 m_flush_always_update_timestamp = 0;
 
@@ -2044,16 +2055,27 @@ namespace rsx
 		}
 
 #ifdef RPCS3_UWP
+		// RSX thread only. The list follows the actual framebuffer lifetime,
+		// including reused bindings for which the backend skips setup.
+		bool uwp_writes_input(const std::array<bool, rsx::limits::color_buffers_count>& writable) const
+		{
+			return uwp_rsx::input_trace::writes_input(writable, m_uwp_input_slots, m_uwp_input_count);
+		}
+
 		// Use the ordinary framebuffer path (including format conversion,
 		// tiling and protection), without changing the global WCB policy.
 		template <typename Surface>
 		void uwp_lock_input(commandbuffer_type& cmd, Surface* image, const address_range32& range,
-			u16 width, u16 height, u32 pitch)
+			u16 width, u16 height, u32 pitch, u8 slot)
 		{
-			ensure(m_uwp_input_count < rsx::limits::color_buffers_count);
-			std::lock_guard lock(m_cache_mutex);
-			lock_memory_region_impl(cmd, image, range, true, width, height, pitch, image);
-			m_uwp_inputs[m_uwp_input_count++] = range;
+			ensure(m_uwp_input_count < rsx::limits::color_buffers_count && slot < rsx::limits::color_buffers_count);
+			{
+				std::lock_guard lock(m_cache_mutex);
+				lock_memory_region_impl(cmd, image, range, true, width, height, pitch, image);
+				m_uwp_input_slots[m_uwp_input_count] = slot;
+				m_uwp_inputs[m_uwp_input_count++] = range;
+			}
+			uwp_publish_input_protection(range);
 		}
 
 		template <typename EndPass>
@@ -4066,6 +4088,17 @@ namespace rsx
 				AUDIT(section.get_memory_read_flags() == memory_read_flags::flush_always);
 
 				section.reprotect(utils::protection::no);
+#ifdef RPCS3_UWP
+				// A read unlocks the surface. If it remains bound, a second
+				// reader must see the new protection before the next submit.
+				for (u32 i = 0; i < m_uwp_input_count; ++i)
+				{
+					if (m_uwp_inputs[i] != It.first) continue;
+					uwp_publish_input_protection(It.first);
+					++uwp_rsx::inputs.producer.rearms;
+					break;
+				}
+#endif
 				update_tag = true;
 			}
 

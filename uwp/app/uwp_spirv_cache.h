@@ -16,7 +16,7 @@ namespace uwp_shader
 {
 	// The shell sets both before launching the renderer. No game/cache
 	// drive, save directory or shader path is used to find these files.
-	inline std::string spirv_root, spirv_version;
+	inline std::string spirv_root, spirv_abi;
 	inline std::atomic<std::uint32_t> spirv_hits{}, spirv_misses{}, spirv_added{}, spirv_invalid{};
 
 	inline std::string spirv_path(std::string_view root, std::string_view title)

@@ -74,6 +74,24 @@ set_target_properties(rpcs3_uwp PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINA
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
+# Refresh only the small fingerprint header when a compiler input changes.
+# The release job supplies the key of the actual LLVM SDK restored by CI.
+set(NEXIA_CACHE_ARGS "")
+if(CMAKE_BUILD_TYPE STREQUAL "Release" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "AMD64"
+   AND NOT USE_NATIVE_INSTRUCTIONS AND STATIC_LINK_LLVM AND NOT BUILD_LLVM AND NEXIA_LLVM_SDK_KEY)
+    list(APPEND NEXIA_CACHE_ARGS "--llvm-sdk=${NEXIA_LLVM_SDK_KEY}")
+    if(NOT USE_SYSTEM_GLSLANG)
+        list(APPEND NEXIA_CACHE_ARGS --bundled-glslang)
+    endif()
+endif()
+add_custom_target(uwp_cache_inputs
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/cache_compat.py
+            ${NEXIA_CACHE_ARGS} ${CMAKE_BINARY_DIR}/uwp_cache/uwp_cache_inputs.inc
+    BYPRODUCTS ${CMAKE_BINARY_DIR}/uwp_cache/uwp_cache_inputs.inc
+    VERBATIM)
+add_dependencies(rpcs3_uwp uwp_cache_inputs)
+target_include_directories(rpcs3_uwp PRIVATE ${CMAKE_BINARY_DIR}/uwp_cache)
+
 # The XAML pages and item templates (xaml/*.xaml), embedded as strings for XamlReader.
 add_custom_command(
     OUTPUT ${CMAKE_BINARY_DIR}/uwp_xaml/uwp_xaml_pages.inc

@@ -2,7 +2,6 @@
 #include "SPURecompiler.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_spu_cache.h"
-#include "rpcs3_version.h"
 #include "Crypto/sha256.h"
 #endif
 
@@ -161,9 +160,9 @@ namespace
 		{
 			// Full optimized IR includes all immediates, even embedded host
 			// addresses and timer constants. A changed literal must miss.
-			static const std::string build = uwp_spu::package_version + "/" + rpcs3::get_verbose_version();
+			if (uwp_spu::object_abi.empty()) return;
 			spu_ir_digest out;
-			out << "xbox-spu-gameplay-v1\n" << build << '\n' << LLVM_VERSION_STRING << '\n'
+			out << "xbox-spu-gameplay-v1\n" << uwp_spu::object_abi << '\n' << LLVM_VERSION_STRING << '\n'
 				<< target.getTargetCPU() << '\n' << target.getTargetFeatureString() << '\n';
 			source.print(out, nullptr);
 			valid = out.finish(id);

@@ -194,7 +194,41 @@ static void test_input_trace()
 	assert(!left.spu_faults && !left.ppu_faults && !left.other_faults && !trace.copies_to_main && !t.transfer_reads);
 	trace.begin("BCUS98148");
 	assert(select()); // Selection is independent of diagnostic capacity.
+	assert(trace.producer.binds == 1 && !trace.producer.aliases);
+	for (unsigned format : {4u, 5u})
+	{
+		assert(!trace.writeback(base, 128, 72, 512, 4, format));
+		assert(!trace.writeback(local, 128, 72, 512, 4, format));
+		assert(!trace.writeback(base, 128, 72, 1024, 4, format));
+		assert(!trace.writeback(base, 128, 72, 512, 2, format));
+	}
+	assert(trace.producer.binds == 1 && trace.producer.aliases == 2);
+	assert(!trace.writeback(base, 128, 72, 512, 4, 14)); // Other byte order
+	assert(!trace.writeback(base, 128, 72, 512, 4, 15));
+	assert(trace.producer.aliases == 2);
+	// Change write masks on the same framebuffer. Unrelated MRT writes,
+	// stale slots from a previous pass and depth-only draws do not count.
+	std::array<bool, 4> writable{};
+	const std::array<std::uint8_t, 4> slots{2, 1, 0, 3};
+	assert(!trace.writes_input(writable, slots, 2));
+	writable[0] = true;
+	assert(!trace.writes_input(writable, slots, 2));
+	writable[1] = true;
+	assert(!trace.writes_input(writable, slots, 1));
+	assert(trace.writes_input(writable, slots, 2));
+	writable[2] = true;
+	assert(trace.writes_input(writable, slots, 1));
+	assert(!trace.writes_input(writable, slots, 0));
+	trace.producer.lookup(false, true, 300); // Warm lookup
+	trace.producer.lookup(true, true, 200);
+	trace.producer.lookup(true, false, 500); // Pre-existing placeholder
+	trace.producer.lookup(true, true, 100);
+	assert(trace.producer.lookups == 4 && trace.producer.inline_ready == 2);
+	assert(trace.producer.unavailable == 1 && trace.producer.max_inline_us == 200);
 	trace.begin("BCUS98372");
+	assert(!trace.producer.binds && !trace.producer.lookups && !trace.producer.max_inline_us);
+	assert(!trace.writeback(base, 128, 72, 512, 4, 4));
+	assert(!trace.producer.aliases);
 	trace.transfer(local, 1024, base);
 	assert(!select() && !trace.enabled && !trace.copies_to_main);
 }

@@ -2193,6 +2193,8 @@ bool VKGSRender::load_program()
 	auto& glass = res()->texture_cache.uwp_reflections;
 	auto& pair = glass.pair;
 	auto& fp = m_ctx->program.fragment_program;
+	const bool input_producer = shadermode == shader_mode::async_recompiler &&
+		res()->texture_cache.uwp_writes_input(m_ctx->fb.layout.color_write_enabled);
 	const u32 pair_ctrl = pair.candidate
 		? pair.draw(REGS(m_ctx)->msaa_sample_mask(), REGS(m_ctx)->msaa_alpha_to_coverage_enabled()) : 0;
 	if (glass.hud.enabled)
@@ -2320,12 +2322,18 @@ bool VKGSRender::load_program()
 		// Load current program from cache
 		// The shader interpreter does not emulate the depth range; compile those programs synchronously instead
 		const bool allow_async = shadermode != shader_mode::recompiler &&
+#ifdef RPCS3_UWP
+			// Replaying this draw on a later frame cannot repair data the
+			// guest already consumed. Compile only a new input key inline.
+			!input_producer &&
+#endif
 			!(fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE);
 
 #ifdef RPCS3_UWP
 		const uwp_work::ready_draw publication;
 		const auto previous_requests = glass.pipelines.requests;
 		const auto previous_spares = glass.pipelines.spare_jobs;
+		const auto input_start = input_producer ? get_system_time() : 0;
 #endif
 		std::tie(m_program, m_vertex_prog, m_fragment_prog) = m_prog_buffer->get_graphics_pipeline(
 			&m_ctx->program.cache_hint,
@@ -2334,7 +2342,9 @@ bool VKGSRender::load_program()
 			m_pipeline_properties,
 			allow_async, true
 #ifdef RPCS3_UWP
-			, glass.hud.candidate, &glass.pipelines
+			// A matching job may already be queued from another pass.
+			// Give that key the existing priority boost without relinking.
+			, glass.hud.candidate || input_producer, &glass.pipelines
 #endif
 		);
 
@@ -2344,6 +2354,11 @@ bool VKGSRender::load_program()
 #endif
 		vk::leave_uninterruptible();
 #ifdef RPCS3_UWP
+		if (input_producer)
+		{
+			uwp_rsx::inputs.producer.lookup(m_prog_buffer->check_cache_missed(),
+				m_program != nullptr, get_system_time() - input_start);
+		}
 		if (!m_program && shadermode == shader_mode::async_recompiler)
 		{
 			// Exactly the handoff end_draw used to make after a miss.
@@ -2416,6 +2431,7 @@ bool VKGSRender::load_program()
 		m_fs_binding_table = nullptr;
 #ifdef RPCS3_UWP
 		// No pipeline or interpreter is ready. end_draw skips this draw.
+		if (input_producer) ++uwp_rsx::inputs.producer.skipped;
 		glass.hud.skipped += glass.hud.candidate;
 		if (pair.wide)
 			++glass.pipelines.skipped[uwp_rsx::sample_pair::lanes(pair_ctrl)];
@@ -3180,12 +3196,7 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 				m_ctx->fb.surface_info[index].pitch, color_bpp, static_cast<u32>(layout.color_format)))
 		{
 			res()->texture_cache.uwp_lock_input(*m_current_command_buffer, surface, surface_range,
-				layout.width, layout.height, m_ctx->fb.surface_info[index].pitch);
-			// Publish the page protection before the GPU can signal a
-			// guest reader. This flushes only queued memory protections.
-			const auto range = utils::address_range64::start_length(
-				reinterpret_cast<u64>(vm::base(surface_range.start)), surface_range.length());
-			rsx::mm_flush({ range });
+				layout.width, layout.height, m_ctx->fb.surface_info[index].pitch, index);
 		}
 #endif
 		else

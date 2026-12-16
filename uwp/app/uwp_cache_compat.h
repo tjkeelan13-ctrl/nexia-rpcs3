@@ -1,0 +1,23 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+
+namespace uwp_cache
+{
+	// .90 used the release label as its key. Keep its exact bytes for
+	// the two reviewed sets of compiler inputs, including the cache-key
+	// change itself. Never move these constants to a newer fingerprint.
+	inline constexpr std::string_view spu_90 = "548919226f48863624a06881f9d1434ca0703e130ed5dafe035460a5741f6d28";
+	inline constexpr std::string_view glsl_90 = "0e456f0b1202b4784848b8ecd24d68043c6852533f406719f0f80b79a256ddc3";
+	inline constexpr std::string_view legacy_90 =
+		"0.1.35.90/0.0.43-1-2c688b73 Alpha | xbox/first-run-and-cache | local_build";
+
+	inline std::string identity(std::string_view inputs, std::string_view baseline, const std::string& isolated)
+	{
+		if (inputs.size() != 64 || inputs.find_first_not_of("0123456789abcdef") != inputs.npos)
+			return "isolated/" + isolated;
+		if (inputs == baseline) return std::string(legacy_90);
+		return "xbox-codegen-v1/" + std::string(inputs);
+	}
+}

@@ -1087,3 +1087,10 @@ For a console comparison, revisit the pod after the first load, then quit the ga
 - LittleBigPlanet 2 can wake a waiting SPU sooner when repeated late signals hold up the renderer. Gameplay mode also reuses SPU analysis memory and prioritizes recently active code during large compilation bursts.
 - Paired diagnostics now measure frames with skipped draws, consecutive affected frames, pipeline preparation time and cache reuse. They contain counters and timings only. Missing graphics can still have other causes.
 - Update over .89 in **Game** mode. Keep the same caches, library, online patch, audio and graphics settings. The first run on a new build may recompile some code. Exit the game through Nexia to save the new cache. The goal is smoother 30 FPS gameplay with fewer missing objects. Xbox results are still being evaluated.
+
+## Xbox beta 0.1.35.91
+
+- Update over .90 in **Game** mode. Keep the existing app, game library, saves, online patches and caches. Quit running games through Nexia before updating so it can save new shader translations.
+- Nexia automatically reuses compatible .90 shader translations and Gameplay SPU objects on the same Xbox. Future package version changes alone no longer invalidate those private caches. The two compilers have separate compatibility checks. New effects, changed game code, different compiler inputs or damaged files can still require work. Startup still analyzes SPU programs and links native objects.
+- LittleBigPlanet 1 (BCUS98148) keeps the previous glass and particle buffer fixes. Nexia now renews protection after a read and prepares new shaders for those small buffers before using them. Ordinary scenery still compiles in the background. Preparing a new input shader can briefly delay a frame. The direction of bubble and rope particles still needs confirmation on Xbox.
+- Automatic reports retain SPU cache hits and startup times, shader reuse, missed draws and frame timing. The extra per-buffer counts are local. For a useful comparison, pop a few score bubbles in a level, exit through Nexia and revisit it. No cache reset is needed.

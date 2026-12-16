@@ -23,6 +23,9 @@
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
 #include "uwp_spirv_cache.h"
+#include "uwp_cache_compat.h"
+#include "uwp_cache_inputs.inc"
+#include "rpcs3_version.h"
 #include "uwp_ready_draw.h"
 #include "uwp_ppu_startup.h"
 #include "uwp_compile_work.h"
@@ -957,8 +960,11 @@ namespace
 						t.zero_samples.load(), t.uniform_samples.load(), t.protected_binds.load(), t.queued.load(), t.tiled.load(),
 						t.spu_faults.load(), t.ppu_faults.load(), t.other_faults.load(), t.flushed.load(), t.transfer_reads.load());
 				}
-				sys_log.notice("UWP RSX input: ranges with SPU GETs=%u untracked binds at capacity=%u mode=Synced",
-					matched, trace.dropped);
+				const auto& producer = trace.producer;
+				sys_log.notice("UWP RSX input: ranges with SPU GETs=%u untracked binds at capacity=%u protected=%u unprotected X8 candidates=%u rearms=%u",
+					matched, trace.dropped, producer.binds, producer.aliases, producer.rearms);
+				sys_log.notice("UWP RSX input pipelines: lookups=%u inline ready=%u max inline lookup=%llu us initially unavailable=%u skipped=%u",
+					producer.lookups, producer.inline_ready, producer.max_inline_us, producer.unavailable, producer.skipped);
 				sys_log.notice("UWP M2MF: %u small local-to-main transfers, %u from known ranges",
 					trace.copies_to_main.load(), trace.matched_copies.load());
 			}
@@ -1079,8 +1085,9 @@ namespace
 		{
 			g_local_dir = get_local_state_dir();
 #ifdef RPCS3_XBOX_VERSION
-			uwp_spu::package_version = RPCS3_XBOX_VERSION;
-			uwp_shader::spirv_version = RPCS3_XBOX_VERSION;
+			const std::string isolated = std::string(RPCS3_XBOX_VERSION) + "/" + rpcs3::get_verbose_version();
+			uwp_spu::object_abi = uwp_cache::identity(NEXIA_SPU_INPUTS, uwp_cache::spu_90, isolated);
+			uwp_shader::spirv_abi = uwp_cache::identity(NEXIA_GLSL_INPUTS, uwp_cache::glsl_90, isolated);
 			if (!g_local_dir.empty() && !fs::is_file(g_local_dir + "no_spirv_cache"))
 				uwp_shader::spirv_root = g_local_dir;
 			if (!g_local_dir.empty() && !fs::is_file(g_local_dir + "no_spu_objects"))

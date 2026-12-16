@@ -15,7 +15,6 @@
 #include "Crypto/sha256.h"
 #include "Emu/system_utils.hpp"
 #include "Utilities/File.h"
-#include "rpcs3_version.h"
 #include "uwp/app/uwp_spirv_cache.h"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -52,15 +51,14 @@ namespace uwp_shader
 	{
 		spirv_hits = spirv_misses = spirv_added = spirv_invalid = 0;
 		const auto path = spirv_path(spirv_root, title);
-		if (path.empty() || spirv_version.empty() || !shader_headroom() || fs::is_symlink(fs::get_parent_dir(path)) ||
+		if (path.empty() || spirv_abi.empty() || !shader_headroom() || fs::is_symlink(fs::get_parent_dir(path)) ||
 			fs::is_symlink(path)) return {};
 
 		// SPIRVCommon.cpp uses Vulkan 1.2, SPIR-V 1.5, optimization off.
 		// Bind the exact compiler build too. A change in game code is safe
 		// only if it produces the very same GLSL and execution model.
 		spirv_cache::digest abi{};
-		if (!shader_digest("glslang/vk12/spv15/no-opt/1/" + spirv_version + "/" +
-			rpcs3::get_verbose_version() + "/" + std::string(title), abi)) return {};
+		if (!shader_digest("glslang/vk12/spv15/no-opt/1/" + spirv_abi + "/" + std::string(title), abi)) return {};
 		auto cache = std::make_shared<spirv_cache>(path, abi, shader_digest);
 		if (fs::stat_t stat{}; fs::get_stat(path, stat))
 		{

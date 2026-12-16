@@ -15,7 +15,7 @@ namespace uwp_spu
 {
 	// The shell sets this before boot. Never load native objects from the
 	// removable game/cache drive or from a game-controlled path.
-	inline std::string private_root, package_version;
+	inline std::string private_root, object_abi;
 
 	inline std::string object_path(std::string_view root, std::string_view id)
 	{
