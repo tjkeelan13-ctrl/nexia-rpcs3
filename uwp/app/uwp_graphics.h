@@ -1,0 +1,452 @@
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <cstddef>
+
+namespace uwp_graphics
+{
+	using word = std::uint32_t;
+	using us = std::uint64_t;
+
+	// A shader-read image without a surface alias has no expiry work in
+	// texture_cache::test_if_descriptor_expired. Remember just the slots
+	// that passed that check, never an image, guest address or sampler.
+	struct sampler_checks
+	{
+		std::uint64_t recording{}, surface_tag{};
+		word fragment{}, vertex{};
+
+		bool reusable(std::uint64_t command, std::uint64_t surfaces, bool invalidated,
+			word fs, word dirty_fs, word vs, word dirty_vs)
+		{
+			if (invalidated || !command || recording != command || surface_tag != surfaces)
+			{
+				recording = command;
+				surface_tag = surfaces;
+				fragment = vertex = 0;
+				return false;
+			}
+
+			// Include changes to slots outside the current shader. A later
+			// shader may reference them again after the dirty bit is consumed.
+			fragment &= ~dirty_fs;
+			vertex &= ~dirty_vs;
+			return !(fs & ~fragment) && !(vs & ~vertex);
+		}
+
+		template<typename Descriptor>
+		static void checked(word& slots, word index, const Descriptor& image, bool color)
+		{
+			const auto& copy = image.external_subresource_desc;
+			slots &= ~(1u << index);
+			if (color && image.image_handle && image.samples == 1 &&
+				image.upload_context == decltype(image.upload_context)::shader_read &&
+				!image.uwp_color_source && !image.is_cyclic_reference &&
+				copy.op == decltype(copy.op)::nop && !copy.do_not_cache && !copy.force_bg_load && !copy.external_handle)
+				slots |= 1u << index;
+		}
+	};
+
+	// Message and cursor managers remain registered when empty. Both their
+	// update and draw methods return immediately while invisible. Other
+	// overlays can need updates even when their visible flag is false.
+	template<typename Views, typename Flag>
+	inline bool needs_compositor(const Views& views, word message, word cursor, Flag invalidate)
+	{
+		for (const auto& view : views)
+		{
+			if ((view->type_index != message && view->type_index != cursor) ||
+				view->visible || (view->status_flags & invalidate))
+				return true;
+		}
+		return false;
+	}
+
+	// The raw copy is legal only for a pixel-for-pixel presentation. Calibration,
+	// stereo, FSR, overlays and capture all retain the complete compositor.
+	inline constexpr bool direct_copy(bool compatible, bool single_sample, bool effects,
+		word width, word height, word output_width, word output_height,
+		int left, int top, int right, int bottom)
+	{
+		return compatible && single_sample && !effects && width && height &&
+			width == output_width && height == output_height && !left && !top &&
+			right == static_cast<int>(width) && bottom == static_cast<int>(height);
+	}
+
+	// Only the effects bit may be set. No calibration, format conversion,
+	// resizing, MSAA resolve, capture or FSR operation may be bypassed.
+	inline constexpr bool copy_under_overlay(word reasons, bool overlay, bool capture, bool fsr, bool matching)
+	{
+		return reasons == 4 && overlay && !capture && !fsr && matching;
+	}
+
+	// RGBA8 UNORM differs from the shell's BGRA8 only in channel order.
+	// Fuse the permutation into the existing host copy. Unaligned access
+	// is legal, both arrays are disjoint and alpha is preserved.
+	inline void copy_rgba_as_bgra(std::uint8_t* out, const std::uint8_t* in, std::size_t pixels)
+	{
+		for (std::size_t i = 0; i < pixels; ++i)
+		{
+			word x;
+			std::memcpy(&x, in + i * 4, sizeof(x));
+			const word y = (x & 0xff00ff00u) | ((x & 0xffu) << 16) | ((x >> 16) & 0xffu);
+			std::memcpy(out + i * 4, &y, sizeof(y));
+		}
+	}
+
+	// The copy worker publishes one hint. A slow frame opens a short window
+	// for overlapping command recording with execution. Never wait on this hint.
+	inline std::atomic<bool> slow_readback{};
+
+	struct frame
+	{
+		word scale = 100, used_mib{}, budget_mib{}, draws{}, batches{};
+		us trim_us{};
+		bool direct{}, trimmed{};
+		bool overlapped{}, padded{};
+		word fallback{};
+		word skipped_draws{}, pipeline_requests{}, spare_jobs{}, free_mib{};
+		bool queued{}, rgba{}, idle_overlay{};
+		us handoff_us{};
+		// Same flip as this recording. Timings cover host work, not GPU execution.
+		us setup_us{}, vertex_us{}, texture_us{}, draw_us{};
+		word submits{}, vertex_requests{}, vertex_misses{}, stream_splits{}, early_dense{};
+		word geometry_draws{}, geometry_passes{}, geometry_run{}, dense_splits{};
+		std::uint64_t geometry_units{}, geometry_peak{};
+		word host_upload_bytes{}, transfer_only_splits{};
+		word burst_splits{}, early_labels{}, bind_samples{};
+		us bind_total{}, bind_peak{}, program_peak{};
+		word dma_event_us{}, dma_submit_us{}, dma_event_attempts{}, dma_submit_attempts{}, display_source{};
+		// These three causes plus overlapped (a label) account for batches.
+		// Clause and transfer-only submissions are disjoint subsets of large.
+		word target_splits{}, mixed_splits{}, large_splits{}, clause_upload_splits{};
+		word preload_reclaims{}, reclaims{}, unseen_retired{}, new_states{}, new_stages{}, predicted_ready{};
+	};
+
+	// Do not throw away a game's warm shaders while the intro is still
+	// running. The reserve is untouched. Use different admission and
+	// retention thresholds to avoid a mass purge on a transient peak.
+	struct pipeline_budget
+	{
+		us next_probe{}, evicted{};
+		word free_mib{}, capacity = 512;
+
+		template <typename Probe>
+		word normal(bool automatic, word limit, us now, word reserve_mib, Probe probe, bool pressure = false)
+		{
+			if (!automatic || limit != 512) return limit;
+			if (!next_probe || now >= next_probe)
+			{
+				next_probe = now + 500'000;
+				us cap = 0;
+				const us used = probe(cap);
+				free_mib = used && used < cap && cap >= (5ull << 30) ? static_cast<word>((cap - used) >> 20) : 0;
+				const word reserve = reserve_mib < 1280 ? 1280 : reserve_mib;
+				const word extra = free_mib > reserve ? free_mib - reserve : 0;
+				if (extra >= (capacity >= 1152 ? 512u : 768u)) capacity = 1152;
+				else if (extra >= (capacity >= 1024 ? 96u : 384u)) capacity = 1024;
+				else if (extra >= (capacity >= 768 ? 64u : 192u)) capacity = 768;
+				else capacity = limit;
+			}
+			// Memory waiters and video heap pressure override cached probes.
+			if (pressure) capacity = limit;
+			return capacity;
+		}
+	};
+
+	// Only reclaim cold pipelines if the first optimizer job cannot run.
+	// A completion between frames also breaks the streak. Give deferred
+	// disposal time to free memory before considering a second collection.
+	struct optimizer_relief
+	{
+		us since{}, next{};
+		word passes{}, progress{};
+
+		word target(bool stalled, word limit, word completed, us now)
+		{
+			if (completed != progress)
+			{
+				progress = completed;
+				since = 0;
+			}
+			if (!stalled || limit != 512 || now < next || passes >= 2)
+			{
+				since = 0;
+				return 0;
+			}
+			if (!since || now < since) since = now;
+			if (now - since < 1'500'000) return 0;
+			since = 0;
+			next = now + 5'000'000;
+			return ++passes == 1 ? 256 : 192;
+		}
+	};
+
+	struct scheduler
+	{
+		frame current{};
+		optimizer_relief relief{};
+		pipeline_budget pipelines{};
+		word remaining{}, pending{};
+		us previous_submit{}, previous_idle{};
+		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
+		// Repeated video-sized uploads can arrive in bursts interspersed
+		// with otherwise fast frames. Only arm on a late, busy stream. A
+		// sign-in pause, a FIFO stall or a reset idle counter cannot arm it.
+		static constexpr word stream_bytes = 3u << 20;
+
+		// A fast final readback does not mean recording the scene was fast.
+		// Use submission intervals only to open the existing target-change
+		// path. Ignore long stalls, reset counters, idle waits and thin frames.
+		void observe_submission(us now, us idle)
+		{
+			const us elapsed = now > previous_submit ? now - previous_submit : 0;
+			const bool busy = previous_submit && elapsed >= 43'000 && elapsed <= 125'000 &&
+				idle >= previous_idle && idle - previous_idle < elapsed / 3 && current.draws >= 384;
+			const bool streaming = previous_submit && elapsed >= 43'000 && elapsed <= 500'000 &&
+				idle >= previous_idle && idle - previous_idle < elapsed / 3 &&
+				current.draws >= 384 && current.host_upload_bytes >= stream_bytes;
+			if (streaming) stream_frames = 6;
+			else if (!elapsed || elapsed > 500'000 || idle < previous_idle) stream_frames = 0;
+			else if (stream_frames) --stream_frames;
+			previous_submit = now;
+			previous_idle = idle;
+			busy_frames = busy ? (busy_frames ? 2u : 1u) : 0;
+		}
+
+		us first_draw{};
+		static constexpr word large_upload = 16u << 20;
+		static constexpr word mixed_upload = large_upload / 4;
+		bool previous_stream{};
+		word large_uploads{}, upload_splits{}, combined_splits{}, mixed_splits{};
+		word upload_bytes{};
+		bool single_large_upload{};
+		enum class upload_type { plain, swap, deswizzle };
+		enum class upload_point { blit_or_wait, after_clause, before_draw };
+		word plain_splits{}, swap_splits{}, before_draw_splits{};
+		bool plain{}, swapped{};
+		std::uint64_t upload_recording{};
+
+		// Count one copy of the actual color data. A padded source and
+		// temporary conversion buffers must not inflate an upload hint.
+		// Validate every level against the uploader's computed footprint.
+		struct host_color
+		{
+			word bytes{}, levels{};
+			bool valid{};
+
+			void add(word layer, word level, word depth, word columns, word rows,
+				word block_bytes, word pitch, word footprint)
+			{
+				if (!valid) return;
+				const std::uint64_t row = std::uint64_t{columns} * block_bytes;
+				if (layer || level != levels || depth != 1 || !row || !rows || row > pitch ||
+					std::uint64_t{pitch} * rows != footprint)
+				{
+					valid = false;
+					return;
+				}
+				++levels;
+				const auto size = static_cast<word>(row * rows);
+				bytes += (std::min)(~word{} - bytes, size);
+			}
+		};
+
+		void submitted()
+		{
+			pending = 0;
+			first_draw = 0;
+			upload_bytes = 0;
+			single_large_upload = false;
+			plain = swapped = false;
+			upload_recording = 0;
+		}
+
+		void next_frame(bool enabled, bool late)
+		{
+			// A single expensive scene change should not alter the spacing.
+			// Count completed frames only. This never enables a submission.
+			dense_frames = enabled && current.draws >= 4096 ? (dense_frames ? 2u : 1u) : 0;
+			// Only use the prior frame as a hint. All byte and draw credit
+			// for a submission must belong to the new command recording.
+			previous_draws = enabled ? current.geometry_draws : 0;
+			previous_stream = enabled && current.draws >= 384 && current.host_upload_bytes >= mixed_upload;
+			current = {};
+			submitted();
+			if (!enabled) remaining = stream_frames = 0;
+			else if (late) remaining = 8;
+			else if ((busy_frames >= 2 || stream_frames) && remaining < 3) remaining = 3;
+			else if (remaining) --remaining;
+		}
+
+		bool active() const { return remaining && current.batches < 2; }
+
+		// Only credit copies on this primary list, never an async chain
+		// or a GPU-resident source. Scheduling happens outside the lock.
+		static constexpr bool track_upload(bool enabled, bool primary, bool color, bool resident, word layers)
+		{
+			return enabled && primary && color && !resident && layers == 1;
+		}
+
+		void check_recording(std::uint64_t recording)
+		{
+			// A DMA cleanup can reset and restart the same command buffer
+			// without visiting the renderer's regular submit callback.
+			if (upload_recording && upload_recording != recording) submitted();
+		}
+
+		void uploaded(std::uint64_t recording, word bytes, upload_type type)
+		{
+			if (!recording || !bytes) return;
+			check_recording(recording);
+			upload_recording = recording;
+			current.host_upload_bytes += (std::min)(~word{} - current.host_upload_bytes, bytes);
+			plain |= type == upload_type::plain;
+			swapped |= type == upload_type::swap;
+			if (bytes >= large_upload)
+			{
+				if (type == upload_type::deswizzle) ++large_uploads;
+				single_large_upload = true;
+			}
+			// Group eligible primary uploads. Saturate before adding so
+			// even a long pass blocked by queries cannot wrap the counter.
+			upload_bytes = bytes >= large_upload - upload_bytes ? large_upload : upload_bytes + bytes;
+		}
+
+		// Spend at most one existing upload slot on a completed stream
+		// copy. Require fresh bytes on this recording, even after a DMA
+		// reset. Do not split a small upload on a cold or light frame.
+		bool stream_ready() const
+		{
+			return stream_frames && previous_stream && upload_bytes >= stream_bytes &&
+				upload_bytes < large_upload && !current.batches;
+		}
+
+		// A first scene can have no useful prior-frame hint. A mixed
+		// recording with substantial fresh work can start at a legal
+		// boundary before reaching the 16 MiB transfer-only threshold.
+		bool burst_ready() const
+		{
+			return upload_bytes >= large_upload / 2 && upload_bytes < large_upload &&
+				pending >= 256 && !current.batches && !stream_ready();
+		}
+
+		bool upload_ready(bool allow_transfer_only = false) const
+		{
+			return (upload_bytes == large_upload || stream_ready() || burst_ready()) && current.batches < 2 &&
+				(pending || (allow_transfer_only && !current.transfer_only_splits));
+		}
+
+		// A scene transition can upload several MiB between passes while
+		// drawing thousands of ranges without ever hitting the 16 MiB
+		// transfer-only threshold. Spend one ordinary slot at a target
+		// change. Repeated streaming can start earlier on the next frame.
+		bool mixed_candidate() const
+		{
+			return upload_bytes >= (previous_stream ? mixed_upload / 2 : mixed_upload) &&
+				!current.mixed_splits && current.batches < 2 && pending && current.draws >= 384;
+		}
+
+		bool at_mixed_boundary(std::uint64_t recording, word recorded_draws)
+		{
+			if (!mixed_candidate() || !recording || recording != upload_recording || recorded_draws < 96)
+				return false;
+			++mixed_splits;
+			++current.mixed_splits;
+			return submit_upload();
+		}
+
+		bool at_upload_boundary(bool allow_transfer_only = false)
+		{
+			if (!upload_ready(allow_transfer_only)) return false;
+			if (burst_ready()) ++current.burst_splits;
+			if (stream_ready()) ++current.stream_splits;
+			++current.large_splits;
+			return submit_upload();
+		}
+
+		// A blit or a texture load can end a pass without changing targets.
+		// Never force it closed for an upload. Only a new framebuffer bind
+		// before the first draw command may run inside guest BEGIN/END.
+		bool at_closed_upload(std::uint64_t recording, upload_point point, bool in_draw, bool pass_open)
+		{
+			check_recording(recording);
+			if (!recording || recording != upload_recording || pass_open ||
+				(in_draw && point != upload_point::before_draw) ||
+				(point == upload_point::before_draw && pending) ||
+				(point == upload_point::after_clause && !pending)) return false;
+			if (!at_upload_boundary(true)) return false;
+			if (point == upload_point::after_clause) ++current.clause_upload_splits;
+			return true;
+		}
+
+	private:
+		bool submit_upload()
+		{
+			if (!pending)
+			{
+				++current.transfer_only_splits;
+				++before_draw_splits;
+			}
+			plain_splits += plain;
+			swap_splits += swapped;
+			++upload_splits;
+			if (upload_bytes == large_upload && !single_large_upload) ++combined_splits;
+			++current.batches;
+			submitted();
+			return true;
+		}
+
+	public:
+		template<typename Clock>
+		void drew(Clock clock)
+		{
+			++current.draws;
+			if (!pending++ && active()) first_draw = clock();
+		}
+
+		// One opportunity per frame to run a useful batch while the game
+		// is waiting for a producer. Share the target-change submit budget.
+		bool at_label_wait(us age)
+		{
+			// A short wait still needs a useful batch to amortize submission.
+			// On a prolonged dependency, even a small completed batch may
+			// contain work that the guest needs before writing its label.
+			if (current.overlapped || current.batches >= 2 || !pending || age < 1'000) return false;
+			if (pending < 32 && age < 15'000)
+			{
+				// Send meaningful recorded work while waiting. Keep the
+				// guest signal mandatory and the one-shot limit intact.
+				const bool enough = pending >= 8 || upload_bytes >= (256u << 10);
+				if (!enough || age < 5'333) return false;
+				++current.early_labels;
+			}
+			current.overlapped = true;
+			++current.batches;
+			submitted();
+			return true;
+		}
+
+		// Only submit at an existing target change. The next draw will be
+		// opening a new render pass anyway. A normal submit resets the budget
+		// of pending draws, so already finely split command lists stay intact.
+		bool at_target_change(us now)
+		{
+			if (!active() || pending < 96 || now < first_draw || now - first_draw < 4'000) return false;
+			// A burst can start after a light frame. Keep the last slot
+			// for later work even after the first upload cleared its byte
+			// count. Only defer generic hints, never labels or transfers.
+			const bool reserve = previous_stream || current.mixed_splits || current.large_splits || upload_bytes >= mixed_upload;
+			const word threshold = reserve ? 2048u : 1024u;
+			if ((dense_frames >= 2 || reserve) && current.batches == 1 && pending < threshold && now - first_draw < 12'000)
+				return false;
+			++current.target_splits;
+			++current.batches;
+			submitted();
+			return true;
+		}
+	};
+}

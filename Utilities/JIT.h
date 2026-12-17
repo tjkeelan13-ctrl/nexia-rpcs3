@@ -551,6 +551,12 @@ public:
 	jit_compiler& operator=(thread_state) noexcept;
 	~jit_compiler() noexcept;
 
+#ifdef RPCS3_UWP
+	// Auxiliary compiler for newly built Home objects only.
+	static constexpr u32 home_codegen = 0x4;
+	std::function<void(const char*, usz)> on_cached;
+#endif
+
 	// Get LLVM context
 	auto& get_context()
 	{

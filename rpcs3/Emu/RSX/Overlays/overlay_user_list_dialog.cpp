@@ -1,6 +1,9 @@
 #include "stdafx.h"
 #include "overlay_manager.h"
 #include "overlay_user_list_dialog.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_profiles.h"
+#endif
 #include "Emu/system_utils.hpp"
 #include "Emu/System.h"
 #include "Emu/NP/np_avatar.h"
@@ -192,6 +195,9 @@ namespace rsx
 
 			const std::string home_dir = rpcs3::utils::get_hdd0_dir() + "home/";
 			s32 selected_index = 0;
+#ifdef RPCS3_UWP
+			focused = uwp_profiles::preferred(focused, user_ids, uwp_profiles::now_ms());
+#endif
 
 			for (const auto& id : user_ids)
 			{

@@ -1,4 +1,10 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_pacing.h"
+#include "uwp/app/uwp_yield.h"
+#include "uwp/app/uwp_guest_trace.h"
+#include "util/asm.hpp"
+#endif
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/Memory/vm_ptr.h"
@@ -1417,7 +1423,14 @@ bool lv2_obj::sleep(cpu_thread& cpu, const u64 timeout)
 	}
 
 	bool result = false;
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+	// Preserve LV2's exact sleep origin across scheduling and peer
+	// notification. Do not read a PPU's mutable start_time outside g_mutex.
+	const u64 origin = get_system_time();
+	const u64 current_time = get_guest_system_time(origin);
+#else
 	const u64 current_time = get_guest_system_time();
+#endif
 	{
 		std::lock_guard lock{g_mutex};
 		result = sleep_unlocked(cpu, timeout, current_time);
@@ -1437,6 +1450,9 @@ bool lv2_obj::sleep(cpu_thread& cpu, const u64 timeout)
 	}
 
 	g_to_awake.clear();
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+	uwp_pacing::short_sleep.handoff_start = result && !timeout && cpu.get_class() == thread_class::ppu ? origin : 0;
+#endif
 	return result;
 }
 
@@ -1896,6 +1912,17 @@ void lv2_obj::cleanup()
 void lv2_obj::schedule_all(u64 current_time)
 {
 	auto it = std::find(g_to_notify, std::end(g_to_notify), std::add_pointer_t<const void>{});
+#ifdef RPCS3_UWP
+	// schedule_all is serialized by g_mutex. Track time waiting for
+	// suspend acknowledgments separately from a guest's event wait.
+	static uwp_guest_trace::gate_observer gate;
+	const auto trace_epoch = uwp_guest_trace::current();
+	if (trace_epoch & 1u)
+		gate.observe(trace_epoch, get_system_time(), g_pending != 0 && g_scheduler_ready && g_ppu);
+	// The caller can have sampled guest time before waiting on g_mutex.
+	// Do not postpone an already-due deadline using that stale timestamp.
+	if (!g_waiting.empty()) current_time = get_guest_system_time();
+#endif
 
 	if (!g_pending && g_scheduler_ready)
 	{
@@ -1944,6 +1971,10 @@ void lv2_obj::schedule_all(u64 current_time)
 		if (pair->first <= current_time)
 		{
 			const auto target = pair->second;
+#ifdef RPCS3_UWP
+			if (trace_epoch & 1u)
+				uwp_guest_trace::record(uwp_guest_trace::timer_dispatch, trace_epoch, current_time - pair->first);
+#endif
 			g_waiting.pop_front();
 
 			if (target != cpu_thread::get_current())
@@ -2164,9 +2195,12 @@ bool g_uwp_um_wait = false;
 
 bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep)
 {
+#ifdef RPCS3_UWP
+	const auto trace_epoch = uwp_guest_trace::current();
+#endif
 	static_assert(u64{umax} / max_timeout >= 100, "max timeout is not valid for scaling");
 
-	const u64 start_time = get_system_time();
+	u64 start_time = get_system_time();
 
 	if (cpu)
 	{
@@ -2176,6 +2210,10 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 
 			if (end_time <= guest_start)
 			{
+#ifdef RPCS3_UWP
+				if (is_usleep && g_cfg.core.clocks_scale == 100)
+					uwp_guest_trace::record(uwp_guest_trace::timer_late, trace_epoch, guest_start - end_time);
+#endif
 				return true;
 			}
 
@@ -2192,6 +2230,10 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 
 	// Clamp
 	usec = std::min<u64>(usec, max_timeout);
+#ifdef RPCS3_UWP
+	if (cpu && is_usleep)
+		uwp_guest_trace::record(uwp_guest_trace::timer_request, trace_epoch, usec);
+#endif
 
 	u64 passed = 0;
 
@@ -2199,6 +2241,30 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 	const auto& state = cpu ? cpu->state : dummy;
 	auto old_state = +state;
 
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+	unsigned monitors = 0;
+	const bool tiny_timer = cpu && is_usleep && usec && usec <= 100;
+	const bool poll_pending = tiny_timer && g_uwp_usleep_spin_us == 500 &&
+		g_cfg.core.clocks_scale == 100 && g_cfg.core.sleep_timers_accuracy >= sleep_timers_accuracy_level::_usleep &&
+		uwp_pacing::reservation_adaptive() && uwp_pacing::signal_pending();
+	const u64 wait_start = start_time;
+	const u64 handoff = uwp_pacing::short_sleep.take_handoff(wait_start, poll_pending && cpu->end_time == umax);
+	start_time -= handoff;
+	passed = handoff;
+	const bool repeat_poll = poll_pending && uwp_pacing::short_sleep.repeated(start_time);
+	// A guest may poll completion with a short positive sleep instead
+	// of usleep(0). Check the same parked generation hints while this
+	// PPU is already off the LV2 run queue. Count the work against the
+	// original deadline and always recheck state before waiting.
+	bool first_pass = true;
+	if (repeat_poll && passed < usec && !::is_stopped(old_state) &&
+		!(old_state & (cpu_flag::notify + cpu_flag::signal)) &&
+		uwp_pacing::yielded.poll_guest(wait_start, true, vm::reservation_acquire, vm::reservation_notifier_notify))
+	{
+		passed = get_system_time() - start_time;
+		old_state = +state;
+	}
+#endif
 	auto wait_for = [&](u64 timeout)
 	{
 		thread_ctrl::wait_on(state, old_state, timeout);
@@ -2246,6 +2312,22 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 		}
 		else
 		{
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+			// Check the CPU state and deadline again through the normal
+			// loop, including on interrupts and spurious monitor wakes.
+			// Charge the original duration once. If a monitor wakes early
+			// recheck the CPU flags and only wait out the original deadline.
+			const bool first_wait = std::exchange(first_pass, false);
+			if (cpu && is_usleep && monitors < 4 &&
+				(uwp_pacing::signal_pending() || uwp_pacing::audio_pending(start_time + passed)) &&
+				(monitors || (first_wait && uwp_pacing::short_sleep.allow(start_time, remaining, host_min_quantum,
+					utils::has_um_wait(), true, repeat_poll && uwp_pacing::signal_pending()))))
+			{
+				if (!monitors++) uwp_pacing::short_monitors.fetch_add(1, std::memory_order_relaxed);
+				utils::spin_on_cacheline_once(state, old_state, remaining);
+			}
+			else
+#endif
 			if (remaining > host_min_quantum)
 			{
 #ifdef __linux__
@@ -2288,7 +2370,27 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 
 		passed = get_system_time() - start_time;
 	}
-
+#ifdef RPCS3_UWP
+	if (cpu && is_usleep)
+	{
+		// A timeout can be observed via notify rather than an OS timeout.
+		// Sample the actual return time for either delivery path.
+		passed = get_system_time() - start_time;
+#if defined(ARCH_X64)
+		if (poll_pending)
+			uwp_pacing::short_sleep.finish_poll(start_time, usec, passed);
+		if (tiny_timer && (trace_epoch & 1u) && uwp_guest_trace::current() == trace_epoch)
+			uwp_pacing::yielded.record_timer(usec, passed, poll_pending, repeat_poll, monitors != 0, handoff);
+#endif
+		if (passed > usec)
+			uwp_guest_trace::record(uwp_guest_trace::timer_late, trace_epoch, passed - usec);
+	}
+	if (cpu && is_usleep && usec <= 1'000 && passed > usec + 1'000 && uwp_pacing::active.load(std::memory_order_relaxed))
+	{
+		uwp_pacing::late_timers.fetch_add(1, std::memory_order_relaxed);
+		uwp_pacing::short_sleep.late(start_time + passed);
+	}
+#endif
 	return true;
 }
 
@@ -2355,8 +2457,15 @@ void lv2_obj::notify_all() noexcept
 	u32 notifies[total_waiters]{};
 	u64 notifies_time[total_waiters]{};
 
-	// There may be 6 waiters, but checking them all may be performance expensive
-	// Instead, check 2 at max, but use the CPU ID index to tell which index to start checking so the work would be distributed across all threads
+	// Bound data hashing to four occupied lines per call.
+#ifdef RPCS3_UWP
+	// With multiple sleeping SPU groups, a fixed start can starve later
+	// registrations indefinitely. Rotate the same four-check budget even
+	// when there is no graphics or audio deadline.
+	const usz first = uwp_pacing::reservation_scan.first(cpu->id, total_waiters, true);
+#else
+	const usz first = cpu->id;
+#endif
 
 	atomic_t<u64, 128>* range_lock = nullptr;
 
@@ -2367,9 +2476,12 @@ void lv2_obj::notify_all() noexcept
 
 	for (usz i = 0, checked = 0; checked < 4 && i < total_waiters; i++)
 	{
-		auto& waiter = spu_thread::g_spu_waiters_by_value[(i + cpu->id) % total_waiters];
+		auto& waiter = spu_thread::g_spu_waiters_by_value[(i + first) % total_waiters];
 		const u64 value = waiter.load();
 		u32 raddr = static_cast<u32>(value) & -128;
+#ifdef RPCS3_UWP
+		if (!raddr || !(value & 127)) continue;
+#endif
 
 		if (vm::check_addr(raddr))
 		{

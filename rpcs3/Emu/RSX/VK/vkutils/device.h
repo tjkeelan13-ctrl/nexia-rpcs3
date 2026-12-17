@@ -6,6 +6,9 @@
 #include "memory.h"
 
 #include <util/atomic.hpp>
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_gpu_submit.h"
+#endif
 
 #include <string>
 #include <vector>
@@ -217,6 +220,9 @@ namespace vk
 
 		bool device_lost() const;  // Returns true if the device was valid before the call.
 		bool is_lost() const { return m_is_lost; }
+#ifdef RPCS3_UWP
+		mutable uwp_vk::submission_gate<VkResult> uwp_submits;
+#endif
 		void set_error_handler(std::function<void()> callback) { m_error_handler = callback; }
 
 		operator VkDevice() const { return dev; }

@@ -251,6 +251,11 @@ namespace glsl
 				enabled_options.push_back("_32_BIT_OUTPUT");
 			}
 
+			if (props.ROP_output_8bit)
+			{
+				enabled_options.push_back("_ENABLE_8BIT_FRAMEBUFFER");
+			}
+
 			if (props.ROP_sRGB_packing)
 			{
 				enabled_options.push_back("_ENABLE_FRAMEBUFFER_SRGB");
@@ -507,6 +512,9 @@ namespace glsl
 			program_common::define_glsl_switches(OS, enabled_options);
 			enabled_options.clear();
 
+#ifdef RPCS3_UWP
+			OS << "#define UWP_COLOR_GRID\n";
+#endif
 			OS <<
 				#include "GLSLSnippets/RSXProg/RSXFragmentTextureOps.glsl"
 			;

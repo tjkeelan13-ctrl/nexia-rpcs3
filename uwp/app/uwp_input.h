@@ -16,6 +16,10 @@ DWORD WINAPI uwp_xinput_get_battery_information(DWORD user_index, BYTE dev_type,
 // Marks gamepad B / back as handled so the console doesn't leave the app. Call on the view thread.
 void uwp_input_attach_view();
 
+// Synchronously suppress guest gamepads while the shell owns input.
+// Re-enable only after a fresh neutral reading per controller.
+void uwp_input_menu_capture(bool open);
+
 // Writes an input config with the first four controllers on players 1-4 if none exists yet.
 void uwp_input_default_config();
 

@@ -4074,7 +4074,7 @@ error_code sceNpManagerGetOnlineName(ppu_thread& ppu, vm::ptr<SceNpOnlineName> o
 	}
 
 	ppu.check_state();
-	std::memcpy(onlineName.get_ptr(), &nph.get_online_name(), onlineName.size());
+	*onlineName = nph.get_online_name();
 
 	return CELL_OK;
 }

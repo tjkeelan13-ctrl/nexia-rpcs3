@@ -167,6 +167,8 @@ namespace rsx
 			u32 m_cache_size = 0;
 			alignas(64) std::byte m_cache[8][128];
 
+			FORCE_INLINE std::pair<bool, u32> packet_word(u32 addr);
+
 		public:
 			FIFO_control(rsx::thread* pctrl);
 			~FIFO_control() = default;
@@ -193,6 +195,9 @@ namespace rsx
 			template <bool = true>
 			u32 read_put() const;
 
+#ifdef RPCS3_UWP
+			bool try_uwp_put_monitor(u64 idle_since, u32 sleep_us) const;
+#endif
 			void read(register_pair& data);
 			inline bool read_unsafe(register_pair& data);
 			bool skip_methods(u32 count);

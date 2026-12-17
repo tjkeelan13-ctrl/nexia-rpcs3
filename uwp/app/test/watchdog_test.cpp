@@ -1,0 +1,471 @@
+#include "uwp_watchdog.h"
+#include "uwp_rsx_transfer.h"
+#include <cassert>
+#include <iostream>
+
+int main()
+{
+	using namespace uwp_diagnostics;
+	unsigned delays = 0;
+	assert(!allow_snapshot(0, delays, 9000, 8900, 0));
+	assert(!allow_snapshot(200, delays, 9000, 8000, 0));
+	assert(!allow_snapshot(110, delays, 9000, 8900, 0));
+	assert(!allow_snapshot(300, delays, 19000, 18900, 18000));
+	assert(allow_snapshot(110, delays, 29000, 28900, 0) && !delays);
+	assert(allow_snapshot(250, delays, 39000, 38900, 32000));
+	present_error(2);
+	assert(vk_failure == 1 && !flags);
+	present_error(-2);
+	assert(vk_failure == 3 && flags == (graphics | memory_error));
+	present_error(-4);
+	present_error(2);
+	assert(vk_failure == 4 && (flags & device_lost) && !(flags & fatal));
+	vk_failure = flags = 0;
+	assert(hold_monitor(true, false, exit_step::running));
+	assert(!hold_monitor(true, false, exit_step::queued));
+	assert(hold_monitor(false, true, exit_step::joining));
+	observation o;
+	detector d;
+	// Five minutes with no frames but real compilation/link progress.
+	for (unsigned i = 0; i < 300; ++i)
+	{
+		if (i % 60 == 0) ++o.built;
+		if (i % 65 == 0) ++o.loaded;
+		++o.present;
+		assert(d.tick(i, o, false, false) == event::none);
+	}
+	++o.frame;
+	o.busy = 1;
+	o.gated = 2;
+	o.work = {17, 22, 3, 4, 4416, 5120};
+	assert(d.tick(300, o, false, false) == event::none);
+	for (unsigned i = 301; i < 390; ++i)
+	{
+		++o.present;
+		assert(d.tick(i, o, false, false) == event::none);
+	}
+	assert(d.tick(390, o, false, false) == event::stall);
+	assert(d.tick(450, o, false, false) == event::none);
+	assert(d.current[2] == 150 && d.current[11] == 2 && d.current[12] == 1);
+	const std::string id(32, 'b');
+	const auto body = encode(event::stall, id, "0.1.35.23", 0, 0, d);
+	assert(valid(body) && d.history.size() == 12);
+	assert(!valid(body + "\n"));
+	assert(!valid(body + ";1,2"));
+	assert(!valid(body.substr(0, 18)));
+	assert(!valid(encode(event::test, id, "0.1.35.23|user", 0, 0, d)));
+	assert(!valid(encode(event::stall, "https://example.com/path?secret=1", "0.1.35.23", 0, 0, d)));
+	assert(!valid(encode(event::stall, id, "0.1.35.33", report_mask + 1, 0, d)));
+	assert(valid(encode(event::failure, id, "0.1.35.33", report_mask, 0, d)));
+	assert(valid(encode(event::interrupted, id, "0.1.35.24", 4095, UINT32_MAX, d)));
+	assert(valid(encode(event::previous, id, "0.0.0.0", 64, 0, detector{})));
+	std::cout << body << '\n';
+	++o.frame;
+	++o.present;
+	assert(d.tick(451, o, false, false) == event::recovery);
+	assert(d.tick(452, o, false, false) == event::none);
+	assert(d.tick(800, o, true, false) == event::none);
+	assert(d.tick(1200, o, true, false) == event::none);
+	assert(d.tick(1201, o, false, false) == event::none);
+	assert(d.tick(1202, o, true, true) == event::failure);
+	assert(d.tick(1203, o, false, true) == event::none);
+	detector display;
+	assert(display.tick(0, o, false, false) == event::none);
+	++o.frame;
+	assert(display.tick(90, o, false, false) == event::stall);
+	assert((classify("VK_ERROR_OUT_OF_DEVICE_MEMORY") & memory_error) != 0);
+	assert((classify("GPU device was lost") & device_lost) != 0);
+	assert((classify("LLVM: Failed to load module E:/private") & link_error) != 0);
+	assert((classify("UWP stall: no new frame") & frame_gap) != 0);
+	assert(classify("unrelated game message https://private") == 0);
+	assert(classify("VK_ERROR_OUT_OF_DATE_KHR") == graphics);
+	assert(classify("Unimplemented FP CAL instruction.") == graphics);
+	assert(recovered_faults("", "VK_ERROR_OUT_OF_HOST_MEMORY", "") == (memory_error | graphics));
+	detector pressure;
+	observation mem;
+	mem.work = {0,0,0,0,4400,5120};
+	assert(pressure.tick(0, mem, false, false) == event::none);
+	++mem.work.used_mib;
+	assert(pressure.tick(2, mem, false, false) == event::none);
+	assert(pressure.history.size() == 2 && pressure.history.back()[7] == 4401);
+	assert(classify("Function aborted: cellSslCertificateLoader") == certificate_abort);
+	assert(!classify("cellSslCertificateLoader(flag=0)"));
+	assert(classify("Access violation writing location 0x00 (unmapped memory)") == guest_access);
+	assert(recovered_faults("·F PPU: Function aborted: cellSslCertificateLoader\n·F VM: Access violation reading location 0x00\n", "", "") ==
+		(fatal | ppu | guest_access | certificate_abort));
+	// Newly supported startup counters are appended after the original pause flag.
+	detector startup;
+	observation playing{};
+	playing.cached = 140;
+	playing.prepared = 40;
+	playing.queued = 25;
+	playing.optimized = 20;
+	playing.packets = 121;
+	playing.decoded = 119;
+	playing.output = 118;
+	playing.errors = 1;
+	assert(startup.tick(80, playing, false, false) == event::none);
+	assert(startup.current[19] == 140 && startup.current[24] == 119 && startup.current[26] == 1);
+	++playing.prepared;
+	assert(startup.tick(160, playing, false, false) == event::none);
+	assert(startup.current[3] == 0);
+	const auto v25 = encode(event::interrupted, id, "0.1.35.25", 2048, 0, startup);
+	const auto old = "4|" + id + "|0.1.35.24|0|0|75,541,0,61,0,0,0,2345,5120,0,104,0,0,19,19,0,0,0,0";
+	assert(valid(old) && valid(v25));
+	assert(!valid(v25 + ";" + old.substr(old.rfind('|') + 1)));
+	assert(!valid(old + ",1,2,3,4,5,6,7,8,9"));
+	assert(!valid(old.substr(0, old.size() - 1) + "2"));
+	assert(!valid(v25 + ",file"));
+	assert(recovered_faults("·! SYS: SPU Runtime: 6 workers\n·F PAT: bad patch\n", "", "") == 0);
+	assert(recovered_faults("·F {SPU} Compilation failed\n", "", "") == (fatal | spu));
+	assert(recovered_faults("", "DXGI_ERROR_DEVICE_REMOVED", "") == (device_lost | graphics));
+	assert(recovered_faults("", "", "heap guard: out of memory: details") == (heap_error | memory_error));
+	assert(with_faults(v25, 5) == encode(event::interrupted, id, "0.1.35.25", 2053, 0, startup));
+	assert(with_faults(old, fatal).find("|0.1.35.24|1|0|") != std::string::npos);
+	assert(with_faults("4|bad", 1) == "4|bad");
+	assert(with_faults(body, 1) == body);
+	assert(incident_version(v25) == "0.1.35.25");
+	assert(incident_version("bad").empty());
+	assert(incident_version(encode(event::test, id, "0.1.35.62", 0, 0, detector{})).empty());
+
+	const auto bookmark = id + "|4200";
+	assert(recovery_offset(v25, bookmark) == 4200);
+	assert(recovery_offset(v25, id + "|0") == 0);
+	assert(!recovery_offset(body, bookmark));
+	assert(!recovery_offset("4|bad", bookmark));
+	assert(!recovery_offset(v25, std::string(32, 'c') + "|4200"));
+	for (const char* invalid : {"", "-1", "01", "18446744073709551616", "12x", "12|34", "file"})
+		assert(!recovery_offset(v25, id + "|" + invalid));
+
+	detector queue;
+	observation q{};
+	q.pending = 2;
+	queue.tick(1, q, false, false);
+	assert(queue.current[17] == 2);
+	q.pending = 0;
+	queue.tick(2, q, false, false);
+	assert(queue.current[17] == 2);
+	++q.frame;
+	queue.tick(3, q, false, false);
+	assert(queue.current[17] == 0);
+	q.pending = 1;
+	queue.tick(4, q, false, false);
+	assert(queue.current[17] == 1);
+	queue.tick(5, q, true, false);
+	assert(queue.current[17] == 0);
+
+	// No carry-over of activity once a frame and Present advance. Keep
+	// the observation gap separate from time since the last sampled frame.
+	using namespace std::chrono_literals;
+	detector snapshots;
+	observation live{};
+	live.busy = 2;
+	live.saver = 5;
+	live.frame = live.present = 10;
+	poll_timer timer;
+	const auto origin = poll_timer::clock::time_point{};
+	timer.mark(poll_stage::sleep, origin + 60s);
+	live.finish_poll(timer, true);
+	assert(live.poll_seconds == 0);
+	snapshots.tick(1, live, false, false);
+	assert(snapshots.current[12] == 2);
+	{
+		event_retry retry;
+		{
+			event_retry second;
+			assert(event_retries.load() == 2);
+		}
+		live.retrying = event_retries.load() != 0;
+		uwp_rsx::activity submit(uwp_rsx::queue_submits);
+		uwp_rsx::activity present(uwp_rsx::shell_presents);
+		assert(uwp_rsx::active_waits() == 18);
+		uwp_rsx::activity dma(uwp_rsx::dma_waits);
+		uwp_rsx::activity readback(uwp_rsx::readback_waits);
+		uwp_rsx::activity copy(uwp_rsx::shell_copies);
+		live.waits = uwp_rsx::active_waits();
+		assert(live.waits == 31);
+		timer.mark(poll_stage::sleep, origin + 60500ms);
+		timer.mark(poll_stage::probe, origin + 61s);
+		live.finish_poll(timer, false);
+		snapshots.tick(2, live, false, false);
+		assert(snapshots.current[12] == 2);
+		snapshots.tick(3, live, false, false);
+		auto busy = poll_context::decode(snapshots.current[12]);
+		assert(busy.busy == 2 && busy.waits == 31 && busy.saver == 5 && busy.retrying);
+		assert(!busy.seconds && busy.stage == poll_stage::none);
+	}
+	assert(!uwp_rsx::active_waits());
+	assert(event_retries.load() == 0);
+	live.retrying = false;
+	live.waits = uwp_rsx::active_waits();
+	timer.mark(poll_stage::marker, origin + 84s);
+	timer.mark(poll_stage::sleep, origin + 84500ms);
+	timer.mark(poll_stage::probe, origin + 85s);
+	live.finish_poll(timer, false);
+	++live.main;
+	snapshots.tick(27, live, false, false);
+	const auto gap = poll_context::decode(snapshots.current[12]);
+	assert(gap.busy == 2 && gap.saver == 5 && !gap.waits && !gap.retrying);
+	assert(gap.seconds == 24 && gap.stage == poll_stage::marker && snapshots.current[4] == 0);
+	const auto wire = encode(event::interrupted, id, "0.1.35.80", 2048, 0, snapshots);
+	assert(valid(wire));
+	assert(with_faults(wire, memory_error).find("|2052|0|") != std::string::npos);
+	std::cout << wire << '\n';
+	timer.mark(poll_stage::sleep, origin + 85500ms);
+	live.finish_poll(timer, false);
+	++live.frame;
+	++live.present;
+	snapshots.tick(28, live, false, false);
+	assert(snapshots.current[12] == 2);
+	assert(snapshots.history.back()[12] == gap.encode());
+	timer.mark(poll_stage::sleep, origin + 300s);
+	live.finish_poll(timer, false);
+	snapshots.tick(243, live, true, false);
+	assert(snapshots.current[12] == 2);
+	constexpr auto clipped = poll_context::decode(poll_context{70000,32,17,300,poll_stage::sleep}.encode());
+	static_assert(clipped.busy == 2047 && !clipped.waits && clipped.saver == 1 && clipped.seconds == 127 && !clipped.retrying);
+
+	// Repeat the .80 monitor gap with actual producer timestamps. The UI
+	// ticked only once immediately after the last sample. A pure counter
+	// comparison would misreport the UI as freshly responsive at t=409.
+	detector timeline;
+	observation beats{};
+	beats.frame = beats.present = beats.main = beats.overlay = 500;
+	beats.stamps = {390000, 389000, 389990, 389990, 389000, 0};
+	assert(timeline.tick(390, beats, false, false) == event::none);
+	poll_timer delayed{};
+	delayed.mark(poll_stage::probe, origin + 390s);
+	delayed.reset();
+	delayed.mark(poll_stage::sleep, origin + 408500ms);
+	delayed.mark(poll_stage::probe, origin + 409s);
+	beats.finish_poll(delayed, false);
+	++beats.main;
+	++beats.overlay;
+	main_beat.beat(408996);
+	overlay_beat.beat(390010);
+	enter_shell(shell_phase::frame_lock, 390020);
+	beats.stamps.main = main_beat.read();
+	beats.stamps.overlay = overlay_beat.read();
+	beats.stamps.shell = shell_beat.read();
+	beats.gated = 3;
+	beats.fence = true;
+	assert(timeline.tick(409, beats, false, false) == event::none);
+	assert(timeline.current[2] == 20 && timeline.current[4] == 0 && timeline.current[5] == 18 && timeline.current[6] == 20);
+	assert(timeline.current[12] == 308281344); // .80 poll encoding unchanged
+	auto host = host_context::decode(timeline.current[11]);
+	assert(host.gated == 3 && host.phase == shell_phase::frame_lock && host.phase_seconds == 18);
+	assert(host.longest_seconds == 18 && host.fence && !host.flush && !host.lifecycle_bits);
+	beats.flush = true;
+	beats.fence = false;
+	delayed.mark(poll_stage::sleep, origin + 410s);
+	beats.finish_poll(delayed, false);
+	assert(timeline.tick(410, beats, false, false) == event::none);
+	host = host_context::decode(timeline.current[11]);
+	assert(!host.fence && host.flush && host.phase_seconds == 19 && !host.longest_seconds);
+	assert(timeline.current[12] == 0);
+	constexpr auto max_host = host_context::decode(host_context{5000, true, true, shell_phase::present, 60, 600, 7, native_fault::other}.encode());
+	static_assert(max_host.gated == 2047 && max_host.phase == shell_phase::present && max_host.phase_seconds == 31 &&
+		max_host.longest_seconds == 31 && max_host.lifecycle_bits == 3 && max_host.fault == native_fault::other);
+
+	// Both lifecycle signals can arrive before the monitor next wakes.
+	// Mark them even when suspension was never observed in a poll, without
+	// calling a known OS pause a stall or letting it extend the next gap.
+	lifecycle_edge(true);
+	lifecycle_edge(false);
+	beats.transitions = lifecycle.load();
+	delayed.mark(poll_stage::sleep, origin + 550s);
+	beats.finish_poll(delayed, false);
+	assert(timeline.tick(550, beats, false, false) == event::none);
+	assert(host_context::decode(timeline.current[11]).lifecycle_bits == 3);
+	assert(timeline.current[2] == 0 && timeline.current[6] == 0);
+	assert(poll_context::decode(timeline.current[12]).seconds == 127);
+	auto previous_transition = beats.transitions;
+	lifecycle_edge(true);
+	lifecycle_edge(false);
+	beats.transitions = lifecycle.load();
+	assert(beats.transitions != previous_transition && (beats.transitions & 3) == 3);
+	delayed.mark(poll_stage::sleep, origin + 660s);
+	beats.finish_poll(delayed, false);
+	assert(timeline.tick(660, beats, false, false) == event::none);
+	delayed.mark(poll_stage::sleep, origin + 661s);
+	beats.finish_poll(delayed, false);
+	assert(timeline.tick(661, beats, false, false) == event::none && timeline.current[2] == 1);
+	++beats.frame;
+	++beats.present;
+	beats.stamps.frame = beats.stamps.present = beats.stamps.now = 662000;
+	assert(timeline.tick(662, beats, false, false) == event::none);
+	assert(timeline.current[11] == (3u << 26 | 3u)); // no stale phase or waits
+	assert(timeline.current[12] == 0);
+
+	// Allow only the fixed exception categories. No addresses, paths or
+	// free text from the native guard log can reach a report.
+	assert(read_native_fault("native fault: access\n") == native_fault::access);
+	assert(read_native_fault("native fault: execution\n") == native_fault::execution);
+	assert(read_native_fault("native fault: stack\n") == native_fault::stack);
+	assert(read_native_fault("native fault: other\n") == native_fault::other);
+	assert(read_native_fault("native fault: terminate\n") == native_fault::terminate);
+	assert(read_native_fault("native fault: terminate\nextra") == native_fault::none);
+	assert(read_native_fault("heap guard: canary: block 0") == native_fault::guard);
+	assert(recovered_faults("", "", "heap guard: out of memory: new of 4096 bytes") == (fatal | memory_error | heap_error));
+	assert(read_native_fault("native fault: stack") == native_fault::none);
+	assert(!recovered_faults("", "", "native fault: stack\nextra"));
+	assert(recovered_faults("", "", "native fault: execution\n") == fatal);
+	assert(recovered_faults("·E RSX: Vulkan device lost, the renderer will be replaced: Timeout event (VK_TIMEOUT)\n", "", "") == (graphics | device_lost));
+	assert(!recovered_faults("·E RSX: VK_TIMEOUT\n", "", ""));
+	const auto interrupted = encode(event::interrupted, id, "0.1.35.81", rsx_queue_busy, 987, timeline);
+	{
+		const auto suffix = fatal_suffix(fatal | spu, spurs_seen | zero_stop_seen);
+		const auto saved = interrupted + std::string(suffix.begin(), suffix.end());
+		std::string current;
+		assert(!recover_signal(current, interrupted, native_fault::none).bits && current.empty());
+		assert(!recover_signal(current, saved.substr(0, saved.size() - 1), native_fault::none).bits && current.empty());
+		const auto signal = recover_signal(current, saved, native_fault::none);
+		assert(current == interrupted && signal.bits == (fatal | spu) && signal.spu_bits == 3);
+		current[2] = current[2] == 'a' ? 'b' : 'a';
+		assert(!recover_signal(current, saved, native_fault::none).bits);
+		current.clear();
+		recover_signal(current, interrupted, native_fault::terminate);
+		assert(current == interrupted);
+	}
+	{
+		clear_sites();
+		at(lane::draw, unit::draw, 2, 1480);
+		auto before = last_sites({});
+		at(lane::draw, unit::draw, 3, 1490);
+		auto after = last_sites(before);
+		assert((after[0] & 65535) == 1490 && (after[8] & 65535) == 1480);
+		const auto evidence = encode(event::interrupted, id, "1.4.0.2", 0, 0, timeline, &after);
+		assert(valid(evidence) && !valid(evidence + ",0"));
+		std::cout << evidence << '\n';
+		auto annotated = with_faults(evidence, fatal, native_fault::terminate);
+		assert(valid(annotated) && annotated != evidence && annotated.ends_with(evidence.substr(evidence.rfind(',') - 8)));
+		after[0] = 0xff001234;
+		assert(!valid(encode(event::failure, id, "1.4.0.2", fatal, 0, timeline, &after)));
+		clear_sites();
+		assert(!last_sites({})[0]);
+	}
+	auto tagged = with_faults(interrupted, fatal, native_fault::execution);
+	timeline.current[11] |= 2u << 28;
+	assert(tagged == encode(event::interrupted, id, "0.1.35.81", rsx_queue_busy | fatal, 987, timeline));
+	assert(valid(tagged) && with_faults(tagged, fatal, native_fault::execution) == tagged);
+	assert(with_faults(old, fatal, native_fault::stack) == with_faults(old, fatal));
+	assert(with_faults(body, fatal, native_fault::access) == body);
+	assert(with_faults("4|bad", fatal, native_fault::stack) == "4|bad");
+	beats.fault = native_fault::stack;
+	assert(timeline.tick(663, beats, false, true) == event::failure);
+	assert(host_context::decode(timeline.current[11]).fault == native_fault::stack);
+
+	// One terminal incident for a .94 SPURS failure, with the launch ID
+	// shared by boot, gameplay and log counters. Ignore near matches.
+	constexpr auto stop_message = "Thread terminated due to fatal error: Unknown STOP code: 0x0 (op=0x0, Out_MBox=empty)";
+	constexpr auto prefix = "{SPU[0x12345678] Thread (CellSpursKernel0) [0x3f9b0]}";
+	assert(spu_failure_context("Unknown STOP code: 0x01 (op=0x0,") == 0);
+	assert(spu_failure_context("Unknown STOP code: 0x0 (op=0x01,") == 0);
+	assert(spu_failure_context(stop_message) == zero_stop_seen);
+	assert(spu_failure_context("SPU runtime", prefix) == spurs_seen);
+	observation caught{};
+	caught.gated = 2;
+	caught.busy = 7;
+	caught.spu_detail = spu_failure_context(stop_message, prefix);
+	assert(caught.spu_detail == (zero_stop_seen | spurs_seen));
+	detector incident;
+	assert(incident.tick(1, caught, false, false) == event::none);
+	assert(incident.current[11] == 2 && incident.current[12] == 7);
+	const auto before = encode(event::interrupted, id, "0.1.35.94", 0, 0, incident);
+	assert(incident.tick(1, caught, false, true) == event::failure);
+	assert(host_context::decode(incident.current[11]).zero_stop);
+	assert(poll_context::decode(incident.current[12]).spurs);
+	assert(incident.current[11] == 0x80000002u && incident.current[12] == 0x80000007u);
+	const auto fatal_wire = encode(event::failure, id, "0.1.35.94", fatal | spu, 0, incident);
+	assert(valid(fatal_wire) && fatal_wire.starts_with("3|" + id + "|0.1.35.94|513|0|"));
+	assert(fatal_wire.find("CellSpursKernel") == fatal_wire.npos && fatal_wire.find("0x3f9b0") == fatal_wire.npos);
+	assert(incident.tick(2, caught, false, true) == event::none);
+	const auto enriched = with_faults(before, fatal, native_fault::none, caught.spu_detail);
+	assert(valid(enriched) && enriched.substr(1) == fatal_wire.substr(1));
+	const auto combined = with_faults(enriched, fatal, native_fault::stack);
+	assert(valid(combined) && combined.find(",2952790018,2147483655,") != combined.npos);
+	assert(valid(with_faults(old, fatal, native_fault::none, caught.spu_detail)));
+	std::cout << fatal_wire << '\n';
+	// Subsequent emulation errors must not obscure the first fatal
+	// operation. Preserve the prior non-fatal evidence independently.
+	flags.store(rsx_queue_busy);
+	record_fatal("SPU", stop_message, prefix, caught.spu_detail);
+	const auto first_failure = flags.load();
+	assert((first_failure >> 27) == 1 && ((first_failure >> 22) & 31) == 1);
+	record_fatal("RSX", "vkCreateShaderModule VK_ERROR_OUT_OF_DEVICE_MEMORY", {}, 0);
+	assert((flags.load() & signature_mask) == (first_failure & signature_mask));
+	assert((flags.load() & (rsx_queue_busy | spu | memory_error | fatal)) == (rsx_queue_busy | spu | memory_error | fatal));
+	const auto report = encode(event::failure, id, "0.1.35.98", flags.load(), 0, incident);
+	assert(valid(report) && report.find("Kernel") == report.npos && report.find("0x") == report.npos);
+	assert(!valid(encode(event::failure, id, "0.1.35.98", first_failure & ~fatal, 0, incident)));
+	assert(!valid(encode(event::failure, id, "0.1.35.98", fatal | (1u << 22), 0, incident)));
+	assert(!valid(encode(event::failure, id, "0.1.35.98", fatal | (1u << 27), 0, incident)));
+	const auto stamped = with_faults(before, first_failure);
+	assert(valid(stamped) && with_faults(stamped, fatal | fatal_signature("RSX", "VK_TIMEOUT")) == stamped);
+	assert(fatal_signature("RSX", "vkCreateShaderModule VK_ERROR_OUT_OF_DEVICE_MEMORY") == ((4u << 27) | (6u << 22)));
+	assert(fatal_signature("PPU", "Access violation writing location 0x123") == ((3u << 27) | (4u << 22)));
+	const auto replay = recover_first_fatal("·E SPU: noise\n·F PAT: bad patch\n"
+		"·F {SPU CellSpursKernel0} Unknown STOP code: 0x0 (op=0x0, Out_MBox=empty)\n·F RSX: VK_ERROR_DEVICE_LOST\n");
+	assert(replay.spu_bits == (zero_stop_seen | spurs_seen));
+	assert(replay.bits == (fatal | spu | (1u << 27) | (1u << 22)));
+	assert(!recover_first_fatal("·E RSX: VK_TIMEOUT\n·F PAT: invalid patch\n").bits);
+	assert(valid(with_faults(before, replay.bits, native_fault::none, replay.spu_bits)));
+	flags.store(0);
+	std::cout << report << '\n';
+
+	// Reproduce the .97 LBP2 timing. The marker jumped from second 449
+	// to 479 even though the final frame arrived around second 458.
+	// Inject synthetic waits and a short memory spike to test retention.
+	detector interrupted_game;
+	observation run{};
+	run.work.limit_mib = 5120;
+	for (number sec = 300; sec <= 458; ++sec)
+	{
+		run.frame = run.present = 11196 + (sec > 449 ? (sec - 449) * 28 : 0);
+		run.main = run.overlay = sec;
+		run.work.used_mib = sec == 365 ? 4179 : 3670;
+		run.waits = sec == 458 ? 5u : 0u;
+		run.flush = sec == 458;
+		run.saver = sec == 458 ? 2u : 0u;
+		const instant ms = sec * 1000ull;
+		run.stamps = {ms, ms, ms, ms, ms, (ms << 3) | number(shell_phase::waiting_frame)};
+		assert(interrupted_game.tick(sec, run, false, false) == event::none);
+	}
+	const auto early = interrupted_game.checkpoint();
+	assert(early[0] == 458 && host_context::decode(early[11]).flush);
+	assert(poll_context::decode(early[12]).waits == 5 && poll_context::decode(early[12]).saver == 2);
+	assert(interrupted_game.current[12] == 0);
+	run.frame = run.present = 11456;
+	run.stamps = {479350, 458100, 459000, 459000, 458100, (459000ull << 3) | number(shell_phase::waiting_frame)};
+	run.work.used_mib = 3663;
+	run.waits = run.saver = 0;
+	run.flush = false;
+	run.poll_seconds = run.longest_seconds = 20;
+	run.longest_stage = poll_stage::sleep;
+	assert(interrupted_game.tick(479, run, false, false) == event::none);
+	const auto end = interrupted_game.checkpoint();
+	assert(end[2] == 21 && end[4] == 20 && end[5] == 20 && end[6] == 21);
+	assert(!host_context::decode(end[11]).flush && !poll_context::decode(end[12]).waits);
+	assert(host_context::decode(end[11]).longest_seconds == 20 && poll_context::decode(end[12]).seconds == 20);
+	const auto capture = encode(event::interrupted, id, "0.1.35.98", rsx_queue_busy, 0, interrupted_game);
+	assert(valid(capture) && std::count(capture.begin(), capture.end(), ';') == 12);
+	assert(capture.find("365,11196,") != capture.npos && capture.find(",4179,5120,") != capture.npos);
+	assert(capture.find(";458,11448,") < capture.find(";479,11456,"));
+	assert(capture.find(";479,11456,") != capture.npos);
+	std::cout << capture << '\n';
+	// A new game, pause or lifecycle change must not import a stale wait.
+	interrupted_game = detector{};
+	run.waits = 31;
+	run.work.used_mib = 1142;
+	run.poll_seconds = run.longest_seconds = 0;
+	run.longest_stage = poll_stage::none;
+	interrupted_game.tick(0, run, true, false);
+	assert(interrupted_game.checkpoint()[12] == 0 && interrupted_game.peak_memory[7] == 0);
+	run.transitions = 3;
+	interrupted_game.tick(1, run, false, false);
+	assert(interrupted_game.checkpoint()[12] == 0);
+	run.waits = 0;
+	interrupted_game.tick(2, run, false, false);
+	const auto clean = encode(event::interrupted, id, "0.1.35.98", 0, 0, interrupted_game);
+	assert(valid(clean) && clean.find("4179,5120") == clean.npos);
+}

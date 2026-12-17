@@ -7,6 +7,9 @@
 #include "sysPrxForUser.h"
 
 #include "cellAdec.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_audio.h"
+#endif
 
 #include "util/simd.hpp"
 #include "util/asm.hpp"
@@ -693,7 +696,10 @@ void LpcmDecContext::exec(ppu_thread& ppu)
 			break;
 		}
 		default:
-			fmt::throw_exception("Invalid command");
+			// The command queue is in guest memory, the guest may have corrupted the command
+			cellAdec.error("LpcmDecContext::exec(): Invalid command type: 0x%x", static_cast<u32>(cmd.type.get()));
+			error_occurred |= static_cast<u32>(lv2_syscall<sys_mutex_unlock>(ppu, output_mutex) != CELL_OK);
+			break;
 		}
 	}
 }
@@ -1401,6 +1407,10 @@ error_code adecNotifyPcmOut(ppu_thread& ppu, s32 pcmHandle, vm::ptr<void> pcmAdd
 		return CELL_ADEC_ERROR_FATAL;
 	}
 
+#ifdef RPCS3_UWP
+	if (errorCode || !pcmSize) ++uwp_audio::totals.pcm_errors;
+	else ++uwp_audio::totals.pcm_ready;
+#endif
 	handle->callback.cbFunc(ppu, handle, CELL_ADEC_MSG_TYPE_PCMOUT, errorCode, handle->callback.cbArg);
 
 	return CELL_OK;
@@ -1421,6 +1431,9 @@ error_code adecNotifyError(ppu_thread& ppu, s32 errorCode, vm::ptr<AdecContext> 
 
 	ensure(!!handle); // Not checked on LLE
 
+#ifdef RPCS3_UWP
+	++uwp_audio::totals.pcm_errors;
+#endif
 	handle->callback.cbFunc(ppu, handle, CELL_ADEC_MSG_TYPE_ERROR, errorCode, handle->callback.cbArg);
 
 	return CELL_OK;
@@ -1964,6 +1977,9 @@ error_code cellAdecGetPcm(ppu_thread& ppu, vm::ptr<AdecContext> handle, vm::ptr<
 
 	if (!pcm_queue_entry)
 	{
+#ifdef RPCS3_UWP
+		++uwp_audio::totals.pcm_empty;
+#endif
 		return CELL_ADEC_ERROR_EMPTY;
 	}
 
@@ -1994,6 +2010,9 @@ error_code cellAdecGetPcm(ppu_thread& ppu, vm::ptr<AdecContext> handle, vm::ptr<
 		return CELL_ADEC_ERROR_FATAL;
 	}
 
+#ifdef RPCS3_UWP
+	if (outBuffer) ++uwp_audio::totals.pcm_taken;
+#endif
 	handle->reset_frame(pcm_item->pcmHandle);
 
 	return CELL_OK;

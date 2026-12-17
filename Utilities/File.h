@@ -34,6 +34,9 @@ namespace fs
 		lock,
 		unread,
 		isfile,
+#ifdef RPCS3_UWP
+		iso_stream,
+#endif
 
 		__bitset_enum_max
 	};
@@ -48,6 +51,12 @@ namespace fs
 	constexpr auto unread  = +open_mode::unread; // Aggressively prevent reading the opened file (do not use)
 	constexpr auto isfile  = +open_mode::isfile; // Ensure valid fs::file handle is not of directory
 
+#ifdef RPCS3_UWP
+	// Only the host handle for a mounted or scanned ISO can request read-ahead.
+	constexpr auto read_iso = read + (+open_mode::iso_stream);
+#else
+	constexpr auto read_iso = read;
+#endif
 	constexpr auto write_new = write + create + excl;
 	constexpr auto rewrite = write + create + trunc;
 

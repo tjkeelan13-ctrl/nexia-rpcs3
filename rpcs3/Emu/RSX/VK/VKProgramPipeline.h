@@ -6,6 +6,8 @@
 #include "vkutils/descriptors.h"
 #include "vkutils/ex.h"
 
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 #include <variant>
@@ -117,6 +119,10 @@ namespace vk
 			VkShaderModule m_handle = VK_NULL_HANDLE;
 			std::string m_source;
 			std::vector<u32> m_compiled;
+#ifdef RPCS3_UWP
+			std::shared_ptr<const std::vector<u32>> m_cached_words;
+			VkShaderModule compile_module(bool deferred);
+#endif
 
 		public:
 			shader() = default;
@@ -128,6 +134,8 @@ namespace vk
 #ifdef RPCS3_UWP
 			// compile() once, from any thread (a pipeline compiler thread for deferred shaders).
 			VkShaderModule compile_once();
+			// False means the lock was busy. A failed compile still counts as an attempt.
+			bool try_compile_once(VkShaderModule& module);
 #endif
 
 			void destroy();
@@ -176,10 +184,18 @@ namespace vk
 
 			VkDescriptorSet allocate_descriptor_set();
 			VkDescriptorSet commit();
+#ifdef RPCS3_UWP
+			uwp_descriptors::draw_key m_uwp_key;
+			uwp_descriptors::recent_sets<VkDescriptorSet> m_uwp_recent;
+			VkDescriptorSet commit_draw(const vk::command_buffer& cmd);
+#endif
 
 			template <typename T>
 			inline void notify_descriptor_slot_updated(u32 slot, const T& data)
 			{
+#ifdef RPCS3_UWP
+				m_uwp_key.changed(slot);
+#endif
 				m_descriptors_dirty[slot] = true;
 				m_descriptor_slots[slot] = data;
 				m_any_descriptors_dirty = true;
@@ -205,7 +221,9 @@ namespace vk
 		public:
 #ifdef RPCS3_UWP
 			// Last lookup time (us), for evicting programs that have not been used for a while (Xbox memory budget).
-			u64 uwp_last_use = 0;
+			std::atomic<u64> uwp_last_use{};
+			u64 uwp_hint{}; // Immutable after publication. Never a key for drawing.
+			bool uwp_observed{}, uwp_predicted{}, uwp_returned{}; // RSX producer only after publication.
 #endif
 		private:
 			VkDevice m_device = VK_NULL_HANDLE;

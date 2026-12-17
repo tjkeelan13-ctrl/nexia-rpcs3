@@ -1,0 +1,243 @@
+#include "uwp_profile_store.h"
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <vector>
+
+namespace fs = std::filesystem;
+struct disk
+{
+	bool directory(const std::string& path) const { return fs::is_directory(path); }
+	bool file(const std::string& path) const { return fs::is_regular_file(path); }
+	bool absent(const std::string& path) const { return !fs::exists(path); }
+	std::string fail_mkdir;
+	bool mkdir(const std::string& path) const { return path != fail_mkdir && fs::create_directory(path); }
+	bool rename_dir(const std::string& from, const std::string& to) const
+	{
+		if (!absent(to)) return false;
+		std::error_code ec;
+		fs::rename(from, to, ec);
+		return !ec;
+	}
+	bool plain_dir(const std::string& path) const
+	{
+		std::error_code ec;
+		return fs::is_directory(fs::symlink_status(path, ec)) && !ec;
+	}
+	bool fail_remove{};
+	bool remove_tree(const std::string& path) const
+	{
+		std::error_code ec;
+		return !fail_remove && plain_dir(path) && fs::remove_all(path, ec) && !ec;
+	}
+	std::vector<std::string> subdirs(const std::string& path) const
+	{
+		std::vector<std::string> names;
+		if (directory(path))
+			for (const auto& entry : fs::directory_iterator(path))
+				if (entry.is_directory()) names.push_back(entry.path().filename().string());
+		return names;
+	}
+	std::optional<std::string> read(const std::string& path, size_t max) const
+	{
+		if (!file(path) || fs::file_size(path) > max) return {};
+		std::ifstream stream(path);
+		return std::string(std::istreambuf_iterator<char>(stream), {});
+	}
+	bool write(const std::string& path, const std::string& data, bool replace) const
+	{
+		return (replace || absent(path)) && (std::ofstream(path) << data).good();
+	}
+};
+
+int main()
+{
+	using namespace uwp_profiles;
+	static_assert(valid_name("Player_2-abc") && valid_name("1234567890123456"));
+	static_assert(!valid_name("ab") && !valid_name("a\nb") && !valid_name("../abc") && !valid_name("12345678901234567"));
+	static_assert(parse_id("00000001") == 1 && parse_id("0000000x") == 0 && parse_id("100") == 0);
+	assert(folder(2) == "00000002" && folder(100'000'000).empty());
+	assert(!decode("NX1") && !decode(encode({0,1,2,3})) && !decode(encode({1,2,1,0})));
+	assert(!decode(encode(original) + "0") && !decode(encode(original).replace(30, 1, "-")));
+	const std::string root = (fs::temp_directory_path() / ("nexia-profiles-" + std::to_string(
+		std::chrono::steady_clock::now().time_since_epoch().count()))).string() + "/";
+	assert(fs::create_directory(root));
+	// Store all sixteen local PS3 accounts without reassigning a single pad.
+	{
+		const store<disk> roster{{}, root + "roster/", root + "pad-map"};
+		fs::create_directories(roster.path(1) + "savedata");
+		std::ofstream(roster.path(1) + "localusername") << "Original";
+		for (id user = 2; user <= limit; ++user)
+			assert(roster.create(roster.scan(), "Friend" + std::to_string(user)) == user);
+		assert(roster.scan().users.size() == limit && !roster.create(roster.scan(), "Overflow"));
+		assert(roster.load() == original && roster.save({1, 2, 3, 4}));
+		std::ofstream(roster.path(2) + "savedata/keep") << "session";
+		auto assigned = *roster.load();
+		assert(assign(assigned, 1, limit) && roster.save(assigned));
+		assert(roster.scan().users.size() == limit && roster.scan().name(2) == "Friend2");
+		assert(roster.disk.read(roster.path(2) + "savedata/keep", 64) == "session");
+		assert((roster.load() == bindings{1, limit, 3, 4}));
+		assert(!assign(assigned, 4, 5));
+		assert(assign(assigned, 1, 2) && roster.save(assigned));
+		assert((roster.load() == bindings{1, 2, 3, 4}));
+	}
+	const store<disk> users{{}, root + "home/", root + "mapping"};
+	assert(!users.load());
+	const auto game = users.path(1) + "savedata/GAME/";
+	fs::create_directories(game);
+	std::ofstream(game + "PARAM.SFO") << "original";
+	std::ofstream(game + "COSTUME.DAT") << "player-one-costume";
+	std::ofstream(game + "PROGRESS.DAT") << "player-one-level";
+	std::ofstream(users.path(1) + "localusername") << "User";
+	assert(users.load() == original);
+	assert(users.scan().users.at(1).saves == 1);
+	fs::create_directories(users.path(2) + "savedata/ORPHAN");
+	assert(!users.create(users.scan(), "../bad"));
+	assert(users.create(users.scan(), "Maya") == 3);
+	assert(!fs::exists(users.path(2) + "localusername"));
+	auto slots = original;
+	assert(!assign(slots, 1, 1) && !assign(slots, 0, 0) && !assign(slots, 4, 3));
+	assert(assign(slots, 1, 3) && users.save(slots) && users.load() == slots);
+	assert(users.scan().name(3) == "Maya" && users.scan().name(0) == "Guest");
+	assert(fs::is_directory(users.path(3) + "trophy") && fs::is_directory(users.path(3) + "exdata"));
+	uwp_profiles::begin(slots);
+	set_name("PlayerOne");
+	assert(display_name() == "PlayerOne");
+	const std::array<id, 2> allowed{1, 3};
+	start_pressed(1, 100);
+	assert(preferred(0, allowed, 110) == 3 && preferred(0, allowed, 120) == 0);
+	start_pressed(1, 100);
+	assert(preferred(1, allowed, 110) == 1);
+	start_pressed(1, 100);
+	assert(preferred(0, std::array<id, 1>{1}, 111) == 0);
+	start_pressed(1, 100);
+	assert(preferred(0, allowed, 8101) == 0);
+	start_pressed(1, 100);
+	assert(preferred(UINT32_MAX, allowed, 110) == 3);
+	// A second controller or P1 may open the dialog. No guess in ambiguity.
+	start_pressed(1, 100);
+	start_pressed(2, 101);
+	assert(preferred(0, allowed, 110) == 0);
+	start_pressed(1, 100);
+	start_pressed(0, 101);
+	assert(preferred(0, allowed, 110) == 0);
+	start_pressed(1, 100);
+	clear_join(1);
+	assert(preferred(0, allowed, 110) == 0);
+	start_pressed(1, 100);
+	clear_joins();
+	assert(preferred(0, allowed, 110) == 0);
+	start_pressed(1, 100);
+	assert(preferred(0, allowed, 99) == 0);
+	record_selection(3);
+	record_load(3);
+	record_save(1);
+	assert(activity_for(1).writes == 1 && !activity_for(1).reads);
+	assert(activity_for(3).selections == 1 && activity_for(3).reads == 1 && !activity_for(3).writes);
+	assert(last_selected == 3 && selections == 1 && last_read == 3 && reads == 1);
+	assert(assign(slots, 0, 3) && slots[1] == 1 && users.save(slots));
+	refresh_guests(slots);
+	assert(active == 1 && writes == 1 && last_write == 1);
+	start_pressed(1, 100);
+	assert(preferred(0, allowed, 110) == 0); // the current owner cannot join a second time
+	uwp_profiles::begin(*users.load());
+	assert(active == 3 && !writes && !last_write);
+	assert(!reads && !selections && !last_read && !last_selected);
+	assert(!activity_for(1).writes && !activity_for(3).reads);
+	assert(state_root("states/", 1) == "states/" && state_root("states/", 3) == "states/profiles/00000003/");
+	fs::create_directories(users.path(3) + "savedata/GAME");
+	std::ofstream(users.path(3) + "savedata/GAME/PARAM.SFO") << "other";
+	std::ofstream(users.path(3) + "savedata/GAME/COSTUME.DAT") << "maya-costume";
+	std::ofstream(users.path(3) + "savedata/GAME/PROGRESS.DAT") << "maya-level";
+	assert(users.rename(users.scan(), 1, "PlayerOne"));
+	assert(users.scan().name(1) == "PlayerOne" && users.disk.read(game + "PARAM.SFO", 16) == "original");
+	assert(!users.save({1,3,3,0}) && !users.save({1,4,0,0}) && users.load() == slots);
+	assert(!users.create(users.scan(), "MAYA"));
+	assert(users.create(users.scan(), "Friend") == 4);
+	assert(users.rename(users.scan(), 4, "Sam")); // not assigned
+	assert(users.rename(users.scan(), 3, "MAYA")); // active player's casing
+	assert(!users.rename(users.scan(), 4, "maya") && !users.rename(users.scan(), 0, "Bad"));
+	assert(!users.rename(users.scan(), 4, "../bad") && !users.rename(users.scan(), 2, "Orphan"));
+	assert(users.load() == slots && users.scan().name(4) == "Sam" && users.scan().name(3) == "MAYA");
+	assert(assign(slots, 3, 4) && assign(slots, 1, 4) && users.save(slots));
+	assert((users.load() == bindings{3,4,0,1}));
+	assert(assign(slots, 1, 3) && users.save(slots) && (users.load() == bindings{4,3,0,1}));
+	assert(!assign(slots, 2, 4) && assign(slots, 2, 1) && slots[3] == 0);
+	assert(assign(slots, 2, 0) && !slots[2] && assign(slots, 0, 3) && users.save(slots));
+	assert(users.disk.read(users.path(3) + "savedata/GAME/PARAM.SFO", 16) == "other");
+	assert(users.disk.read(game + "PARAM.SFO", 16) == "original");
+	assert(users.disk.read(game + "COSTUME.DAT", 64) == "player-one-costume");
+	assert(users.disk.read(game + "PROGRESS.DAT", 64) == "player-one-level");
+	assert(users.disk.read(users.path(3) + "savedata/GAME/COSTUME.DAT", 64) == "maya-costume");
+	assert(users.disk.read(users.path(3) + "savedata/GAME/PROGRESS.DAT", 64) == "maya-level");
+	// A reset keeps the user ID, name, bindings, trophies and licenses.
+	// Other profiles and the archived costume/progress must remain untouched.
+	std::ofstream(users.path(3) + "trophy/keep") << "trophy";
+	std::ofstream(users.path(3) + "exdata/keep") << "license";
+	const auto before_reset = users.scan();
+	assert(!users.reset_savedata(before_reset, 0).success && !users.reset_savedata(before_reset, 2).success);
+	auto failing = users;
+	failing.disk.fail_mkdir = users.path(3) + "savedata";
+	assert(!failing.reset_savedata(before_reset, 3).success);
+	assert(users.disk.read(users.path(3) + "savedata/GAME/PROGRESS.DAT", 64) == "maya-level");
+	assert(users.disk.absent(users.path(3) + "savedata.nexia-backup-1"));
+	const auto reset = users.reset_savedata(before_reset, 3);
+	assert(reset.success && reset.backup == "savedata.nexia-backup-1");
+	assert(users.load() == slots && users.scan().name(3) == "MAYA" && users.scan().users.at(3).saves == 0);
+	assert(users.disk.read(users.path(3) + reset.backup + "/GAME/COSTUME.DAT", 64) == "maya-costume");
+	assert(users.disk.read(users.path(3) + reset.backup + "/GAME/PROGRESS.DAT", 64) == "maya-level");
+	assert(users.disk.read(game + "PROGRESS.DAT", 64) == "player-one-level");
+	assert(users.disk.read(users.path(3) + "trophy/keep", 64) == "trophy");
+	assert(users.disk.read(users.path(3) + "exdata/keep", 64) == "license");
+	const auto again = users.reset_savedata(users.scan(), 3);
+	assert(again.success && again.backup == "savedata.nexia-backup-2");
+	assert(users.disk.read(users.path(3) + reset.backup + "/GAME/PROGRESS.DAT", 64) == "maya-level");
+	// Permanent deletion is scoped to one user, leaving backup archives,
+	// account details, save states, licenses, trophies and assignments intact.
+	const auto maya = users.path(3);
+	const auto native = maya + "savedata";
+	const auto pending = maya + "savedata.nexia-delete-";
+	const auto state = state_root(root + "states/", 3);
+	fs::create_directories(state);
+	std::ofstream(state + "save") << "state";
+	fs::create_directories(native + "/GAME/levels");
+	std::ofstream(native + "/GAME/PARAM.SFO") << "new";
+	std::ofstream(native + "/GAME/levels/item") << "progress";
+	const auto live = users.scan();
+	assert(!users.delete_savedata(live, 0).success && !users.delete_savedata(live, 2).success);
+	assert(!users.delete_savedata(live, max_id + 1).success && !users.delete_savedata({}, 3).success);
+	assert(users.rename(live, 3, "Changed"));
+	assert(!users.delete_savedata(live, 3).success);
+	assert(users.rename(users.scan(), 3, "MAYA"));
+	assert(!failing.delete_savedata(live, 3).success);
+	assert(users.disk.read(native + "/GAME/levels/item", 64) == "progress" && users.disk.absent(pending + "1"));
+	fs::rename(native, native + ".hold");
+	fs::create_directory_symlink(users.path(1) + "savedata", native);
+	assert(!users.delete_savedata(live, 3).success && fs::is_symlink(native));
+	fs::remove(native);
+	fs::rename(native + ".hold", native);
+	auto interrupted = users;
+	interrupted.disk.fail_remove = true;
+	const auto partial = interrupted.delete_savedata(live, 3);
+	assert(!partial.success && partial.fresh && partial.pending == "savedata.nexia-delete-1");
+	assert(users.disk.read(maya + partial.pending + "/GAME/levels/item", 64) == "progress");
+	assert(fs::is_empty(native) && users.load() == slots);
+	fs::create_directories(native + "/NEWGAME");
+	std::ofstream(native + "/NEWGAME/PARAM.SFO") << "next";
+	const auto removed = users.delete_savedata(users.scan(), 3);
+	assert(removed.success && removed.pending.empty() && removed.fresh);
+	assert(users.disk.absent(pending + "2") && fs::is_empty(native));
+	assert(users.disk.read(maya + partial.pending + "/GAME/levels/item", 64) == "progress");
+	assert(users.disk.read(maya + reset.backup + "/GAME/PROGRESS.DAT", 64) == "maya-level");
+	assert(users.disk.read(maya + "trophy/keep", 64) == "trophy" && users.disk.read(maya + "exdata/keep", 64) == "license");
+	assert(users.disk.read(game + "PROGRESS.DAT", 64) == "player-one-level" && users.disk.read(state + "save", 64) == "state");
+	assert(users.load() == slots && users.scan().name(3) == "MAYA" && users.scan().users.at(3).saves == 0);
+	const auto before_removal = users.scan();
+	fs::remove(users.path(3) + "localusername");
+	assert(!users.rename(before_removal, 3, "Gone"));
+	assert(!users.load());
+	assert(users.disk.write(users.config, encode({1,3,0,0}), true) && users.load() == original);
+	assert(users.disk.write(users.config, "broken", true) && !users.load());
+	assert(users.disk.write(users.config, std::string(36, 'x'), true) && !users.load());
+	fs::remove_all(root);
+}

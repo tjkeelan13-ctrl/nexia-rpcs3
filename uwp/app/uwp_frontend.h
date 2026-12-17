@@ -4,6 +4,7 @@
 // settings, drawn in software into a BGRA canvas the shell shows while no game runs.
 
 #include "util/types.hpp"
+#include "uwp_update.h"
 
 #include <functional>
 #include <memory>
@@ -64,14 +65,15 @@ namespace uwp_frontend
 	{
 		std::string title, title_id, kind, version, source, path;
 		std::shared_ptr<const icon_data> icon; // empty when the game has none
+		bool can_uninstall = false;
+		std::string update{};
 	};
 
 	struct install_view
 	{
 		std::string title;
-		std::string kind; // "Firmware", "Package" or "License"
+		std::string subtitle;
 		std::string path;
-		u64 size = 0;
 	};
 
 	enum class status_kind : u32
@@ -93,19 +95,21 @@ namespace uwp_frontend
 		bool select_pending = false; // set until the list has been shown once; cleared by clear_select_pending()
 		bool scanning = false;
 		bool scanning_usb = false;
-		std::string telemetry_id; // the anonymous install ID (uwp_telemetry)
-		bool telemetry_on = false;
 		std::string app_version;   // this package's version
-		std::string update_latest; // the newest release on GitHub, empty: no answer (yet)
-		bool update_checked = false; // GitHub answered: current or outdated
-		bool update_outdated = false;
+		uwp_update::report update;
 	};
 
 	struct job_view
 	{
 		bool active = false;
 		std::string title;
+		std::string detail;
 		u32 done = 0, total = 0;
+		bool receiving_link = false;
+		std::shared_ptr<const icon_data> code;
+		bool can_cancel = false;
+		bool automatic = false;
+		bool can_background = false;
 		bool server = false; // an RPCN server call, not an install
 	};
 
@@ -117,6 +121,7 @@ namespace uwp_frontend
 		std::string cancel_label; // empty: "Cancel"
 		std::function<void()> on_cancel; // the cancel button or B
 		bool refresh_settings = false;   // the answer changes a setting: rebuild the Settings page
+		bool cancel_first = false;
 	};
 
 	struct setting_view
@@ -140,11 +145,17 @@ namespace uwp_frontend
 	void get_snapshot(snapshot& out);
 	void clear_select_pending();
 	job_view get_job();
+	// UI thread. Hidden startup jobs still hold the installer lock.
+	std::string background_update_status();
+	bool show_background_update();
+	void background_current_update();
+	void cancel_download();
 	std::optional<dialog_view> take_pending_dialog();
 
 	void request_rescan();
 	// Boots a Games-tab entry (by path), remembering it as the last played game.
 	void start_game(const std::string& path);
+	std::optional<dialog_view> uninstall_prompt(const std::string& path);
 	// The confirmation dialog for an Install-tab entry (by path); licenses install at once and answer with a result.
 	std::optional<dialog_view> install_prompt(const std::string& path);
 
@@ -158,6 +169,9 @@ namespace uwp_frontend
 	// game's custom config (custom_configs/config_<serial>.yml), which RPCS3 applies on top of config.yml.
 	// False for entries without a serial (the XMB, loose programs).
 	bool open_game_settings(const std::string& path);
+	void open_game_addons();
+	bool has_lbp_online();
+	void open_game_online();
 	void close_game_settings();
 	std::string game_settings_title();
 	bool game_settings_own(); // the game has settings of its own (custom or built-in)
@@ -177,6 +191,7 @@ namespace uwp_frontend
 
 	// Runs work that worker threads (RPCN server calls) handed to the UI thread. Every tick.
 	void pump();
+	void pump_game_updates();
 
 	// A list of actions with a status text above it.
 	struct screen_view
@@ -202,6 +217,7 @@ namespace uwp_frontend
 	std::optional<screen_view> get_screen();
 	void screen_select(u32 index);
 	void screen_close();
+	void screen_back();
 	std::optional<text_view> get_text_field();
 	// The typed text: an error to show (and the field stays), or empty when it was taken.
 	std::string text_field_done(const std::string& value);
@@ -223,6 +239,7 @@ namespace uwp_frontend
 	// The rest of RPCS3's home menu, for the pause menu (UI thread). The lists open as screens (get_screen()).
 	bool has_trophies(); // the running game has a trophy set
 	void open_trophies();
+	void open_profiles();
 	void open_friends(); // RPCN friends and requests (needs an account)
 	void save_state();   // saves and goes on playing (or quits, with the Suspend setting)
 	bool has_save_states();

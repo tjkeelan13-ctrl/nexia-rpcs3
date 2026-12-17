@@ -6,6 +6,14 @@
 #include "vkutils/data_heap.h"
 
 #include "util/asm.hpp"
+#ifdef RPCS3_UWP
+#include "Emu/Cell/timers.hpp"
+#include "uwp/app/uwp_rsx_protection.h"
+#include "uwp/app/uwp_rsx_transfer.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_rsx_inputs.h"
+#include "uwp/app/uwp_scanout.h"
+#endif
 
 namespace vk
 {
@@ -99,6 +107,9 @@ namespace vk
 		const bool require_tiling = !!tiled_region;
 		const bool require_gpu_transform = require_format_conversion || pack_unpack_swap_bytes || require_tiling;
 
+#ifdef RPCS3_UWP
+		m_tile_dma_length = 0;
+#endif
 		auto dma_sync_region = valid_range;
 		dma_mapping_handle dma_mapping = { 0, nullptr };
 
@@ -123,13 +134,44 @@ namespace vk
 			auto working_buffer_length = calculate_working_buffer_size(task_length, src->aspect());
 
 #if !DEBUG_DMA_TILING
+#ifdef RPCS3_UWP
+			u32 encode_window = 0;
+			const u32 encode_offset = utils::align(static_cast<u32>(task_length), 256u);
+#else
+			const auto encode_offset = task_length;
+#endif
 			if (require_tiling)
 			{
-				// Safety padding
-				working_buffer_length += tiled_region.tile->size;
-
-				// Calculate actual working section for the memory op
 				dma_sync_region = tiled_region.tile_align(dma_sync_region);
+				const u32 tile_bytes = tiled_region.tile->size;
+#if defined(RPCS3_UWP) && !VISUALIZE_GPU_TILING
+				const u32 tile_offset = dma_sync_region.start - tiled_region.base_address;
+				if (pitch == tiled_region.tile->pitch && valid_range.end - tiled_region.base_address < tile_bytes)
+				{
+					const auto banks = uwp_rsx::tile_banks(tile_bytes, tile_offset, dma_sync_region.length());
+					if (banks.length)
+					{
+						m_tile_dma_start = tiled_region.base_address + banks.offset;
+						m_tile_dma_length = banks.length;
+						dma_sync_region = utils::address_range32::start_length(m_tile_dma_start, banks.length);
+					}
+				}
+				// Reserve only the bytes actually loaded and copied back. Keep the
+				// original allocation for scatter copies or unusual tile geometry.
+				encode_window = uwp_rsx::tile_window(tile_bytes, dma_sync_region.start - tiled_region.base_address,
+					dma_sync_region.length(), pitch == tiled_region.tile->pitch);
+				working_buffer_length += encode_offset - task_length;
+				working_buffer_length += encode_window ? encode_window : std::max<u64>(tile_bytes, dma_sync_region.length());
+				if (encode_window && tile_bytes - encode_window >= (16u << 20))
+				{
+					static std::atomic<unsigned> reports{};
+					if (reports.load(std::memory_order_relaxed) < 4 && reports.fetch_add(1, std::memory_order_relaxed) < 4)
+						rsx_log.notice("UWP DMA: using %u KiB window of %u KiB tile", encode_window >> 10, tile_bytes >> 10);
+				}
+#else
+				working_buffer_length += encode_offset - task_length;
+				working_buffer_length += tile_bytes;
+#endif
 			}
 #endif
 			u32 result_offset = 0;
@@ -190,10 +232,12 @@ namespace vk
 			if (require_tiling)
 			{
 #if !DEBUG_DMA_TILING
-				// Compute -> Compute barrier
+				// Input can come from a plain image copy or a conversion kernel.
+				// Complete both before encoding or repurposing conversion scratch.
 				vk::insert_buffer_memory_barrier(cmd, working_buffer->value, 0, task_length,
-					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-					VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
 
 				// We don't need to calibrate write if two conditions are met:
 				// 1. The start offset of our 2D region is a multiple of 64 lines
@@ -203,7 +247,13 @@ namespace vk
 				// FIXME: There is a 3rd condition - write onto already-persisted range. e.g One transfer copies half the image then the other half is copied later.
 				// We don't need to load again for the second copy in that scenario.
 
-				if (valid_range.start != dma_sync_region.start || real_pitch != tiled_region.tile->pitch)
+				bool partial_tile = valid_range.start != dma_sync_region.start || real_pitch != tiled_region.tile->pitch;
+#ifdef RPCS3_UWP
+				// A full-width read can stop inside the final 64-line tile.
+				// Preserve untouched texels, e.g. 720 visible rows in a 768-row window.
+				partial_tile |= valid_range.end != dma_sync_region.end || task_length != dma_sync_region.length();
+#endif
+				if (partial_tile)
 				{
 					// Tile indices run to the end of the row (full pitch).
 					// Tiles address outside their 64x64 area too, so we need to actually load the whole thing and "fill in" missing blocks.
@@ -213,7 +263,7 @@ namespace vk
 					ensure(dma_mapping.second);
 
 					// Upload memory to the working buffer
-					const auto dst_offset = task_length; // Append to the end of the input
+					const auto dst_offset = encode_offset; // Append after the linear input
 					VkBufferCopy mem_load{};
 					mem_load.srcOffset = dma_mapping.first;
 					mem_load.dstOffset = dst_offset;
@@ -223,7 +273,7 @@ namespace vk
 					// Transfer -> Compute barrier
 					vk::insert_buffer_memory_barrier(cmd, working_buffer->value, dst_offset, dma_sync_region.length(),
 						VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-						VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+						VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 				}
 
 				// Prepare payload
@@ -233,11 +283,14 @@ namespace vk
 					.tile_base_offset = valid_range.start - tiled_region.base_address,
 					.tile_rw_offset = dma_sync_region.start - tiled_region.base_address,
 					.tile_size = tiled_region.tile->size,
+#ifdef RPCS3_UWP
+					.tile_window_bytes = encode_window,
+#endif
 					.tile_pitch = tiled_region.tile->pitch,
 					.bank = tiled_region.tile->bank,
 
 					.dst = working_buffer,
-					.dst_offset = task_length,
+					.dst_offset = encode_offset,
 					.src = working_buffer,
 					.src_offset = 0,
 
@@ -253,7 +306,7 @@ namespace vk
 				job->run(cmd, config);
 
 				// Update internal variables
-				result_offset = task_length;
+				result_offset = encode_offset;
 				real_pitch = tiled_region.tile->pitch; // We're always copying the full image. In case of partials we're "filling in" blocks, not doing partial 2D copies.
 				require_rw_barrier = true;
 
@@ -352,11 +405,23 @@ namespace vk
 			.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR,
 			.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,      // Finish all transfer...
 			.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+#ifdef RPCS3_UWP
+			// flush_dma reads this mapped memory on the CPU. Cover the full
+			// tile-aligned transfer, including any leading partial rows.
+			.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR | VK_PIPELINE_STAGE_2_HOST_BIT_KHR,
+			.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT_KHR,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.buffer = dma_mapping.second->value,
+			.offset = dma_mapping.first,
+			.size = dma_sync_region.length()
+#else
 			.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR,  // ...before proceeding with any command
 			.dstAccessMask = 0,
 			.buffer = dma_mapping.second->value,
 			.offset = dma_mapping.first,
 			.size = valid_range.length()
+#endif
 		};
 
 		// Create event object for this transfer and queue signal op
@@ -370,6 +435,10 @@ namespace vk
 
 		// Set cb flag for queued dma operations
 		cmd.set_flag(vk::command_buffer::cb_has_dma_transfer);
+#ifdef RPCS3_UWP
+		if (get_context() == rsx::texture_upload_context::framebuffer_storage)
+			uwp_rsx::inputs.download(valid_range.start, valid_range.length(), pitch, require_tiling);
+#endif
 
 		if (get_context() == rsx::texture_upload_context::dma)
 		{
@@ -410,6 +479,30 @@ namespace vk
 		m_cached_images.clear();
 		m_cached_memory_size = 0;
 	}
+
+#ifdef RPCS3_UWP
+	bool cached_texture_section::wait_for_dma_readback()
+	{
+		if (m_device->is_lost()) return false;
+
+		const auto status = uwp_rsx::timed_dma(VK_TIMEOUT, [&]
+		{
+			uwp_rsx::activity waiting(uwp_rsx::dma_waits);
+			uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::texture, 66, __LINE__ + 1);
+			return vk::wait_for_event(dma_fence.get(), GENERAL_WAIT_TIMEOUT);
+		}, [&](unsigned n, VkResult result)
+		{
+			rsx_log.notice("UWP DMA: event wait %u result=%d, range=%u bytes, image=%ux%u, pitch=%u",
+				n, static_cast<s32>(result), get_confirmed_range().length(), width, height, rsx_pitch);
+		}, [] { return get_system_time(); }, m_tex_cache ? &m_tex_cache->uwp_dma.event : nullptr);
+
+		if (status == VK_SUCCESS) return true;
+		// Non-timeout errors already went through die_with_error in wait_for_event.
+		if (status == VK_TIMEOUT)
+			vk::die_with_error(status, "UWP DMA event did not signal. Skipping host copy and requesting renderer recovery.");
+		return false;
+	}
+#endif
 
 	void texture_cache::copy_transfer_regions_impl(vk::command_buffer& cmd, vk::image* dst, const rsx::simple_array<copy_region_descriptor>& sections_to_transfer) const
 	{
@@ -1051,6 +1144,12 @@ namespace vk
 		const bool allow_dirty = (context != rsx::texture_upload_context::framebuffer_storage);
 		cached_texture_section& region = *find_cached_texture(rsx_range, search_desc, true, true, allow_dirty);
 		ensure(!region.is_locked());
+#ifdef RPCS3_UWP
+		// Capture the old section before async uploads can replace its image
+		// and before set_dirty(false) clears evidence of a guest rewrite.
+		const bool rewritten = region.exists() && region.is_dirty() &&
+			region.get_context() == rsx::texture_upload_context::shader_read && region.matches(rsx_range);
+#endif
 
 		vk::viewable_image* image = nullptr;
 		if (region.exists())
@@ -1183,9 +1282,18 @@ namespace vk
 		{
 		case rsx::texture_upload_context::shader_read:
 		case rsx::texture_upload_context::blit_engine_src:
+		{
+#ifdef RPCS3_UWP
+			const bool sampled_2d = context == rsx::texture_upload_context::shader_read &&
+				type == rsx::texture_dimension_extended::texture_dimension_2d && image->aspect() == VK_IMAGE_ASPECT_COLOR_BIT;
+			const uwp_rsx::texture_upload_watch watch(uwp_rsx::texture_upload_watch::classify(
+				sampled_2d, mipmaps, width, height, rsx_range.length(),
+				gcm_format == CELL_GCM_TEXTURE_B8 || gcm_format == CELL_GCM_TEXTURE_G8B8, rewritten));
+#endif
 			region.protect(utils::protection::ro);
 			read_only_range = region.get_min_max(read_only_range, rsx::section_bounds::locked_range);
 			break;
+		}
 		case rsx::texture_upload_context::blit_engine_dst:
 			region.set_unpack_swap_bytes(true);
 			no_access_range = region.get_min_max(no_access_range, rsx::section_bounds::locked_range);
@@ -1426,6 +1534,9 @@ namespace vk
 
 	void texture_cache::cleanup_after_dma_transfers(vk::command_buffer& cmd)
 	{
+#ifdef RPCS3_UWP
+		if (m_failed_dma_fence || m_device->is_lost()) return;
+#endif
 		bool occlusion_query_active = !!(cmd.flags & vk::command_buffer::cb_has_open_query);
 		if (occlusion_query_active)
 		{
@@ -1457,8 +1568,13 @@ namespace vk
 			}
 
 			// Primary access command queue, must restart it after
+#ifdef RPCS3_UWP
+			auto submit_fence = std::make_unique<vk::fence>(*m_device);
+			vk::queue_submit_t submit_info{ m_submit_queue, submit_fence.get() };
+#else
 			vk::fence submit_fence(*m_device);
 			vk::queue_submit_t submit_info{ m_submit_queue, &submit_fence };
+#endif
 
 			if (async_sema)
 			{
@@ -1470,7 +1586,25 @@ namespace vk
 			}
 
 			cmd.submit(submit_info, VK_TRUE);
+#ifdef RPCS3_UWP
+			const auto status = uwp_rsx::timed_dma(VK_TIMEOUT, [&]
+			{
+				uwp_rsx::activity waiting(uwp_rsx::dma_waits);
+				uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::texture, 67, __LINE__ + 1);
+				return vk::wait_for_fence(submit_fence.get(), GENERAL_WAIT_TIMEOUT);
+			}, [](unsigned n, VkResult result)
+			{
+				rsx_log.notice("UWP DMA: submit wait %u result=%d", n, static_cast<s32>(result));
+			}, [] { return get_system_time(); }, &uwp_dma.submit);
+			if (status != VK_SUCCESS)
+			{
+				m_failed_dma_fence = std::move(submit_fence);
+				vk::die_with_error(status, "UWP DMA submit failed. Command buffer not reset.");
+				return;
+			}
+#else
 			vk::wait_for_fence(&submit_fence, GENERAL_WAIT_TIMEOUT);
+#endif
 
 			cmd.reset();
 			cmd.begin();
@@ -1502,6 +1636,9 @@ namespace vk
 
 	void texture_cache::destroy()
 	{
+#ifdef RPCS3_UWP
+		m_failed_dma_fence.reset();
+#endif
 		clear();
 	}
 
@@ -1651,7 +1788,26 @@ namespace vk
 		VkSubresourceLayout layout{};
 		vkGetImageSubresourceLayout(*m_device, image->value, &subresource, &layout);
 
-		void* mem = image->memory->map(0, layout.rowPitch * height);
+		VkDeviceSize map_offset = 0;
+		VkDeviceSize map_length = layout.rowPitch * height;
+#ifdef RPCS3_UWP
+		auto& stats = uwp_rsx::scanout;
+		if (stats.enabled.load(std::memory_order_relaxed))
+		{
+			// Vulkan's first texel may start after the allocation base.
+			// The guest pitch and the host row pitch are independent.
+			map_offset = layout.offset;
+			map_length = stats.map_bytes(width, height, pitch, map_offset,
+				layout.rowPitch, layout.size, image->memory->size());
+			if (!map_length)
+			{
+				stats.invalid.fetch_add(1, std::memory_order_relaxed);
+				return nullptr;
+			}
+			if (map_offset) stats.offset_applied.fetch_add(1, std::memory_order_relaxed);
+		}
+#endif
+		void* mem = image->memory->map(map_offset, map_length);
 
 		auto src = vm::_ptr<const char>(address);
 		auto dst = static_cast<char*>(mem);
@@ -1659,14 +1815,11 @@ namespace vk
 		// TODO: SSE optimization
 		for (u32 row = 0; row < height; ++row)
 		{
-			auto casted_src = reinterpret_cast<const be_t<u32>*>(src);
-			auto casted_dst = reinterpret_cast<u32*>(dst);
+			auto casted_src = reinterpret_cast<const be_t<u32>*>(src + u64{row} * pitch);
+			auto casted_dst = reinterpret_cast<u32*>(dst + row * layout.rowPitch);
 
 			for (u32 col = 0; col < width; ++col)
 				casted_dst[col] = casted_src[col];
-
-			src += pitch;
-			dst += layout.rowPitch;
 		}
 
 		image->memory->unmap();

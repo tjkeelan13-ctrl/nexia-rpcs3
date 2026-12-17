@@ -2,9 +2,7 @@
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       x:Name="Root" Background="#FF202020" RequestedTheme="Dark">
 
-  <!-- Windows 11 (Fluent) look: the WinUI 2 control styles come from the app resources
-       (uwp_xaml.cpp); colours here follow the Windows 11 dark palette: #202020 base with a
-       Mica-like tint, #2B2B2B cards with 8 px corners, #1C1C1C dialog footers. -->
+  <!-- UWP controls use the console's own controller focus and high-contrast resources. -->
 
   <!-- Game picture: the emulator's frames are presented into this panel's swap chain. -->
   <SwapChainPanel x:Name="GamePanel" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
@@ -13,9 +11,9 @@
   <Grid x:Name="MenuLayer">
     <Grid.Background>
       <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-        <GradientStop Color="#FF1E2229" Offset="0"/>
-        <GradientStop Color="#FF202020" Offset="0.55"/>
-        <GradientStop Color="#FF221F22" Offset="1"/>
+        <GradientStop Color="#FF122832" Offset="0"/>
+        <GradientStop Color="#FF111923" Offset="0.55"/>
+        <GradientStop Color="#FF10151D" Offset="1"/>
       </LinearGradientBrush>
     </Grid.Background>
     <Grid Margin="48,27,48,27">
@@ -27,22 +25,10 @@
 
       <Grid Grid.Row="0">
         <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom">
-          <TextBlock FontSize="28" FontWeight="SemiBold">RPCS3</TextBlock>
-          <TextBlock FontSize="15" Opacity="0.7" Margin="10,0,0,5" VerticalAlignment="Bottom">for Xbox</TextBlock>
-          <Border Background="{ThemeResource SystemControlBackgroundAccentBrush}" CornerRadius="4" Padding="7,1,7,2"
-                  Margin="10,0,0,5" VerticalAlignment="Bottom">
-            <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="White">Beta</TextBlock>
-          </Border>
+          <TextBlock FontSize="28" FontWeight="SemiBold">Nexia RPCS3</TextBlock>
+          <TextBlock FontSize="15" Opacity="0.8" Margin="12,0,0,5" VerticalAlignment="Bottom">Xbox beta</TextBlock>
         </StackPanel>
-        <!-- The port author's logo (white on transparent, uwp/package/Assets/AuthorLogo.png) and site,
-             above the firmware text. -->
         <StackPanel HorizontalAlignment="Right" VerticalAlignment="Bottom">
-          <StackPanel HorizontalAlignment="Right" Margin="0,0,0,4">
-            <Image Source="ms-appx:///Assets/AuthorLogo.png" Height="20" Width="20" Stretch="Uniform" HorizontalAlignment="Center"/>
-            <TextBlock FontSize="7" Opacity="0.55" Margin="0,1,0,0" HorizontalAlignment="Center">emelinhabibovic.de</TextBlock>
-          </StackPanel>
-          <!-- The anonymous telemetry ID (uwp_telemetry.cpp), so a user can name their reports. -->
-          <TextBlock x:Name="TelemetryIdText" FontSize="11" Opacity="0.55" HorizontalAlignment="Right" Margin="0,0,0,2"/>
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
             <StackPanel x:Name="UsbHint" Orientation="Horizontal" Margin="0,0,24,3" Visibility="Collapsed" VerticalAlignment="Top">
               <ProgressRing IsActive="True" Width="16" Height="16" Foreground="#FFE8B04D" Margin="0,0,8,0" VerticalAlignment="Center"/>
@@ -72,15 +58,27 @@
               <ColumnDefinition Width="3*"/>
               <ColumnDefinition Width="2*"/>
             </Grid.ColumnDefinitions>
-            <ListView x:Name="GamesList" SelectionMode="Single" IsItemClickEnabled="True"
-                      SingleSelectionFollowsFocus="True" Margin="0,8,12,0"/>
-            <!-- Visible from the start: the app is still starting until the first sync sets it. -->
-            <StackPanel x:Name="GamesBusy" Grid.ColumnSpan="2" Orientation="Horizontal" Margin="0,16,0,0">
-              <ProgressRing IsActive="True" Width="28" Height="28" Margin="0,0,14,0" VerticalAlignment="Center"/>
-              <TextBlock FontSize="15" Opacity="0.7" VerticalAlignment="Center">Looking for games...</TextBlock>
-            </StackPanel>
-            <TextBlock x:Name="GamesEmpty" Grid.ColumnSpan="2" Margin="0,16,0,0" FontSize="15" Opacity="0.7"
-                       TextWrapping="Wrap" Visibility="Collapsed"/>
+            <Grid Margin="0,8,12,0">
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+              </Grid.RowDefinitions>
+              <Grid x:Name="GamesSearchBar" Margin="0,0,0,8">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="GamesSearch" MaxLength="64" PlaceholderText="Search games, title IDs or drives" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False" Padding="36,7,12,7"/>
+                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE721;" IsHitTestVisible="False" HorizontalAlignment="Left" Margin="10,0,0,0" FontSize="16"/>
+                <TextBlock x:Name="GamesSearchCount" Grid.Column="1" FontSize="13" Opacity="0.75" VerticalAlignment="Center" Margin="10,0,0,0"/>
+              </Grid>
+              <ListView x:Name="GamesList" SelectionMode="Single" IsItemClickEnabled="True" SingleSelectionFollowsFocus="True" Grid.Row="1"/>
+              <StackPanel x:Name="GamesBusy" Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Top" Margin="0,16,0,0">
+                <ProgressRing IsActive="True" Width="28" Height="28" Margin="0,0,14,0" VerticalAlignment="Center"/>
+                <TextBlock FontSize="15" Opacity="0.7" VerticalAlignment="Center">Looking for games...</TextBlock>
+              </StackPanel>
+              <TextBlock x:Name="GamesEmpty" Grid.Row="1" Margin="0,16,0,0" FontSize="15" Opacity="0.7" TextWrapping="Wrap" Visibility="Collapsed"/>
+            </Grid>
             <Border x:Name="DetailsPanel" Grid.Column="1" Background="#FF2B2B2B" BorderBrush="#FF1C1C1C" BorderThickness="1"
                     CornerRadius="8" Padding="16" Margin="0,8,0,0" VerticalAlignment="Top" Visibility="Collapsed">
               <StackPanel>
@@ -112,8 +110,8 @@
                   <TextBlock Grid.Row="3" FontSize="12" Opacity="0.6" Margin="0,0,0,4">Location</TextBlock>
                   <TextBlock x:Name="DetailSource" Grid.Row="3" Grid.Column="1" FontSize="12" TextTrimming="CharacterEllipsis"/>
                 </Grid>
-                <TextBlock FontSize="15" Foreground="{ThemeResource SystemControlForegroundAccentBrush}" Margin="0,10,0,0">A  Start</TextBlock>
-                <TextBlock FontSize="13" Opacity="0.7" Margin="0,4,0,0">Menu  Settings for this game</TextBlock>
+                <TextBlock x:Name="DetailActions" FontSize="15" Foreground="{ThemeResource SystemControlForegroundAccentBrush}" Margin="0,10,0,0">A  Start</TextBlock>
+                <TextBlock FontSize="13" Opacity="0.7" Margin="0,4,0,0">Menu  DLC, updates and settings</TextBlock>
               </StackPanel>
             </Border>
           </Grid>
@@ -123,52 +121,71 @@
           <Grid>
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
               <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
-            <TextBlock Margin="0,8,0,10" FontSize="14" Opacity="0.7" TextWrapping="Wrap">Firmware (PS3UPDAT.PUP), packages (.pkg) and licenses (.rap) from the app's LocalState, LocalState\firmware or LocalState\packages folder, or from a USB drive (root, PS3\UPDATE, PKG, packages or exdata folder).</TextBlock>
-            <StackPanel x:Name="InstallBusy" Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Top">
+            <Border Background="#FF1C303A" BorderBrush="#FF3C5964" BorderThickness="1" CornerRadius="8" Padding="16,12" Margin="0,8,0,10">
+              <TextBlock FontSize="15" TextWrapping="Wrap">Send a link from your phone, browse Nexia Game Share or select files from USB. Install firmware directly from PlayStation.</TextBlock>
+            </Border>
+            <Grid x:Name="InstallSearchBar" Grid.Row="1" Margin="0,0,0,8">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <TextBox x:Name="InstallSearch" MaxLength="64" PlaceholderText="Search files, packages or install options" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False" Padding="36,7,12,7"/>
+              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE721;" IsHitTestVisible="False" HorizontalAlignment="Left" Margin="10,0,0,0" FontSize="16"/>
+              <TextBlock x:Name="InstallSearchCount" Grid.Column="1" FontSize="13" Opacity="0.75" VerticalAlignment="Center" Margin="10,0,0,0"/>
+            </Grid>
+            <StackPanel x:Name="InstallBusy" Grid.Row="2" Orientation="Horizontal" VerticalAlignment="Top">
               <ProgressRing IsActive="True" Width="28" Height="28" Margin="0,0,14,0" VerticalAlignment="Center"/>
               <TextBlock FontSize="15" Opacity="0.7" VerticalAlignment="Center">Looking for files...</TextBlock>
             </StackPanel>
-            <TextBlock x:Name="InstallEmpty" Grid.Row="1" FontSize="15" Foreground="#FFE8B04D" Visibility="Collapsed"/>
-            <ListView x:Name="InstallList" Grid.Row="1" SelectionMode="Single" IsItemClickEnabled="True"
+            <TextBlock x:Name="InstallEmpty" Grid.Row="2" FontSize="15" Foreground="#FFE8B04D" Visibility="Collapsed"/>
+            <ListView x:Name="InstallList" Grid.Row="2" SelectionMode="Single" IsItemClickEnabled="True"
                       SingleSelectionFollowsFocus="True"/>
           </Grid>
         </PivotItem>
 
         <PivotItem Header="Settings" Margin="0">
-          <ScrollViewer VerticalScrollBarVisibility="Auto">
-            <StackPanel x:Name="SettingsStack" Margin="0,8,12,0"/>
-          </ScrollViewer>
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+            <Grid x:Name="SettingsSearchBar" Margin="0,8,12,8">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <TextBox x:Name="SettingsSearch" MaxLength="64" PlaceholderText="Search settings" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False" Padding="36,7,12,7"/>
+              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE721;" IsHitTestVisible="False" HorizontalAlignment="Left" Margin="10,0,0,0" FontSize="16"/>
+              <TextBlock x:Name="SettingsSearchCount" Grid.Column="1" FontSize="13" Opacity="0.75" VerticalAlignment="Center" Margin="10,0,0,0"/>
+            </Grid>
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="SettingsStack" Margin="0,0,12,0"/>
+            </ScrollViewer>
+          </Grid>
         </PivotItem>
       </Pivot>
 
       <StackPanel Grid.Row="2" Margin="0,6,0,0">
+        <TextBlock x:Name="BackgroundUpdate" Visibility="Collapsed" FontSize="14" FontWeight="SemiBold" Foreground="#FF61DCC6"
+                   TextWrapping="Wrap" Margin="0,0,0,4"/>
         <TextBlock x:Name="StatusText" FontSize="14" TextTrimming="CharacterEllipsis" Margin="0,0,0,4"/>
-        <TextBlock FontSize="13" Opacity="0.6">A  Select      Menu  Game settings      Y  Refresh      LB / RB  Tabs      In a game: View + Menu for the pause menu</TextBlock>
+        <TextBlock FontSize="13" Opacity="0.6">A  Select      Menu  Game options      LS  Search      B  Clear search      Y  Refresh      LB / RB  Tabs      View + Menu  Pause</TextBlock>
       </StackPanel>
     </Grid>
   </Grid>
 
   <!-- Boot / compile progress, over a dark backdrop (over the game picture while it compiles). -->
   <Grid x:Name="LoadingLayer" Visibility="Collapsed">
-    <Rectangle x:Name="LoadingBackdrop" Fill="#FF202020"/>
-    <StackPanel VerticalAlignment="Center" Margin="48,0,48,0">
-      <TextBlock x:Name="LoadingTitle" FontSize="22" FontWeight="SemiBold"/>
-      <ProgressBar x:Name="LoadingBar" Maximum="100" Margin="0,18,0,18"/>
-      <TextBlock x:Name="LoadingDetail" FontSize="14" Opacity="0.7" TextWrapping="Wrap"/>
-    </StackPanel>
-  </Grid>
-
-  <!-- Firmware / package install progress. -->
-  <Grid x:Name="JobLayer" Visibility="Collapsed">
-    <Rectangle Fill="#99000000"/>
-    <Border Background="#FF2B2B2B" BorderBrush="#FF3A3A3A" BorderThickness="1" CornerRadius="8"
-            HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24" Width="560">
+    <Rectangle x:Name="LoadingBackdrop" Fill="#FF101923"/>
+    <Border HorizontalAlignment="Stretch" VerticalAlignment="Center" MaxWidth="640" Margin="48,0" Padding="26,22"
+            Background="#FF1A2834" BorderBrush="#FF395561" BorderThickness="1" CornerRadius="10">
       <StackPanel>
-        <TextBlock x:Name="JobTitle" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap"/>
-        <ProgressBar x:Name="JobBar" Maximum="100" Margin="0,18,0,12"/>
-        <TextBlock x:Name="JobDetail" FontSize="14" Opacity="0.7"/>
+        <TextBlock x:Name="LoadingTitle" FontSize="24" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <ProgressBar x:Name="LoadingBar" Maximum="100" Foreground="#FF61DCC6" Margin="0,16,0,12"/>
+        <TextBlock x:Name="LoadingDetail" FontSize="16" Opacity="0.9" TextWrapping="Wrap"/>
       </StackPanel>
     </Border>
   </Grid>
@@ -211,6 +228,32 @@
                   </Grid.ColumnDefinitions>
                   <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE768;" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Center"/>
                   <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="16">Resume game</TextBlock>
+                </Grid>
+              </Button>
+              <Button x:Name="PauseProfiles" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE77B;" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Center"/>
+                  <StackPanel Grid.Column="1">
+                    <TextBlock VerticalAlignment="Center" FontSize="16">Profiles</TextBlock>
+                    <TextBlock x:Name="PauseProfilesDetail" FontSize="13" Opacity="0.84" TextWrapping="Wrap"/>
+                  </StackPanel>
+                </Grid>
+              </Button>
+              <Button x:Name="PauseTest" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE916;" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Center"/>
+                  <StackPanel Grid.Column="1">
+                    <TextBlock VerticalAlignment="Center" FontSize="16">30-second test</TextBlock>
+                    <TextBlock x:Name="PauseTestDetail" FontSize="13" Opacity="0.84" TextWrapping="Wrap"/>
+                  </StackPanel>
                 </Grid>
               </Button>
               <Button x:Name="PauseRestart" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
@@ -331,15 +374,31 @@
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto"/>
         <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
         <RowDefinition Height="*"/>
         <RowDefinition Height="Auto"/>
       </Grid.RowDefinitions>
       <TextBlock x:Name="ScreenTitle" Grid.Row="0" FontSize="28" FontWeight="SemiBold"/>
       <TextBlock x:Name="ScreenHeader" Grid.Row="1" FontSize="15" Opacity="0.75" TextWrapping="Wrap" Margin="0,12,0,16" MaxWidth="1100" HorizontalAlignment="Left"/>
-      <ScrollViewer x:Name="ScreenScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto">
+      <Grid x:Name="ListSearchBar" Grid.Row="2" Visibility="Collapsed" Margin="0,0,12,12" MaxWidth="900">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+        <TextBox x:Name="ListSearch" MaxLength="64" PlaceholderText="Search this list" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False" Padding="36,7,12,7"/>
+        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE721;" IsHitTestVisible="False" HorizontalAlignment="Left" Margin="10,0,0,0" FontSize="16"/>
+        <TextBlock x:Name="ListSearchCount" Grid.Column="1" FontSize="13" Opacity="0.75" VerticalAlignment="Center" Margin="10,0,0,0"/>
+      </Grid>
+      <Button x:Name="DlcSearch" Grid.Row="2" Visibility="Collapsed" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Margin="0,0,12,12" Padding="12,9">
+        <StackPanel Orientation="Horizontal">
+          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE721;" FontSize="16" Margin="0,0,12,0"/>
+          <TextBlock FontSize="15">Search DLC by name, type or content ID</TextBlock>
+        </StackPanel>
+      </Button>
+      <ScrollViewer x:Name="ScreenScroll" Grid.Row="3" VerticalScrollBarVisibility="Auto">
         <StackPanel x:Name="ScreenItems" MaxWidth="900" HorizontalAlignment="Left" Margin="0,0,12,0"/>
       </ScrollViewer>
-      <TextBlock Grid.Row="3" FontSize="13" Opacity="0.55" Margin="0,6,0,0">A  Select      B  Back</TextBlock>
+      <TextBlock Grid.Row="4" FontSize="13" Opacity="0.55" Margin="0,6,0,0">A  Select      B  Clear search or go back</TextBlock>
     </Grid>
   </Grid>
 
@@ -364,6 +423,22 @@
           <Button x:Name="TextOk" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Margin="0,0,4,0" Content="Done"/>
           <Button x:Name="TextCancel" Grid.Column="1" HorizontalAlignment="Stretch" Margin="4,0,0,0" Content="Cancel"/>
         </Grid>
+      </StackPanel>
+    </Border>
+  </Grid>
+
+  <!-- Job progress and guide QR codes above the screen that opened them. -->
+  <Grid x:Name="JobLayer" Visibility="Collapsed">
+    <Rectangle Fill="#99000000"/>
+    <Border Background="#FF1A2834" BorderBrush="#FF395561" BorderThickness="1" CornerRadius="10"
+            HorizontalAlignment="Stretch" VerticalAlignment="Center" Padding="24" MaxWidth="560" Margin="40,0">
+      <StackPanel>
+        <TextBlock x:Name="JobTitle" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <Image x:Name="JobCode" Visibility="Collapsed" Width="260" Height="260" Margin="0,14,0,14" Stretch="Uniform" HorizontalAlignment="Center"/>
+        <ProgressBar x:Name="JobBar" Maximum="100" Foreground="#FF61DCC6" Margin="0,18,0,12"/>
+        <TextBlock x:Name="JobDetail" FontSize="15" Opacity="0.9" TextWrapping="Wrap"/>
+        <Button x:Name="JobBackground" Visibility="Collapsed" Style="{StaticResource AccentButtonStyle}"
+                HorizontalAlignment="Stretch" Margin="0,18,0,0" Content="Run in background"/>
       </StackPanel>
     </Border>
   </Grid>

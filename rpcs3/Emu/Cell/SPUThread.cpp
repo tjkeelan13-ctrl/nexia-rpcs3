@@ -1,4 +1,10 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "Emu/RSX/uwp_rsx_wake.h"
+#include "uwp/app/uwp_guest_trace.h"
+#include "uwp/app/uwp_yield.h"
+#include "uwp/app/uwp_rsx_inputs.h"
+#endif
 #include "Utilities/JIT.h"
 #include "Utilities/date_time.h"
 #include "Emu/Memory/vm.h"
@@ -2122,6 +2128,251 @@ void spu_thread::push_in_mbox(u32 value)
 	thread_ctrl::wait_for_accurate(g_cfg.core.spu_mmio_delay_enabled ? +g_cfg.core.spu_mmio_delay : 3);
 }
 
+#ifdef RPCS3_UWP
+#if defined(ARCH_X64)
+struct uwp_line_wait
+{
+	template <typename Probe>
+	static FORCE_INLINE bool needs_wait(const Probe& probe) noexcept
+	{
+		// Recheck after MONITORX is armed to close the check/wait race.
+		return probe() == uwp_pacing::reservation_assist::line_status::same;
+	}
+};
+
+// On Windows the timed park below can occupy a full scheduler tick.
+// Check after notifier registration so a write between the data check
+// and registration cannot go unnoticed. An unchanged counter does not
+// imply unchanged bytes (ordinary PPU stores and DMA).
+template <typename Changed>
+static inline bool uwp_before_park(u32 addr, u64 stamp, atomic_t<u32>& signal, u32 expected, Changed data_changed, const spu_thread* worker = nullptr)
+{
+	if (!uwp_pacing::active.load(std::memory_order_relaxed) || !utils::has_um_wait()) return false;
+	const auto now = get_system_time();
+	const bool audio = uwp_pacing::audio_pending(now);
+	const auto changed = [&]
+	{
+		return signal.load() != expected || uwp_pacing::stamp_changed(stamp, vm::reservation_acquire(addr).load()) ||
+			data_changed();
+	};
+	const auto monitor = [&](u32 duration) { utils::spin_on_cacheline_once(signal, expected, duration); };
+	// Only pure LR waits carry a worker here. A long sequence of delayed
+	// SPU writes can leave other workers parked on a deferred notifier.
+	// Relay at most one verified handoff before this SPU also parks.
+	bool retarget = false;
+	if (worker && addr && !audio && uwp_pacing::assist_lbp2.load(std::memory_order_relaxed) &&
+		uwp_pacing::writers.pending(now) && uwp_pacing::signal_pending() &&
+		!worker->is_stopped() && !worker->is_paused())
+	{
+		uwp_pacing::writers.relay(now, uwp_pacing::yielded.slots,
+			[](u32 line) { return vm::reservation_acquire(line).load(); },
+			[](u32 line, u32 generation)
+			{
+				if (!uwp_pacing::signal_pending()) return false;
+				if (auto* target = vm::reservation_notifier_notify(line, generation, true))
+				{
+					target->notify_all();
+					return true;
+				}
+				return false;
+			});
+		retarget = uwp_pacing::predicted.credit && uwp_pacing::predicted.matches(now,
+			uwp_pacing::helper.generation.load(std::memory_order_relaxed), addr);
+	}
+	const auto dispatch_probe = [&]
+	{
+		if (!retarget) return monitor(50);
+		auto& generation = vm::reservation_acquire(addr);
+		utils::spin_on_cacheline_once(generation, stamp, 50);
+		uwp_pacing::predicted.finish(uwp_pacing::stamp_changed(stamp, generation.load()));
+	};
+	if (uwp_pacing::check_dispatch(now, addr, audio || uwp_pacing::signal_pending(), changed, dispatch_probe, retarget))
+		return true;
+	if (!worker || !addr || !uwp_pacing::reservation_adaptive() ||
+		!uwp_pacing::signal_pending()) return false;
+
+	// Only a pure LR wait can help. Never defer a timed event, an audio-only
+	// request or a stop. No atomic_wait callbacks have been installed yet.
+	auto& reservation = vm::reservation_acquire(addr);
+	u32 turn = 0;
+	const auto watch = [&](u32 duration)
+	{
+		uwp_pacing::monitor_reservation(turn++, duration, stamp,
+			[&] { return reservation.load(); },
+			[&](u64 observed, u32 slice) { utils::spin_on_cacheline_once(reservation, observed, slice); }, monitor);
+	};
+	const bool hit = uwp_pacing::helper.check(addr, [] { return get_system_time(); }, [&]
+	{
+		return uwp_pacing::signal_pending() && !worker->is_stopped() && !worker->is_paused();
+	}, changed, watch, [] { lv2_obj::notify_all(); }, stamp);
+	// Cover a data-only store while another worker owned the helper or
+	// during the last local probe. Return to full validation on a change.
+	if (hit || changed()) return true;
+
+	// Only registered, pure LR waits reach here. Many job queues live
+	// on a movable heap where arming MONITORX on guest RAM is unsafe.
+	// In those regions watch the fixed host notifier and stamp instead.
+	using assist = uwp_pacing::reservation_assist;
+	const auto where = assist::source(addr);
+	if (!utils::has_waitx() || utils::get_thread_count() >= 12 || !worker->resrv_mem ||
+		where == assist::line_source::none) return false;
+	const bool heap = where == assist::line_source::heap;
+	const auto label = uwp_pacing::watched_label.load(std::memory_order_relaxed);
+	if (!label || (label >> 32)) return false;
+	const auto cycles = utils::get_wait_cycles(uwp_pacing::reservation_assist::line_slice, utils::get_tsc_freq());
+	if (!cycles || cycles > 0xffff'ffffu) return false;
+	const auto pending = [&](u64 time)
+	{
+		return uwp_pacing::reservation_adaptive() && uwp_pacing::active.load(std::memory_order_relaxed) &&
+			uwp_pacing::watched_label.load(std::memory_order_relaxed) == label && !uwp_pacing::audio_pending(time) &&
+			!worker->is_stopped() && !worker->is_paused();
+	};
+	const auto probe = [&]
+	{
+		using status = assist::line_status;
+		if (worker->raddr != addr || !vm::check_addr(addr)) return status::retry;
+		if (signal.load() != expected) return heap ? status::notified : status::metadata;
+		if (uwp_pacing::stamp_changed(stamp, reservation.load())) return status::metadata;
+		// Heap data-only changes use LV2's range-locked peer scans.
+		if (heap || !data_changed()) return status::same;
+		if (signal.load() != expected || uwp_pacing::stamp_changed(stamp, reservation.load())) return status::metadata;
+		return status::data;
+	};
+	const auto monitor_line = [&](u32 offset)
+	{
+		const void* address;
+		if (!heap)
+			address = *worker->resrv_mem + offset;
+		else if (!offset)
+			address = std::addressof(signal.raw());
+		else
+			address = std::addressof(reservation.raw());
+		// Recheck both metadata values after arming, even when only one
+		// cache line is being monitored. Never advance either value here.
+		__mwaitx<uwp_line_wait>(static_cast<u32>(cycles), 0, address, probe);
+	};
+	// A hint can only return us to the normal LR validation loop.
+	return uwp_pacing::helper.observe_line(addr, spu_thread::g_spu_waiters_by_value,
+		[] { return get_system_time(); }, pending, probe, monitor_line, [] { lv2_obj::notify_all(); });
+}
+
+static inline bool uwp_take_worker_probe()
+{
+	// Credit may outlive the request. Skip the clock read in that case.
+	if (!uwp_pacing::producer.credit || (!uwp_pacing::signal_pending() &&
+		!uwp_pacing::audio_deadline.load(std::memory_order_relaxed))) return false;
+	const u64 now = get_system_time();
+	return uwp_pacing::producer_pending(now) && utils::has_um_wait() && uwp_pacing::producer.take(now);
+}
+
+template <typename T, usz Align>
+static inline void uwp_monitor_worker(const atomic_t<T, Align>& word, T observed)
+{
+	utils::spin_on_cacheline_once(word, observed, 30);
+	bool changed = word.load() != observed;
+	if (!changed && uwp_pacing::producer.productive)
+	{
+		const u64 now = get_system_time();
+		if (uwp_pacing::producer_pending(now) && uwp_pacing::producer.retry(now))
+		{
+			utils::spin_on_cacheline_once(word, observed, 30);
+			changed = word.load() != observed;
+			uwp_pacing::extra_checks.fetch_add(1, std::memory_order_relaxed);
+			if (changed) uwp_pacing::extra_hits.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	uwp_pacing::end_probe(changed);
+}
+#endif
+
+static inline void uwp_worker_woke(u32 line, u64 stamp, const atomic_t<u32>& flag, u32 observed)
+{
+#if defined(ARCH_X64)
+	// The flag can be shared by unrelated lines. Require both a wake and
+	// a changed generation on this reservation before earning a probe.
+	if (line && (uwp_pacing::signal_pending() || uwp_pacing::audio_deadline.load(std::memory_order_relaxed)) &&
+		flag.load() != observed && (vm::reservation_acquire(line).load() & ~127ull) != stamp && utils::has_um_wait())
+	{
+		const u64 now = get_system_time();
+		if (uwp_pacing::producer_pending(now) && uwp_pacing::producer.handoff(now))
+		{
+			uwp_pacing::handoffs.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+#endif
+}
+
+// A stamp-only PUTLLC can be intentionally coalesced. A worker that
+// observed the advance can wake still-parked peers without another tick.
+// Called before deregistration with no wait callback or VM lock active.
+static inline void uwp_relay_stamp(u32 line, u64 stamp, const atomic_t<u32>& flag, u32 expected)
+{
+	if (!line || !uwp_pacing::reservation_adaptive() || !uwp_pacing::signal_pending() ||
+		flag.load() != expected || vm::reservation_notifier_count(line, stamp) < 2) return;
+	uwp_pacing::helper.relay(line, stamp, vm::reservation_acquire(line).load(), spu_thread::g_spu_waiters_by_value,
+		[] { return get_system_time(); }, [&]
+		{
+			if (flag.load() != expected || !uwp_pacing::signal_pending()) return false;
+			if (auto target = vm::reservation_notifier_notify(line, stamp, true))
+			{
+				target->notify_all();
+				return true;
+			}
+			return false;
+		});
+}
+
+static inline void uwp_spu_dma_finished(u32 addr, u32 size)
+{
+	uwp_pacing::notify_label_write(addr, size, []() -> uwp_guest_trace::writer_site
+	{
+		if (const auto cpu = get_current_cpu_thread<spu_thread>())
+			return uwp_guest_trace::writer_site::make(cpu->index, cpu->pc);
+		return {};
+	});
+	if (!size || size > 0x4000 || addr >= 0xc000'0000) return;
+	const bool graphics = uwp_pacing::watched_label.load(std::memory_order_relaxed) != 0;
+	if (!graphics && !uwp_pacing::audio_deadline.load(std::memory_order_relaxed)) return;
+
+	// A plain DMA PUT can change data underneath a sleeping SPU without
+	// touching its reservation stamp. Prompt the existing waiter to check
+	// the line now. Never change the guest data, stamp or event flags here.
+	const auto pending = [](u32 line)
+	{
+		return vm::reservation_notifier_count(line, 0) || vm::reservation_notifier_count(line, 128);
+	};
+	const auto registered = [graphics](u32 line)
+	{
+		return uwp_pacing::has_spu_waiter(line, spu_thread::g_spu_waiters_by_value) &&
+			(graphics || uwp_pacing::audio_pending(get_system_time()));
+	};
+	const auto wake = [](u32 line)
+	{
+		// The notifier indexes one bit of the timestamp. Cover both
+		// generations. The recipient still validates its reservation.
+		for (u64 stamp : {0ull, 128ull})
+		{
+			if (auto flag = vm::reservation_notifier_notify(line, stamp, true))
+			{
+				flag->notify_all();
+				uwp_pacing::reservation_wakes.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	};
+
+	if (size <= 128)
+	{
+		uwp_pacing::wake_reservations(addr, size, pending, registered, wake);
+	}
+	else if (uwp_pacing::bulk_enabled(uwp_pacing::session_assist.load(std::memory_order_relaxed)) &&
+		uwp_pacing::producer_pending(get_system_time()))
+	{
+		uwp_pacing::wake_bulk_reservations(addr, size, spu_thread::g_spu_waiters_by_value,
+			[&](u32 line) { return pending(line) && registered(line); }, wake);
+	}
+}
+#endif
+
 void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8* ls)
 {
 	perf_meter<"DMA"_u32> perf_;
@@ -2377,6 +2628,9 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 
 			if (size == size0)
 			{
+#ifdef RPCS3_UWP
+				uwp_rsx::inputs.get(args.eal, args.size, ls + lsa);
+#endif
 				if (g_cfg.core.mfc_debug && _this)
 				{
 					auto& dump = _this->mfc_history[_this->mfc_dump_idx++ % spu_thread::max_mfc_dump_idx];
@@ -2582,6 +2836,9 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 
 			//atomic_fence_seq_cst();
 
+#ifdef RPCS3_UWP
+			uwp_spu_dma_finished(args.eal, args.size);
+#endif
 			if (g_cfg.core.mfc_debug && _this)
 			{
 				auto& dump = _this->mfc_history[_this->mfc_dump_idx++ % spu_thread::max_mfc_dump_idx];
@@ -2795,6 +3052,9 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			std::memcpy(dump.data, is_get ? dst : src, std::min<u32>(args.size, 128));
 		}
 
+#ifdef RPCS3_UWP
+		if (!is_get) uwp_spu_dma_finished(args.eal, args.size);
+#endif
 		return;
 	}
 
@@ -2871,6 +3131,10 @@ plain_access:
 		dump.block_hash = _this->block_hash;
 		std::memcpy(dump.data, is_get ? dst : src, std::min<u32>(args.size, 128));
 	}
+#ifdef RPCS3_UWP
+	if (!is_get) uwp_spu_dma_finished(args.eal, args.size);
+	else uwp_rsx::inputs.get(args.eal, args.size, ls + lsa);
+#endif
 }
 
 bool spu_thread::do_dma_check(const spu_mfc_cmd& args)
@@ -3181,6 +3445,11 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						MOV_128(3, items[3].ea);
 						MOV_128(4, items[4].ea);
 						MOV_128(5, items[5].ea);
+#ifdef RPCS3_UWP
+						if (uwp_rsx::inputs.enabled.load(std::memory_order_relaxed))
+							for (u32 j = 0; j < fetch_size; ++j)
+								uwp_rsx::inputs.get(items[j].ea, s_size, dst + j * s_size);
+#endif
 
 						if (!arg_size)
 						{
@@ -3209,6 +3478,11 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						const usz ea5 = items[5].ea;
 						MOV_128(10, ea5 + 0);
 						MOV_128(11, ea5 + _128);
+#ifdef RPCS3_UWP
+						if (uwp_rsx::inputs.enabled.load(std::memory_order_relaxed))
+							for (u32 j = 0; j < fetch_size; ++j)
+								uwp_rsx::inputs.get(items[j].ea, s_size, dst + j * s_size);
+#endif
 
 						if (!arg_size)
 						{
@@ -3249,6 +3523,11 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						MOV_128(21, ea5 + _128 * 1);
 						MOV_128(22, ea5 + _128 * 2);
 						MOV_128(23, ea5 + _128 * 3);
+#ifdef RPCS3_UWP
+						if (uwp_rsx::inputs.enabled.load(std::memory_order_relaxed))
+							for (u32 j = 0; j < fetch_size; ++j)
+								uwp_rsx::inputs.get(items[j].ea, s_size, dst + j * s_size);
+#endif
 
 						if (!arg_size)
 						{
@@ -3348,6 +3627,9 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 			}
 			}
 
+#ifdef RPCS3_UWP
+			uwp_rsx::inputs.get(addr, size, this->ls + arg_lsa + (addr & 0xf));
+#endif
 			arg_lsa += utils::align<u32>(size, 16);
 		}
 		// Avoid inlining huge transfers because it intentionally drops range lock unlock
@@ -3431,6 +3713,9 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 			}
 			}
 
+#ifdef RPCS3_UWP
+			uwp_spu_dma_finished(addr, size);
+#endif
 			arg_lsa += utils::align<u32>(size, 16);
 		}
 		else if (size)
@@ -3489,6 +3774,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 {
 	perf_meter<"PUTLLC-"_u64> perf0;
 	perf_meter<"PUTLLC+"_u64> perf1 = perf0;
+#ifdef RPCS3_UWP
+	bool advanced_only = false;
+#endif
 
 	// Store conditionally
 	const u32 addr = args.eal & -128;
@@ -3531,7 +3819,10 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 			// For the comparison, load twice for atomicity
 			if (cmp_rdata(rdata, vm::_ref<spu_rdata_t>(addr)) && res == rtime && cmp_rdata(rdata, vm::_ref<spu_rdata_t>(addr)) && res.compare_and_swap_test(rtime, rtime + 128))
 			{
-				raddr = 0; // Disable notification
+#ifdef RPCS3_UWP
+				advanced_only = true;
+#endif
+				raddr = 0; // Disable normal data notification
 				return true;
 			}
 
@@ -3613,6 +3904,21 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 		return success;
 	}())
 	{
+#ifdef RPCS3_UWP
+		// The CAS succeeded and the RSX lock has been released. Wake a
+		// registered waiter on the old generation, never manufacture an
+		// LR event. The waiter still validates the line and generation.
+		if (advanced_only && uwp_pacing::reservation_adaptive() &&
+			uwp_pacing::signal_pending() && vm::reservation_notifier_count(addr, rtime) &&
+			uwp_pacing::has_spu_waiter(addr, g_spu_waiters_by_value) && uwp_pacing::helper.prompt(get_system_time()))
+		{
+			if (auto flag = vm::reservation_notifier_notify(addr, rtime, true))
+			{
+				flag->notify_all();
+				uwp_pacing::assist_counts[uwp_pacing::stamp_wakes].fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+#endif
 		if (raddr)
 		{
 			if (raddr != spurs_addr || pc != 0x11e4)
@@ -3630,6 +3936,22 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 				{
 					vm::reservation_notifier_notify(addr, rtime);
 				}
+#ifdef RPCS3_UWP
+				else if ((uwp_pacing::signal_pending() || uwp_pacing::audio_deadline.load(std::memory_order_relaxed)) &&
+					vm::reservation_notifier_count(addr, rtime) && uwp_pacing::has_spu_waiter(addr, g_spu_waiters_by_value) &&
+					uwp_pacing::producer_pending(get_system_time()) &&
+					uwp_pacing::workload_changed(rdata, _ref<spu_rdata_t>(args.lsa & 0x3ff80)))
+				{
+					// A successful SPURS update can hand off work without
+					// changing the writer's idle bit. Wake only registered
+					// waiters. They still validate the reservation themselves.
+					if (auto flag = vm::reservation_notifier_notify(addr, rtime, true))
+					{
+						flag->notify_all();
+						uwp_pacing::spurs_prompts.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+#endif
 			}
 
 			raddr = 0;
@@ -4556,7 +4878,26 @@ bool spu_thread::process_mfc_cmd()
 						if (auto [wait_var, flag_val] = vm::reservation_notifier_begin_wait(addr, rtime); wait_var)
 						{
 							cache_line_waiter_index = register_cache_line_waiter(addr);
-							utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{100'000});
+							auto& signal = *utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag);
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+							// Repeated GETLLAR loops use the same per-writer budget as
+							// RdEventStat. Keep notification registration and both data
+							// checks below, including when the monitor times out.
+							if (uwp_take_worker_probe())
+							{
+								uwp_monitor_worker(signal, static_cast<u32>(flag_val));
+							}
+							else if (!uwp_before_park(addr, rtime, signal, flag_val, [&] { return !cmp_rdata(rdata, data); }))
+#endif
+							{
+#ifdef RPCS3_UWP
+								uwp_guest_trace::span trace_wait(uwp_guest_trace::spu_getllar, [] { return get_system_time(); });
+#endif
+								signal.wait(flag_val, atomic_wait_timeout{100'000});
+#ifdef RPCS3_UWP
+								uwp_worker_woke(addr, rtime, signal, flag_val);
+#endif
+							}
 							vm::reservation_notifier_end_wait(*wait_var);
 						}
 
@@ -5336,6 +5677,22 @@ usz spu_thread::register_cache_line_waiter(u32 addr)
 
 		for (usz i = 0; i < std::size(g_spu_waiters_by_value); i++)
 		{
+#ifdef RPCS3_UWP
+			// Read unrelated cache lines without requesting exclusive ownership.
+			// A conflicting registration retries the same bounded outer loop.
+			auto& slot = g_spu_waiters_by_value[i];
+			const u64 old = slot.load();
+			if (!old)
+			{
+				if (empty_it == umax) empty_it = i;
+				continue;
+			}
+			if ((old & -128) == value && (old & 127) < 127 &&
+				slot.compare_and_swap_test(old, old + 1))
+			{
+				return i;
+			}
+#else
 			auto [old, ok] = g_spu_waiters_by_value[i].fetch_op([&](u64& x)
 			{
 				if (x == 0)
@@ -5357,6 +5714,7 @@ usz spu_thread::register_cache_line_waiter(u32 addr)
 			{
 				return i;
 			}
+#endif
 		}
 
 		if (empty_it == umax)
@@ -5371,6 +5729,21 @@ usz spu_thread::register_cache_line_waiter(u32 addr)
 		}
 	}
 
+#ifdef RPCS3_UWP
+	// The participating SPUs can already be parked when the next RSX
+	// dependency starts. Also recover collisions during that lead-in.
+	if (uwp_pacing::reservation_adaptive())
+	{
+		uwp_pacing::assist_counts[uwp_pacing::registry_retries].fetch_add(1, std::memory_order_relaxed);
+		const auto recovered = uwp_pacing::retry_waiter_registration(value, g_spu_waiters_by_value);
+		if (recovered < std::size(g_spu_waiters_by_value))
+		{
+			uwp_pacing::assist_counts[uwp_pacing::registry_recovered].fetch_add(1, std::memory_order_relaxed);
+			return recovered;
+		}
+	}
+	uwp_guest_trace::record(uwp_guest_trace::registration_full, uwp_guest_trace::current(), 0);
+#endif
 	return umax;
 }
 
@@ -5770,7 +6143,9 @@ s64 spu_thread::get_ch_value(u32 ch)
 			}
 		}
 
+#ifndef RPCS3_UWP
 		const usz seed = (utils::get_tsc() >> 8) % 100;
+#endif
 
 		usz cache_line_waiter_index = umax;
 
@@ -5915,6 +6290,18 @@ s64 spu_thread::get_ch_value(u32 ch)
 					continue;
 				}
 
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+				// A short hardware monitor can avoid parking a recently active
+				// producer. Re-enter the full validation above in either case.
+				if (is_first && mask1 == SPU_EVENT_LR && eventstat_busy_waiting_switch != 1 &&
+					uwp_take_worker_probe())
+				{
+					auto& reservation = vm::reservation_acquire(raddr);
+					const u64 observed = rtime;
+					uwp_monitor_worker(reservation, observed);
+					continue;
+				}
+#endif
 				if (!is_first && eventstat_busy_waiting_switch != 1)
 				{
 					u8& val = history.front();
@@ -5991,6 +6378,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 
 				if (true)
 				{
+#ifndef RPCS3_UWP
 					if (u32 work_count = g_spu_work_count)
 					{
 						const u32 true_free = utils::sub_saturate<u32>(utils::get_thread_count(), 10);
@@ -6002,14 +6390,24 @@ s64 spu_thread::get_ch_value(u32 ch)
 
 							if (thread_count && seed % thread_count < work_count - true_free)
 							{
-								// Make the SPU wait longer for other threads to do the work
-								thread_ctrl::wait_for(200);
-								continue;
+								// Make the SPU wait longer for other threads to do the work.
+								// A live graphics or audio dependency takes precedence
+								// over background LLVM optimization. Fall through to
+								// the normal reservation validation and wait instead.
+#ifdef RPCS3_UWP
+								if (!uwp_pacing::producer_pending(get_system_time()))
+#endif
+								{
+									thread_ctrl::wait_for(200);
+									continue;
+								}
 							}
 						}
 					}
 
-					// Check other reservations in other threads
+#endif
+					// Xbox background LLVM workers already run below guest
+					// priority. Do not add desktop's forced compiler sleeps.
 					lv2_obj::notify_all();
 
 					if (raddr - spurs_addr <= 0x80 && !g_cfg.core.spu_accurate_reservations && mask1 == SPU_EVENT_LR)
@@ -6025,7 +6423,20 @@ s64 spu_thread::get_ch_value(u32 ch)
 							}
 							else if (check_cache_line_waiter())
 							{
-								utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{200'000});
+								auto& signal = *utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag);
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+								if (!uwp_before_park(raddr, rtime, signal, flag_val,
+									[&] { return !cmp_rdata(rdata, *resrv_mem); }))
+#endif
+								{
+#ifdef RPCS3_UWP
+									uwp_guest_trace::span trace_wait(uwp_guest_trace::spu_reservation, [] { return get_system_time(); });
+#endif
+									signal.wait(flag_val, atomic_wait_timeout{200'000});
+								}
+#ifdef RPCS3_UWP
+								uwp_worker_woke(raddr, rtime, signal, flag_val);
+#endif
 							}
 
 							vm::reservation_notifier_end_wait(*wait_var);
@@ -6066,6 +6477,27 @@ s64 spu_thread::get_ch_value(u32 ch)
 							return false;
 						}
 
+#ifdef RPCS3_UWP
+						// The Windows one-shot callback can keep re-parking
+						// indefinitely. A reservation can change even when the
+						// data matches and the PPU postponed its notification.
+						// Exit the wait to run the normal LR validation above.
+						if (_this->raddr &&
+							uwp_pacing::stamp_changed(_this->rtime, vm::reservation_acquire(_this->raddr).load()))
+						{
+							uwp_pacing::stamp_exits.fetch_add(1, std::memory_order_relaxed);
+							// Do not train on the registration race before the
+							// first host wait or on a different game's thread.
+							if (attempts && uwp_pacing::assist_lbp2.load(std::memory_order_relaxed) &&
+								uwp_pacing::signal_pending())
+							{
+								uwp_pacing::stamp_parks.fetch_add(1, std::memory_order_relaxed);
+								uwp_pacing::predicted.learn(get_system_time(),
+									uwp_pacing::helper.generation.load(std::memory_order_relaxed), _this->raddr);
+							}
+							return false;
+						}
+#endif
 						if (!attempts)
 						{
 							// Skip checks which have been done already
@@ -6125,8 +6557,32 @@ s64 spu_thread::get_ch_value(u32 ch)
 						}
 						else if (check_cache_line_waiter())
 						{
-							atomic_wait_engine::set_one_time_use_wait_callback(wait_cb);
-							utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{100'000});
+							auto& signal = *utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag);
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+							if (mask1 != SPU_EVENT_LR || !uwp_before_park(_raddr, rtime, signal, flag_val,
+								[&] { return !cmp_rdata(rdata, *resrv_mem); }, this))
+#endif
+							{
+#ifdef RPCS3_UWP
+								uwp_guest_trace::span trace_wait(uwp_guest_trace::spu_reservation, [] { return get_system_time(); });
+								const bool measure_lr = (trace_wait.generation & 1u) && mask1 == SPU_EVENT_LR;
+								const bool label_at_start = measure_lr && uwp_pacing::signal_pending();
+#endif
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+								uwp_pacing::yield_observer::parked hint(uwp_pacing::yielded, index, _raddr, rtime,
+									mask1 == SPU_EVENT_LR && uwp_pacing::reservation_adaptive());
+#endif
+								atomic_wait_engine::set_one_time_use_wait_callback(wait_cb);
+								signal.wait(flag_val, atomic_wait_timeout{100'000});
+#ifdef RPCS3_UWP
+								if (measure_lr && trace_wait.generation == uwp_guest_trace::current())
+									uwp_pacing::record_lr_park(label_at_start, get_system_time() - trace_wait.started, signal.load() == flag_val);
+								uwp_worker_woke(raddr, rtime, signal, flag_val);
+#endif
+							}
+#ifdef RPCS3_UWP
+							if (mask1 == SPU_EVENT_LR) uwp_relay_stamp(_raddr, rtime, signal, flag_val);
+#endif
 						}
 
 						vm::reservation_notifier_end_wait(*wait_var);
@@ -6688,7 +7144,7 @@ bool spu_thread::stop_and_signal(u32 code)
 		state += cpu_flag::stop + cpu_flag::wait + cpu_flag::ret;
 		set_status_npc();
 
-		status_npc.notify_one();
+		status_npc.notify_all();
 
 		int_ctrl[2].set(SPU_INT2_STAT_SPU_STOP_AND_SIGNAL_INT);
 		check_state();

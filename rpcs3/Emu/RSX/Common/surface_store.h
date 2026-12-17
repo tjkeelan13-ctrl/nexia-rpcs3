@@ -10,6 +10,10 @@
 
 #include "util/asm.hpp"
 #include "util/pair.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_input_writes.h"
+#include "uwp/app/uwp_rsx_inputs.h"
+#endif
 
 namespace rsx
 {
@@ -59,6 +63,9 @@ namespace rsx
 		surface_cache_dma_map m_dma_block;
 
 		bool m_invalidate_on_write = false;
+#ifdef RPCS3_UWP
+		uwp_rsx::input_writes m_uwp_input_writes;
+#endif
 
 		// Context this cache belongs to
 		rsx::context* m_ctx = nullptr;
@@ -1041,6 +1048,9 @@ namespace rsx
 			cache_tag = rsx::get_shared_tag();
 			m_invalidate_on_write = (antialias != rsx::surface_antialiasing::center_1_sample);
 			m_active_raster_type = raster_type;
+#ifdef RPCS3_UWP
+			m_uwp_input_writes.reset();
+#endif
 
 			// Make previous RTTs sampleable
 			for (const auto& i : m_bound_render_target_ids)
@@ -1503,10 +1513,38 @@ namespace rsx
 			}
 		}
 
+#ifdef RPCS3_UWP
+		// Track only selected inputs. No image pointer survives a rebind.
+		void uwp_track_input(u8 index)
+		{
+			ensure(index < m_bound_render_targets.size());
+			if (m_bound_render_targets[index].second)
+				m_uwp_input_writes.track(index);
+		}
+#endif
+
 		void on_write(const std::array<bool, 4>& color_mrt_writes_enabled, const bool depth_stencil_writes_enabled)
 		{
 			if (write_tag >= cache_tag && !m_invalidate_on_write)
 			{
+#ifdef RPCS3_UWP
+				// A read can happen before or after the next color write.
+				// Preserve the pass-wide tag and unrelated MRT/depth state.
+				if (const auto input_writes = m_uwp_input_writes.mask(color_mrt_writes_enabled))
+				{
+					uwp_rsx::inputs.retagged.fetch_add(1, std::memory_order_relaxed);
+					const u64 tag = rsx::get_shared_tag();
+					for (const auto& i : m_bound_render_target_ids)
+					{
+						if (!(input_writes & (1u << i))) continue;
+						auto surface = m_bound_render_targets[i].second;
+						if (surface->last_use_tag > cache_tag)
+							surface->on_write_fast(tag);
+						else
+							surface->on_write(tag, rsx::surface_state_flags::require_resolve, m_active_raster_type);
+					}
+				}
+#endif
 				return;
 			}
 
@@ -1545,6 +1583,9 @@ namespace rsx
 
 		void invalidate_all()
 		{
+#ifdef RPCS3_UWP
+			m_uwp_input_writes.reset();
+#endif
 			// Unbind and invalidate all resources
 			auto free_resource_list = [&](auto &data, const utils::address_range32& range)
 			{

@@ -8,6 +8,13 @@
 #include "Emu/RSX/RSXOffload.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/system_config.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_transfer.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "vkutils/shared.h"
+#include "vkutils/device.h"
+#include <mutex>
+#endif
 
 namespace vk
 {
@@ -20,6 +27,22 @@ namespace vk
 	atomic_t<u64> g_uwp_submit_us{0}, g_uwp_present_wait_us{0}, g_uwp_present_copy_us{0};
 	// The swapchain's copy of each frame to the shell runs on a thread of its own (swapchain_uwp.hpp).
 	bool g_uwp_async_present_copy = true;
+
+	void uwp_reject_submission(VkResult result)
+	{
+		u32 bits = uwp_diagnostics::graphics;
+		if (result == VK_ERROR_DEVICE_LOST) bits |= uwp_diagnostics::device_lost;
+		if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) bits |= uwp_diagnostics::memory_error;
+		uwp_diagnostics::flags.fetch_or(bits);
+		// vkQueueSubmit failures already close the gate. A failed reset
+		// must also block submission with a potentially signalled fence.
+		{
+			std::lock_guard lock(g_submit_mutex);
+			if (g_render_device) g_render_device->uwp_submits.reject(result);
+		}
+		if (!g_render_device || !g_render_device->is_lost())
+			die_with_error(result, "UWP Vulkan submission or fence failed. Requesting renderer recovery.");
+	}
 #endif
 
 	void acquire_global_submit_lock()
@@ -38,6 +61,7 @@ namespace vk
 		ensure(submit_info.pfence);
 #ifdef RPCS3_UWP
 		const u64 uwp_start = get_system_time();
+		uwp_rsx::activity submitting(uwp_rsx::queue_submits);
 #endif
 		acquire_global_submit_lock();
 		VkSubmitInfo info
@@ -53,10 +77,24 @@ namespace vk
 			.pSignalSemaphores = submit_info.signal_semaphores.data()
 		};
 
+#ifdef RPCS3_UWP
+		const auto submit = [&] { return vkQueueSubmit(submit_info.queue, 1, &info, submit_info.pfence->handle); };
+		const VkResult result = g_render_device ? g_render_device->uwp_submits.issue(submit) : submit();
+#else
 		vkQueueSubmit(submit_info.queue, 1, &info, submit_info.pfence->handle);
+#endif
 		release_global_submit_lock();
 #ifdef RPCS3_UWP
 		g_uwp_submit_us += get_system_time() - uwp_start;
+		submit_info.pfence->uwp_submission = result;
+		if (result != VK_SUCCESS)
+		{
+			// Publish the rejection before recovery can wait on this work.
+			// The consumer may release the fence as soon as it sees flushed.
+			submit_info.pfence->signal_flushed();
+			uwp_reject_submission(result);
+			return;
+		}
 #endif
 
 		// Signal fence

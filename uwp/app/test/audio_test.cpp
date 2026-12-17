@@ -1,0 +1,618 @@
+#include "uwp_audio.h"
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <type_traits>
+
+namespace
+{
+	// A deterministic model of a 48 kHz guest mixing 256-frame blocks.
+	// Drain 480 samples every 10 ms. A stopped producer resumes without
+	// replaying old blocks. This tests the reserve, not game performance.
+	unsigned missing(unsigned target_ms, unsigned stop_us)
+	{
+		unsigned available = 48 * target_ms;
+		unsigned missing_samples = 0;
+		unsigned produced = 0;
+		for (unsigned t = 10'000; t <= 300'000; t += 10'000)
+		{
+			const unsigned produced_now = t <= stop_us ? 0 :
+				static_cast<unsigned>((t - stop_us) * 48ull / (1000 * 256)) * 256;
+			available += produced_now - produced;
+			produced = produced_now;
+			const unsigned taken = std::min(available, 480u);
+			available -= taken;
+			missing_samples += 480 - taken;
+		}
+		return missing_samples;
+	}
+
+	template<class T>
+	void test_edges(unsigned channels)
+	{
+		uwp_audio::edges ramp;
+		std::array<T, 8 * 480> data{};
+		std::array<T, 8> last{};
+		const T sample = std::is_same_v<T, float> ? T(0.5) : T(12000);
+		auto render = [&](unsigned valid)
+		{
+			data.fill(sample);
+			ramp.finish<T>(reinterpret_cast<std::uint8_t*>(data.data()), reinterpret_cast<std::uint8_t*>(last.data()),
+				channels, 48000, 480, valid);
+		};
+		render(480);
+		for (auto v : data) assert(v == sample);
+		render(160);
+		assert(data[159 * channels] == sample && data[160 * channels] < sample);
+		for (unsigned i = 207 * channels; i < 480 * channels; ++i) assert(data[i] == 0);
+		render(0);
+		for (unsigned i = 0; i < 480 * channels; ++i) assert(data[i] == 0);
+		render(480);
+		assert(data[0] > 0 && data[0] < sample && data[47 * channels] == sample);
+		render(479);
+		assert(data[479 * channels] == 0);
+		render(1);
+		assert(data[479 * channels] == 0);
+	}
+}
+
+int main()
+{
+	{
+		using namespace uwp_continuity;
+		writer_guard guard{};
+		counters stats{};
+		const auto prime = [&](us until)
+		{
+			for (unsigned i = 200; i; --i)
+				guard.finish(until - i * 5333, 3, 0, 1, stats);
+		};
+		for (unsigned i = 1; i <= 3; ++i)
+		{
+			const us t = i * 9'000'000ull;
+			prime(t);
+			assert(guard.check(t, 81000, 3, 3, 0, false, false, stats, true));
+			assert(guard.until - t == (i < 3 ? 61000u : 12000u));
+			guard.finish(guard.until, 3, 3, 0, stats);
+		}
+		assert(stats.shortened == 1);
+		prime(35'000'000);
+		assert(guard.check(35'000'000, 81000, 3, 3, 0, false, false, stats, true));
+		guard.finish(35'008'000, 3, 0, 1, stats);
+		assert(!guard.failures && stats.shortened == 2);
+		prime(40'000'000);
+		assert(guard.check(40'000'000, 81000, 3, 3, 0, false, false, stats, true));
+		assert(guard.until == 40'061'000);
+		// An RSX dependency can appear after the first probe. Its
+		// budget starts at the original probe and cannot reopen.
+		assert(guard.check(40'010'000, 81000, 3, 3, 0, false, true, stats, true));
+		assert(guard.until == 40'024'000);
+		assert(!guard.check(40'024'000, 81000, 3, 3, 0, false, false, stats, true));
+		guard.restart_ports(1);
+		assert(!guard.failed_mask);
+	}
+	{
+		uwp_audio::stats counts{};
+		uwp_audio::port_history history;
+		for (unsigned i = 1; i <= 8; ++i) history.observe(i, true, true, false, counts);
+		for (unsigned i = 0; i < 500; ++i) history.observe(0, true, false, false, counts);
+		for (unsigned i = 1; i <= 8; ++i) history.observe(i, true, true, false, counts);
+		assert(counts.first_loops == 1 && counts.port_lag == 508 && !counts.other_loops);
+		history.observe(0, false, false, true, counts);
+		for (unsigned i = 1; i <= 8; ++i) history.observe(i, true, true, true, counts);
+		assert(!counts.other_loops);
+		for (unsigned i = 1; i <= 8; ++i) history.observe(i, true, true, true, counts);
+		assert(counts.other_loops == 1);
+		for (unsigned i = 0; i < 900; ++i) history.observe(42, true, true, true, counts);
+		assert(counts.other_loops == 1);
+	}
+	{
+		// A restored port has no recorded block times. Reused counters,
+		// gaps and wrap must not recover stamps from another lifetime.
+		uwp_audio::tag_history tags;
+		assert(!tags.find(0));
+		tags.commit(0, 0);
+		assert(tags.find(0) && *tags.find(0) == 0);
+		tags.commit(1, 5'333);
+		assert(!tags.find(2) && tags.find(0));
+		tags.commit(3, 9'111);
+		assert(!tags.find(1) && !tags.find(2));
+		tags.commit(UINT64_MAX, 100'400);
+		tags.commit(0, 105'733);
+		assert(!tags.find(UINT64_MAX) && *tags.find(0) == 105'733);
+		tags.clear();
+		assert(!tags.find(0));
+	}
+	{
+		// A single changed rear sample breaks an otherwise identical
+		// sequence. Never count through silence, a hole or a restart.
+		uwp_audio::stats stats;
+		uwp_audio::mix_comparison repeats;
+		std::array<float, 2048> mix{};
+		mix[0] = .25f;
+		const auto original = mix;
+		for (unsigned i = 0; i < 4; ++i)
+			repeats.observe(mix.data(), mix.size(), 3, stats);
+		assert(mix == original && stats.repeat_blocks == 3 && stats.repeat_peak == 3);
+		mix.back() = .125f;
+		repeats.observe(mix.data(), mix.size(), 3, stats);
+		repeats.observe(nullptr, mix.size(), 3, stats);
+		repeats.observe(mix.data(), mix.size(), 3, stats);
+		repeats.observe(mix.data(), mix.size(), 0, stats);
+		repeats.observe(mix.data(), mix.size(), 3, stats);
+		repeats.reset();
+		repeats.observe(mix.data(), mix.size(), 3, stats);
+		repeats.observe(mix.data(), mix.size(), 1, stats);
+		repeats.observe(mix.data(), 512, 1, stats);
+		assert(stats.repeat_blocks == 3 && stats.repeat_peak == 3);
+		repeats.observe(mix.data(), 512, 1, stats);
+		assert(stats.repeat_blocks == 4 && stats.repeat_peak == 3);
+	}
+	{
+		using meter = uwp_audio::mix_comparison;
+		std::array<float, 2048> signal{};
+		signal[0] = .125f;
+		for (unsigned length : {1u, 2u, 7u, 8u, 9u, 96u, 375u, 376u})
+		{
+			meter detector;
+			uwp_audio::stats stats;
+			const bool eligible = length >= 8 && length <= 375;
+			for (unsigned i = 0; i < 1200; ++i)
+			{
+				// Only the final rear-channel sample distinguishes blocks.
+				signal.back() = static_cast<float>(i % length) / 512.f;
+				detector.observe(signal.data(), signal.size(), 5, stats);
+				const bool match = eligible && i >= length + 7;
+				assert(stats.phrase_repeats == (match ? i - length - 6 : 0));
+				assert(stats.phrase_lag.exchange(0) == (match ? length : 0));
+			}
+		}
+		for (unsigned reason = 0; reason < 6; ++reason)
+		{
+			meter detector;
+			uwp_audio::stats stats;
+			auto phrase = [&](bool second)
+			{
+				for (unsigned i = 0; i < 8; ++i)
+				{
+					signal[1] = (i + 1) * .0625f;
+					signal.back() = second && reason == 5 && i == 2 ? .125f : 0.f;
+					detector.observe(signal.data(), second && reason == 4 ? 512 : signal.size(),
+						second && reason == 3 ? 3 : 5, stats);
+				}
+			};
+			phrase(false);
+			if (reason == 0) detector.reset(); // pause or port restart
+			if (reason == 1) detector.observe(nullptr, signal.size(), 5, stats); // quiet
+			if (reason == 2) detector.observe(signal.data(), signal.size(), 0, stats); // partial
+			phrase(true);
+			assert(!stats.phrase_repeats && !stats.phrase_lag);
+		}
+	}
+	{
+		using namespace uwp_continuity;
+		// At a single producer's first hole, an early advance loses a
+		// late impact. Hold only with device reserve and a proven writer.
+		counters stats;
+		writer_guard source;
+		for (unsigned i = 1; i <= 8; ++i)
+			source.finish(i * 5333, 1, 0, 1, stats);
+		auto recovered = source;
+		assert(recovered.check_single(50'000, 140'000, 1, 1, 0, false, false, stats));
+		assert(recovered.check_single(55'000, 135'000, 1, 1, 0, false, true, stats));
+		assert(recovered.until == 60'000);
+		assert(!recovered.check_single(56'000, 134'000, 1, 0, 0, false, false, stats));
+		recovered.finish(56'000, 1, 0, 1, stats);
+		assert(stats.read()[returned_sound] == 1 && stats.read()[filled_empty] == 1);
+		auto late = source;
+		assert(late.check_single(50'000, 140'000, 1, 1, 0, false, true, stats));
+		assert(!late.check_single(60'000, 130'000, 1, 1, 0, false, true, stats));
+		late.finish(60'000, 1, 1, 0, stats);
+		for (unsigned i = 1; i <= 8; ++i)
+			late.finish(60'000 + i * 5333, 1, 0, 1, stats);
+		assert(!late.check_single(110'000, 140'000, 1, 1, 0, false, true, stats));
+		assert(!source.check_single(50'000, 64'999, 1, 1, 0, false, true, stats));
+		assert(!source.check_single(50'000, 140'000, 1, 1, 1, false, false, stats));
+		assert(!source.check_single(50'000, 140'000, 1, 1, 0, true, false, stats));
+		assert(!source.check_single(50'000, 140'000, 3, 1, 0, false, true, stats));
+		assert(!source.check_single(50'000, 140'000, 1, 0, 0, false, true, stats));
+		auto silent = writer_guard{};
+		for (unsigned i = 1; i <= 20; ++i)
+		{
+			source.finish(45'000 + i * 5333, 1, 0, 0, stats);
+			silent.finish(45'000 + i * 5333, 1, 0, 0, stats);
+		}
+		assert(!silent.check_single(160'000, 140'000, 1, 1, 0, false, false, stats));
+		assert(source.check_single(160'000, 140'000, 1, 1, 0, false, false, stats));
+		source.finish(161'000, 1, 0, 0, stats);
+		assert(!source.check_single(170'000, 140'000, 1, 1, 0, false, false, stats));
+	}
+	{
+		using namespace uwp_continuity;
+		// A recovered independent producer can sustain a new late block
+		// within the former retry window. Vary its arrival deterministically.
+		for (unsigned j = 0; j < 256; ++j)
+		{
+			counters before_stats, after_stats, silence_stats;
+			writer_guard original;
+			for (unsigned i = 1; i <= 10; ++i)
+				original.finish(i * 5333, 3, 0, 3, before_stats);
+			original.lanes[1].retry = 500'000;
+			original.lanes[1].misses = 2;
+			auto resumed = original, silent = original, interrupted = original;
+			for (unsigned i = 0; i < 4; ++i)
+			{
+				const auto t = 60'000 + i * 5333;
+				original.finish(t, 3, 0, 3, before_stats);
+				resumed.finish(t, 3, 0, 3, after_stats, 2);
+				silent.finish(t, 3, 0, 1, silence_stats, 2);
+				interrupted.finish(t, 3, i == 2 ? 2 : 0, i == 2 ? 1 : 3, silence_stats, 2);
+				if (i < 3) assert(resumed.lanes[1].retry == 500'000);
+			}
+			assert(original.lanes[1].retry == 500'000);
+			assert(silent.lanes[1].retry == 500'000 && interrupted.lanes[1].retry == 500'000);
+			assert(!resumed.lanes[1].retry && !resumed.lanes[1].misses);
+			const us delay = 1000 + (j * 997u) % 20'000u;
+			assert(!original.check(90'000, 180'000, 3, 2, 0, false, false, before_stats));
+			original.finish(90'000, 3, 2, 1, before_stats);
+			assert(resumed.check(90'000, 180'000, 3, 2, 0, false, false, after_stats));
+			assert(!resumed.check(90'000 + delay, 180'000 - delay, 3, 0, 0, false, false, after_stats));
+			resumed.finish(90'000 + delay, 3, 0, 3, after_stats);
+			assert(before_stats.read()[returned_sound] == 0 && after_stats.read()[returned_sound] == 1);
+			assert(before_stats.read()[unsigned(ports) + unsigned(stride) + unsigned(uwp_continuity::missing)] == 1);
+			assert(after_stats.read()[unsigned(ports) + unsigned(stride) + unsigned(uwp_continuity::missing)] == 0);
+		}
+		std::puts("Writer restart: recovered all 256 modeled late blocks; silent/interrupted lanes retain backoff");
+	}
+
+	{
+		uwp_audio::output_admission gate;
+		assert(!gate.wait(100, true, true));
+		assert(gate.wait(200, false, true));
+		assert(gate.wait(20'199, false, true));
+		assert(!gate.wait(20'200, false, true));
+		assert(!gate.wait(200'000, false, true)); // no unbounded rearm
+		assert(!gate.wait(201'000, true, true));
+		assert(gate.wait(202'000, false, true));
+		assert(!gate.wait(203'000, false, false));
+		assert(!gate.blocked);
+		assert(gate.wait(204'000, false, true));
+	}
+	{
+		using namespace uwp_continuity;
+		constexpr us period = 5333;
+		mix_dependency_budget budget;
+		assert(!budget.observe(100'000, 90'000, period, false, true));
+		assert(!budget.observe(100'000, 90'000, period, true, false));
+		assert(budget.observe(100'000, 90'000, period, true, true) == 111'332);
+		assert(budget.observe(110'000, 90'000, period, true, false) == 111'332);
+		assert(budget.observe(115'000, 90'000, period, true, true) == 111'332);
+		budget = {};
+		assert(budget.observe(200'000, 90'000, period, true, true) == 205'333);
+
+		// A pending frame can depend on the next MIX. Its producer may
+		// deliver quickly or need the event first. One deadline covers
+		// both changing tags and missing-writer retries, with no re-arm.
+		counters stats;
+		writer_guard writer;
+		for (unsigned i = 1; i <= 10; ++i)
+			writer.finish(i * period, 3, 0, 3, stats);
+		const auto baseline = writer;
+		assert(writer.check(200'000, 180'000, 3, 2, 0, false, true, stats, false, budget.until));
+		assert(writer.until == 205'333);
+		assert(writer.check(205'332, 175'000, 3, 2, 0, false, false, stats, false, budget.until));
+		assert(!writer.check(205'333, 175'000, 3, 2, 0, false, false, stats, false, budget.until));
+		assert(!writer.check(206'000, 180'000, 3, 2, 0, false, false, stats));
+		auto quick = baseline;
+		assert(quick.check(200'000, 180'000, 3, 2, 0, false, true, stats, false, budget.until));
+		assert(!quick.check(202'000, 178'000, 3, 0, 0, false, true, stats, false, budget.until));
+		quick.finish(202'000, 3, 0, 3, stats);
+		assert(stats.read()[returned_sound] == 1);
+		// A polling stream retains the original, proven late-packet path.
+		auto independent = baseline;
+		assert(independent.check(200'000, 180'000, 3, 2, 0, false, true, stats, true));
+		assert(independent.until == 320'000);
+		// If the dependency arises after a hold opened, shorten it too.
+		auto mid = baseline;
+		assert(mid.check(200'000, 180'000, 3, 2, 0, false, false, stats));
+		assert(mid.check(203'000, 177'000, 3, 2, 0, false, true, stats, false, 205'333));
+		assert(mid.until == 205'333);
+		assert(!mid.check(205'333, 175'000, 3, 2, 0, false, false, stats));
+	}
+	{
+		using uwp_audio::partial_write_guard;
+		constexpr std::uint64_t period = 5333;
+		partial_write_guard normal;
+		assert(normal.wait(period, 0, period, 100'000, false));
+		assert(normal.until == 4 * period);
+		assert(normal.wait(normal.until - 1, 0, period, 85'000, false));
+		assert(!normal.wait(normal.until, 0, period, 85'000, false));
+		assert(!normal.wait(normal.until + 1, 0, period, 180'000, false));
+
+		// The former timeout is already long past when the writer
+		// first resumes after a frame stall. Give it a bounded chance.
+		partial_write_guard late;
+		assert(late.wait(110'000, 0, period, 90'000, false));
+		assert(late.until == 110'000 + 2 * period);
+		assert(late.wait(115'000, 0, period, 85'000, false));
+		assert(!late.wait(120'666, 0, period, 80'000, false));
+
+		// Only spend real reserve, and never reopen a stopped hold.
+		partial_write_guard shallow;
+		assert(shallow.wait(110'000, 0, period, 29'000, false));
+		assert(shallow.until == 113'000);
+		assert(!shallow.wait(111'000, 0, period, 26'500, false));
+		assert(!shallow.wait(112'000, 0, period, 180'000, false));
+		partial_write_guard pressure;
+		assert(pressure.wait(110'000, 0, period, 180'000, false));
+		assert(!pressure.wait(110'500, 0, period, 180'000, true));
+		assert(!pressure.wait(111'000, 0, period, 180'000, false));
+		partial_write_guard empty;
+		assert(!empty.wait(110'000, 0, period, 0, false));
+		assert(!empty.wait(111'000, 0, period, 180'000, false));
+	}
+	{
+		using namespace uwp_continuity;
+		counters stats;
+		writer_guard guard;
+		guard.finish(1, 7, 0, 5, stats);
+		for (unsigned n = 1; n <= 20; ++n) guard.finish(n * 5333, 7, 0, 1, stats);
+		assert(guard.at_risk(0) == 1 && guard.at_risk(6) == 5);
+		// Never hold music for a permanently silent lane, a queued
+		// successor, a full ring, or a device that needs a refill now.
+		for (unsigned mode = 0; mode < 5; ++mode)
+		{
+			auto copy = guard;
+			assert(!copy.check(120000, mode == 0 ? 28000 : 100000, 7,
+				mode == 1 ? 2 : 4, mode == 2 ? 4 : 0, mode == 3, false, stats, mode != 4));
+		}
+		auto muted = guard;
+		auto missed = guard;
+		assert(missed.check(120000, 100000, 7, 4, 0, false, false, stats, true));
+		assert(!missed.check(180000, 40000, 7, 4, 0, false, false, stats, true));
+		missed.finish(180000, 7, 4, 1, stats);
+		missed.finish(185333, 7, 0, 5, stats);
+		assert(missed.check(190666, 40000, 7, 4, 0, false, false, stats, true));
+		assert(muted.check(120000, 100000, 7, 4, 0, false, false, stats, true));
+		assert(!muted.check(122000, 98000, 7, 0, 0, false, false, stats, true));
+		muted.finish(122000, 7, 0, 1, stats);
+		for (unsigned n = 1; n <= 200; ++n) muted.finish(122000 + n * 5333, 7, 0, 1, stats);
+		assert(!muted.check(1200000, 180000, 7, 4, 0, false, true, stats, true));
+		assert(!stats.read()[returned_sound]); // fresh zeros cannot rearm the probe
+		for (unsigned mode = 0; mode < 4; ++mode)
+		{
+			auto copy = guard;
+			assert(copy.check(120000, 100000, 7, 4, 0, false, false, stats, true));
+			if (mode == 3) copy.restart_ports(4);
+			assert(!copy.check(125000, mode == 0 ? 26000 : 95000, 7, 4,
+				mode == 1 ? 4 : 0, mode == 2, false, stats, true));
+		}
+		// One writer may sometimes need an index change and at other
+		// times be genuinely late. A past miss must not keep shortening
+		// later recovery windows after a clean second.
+		writer_guard polled;
+		polled.finish(10, 7, 0, 1, stats);
+		assert(polled.check(6000, 100000, 7, 1, 0, false, true, stats, true));
+		assert(!polled.check(81000, 25000, 7, 1, 0, false, true, stats, true));
+		polled.finish(81000, 7, 1, 0, stats);
+		assert(polled.at_risk(1) == 1);
+		for (unsigned n = 1; n <= 210; ++n) polled.finish(81000 + n * 5333, 7, 0, 1, stats);
+		auto pair = polled;
+		assert(polled.check(1210000, 180000, 7, 1, 0, false, true, stats, true));
+		assert(!polled.short_probe && polled.until == 1330000);
+		assert(polled.check(1294999, 95001, 7, 1, 0, false, true, stats, true));
+		assert(!polled.check(1295000, 95000, 7, 0, 0, false, true, stats, true));
+		polled.finish(1295000, 7, 0, 1, stats);
+		assert(stats.read()[returned_sound] == 1);
+		auto different = pair;
+		assert(different.check(1210000, 180000, 7, 7, 0, false, true, stats, true));
+		assert(different.until == 1234000); // all writers silent with a pending signal
+		pair.finish(1210000, 7, 0, 5, stats);
+		assert(pair.check(1215500, 100000, 7, 1, 0, false, true, stats, true));
+		assert(!pair.short_probe && pair.until == 1295500);
+	}
+	{
+		using namespace uwp_continuity;
+		writer_guard guard;
+		counters stats;
+		// One audible writer, two quiet writers, no MIX subscriber.
+		for (unsigned i = 1; i <= 10; ++i) guard.finish(5333 * i, 7, 0, 1, stats);
+		assert(guard.last_sound() == 1);
+		assert(!guard.check(59000, 180000, 7, 6, 0, false, true, stats, true));
+		guard.finish(59000, 7, 6, 1, stats);
+		assert(guard.check(64000, 180000, 7, 7, 0, false, true, stats, true));
+		assert(!guard.short_probe && guard.protect == 1);
+		assert(!guard.check(184000, 60000, 7, 7, 0, false, true, stats, true));
+		guard.finish(184000, 7, 7, 0, stats);
+		for (unsigned i = 1; i <= 55; ++i) guard.finish(184000 + 5333 * i, 7, 0, 1, stats);
+		assert(guard.check(484000, 180000, 7, 7, 0, false, true, stats, true));
+		assert(guard.short_probe && guard.protect == 1);
+		assert(guard.check(485499, 180000, 7, 7, 0, false, true, stats, true));
+		assert(!guard.check(485500, 180000, 7, 7, 0, false, true, stats, true));
+		guard.finish(485500, 7, 7, 0, stats);
+		assert(!guard.last_sound());
+		assert(!guard.check(491000, 180000, 7, 1, 0, false, true, stats, true));
+		guard.finish(491000, 7, 1, 0, stats);
+		guard.finish(496000, 7, 0, 1, stats);
+		auto a = stats.read();
+		assert(a[spent_us] == 121500 && a[returned_sound] == 0 && a[unsigned(ports) + interrupted] == 2);
+		// A genuinely independent stream still gets its whole deadline.
+		for (unsigned i = 1; i <= 10; ++i) guard.finish(1040000 + 5333 * i, 7, 0, 3, stats);
+		assert(guard.check(1100000, 180000, 7, 2, 0, false, true, stats, true));
+		assert(!guard.short_probe && guard.check(1159999, 120001, 7, 2, 0, false, false, stats, true));
+		assert(!guard.check(1160000, 120000, 7, 0, 0, false, false, stats, true));
+		guard.finish(1160000, 7, 0, 3, stats);
+		assert(stats.read()[returned_sound] == 1);
+	}
+	{
+		using namespace uwp_continuity;
+		counters stats;
+		writer_guard guard;
+		auto warm = [&](us t)
+		{
+			assert(!guard.check(t, 175'000, 7, 0, 0, false, false, stats));
+			guard.finish(t, 7, 0, 3, stats);
+		};
+		warm(10);
+		warm(5343);
+		// Only a later port is missing. Keep music and a written quiet
+		// port intact while watching that writer, even after signal release.
+		assert(guard.check(11'000, 174'000, 7, 2, 1, false, true, stats));
+		assert(guard.check(100'000, 84'000, 7, 2, 1, false, false, stats));
+		assert(!guard.check(112'000, 73'000, 7, 0, 1, false, false, stats));
+		guard.finish(112'000, 7, 0, 3, stats);
+		assert(guard.check(118'000, 78'000, 7, 7, 0, false, true, stats));
+		assert(!guard.check(150'000, 26'000, 7, 7, 0, false, true, stats));
+		guard.finish(150'000, 7, 7, 0, stats);
+		warm(155'333);
+		assert(!guard.check(161'000, 170'000, 7, 2, 0, false, true, stats));
+		guard.finish(161'000, 7, 2, 1, stats);
+		warm(166'333);
+		const auto r = stats.read();
+		assert(r[due_partial] == 2 && r[due_empty] == 1 && r[waited] == 2 && r[filled_partial] == 1);
+		assert(r[returned_sound] == 1 && r[peak_us] == 101'000 && r[unsigned(ports) + stride + recovered] == 1);
+		assert(r[unsigned(ports) + stride + interrupted] == 2 && r[lost_over_music] == 1);
+		assert(stats.read()[peak_us] == 0 && stats.read()[waited] == 2);
+		guard = {}; warm(200'000);
+		assert(!guard.check(205'333, 180'000, 7, 2, 2, false, true, stats));
+		guard.finish(205'333, 7, 2, 1, stats);
+		assert(!guard.check(210'666, 180'000, 7, 1, 0, true, true, stats));
+		guard.finish(210'666, 7, 1, 2, stats);
+		assert(!guard.check(216'000, 26'000, 7, 2, 0, false, true, stats));
+		guard.finish(216'000, 7, 2, 1, stats);
+		warm(222'000);
+		assert(!guard.check(227'333, 180'000, 7, 4, 0, false, false, stats));
+		guard.finish(227'333, 7, 4, 3, stats);
+		assert(guard.check(240'000, 180'000, 7, 2, 0, false, false, stats));
+		assert(!guard.check(272'000, 180'000, 7, 2, 0, false, true, stats));
+		guard.finish(272'000, 7, 0, 1, stats);
+		assert(stats.read()[returned_sound] == 1); // A silent late write is not a sound rescue.
+		guard = {};
+		for (unsigned i = 0; i < 9; ++i) warm(300'000 + 5333 * i);
+		assert(guard.check(350'000, 173'000, 7, 2, 0, false, false, stats));
+		assert(guard.check(469'999, 53'000, 7, 2, 0, false, true, stats));
+		assert(!guard.check(470'000, 53'000, 7, 2, 0, false, true, stats));
+		guard.finish(470'000, 7, 2, 1, stats);
+		assert(stats.read()[peak_us] == 120'000);
+
+		// A movie restarts on the same port number while its former writer
+		// is late. Keep the music history and don't credit a false rescue.
+		guard = {};
+		for (unsigned i = 0; i < 10; ++i) warm(500'000 + i * 5333);
+		assert(guard.check(560'000, 180'000, 7, 2, 0, false, true, stats, true));
+		guard.restart_ports(2);
+		assert(guard.last_sound() == 1 && !guard.protect && !guard.lanes[1].complete);
+		assert(!guard.check(560'500, 180'000, 7, 2, 0, false, true, stats, true));
+		guard.finish(560'500, 7, 0, 3, stats);
+		assert(stats.read()[returned_sound] == 1 && guard.lanes[1].complete == 1);
+
+		output_meter meter;
+		float pcm[480 * 8]{};
+		const auto* data = reinterpret_cast<const std::uint8_t*>(pcm);
+		for (unsigned i = 0; i < 3; ++i) meter.submitted<float>(data, 480, 8, 48000).publish(stats);
+		pcm[7] = 0.5f;
+		meter.submitted<float>(data, 480, 8, 48000).publish(stats);
+		const auto out = stats.read();
+		assert(out[device_quiet_us] == 39'000 && out[device_peak_us] == 30'000 && out[device_gaps] == 1);
+		std::int16_t mono[48]{};
+		mono[47] = 4;
+		assert(meter.submitted<std::int16_t>(reinterpret_cast<const std::uint8_t*>(mono), 48, 1, 48000).quiet == 0);
+	}
+	{
+		using namespace uwp_audio;
+		assert(finite_sample(NAN) == 0.f && finite_sample(INFINITY) == 0.f && finite_sample(-0.25f) == -0.25f);
+		assert(stereo_fold(0.7f, 0, 0, 0) == 0.7f);
+		assert(std::abs(stereo_fold(0, 1, 0, 0) - 0.70710678f) < 1e-6f);
+		assert(stereo_fold(0, 0, 1, 0) == 0.5f && stereo_fold(0, 0, 0, -1) == -0.5f);
+		assert(stereo_fold(0.9f, 1, 1, 0) == 1.f && stereo_fold(-0.9f, -1, 0, -1) == -1.f);
+		assert(stereo_fold(0.3f, 0, 1, -1) == 0.3f);
+		static_assert(speaker_mask(1) == 0 && speaker_mask(2) == 0 && speaker_mask(3) == 11 &&
+			speaker_mask(4) == 51 && speaker_mask(5) == 59 && speaker_mask(6) == 0x60f && speaker_mask(8) == 0x63f);
+		float quad[]{1, 2, 4, 5, 3, 6, 7, 9, 10, 8};
+		order_quad_lfe(quad, 2);
+		for (unsigned i = 0; i < 10; ++i) assert(quad[i] == i + 1.f);
+	}
+	float samples[512]{};
+	assert(uwp_audio::quiet_mix(samples, 512));
+	samples[511] = -0.25f;
+	assert(!uwp_audio::quiet_mix(samples, 512));
+	samples[511] = 0.00001f;
+	assert(uwp_audio::quiet_mix(samples, 512));
+	samples[0] = 0.001f;
+	assert(!uwp_audio::quiet_mix(samples, 512));
+	using namespace uwp_audio;
+	float marks[16]{};
+	assert(!slot_written(marks, 16, 8, false));
+	assert(slot_written(marks, 16, 8, true));
+	marks[15] = marks[9] = -0.f;
+	assert(!slot_written(marks, 16, 8, true) && !slot_written(marks, 16, 2, true));
+	marks[9] = 0.2f;
+	assert(slot_written(marks, 16, 8, true) && !slot_written(marks, 16, 2, true));
+	marks[15] = -0.1f;
+	assert(slot_written(marks, 16, 2, false));
+	assert(!slot_written(marks, 1, 8, true) && !slot_written(marks, 16, 0, true));
+	run_length quiet;
+	std::atomic<u32_t> peak{};
+	for (int i = 0; i < 5; ++i) quiet.record(true, peak);
+	assert(peak.exchange(0) == 5);
+	quiet.record(true, peak);
+	quiet.record(false, peak);
+	quiet.record(true, peak);
+	assert(peak == 6 && quiet.length == 1);
+	// Only the left channel was written. The right channel markers are
+	// still negative zero, even though there is real audio between them.
+	std::array<float, 2048> guest{};
+	for (unsigned i = 1; i < 512; i += 102) guest[i] = -0.f;
+	assert(!unmarked_samples(guest.data(), 512));
+	guest[300] = -0.125f;
+	assert(unmarked_samples(guest.data(), 512));
+	guest[300] = 0.f;
+	guest[1026] = 0.25f;
+	assert(!unmarked_samples(guest.data(), 512));
+	assert(unmarked_samples(guest.data(), 2048));
+	for (const float start : {0.f, 1.f})
+	{
+		float gain = start;
+		const float target = 1.f - start;
+		const float step = gain_step(gain, target);
+		for (unsigned i = 0; i < 625; ++i)
+		{
+			const float next = next_gain(gain, target, step);
+			assert(next >= 0.f && next <= 1.f && std::abs(next - gain) <= .00161f);
+			if (i == 311) assert(std::abs(next - .5f) < .0001f);
+			gain = next;
+		}
+		assert(gain == target);
+	}
+	assert(!front_written(6, false, [](unsigned) { return true; }));
+	assert(front_written(6, true, [](unsigned i) { return i == 5; }));
+	assert(!front_written(6, true, [](unsigned) { return false; }));
+	constexpr unsigned block = 5333;
+	static_assert(partial_deadline(block, 50'000) == 7999);
+	static_assert(partial_deadline(block, 9000) == block);
+	std::printf("Partial port deadline %u -> %llu us\n", block * 4, (unsigned long long) partial_deadline(block, 50'000));
+	for (unsigned us : {0u, 50'000u, 75'000u, 95'000u, 121'200u, 200'000u})
+	{
+		const auto a = missing(34, us), b = missing(default_ms, us);
+		assert(b <= a);
+		if (us <= 95'000) assert(!b);
+		if (us == 121'200) assert(b > 0 && b * 3 < a);
+		std::printf("Producer stopped for %.1f ms: %.2f -> %.2f ms of missing output\n", us / 1000., a / 48., b / 48.);
+	}
+	slot_pool pool;
+	for (unsigned i = 0; i < slot_pool::count; ++i) assert(pool.claim() == i);
+	assert(pool.claim() == slot_pool::count);
+	slot_pool::release(&pool.taken[2]);
+	assert(pool.claim() == 2);
+	pool.reset();
+	assert(pool.claim() == 0);
+	stats monitor;
+	monitor.output(480, 480, 48000);
+	monitor.output(480, 120, 48000);
+	assert(monitor.short_callbacks == 1 && monitor.requested_us == 20000 && monitor.missing_us == 7500);
+	for (unsigned n : {2u, 6u, 8u})
+	{
+		test_edges<float>(n);
+		test_edges<std::int16_t>(n);
+	}
+}

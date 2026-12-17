@@ -102,6 +102,11 @@ public:
 
 	// Pause playing enqueued data. No additional callbacks will be issued. Blocks until data callback returns.
 	virtual void Pause() = 0;
+#ifdef RPCS3_UWP
+	// A menu pause may retain device buffers. Closing the device still
+	// releases everything. Backends without this distinction can pause.
+	virtual void SuspendPlayback() { Pause(); }
+#endif
 
 	/*
 	 * This virtual method should be reimplemented if backend can fail to be initialized under non-error conditions

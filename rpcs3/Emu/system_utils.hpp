@@ -34,7 +34,7 @@ namespace rpcs3::utils
 	// headroom in MB.
 	struct uwp_compile_gate
 	{
-		uwp_compile_gate();
+		explicit uwp_compile_gate(bool background = false);
 		~uwp_compile_gate();
 		uwp_compile_gate(const uwp_compile_gate&) = delete;
 		uwp_compile_gate& operator=(const uwp_compile_gate&) = delete;
@@ -42,6 +42,9 @@ namespace rpcs3::utils
 		static inline u32 headroom_mb = 1280;
 		// Counted for each job already running (they grow after they start). LocalState/compile_job_mb.
 		static inline u32 job_mb = 128;
+
+		// A blocked secondary worker alone does not mean the first job is stuck.
+		static bool idle();
 
 		// Peak app memory seen by the gate and total time jobs waited, since the last call.
 		static std::pair<u64, u64> take_stats();

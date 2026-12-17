@@ -1,4 +1,7 @@
 #include "commands.h"
+#ifdef RPCS3_UWP
+#include <atomic>
+#endif
 #include "device.h"
 #include "shared.h"
 #include "sync.h"
@@ -81,7 +84,11 @@ namespace vk
 	{
 		m_bound_pipelines[0] = VK_NULL_HANDLE;
 		m_bound_pipelines[1] = VK_NULL_HANDLE;
+#ifdef RPCS3_UWP
+		m_bound_descriptor_sets = {};
+#else
 		m_bound_descriptor_sets[0] = VK_NULL_HANDLE;
+#endif
 	}
 
 	void command_buffer::begin()
@@ -108,6 +115,10 @@ namespace vk
 		begin_infos.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 		CHECK_RESULT(vkBeginCommandBuffer(commands, &begin_infos));
 		is_open = true;
+#ifdef RPCS3_UWP
+		static std::atomic<u64> next_recording{1};
+		uwp_recording_id = next_recording.fetch_add(1, std::memory_order_relaxed);
+#endif
 
 		clear_state_cache();
 	}
@@ -168,6 +179,17 @@ namespace vk
 		const u32 num_sets = ::size32(sets);
 		ensure(num_sets <= 2);
 
+#ifdef RPCS3_UWP
+		if (dynamic_offsets.empty())
+		{
+			bind_descriptor_sets(sets, bind_point, pipe_layout);
+			return;
+		}
+
+		// A different dynamic offset can change the meaning of the same set.
+		ensure(is_open && bind_point <= VK_PIPELINE_BIND_POINT_COMPUTE);
+		m_bound_descriptor_sets[static_cast<unsigned>(bind_point)] = {};
+#else
 		if (dynamic_offsets.empty() &&
 			!memcmp(sets.data(), m_bound_descriptor_sets.data(), sets.size_bytes()))
 		{
@@ -175,6 +197,7 @@ namespace vk
 		}
 
 		std::memcpy(m_bound_descriptor_sets.data(), sets.data(), sets.size_bytes());
+#endif
 		vkCmdBindDescriptorSets(commands, bind_point, pipe_layout, 0, num_sets, sets.data(), ::size32(dynamic_offsets), dynamic_offsets.data());
 	}
 
@@ -186,6 +209,13 @@ namespace vk
 		const u32 num_sets = ::size32(sets);
 		ensure(is_open && num_sets <= 2);
 
+#ifdef RPCS3_UWP
+		ensure(bind_point <= VK_PIPELINE_BIND_POINT_COMPUTE);
+		auto& bound = m_bound_descriptor_sets[static_cast<unsigned>(bind_point)];
+		const auto change = bound.update(pipe_layout, sets);
+		if (change.count)
+			vkCmdBindDescriptorSets(commands, bind_point, pipe_layout, change.first, change.count, sets.data() + change.first, 0, nullptr);
+#else
 		if (!memcmp(sets.data(), m_bound_descriptor_sets.data(), sets.size_bytes()))
 		{
 			return;
@@ -193,5 +223,6 @@ namespace vk
 
 		std::memcpy(m_bound_descriptor_sets.data(), sets.data(), sets.size_bytes());
 		vkCmdBindDescriptorSets(commands, bind_point, pipe_layout, 0, num_sets, sets.data(), 0, nullptr);
+#endif
 	}
 }

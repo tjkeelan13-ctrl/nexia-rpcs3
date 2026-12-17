@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "PadHandler.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_couch.h"
+#endif
 #include "Emu/system_config.h"
 #include "Emu/Cell/timers.hpp"
 #include "Input/pad_thread.h"
@@ -148,6 +151,14 @@ std::tuple<u16, u16> PadHandlerBase::NormalizeStickDeadzone(s32 inX, s32 inY, u3
 
 		f32 pos;
 
+#ifdef RPCS3_UWP
+		if (m_type == pad_handler::xinput && uwp_couch::stock_curve(thumb_max, deadzone, anti_deadzone) &&
+			!uwp_couch::classic_sticks.load(std::memory_order_relaxed))
+		{
+			pos = uwp_couch::responsive_radius(mag, deadzone == 8689);
+		}
+		else
+#endif
 		if (dz <= 0.f || mag > dz)
 		{
 			const f32 range = 1.f - dz;

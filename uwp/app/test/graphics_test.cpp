@@ -1,0 +1,1803 @@
+#include "uwp_spu_images.h"
+#include "uwp_graphics.h"
+#include "uwp_pipeline_store.h"
+#include "uwp_rsx_transfer.h"
+#include "uwp_rsx_protection.h"
+#include "uwp_rsx_inputs.h"
+#include <array>
+#include <cassert>
+#include <bitset>
+#include <cmath>
+#include <algorithm>
+#include <utility>
+#include <vector>
+#include <thread>
+
+struct transform_heap
+{
+	struct window_info
+	{
+		std::uint64_t offset{}, range{};
+	};
+	template<unsigned Alignment>
+	window_info window(std::uint64_t offset, std::uint64_t bytes, std::uint64_t limit) const
+	{
+		static_assert(Alignment == 16);
+		if (limit > (16u << 20)) return {0, ~std::uint64_t{}};
+		const auto base = (offset / limit) * limit;
+		if (offset + bytes > base + limit) return {offset, bytes};
+		return {base, limit};
+	}
+};
+
+static void test_transform_updates()
+{
+	// A descriptor can stay in place, advance, wrap, or cover an exact
+	// allocation that straddles two windows. The shader adds vec4 indices.
+	transform_heap heap;
+	transform_heap::window_info desc{};
+	const auto check = [&](std::uint64_t addr, unsigned size, std::uint64_t expected, unsigned limit = 65536)
+	{
+		auto offset = addr;
+		uwp_rsx::select_transform_window(heap, desc, offset, size, limit);
+		assert(desc.offset == expected && offset + size <= desc.range);
+		assert(desc.offset + (offset / 16) * 16 == addr);
+	};
+	check(65536 - 64, 64, 0);
+	check(65536, 8192, 65536);
+	check(65536 + 336, 80, 65536);
+	check(131072 - 256, 512, 131072 - 256);
+	check((16u << 20) - 8192, 8192, (16u << 20) - 65536);
+	check(0, 128, 0);
+	check(131072 + 16, 64, 0, 32u << 20);
+
+	struct updates
+	{
+		bool transform_constants_data_changed{};
+		unsigned patch_load_offset{}, patch_load_count{};
+		std::bitset<468> additional_constants;
+	} state{};
+	uwp_rsx::record_transform_write(state, 20, 4);
+	assert(state.transform_constants_data_changed && state.patch_load_offset == 20 &&
+		state.patch_load_count == 4 && !state.additional_constants.any());
+	uwp_rsx::record_transform_write(state, 467, 1);
+	uwp_rsx::record_transform_write(state, 19, 3);
+	uwp_rsx::record_transform_write(state, 0, 1);
+	uwp_rsx::record_transform_write(state, 20, 2);
+
+	// Full register files and shaders with a compact constant lookup table
+	// must retain all earlier writes without duplicating overlaps or gaps.
+	std::array<unsigned, 468> full{};
+	uwp_rsx::visit_transform_writes(state, 468, std::array<unsigned, 0>{},
+		[&](unsigned dst, unsigned src) { assert(dst == src); ++full[dst]; });
+	for (unsigned i = 0; i < full.size(); ++i)
+		assert(full[i] == unsigned(i == 0 || i == 467 || (i >= 19 && i <= 23)));
+
+	const std::array<unsigned, 6> ids{2, 19, 20, 23, 24, 467};
+	std::array<unsigned, 6> compact{};
+	uwp_rsx::visit_transform_writes(state, 6, ids,
+		[&](unsigned dst, unsigned src) { compact[dst] += src; });
+	assert((compact == std::array<unsigned, 6>{0, 19, 20, 23, 0, 467}));
+	state = {};
+	uwp_rsx::record_transform_write(state, 468, 1);
+	uwp_rsx::record_transform_write(state, 10, 0);
+	assert(!state.transform_constants_data_changed && !state.additional_constants.any());
+	uwp_rsx::record_transform_write(state, 466, 4);
+	assert(state.patch_load_count == 2);
+	uwp_rsx::record_transform_write(state, 467, ~0u);
+	assert(state.additional_constants.count() == 1 && state.additional_constants[467]);
+}
+
+static void test_input_trace()
+{
+	uwp_rsx::input_trace trace;
+	std::array<std::uint8_t, 256> data{};
+	const auto bind = [&] { trace.bind(0x30308000, 256, 128, 1024, 4, 8, false); };
+	const auto get = [&] { trace.get(0x30310000, 256, data.data()); };
+	const auto& t = trace.targets[0];
+	trace.begin("BCUS98372");
+	bind();
+	assert(!trace.enabled && !t.binds);
+	trace.begin("BCUS98148");
+	trace.bind(0x30300000, 1280, 720, 5120, 4, 8, false);
+	trace.bind(0xffff8000, 256, 128, 1024, 4, 8, false);
+	trace.bind(0x30300000, 256, 128, 64, 4, 8, false);
+	assert(!t.binds);
+	bind();
+	get();
+	data.fill(32);
+	get();
+	data[0] = 255;
+	get();
+	assert(t.binds == 1 && t.reads == 3 && t.zero_samples == 1 && t.uniform_samples == 1);
+	trace.get(0x30307f80, 256, data.data());
+	trace.get(0x30327f80, 256, data.data());
+	trace.get(0x30310000, 64, data.data());
+	assert(t.reads == 3 && data[0] == 255);
+	for (unsigned i = 0; i < 65; ++i) trace.bind(0x10000000, 1280, 720, 5120, 4, 8, false);
+	get();
+	assert(t.reads == 3);
+	bind();
+	get();
+	assert(t.binds == 2 && t.reads == 4);
+	trace.bind(0x30308000, 256, 128, 1024, 4, 8, true);
+	get();
+	assert(trace.targets[1].reads == 1 && trace.targets[1].blit && t.reads == 4);
+	for (unsigned i = 0; i < 33; ++i) trace.bind(0x40000000 + i * 65536, 96, 64, 384, 4, 8, false);
+	assert(trace.dropped == 1);
+	trace.begin("BCUS98148");
+	get();
+	assert(!t.binds && !t.reads && !trace.targets[1].reads && !trace.dropped);
+
+	// Two tightly packed 36 KiB buffers share the first 64 KiB page.
+	constexpr unsigned base = 0x30500000u, bytes = 512 * 72, second = base + bytes;
+	constexpr unsigned local = 0xc0080000u;
+	const auto select = [&] { return trace.writeback(base, 128, 72, 512, 4, 8); };
+	const auto bind_small = [&](unsigned address) { trace.bind(address, 128, 72, 512, 4, 8, false); };
+	const auto& left = trace.targets[32];
+	const auto& right = trace.targets[33];
+	bind_small(base);
+	bind_small(second);
+	// A second thread can rebind the left buffer during the shared-page
+	// lookup. Simulate observing a publication one ahead of our clock.
+	trace.targets[32].last = trace.serial.load() + 1;
+	assert(trace.owner(base) == &left);
+	trace.targets[32].last = trace.serial.load() - 1;
+	assert(select() && left.protected_binds == 1 && !left.queued);
+	assert(trace.writeback(second, 128, 72, 512, 4, 8));
+	assert(trace.writeback(0x40000000u - bytes, 128, 72, 512, 4, 8));
+	assert(!trace.writeback(0x40000001u - bytes, 128, 72, 512, 4, 8));
+	assert(!trace.writeback(0, 128, 72, 512, 4, 8));
+	assert(!trace.writeback(0xffffffffu, 128, 72, 512, 4, 8));
+	assert(!trace.writeback(local, 128, 72, 512, 4, 8));
+	assert(!trace.writeback(local, 256, 128, 1024, 4, 8));
+	assert(!trace.writeback(local, 512, 256, 2048, 4, 8));
+	assert(!trace.writeback(base, 128, 71, 512, 4, 8));
+	assert(!trace.writeback(base, 128, 72, 1024, 4, 8));
+	assert(!trace.writeback(base, 128, 72, 512, 2, 8));
+	assert(!trace.writeback(base, 128, 72, 512, 4, 9));
+	trace.download(base, bytes, 512, false);
+	trace.download(second - 512, 512, 512, true);
+	trace.download(second - 512, 513, 512, true);
+	trace.download(base, 1, 2048, true);
+	trace.download(base, 0, 512, true);
+	trace.complete(base, bytes, 512);
+	trace.complete(base, bytes + 1, 512);
+	trace.get(base, 256, data.data());
+	trace.get(second, 256, data.data());
+	trace.read_fault(base, true, false);
+	trace.read_fault(base + 1, false, true);
+	trace.read_fault(second - 1, false, false);
+	trace.read_fault(second + bytes, true, false);
+	bind_small(base);
+	trace.read_fault(second, false, true);
+	trace.download(second, bytes, 512, false);
+	trace.complete(second, bytes, 512);
+	trace.bind(base, 128, 72, 512, 4, 8, true);
+	trace.read_fault(base, true, false);
+	trace.download(base, 512, 512, true);
+	trace.complete(base, 512, 512);
+	assert(left.spu_faults == 1 && left.ppu_faults == 1 && left.other_faults == 1);
+	assert(right.ppu_faults == 1 && !right.spu_faults && !right.other_faults);
+	assert(left.queued == 2 && left.tiled == 1 && left.flushed == 1 && left.reads == 1);
+	assert(right.queued == 1 && !right.tiled && right.flushed == 1 && right.reads == 1);
+	trace.bind(local, 256, 128, 1024, 4, 8, false);
+	trace.transfer(local, 1024, base);
+	trace.transfer(local, 128 * 1024 + 1, base);
+	trace.transfer(local, 4096, local);
+	trace.transfer(base, 4096, second);
+	assert(trace.copies_to_main == 2 && trace.matched_copies == 1 && t.transfer_reads == 1);
+	trace.begin("BCUS98372");
+	assert(!select() && !trace.enabled);
+	trace.begin("BCUS98148");
+	assert(select() && trace.enabled && !left.queued && !left.flushed && !left.protected_binds);
+	assert(!left.spu_faults && !left.ppu_faults && !left.other_faults && !trace.copies_to_main && !t.transfer_reads);
+	trace.begin("BCUS98148");
+	assert(select()); // Selection is independent of diagnostic capacity.
+	assert(trace.producer.binds == 1 && !trace.producer.aliases);
+	for (unsigned format : {4u, 5u})
+	{
+		assert(!trace.writeback(base, 128, 72, 512, 4, format));
+		assert(!trace.writeback(local, 128, 72, 512, 4, format));
+		assert(!trace.writeback(base, 128, 72, 1024, 4, format));
+		assert(!trace.writeback(base, 128, 72, 512, 2, format));
+	}
+	assert(trace.producer.binds == 1 && trace.producer.aliases == 2);
+	assert(!trace.writeback(base, 128, 72, 512, 4, 14)); // Other byte order
+	assert(!trace.writeback(base, 128, 72, 512, 4, 15));
+	assert(trace.producer.aliases == 2);
+	// Change write masks on the same framebuffer. Unrelated MRT writes,
+	// stale slots from a previous pass and depth-only draws do not count.
+	std::array<bool, 4> writable{};
+	const std::array<std::uint8_t, 4> slots{2, 1, 0, 3};
+	assert(!trace.writes_input(writable, slots, 2));
+	writable[0] = true;
+	assert(!trace.writes_input(writable, slots, 2));
+	writable[1] = true;
+	assert(!trace.writes_input(writable, slots, 1));
+	assert(trace.writes_input(writable, slots, 2));
+	writable[2] = true;
+	assert(trace.writes_input(writable, slots, 1));
+	assert(!trace.writes_input(writable, slots, 0));
+	trace.producer.lookup(false, true, 300); // Warm lookup
+	trace.producer.lookup(true, true, 200);
+	trace.producer.lookup(true, false, 500); // Pre-existing placeholder
+	trace.producer.lookup(true, true, 100);
+	assert(trace.producer.lookups == 4 && trace.producer.inline_ready == 2);
+	assert(trace.producer.unavailable == 1 && trace.producer.max_inline_us == 200);
+	trace.begin("BCUS98372");
+	assert(!trace.producer.binds && !trace.producer.lookups && !trace.producer.max_inline_us);
+	assert(!trace.writeback(base, 128, 72, 512, 4, 4));
+	assert(!trace.producer.aliases);
+	trace.transfer(local, 1024, base);
+	assert(!select() && !trace.enabled && !trace.copies_to_main);
+}
+
+static void test_texture_protection()
+{
+	using watch = uwp_rsx::texture_upload_watch;
+	using reason = watch::reason;
+	constexpr auto mask = watch::classify(true, 1, 1024, 1024, 1u << 20, true, false);
+	constexpr auto rewrite = watch::classify(true, 1, 512, 512, 1u << 20, false, true);
+	static_assert(mask == reason::mask && rewrite == reason::rewrite);
+	static_assert(watch::classify(true, 1, 512, 512, 1u << 20, false, false) == reason::ordinary);
+	static_assert(watch::classify(false, 1, 128, 128, 16384, true, true) == reason::ordinary);
+	static_assert(watch::classify(true, 2, 128, 128, 20480, true, true) == reason::ordinary);
+	static_assert(watch::classify(true, 1, 1025, 128, 131200, true, true) == reason::ordinary);
+	static_assert(watch::classify(true, 1, 128, 1025, 131200, true, true) == reason::ordinary);
+	static_assert(watch::classify(true, 1, 512, 512, (1u << 20) + 1, true, true) == reason::ordinary);
+	static_assert(watch::classify(true, 1, 64, 64, 4095, true, true) == reason::ordinary);
+	static_assert(watch::classify(true, 1, 64, 64, 4096, true, false) == reason::mask);
+
+	uwp_rsx::texture_protection p;
+	unsigned searches = 0, writes = 0;
+	std::vector<unsigned> queue{1, 2, 3, 4};
+	const auto apply = [&](unsigned count)
+	{
+		return p.try_read_only([&] { ++searches; return count; },
+			[&](unsigned prefix)
+			{
+				assert(prefix == 3 && !writes);
+				queue.erase(queue.begin(), queue.begin() + prefix);
+			},
+			[&] { assert(queue.size() == 1 && queue.front() == 4); ++writes; });
+	};
+	{
+		const watch first_bind(mask);
+		assert(!apply(3) && !searches);
+	}
+	p.begin("BCUS98148");
+	assert(!apply(3) && !searches);
+	{
+		const watch first_bind(mask);
+		// A concurrent unrelated protection must not inherit this hint.
+		std::thread other([&] { assert(!apply(3)); });
+		other.join();
+		assert(!searches && apply(3));
+		{
+			const watch nested(reason::ordinary);
+			assert(!apply(0));
+		}
+		assert(apply(0));
+	}
+	assert(!apply(0));
+	{
+		const watch dirty(rewrite);
+		assert(apply(0));
+	}
+	assert(p.immediate == 3 && p.conflicts == 1 && p.masks == 2 && p.rewrites == 1);
+	assert(searches == 3 && writes == 3);
+	assert(p.end() && !p.end());
+
+	// Preserve LBP2's earlier behavior even with no hint. No state carries
+	// into an unrelated title on the next boot.
+	p.begin("BCUS98372");
+	assert(!p.immediate && !p.conflicts && !p.masks && !p.rewrites);
+	searches = writes = 0;
+	queue = {1, 2, 3, 4};
+	assert(apply(3) && apply(0));
+	assert(p.immediate == 2 && p.conflicts == 1 && searches == 2 && writes == 2);
+	p.begin("OTHER");
+	assert(!apply(0) && !p.immediate && !p.conflicts && searches == 2 && writes == 2);
+	const watch first_bind(mask);
+	assert(apply(0) && p.masks == 1);
+	assert(p.end() && !apply(0) && searches == 3);
+}
+
+static void test_color_rebind()
+{
+	enum class format { argb, xrgb_one, xrgb_zero, other };
+	struct mapping { unsigned a; };
+	struct target
+	{
+		struct { int format = 0; } info;
+		mapping native_component_map{2};
+		format guest = format::argb;
+		unsigned sample_count = 1, updates = 0, pixel = 0x46801234;
+		unsigned samples() const { return sample_count; }
+		format get_surface_color_format() const { return guest; }
+		void set_format(format next) { guest = next; }
+		void set_native_component_layout(mapping next) { native_component_map = next; ++updates; }
+	} image;
+	const auto layout = [](format f)
+	{
+		return std::pair{f == format::other ? 1 : 0,
+			mapping{f == format::argb ? 2u : f == format::xrgb_one ? 1u : 0u}};
+	};
+	const auto bind = [&](format next) { return uwp_rsx::rebind_color_alias(image, next, layout); };
+	assert(!bind(format::argb) && !bind(format::other));
+	assert(bind(format::xrgb_one) && image.native_component_map.a == 1);
+	assert(!bind(format::xrgb_one));
+	assert(bind(format::xrgb_zero) && !image.native_component_map.a);
+	assert(bind(format::argb) && image.native_component_map.a == 2);
+	image.sample_count = 4;
+	assert(!bind(format::xrgb_one));
+	assert(image.updates == 3 && image.guest == format::argb && image.pixel == 0x46801234);
+
+	struct descriptor { unsigned ref_address; } old_view{42}, other{52};
+	std::array<descriptor*, 16> slots{};
+	slots[1] = slots[15] = &old_view;
+	slots[2] = &other;
+	assert(uwp_rsx::color_alias_units(slots, 42) == 0x8002);
+	assert(!uwp_rsx::color_alias_units(slots, 100));
+}
+
+static void test_hud_streams()
+{
+	// Simulate a weak hit with a stable anchor but a different atlas UV.
+	struct range { unsigned uv; };
+	struct weak_cache
+	{
+		range old{12};
+		virtual const range* find_vertex_range(std::uint32_t address, std::uint32_t)
+		{
+			return address == 0x1000 ? &old : nullptr;
+		}
+		virtual ~weak_cache() = default;
+	};
+	using streams = uwp_rsx::hud_streams;
+	uwp_rsx::reflection_sampling r{};
+	auto& hud = r.hud;
+	uwp_rsx::hud_vertex_cache<weak_cache, range> cache(hud);
+	static_assert(!streams::supports("BCUS98372"));
+	{
+		r.begin("BCUS98148", true, 100);
+		assert(hud.enabled && !hud.candidate && !hud.refreshed && !hud.draws);
+		hud.draw(true, 8, true, false, true);
+		assert(hud.candidate && hud.prioritize && !hud.queue_only && hud.draws == 1);
+		cache.old.uv = 12;
+		const auto* cached = cache.find_vertex_range(0x1000, 128);
+		const unsigned current_uv = cached ? cached->uv : 24;
+		assert(current_uv == 24 && hud.refreshed == 1 && hud.refreshed_bytes == 128);
+		assert(!cache.find_vertex_range(0x1000, streams::max_bytes));
+		assert(cache.find_vertex_range(0x1000, streams::max_bytes + 1));
+		assert(!cache.find_vertex_range(0x2000, 128));
+		assert(hud.refreshed == 2 && hud.refreshed_bytes == 128 + streams::max_bytes);
+
+		// State transitions do not require a different shader.
+		hud.draw(true, 8, true, true, true);
+		assert(cache.find_vertex_range(0x1000, 128));
+		hud.draw(true, 8, false, false, true);
+		assert(cache.find_vertex_range(0x1000, 128));
+		hud.draw(false, 8, true, false, true);
+		assert(cache.find_vertex_range(0x1000, 128));
+		hud.draw(true, 8, true, false, false);
+		assert(cache.find_vertex_range(0x1000, 128));
+		hud.draw(true, 9, true, false, true);
+		assert(cache.find_vertex_range(0x1000, 128));
+		hud.draw(true, 0, true, false, true);
+		assert(cache.find_vertex_range(0x1000, 128));
+		assert(hud.refreshed == 2 && hud.draws == 1);
+	}
+	// LBP2 uses the same draw shape only for priority. The normal
+	// vertex cache must still hit even when a menu pipeline is absent.
+	r.begin("BCUS98372", true, 100);
+	assert(hud.queue_only && !hud.enabled && !hud.candidate && !hud.prioritize);
+	for (unsigned bit = 0; bit < 16; ++bit)
+	{
+		hud.draw(true, 1u << bit, true, false, true);
+		assert(hud.prioritize && !hud.candidate && cache.find_vertex_range(0x1000, 128));
+		hud.draw(true, 1u << bit, true, true, true);
+		assert(!hud.prioritize);
+	}
+	static_assert(!streams::matches(true, 0, true, false, true));
+	static_assert(!streams::matches(true, 9, true, false, true));
+	static_assert(!streams::matches(false, 8, true, false, true));
+	static_assert(!streams::matches(true, 8, false, false, true));
+	static_assert(!streams::matches(true, 8, true, false, false));
+	hud.draw(true, 8, true, false, true);
+	assert(hud.prioritize && hud.draws == 17 && !hud.refreshed && !hud.refreshed_bytes);
+	r.begin("BCUS98245", true, 100);
+	assert(!hud.queue_only && !hud.prioritize);
+	hud.draw(true, 8, true, false, true);
+	assert(!hud.enabled && !hud.prioritize && !hud.draws && !hud.refreshed && !hud.refreshed_bytes);
+	assert(cache.find_vertex_range(0x1000, 128));
+}
+
+static void test_pipeline_store()
+{
+	using uwp_shader::compatible_pass;
+	constexpr auto color = 0x1002cull;
+	constexpr auto depth = 0x17e00ull;
+	// Every combination of general and optimal layouts must match. The
+	// number of targets and the depth format are always significant.
+	for (unsigned colors = 0; colors <= 4; ++colors)
+	for (unsigned ds = 0; ds < 2; ++ds)
+	{
+		auto key = (colors ? color : 0ull) | (ds ? depth : 0ull);
+		for (unsigned i = 0; i < colors + ds; ++i)
+			key |= (i == colors ? 3ull : 2ull) << (22 + 3 * i);
+
+		for (unsigned mask = 0; mask < (1u << (colors + ds)); ++mask)
+		{
+			auto other = key;
+			for (unsigned i = 0; i < colors + ds; ++i)
+				if (mask & (1u << i))
+					other -= (i == colors ? 2ull : 1ull) << (22 + 3 * i);
+			assert(compatible_pass(other, colors) == key);
+			for (const auto flag : { 1ull << 37, 1ull << 42, 1ull << 63 })
+				assert(compatible_pass(other | flag, colors) == (other | flag));
+			assert(compatible_pass(other, colors + 1) == other);
+			if (colors) assert(compatible_pass(other, colors - 1) == other);
+		}
+	}
+	constexpr auto feedback = color | (4ull << 22) | (1ull << 25);
+	static_assert(compatible_pass(feedback, 2) == feedback);
+	static_assert(compatible_pass(0, 256) == 0);
+	constexpr auto general = 1ull << 22;
+	for (unsigned samples : {1, 2, 4, 8})
+	for (unsigned format = 1; format <= 255; ++format)
+	{
+		const auto bits = (samples << 16) | format;
+		assert(compatible_pass(bits | general, 1) == (bits | (2ull << 22)));
+	}
+	static_assert(compatible_pass(0x10000ull | general, 1) == (0x10000ull | general));
+	static_assert(compatible_pass(0x3002cull | general, 1) == (0x3002cull | general));
+	struct record
+	{
+		std::uint64_t vertex_program_hash{}, fragment_program_hash{}, pipeline_storage_hash{}, extra{};
+	};
+	uwp_shader::recent_descriptors<record> files;
+	const record a{1, 2, 3, 4};
+	assert(!files.matches(a));
+	files.remember(a);
+	for (unsigned i = 0; i < 15; ++i) assert(files.matches(a));
+	assert(!files.matches(a));
+	files.remember(a);
+	assert(!files.matches(record{1, 2, 3, 5})); // same bucket and hashes, different data
+	assert(!files.matches(a));
+	std::array<std::thread, 6> writers;
+	for (unsigned i = 0; i < writers.size(); ++i)
+		writers[i] = std::thread([&, i]
+		{
+			for (unsigned j = 0; j < 100; ++j)
+			{
+				files.remember(record{1, 2, 3, i});
+				assert(!files.matches(record{1, 2, 3, 7}));
+			}
+		});
+	for (auto& worker : writers) worker.join();
+}
+
+static void test_scene_queue()
+{
+	static_assert(uwp_work::draw_hash(3, 4, 0, 0, 0, 0, 1) != uwp_work::draw_hash(4, 3, 0, 0, 0, 0, 1));
+	uwp_work::draw_queue<unsigned> q;
+	std::array<uwp_work::demand, 80> signals;
+	for (unsigned i = 0; i < signals.size(); ++i)
+	{
+		signals[i] = std::make_shared<uwp_work::draw_demand>(0);
+		q.push(signals[i], i);
+	}
+	// New requests can raise the priority of work already in line.
+	for (unsigned i : {20u, 56u, 18u})
+	{
+		signals[i]->hits = 20;
+		assert(*q.take() == i);
+	}
+	signals[28]->hits = 100;
+	signals[79]->hits = 200; // outside the old 64-entry scan
+	assert(*q.take() == 0);
+	assert(*q.take() == 79);
+	++signals[70]->hits; // recently requested beats stale high demand
+	assert(*q.take() == 70);
+	assert(*q.take() == 28);
+	assert(*q.take() == 1);
+	q.clear();
+	assert(!q.take());
+
+	// One worker noticing a batch of visible materials must not consume
+	// its siblings' priority. Four claims ago the scene changed entirely.
+	for (unsigned i = 0; i < signals.size(); ++i)
+	{
+		signals[i]->hits = (i >= 10 && i <= 18) ? 1000 - i : 0;
+		q.push(signals[i], i);
+	}
+	for (const auto i : {10u, 11u, 12u, 0u})
+		assert(*q.take() == i);
+	signals[77]->hits = 7;
+	signals[78]->hits = 6;
+	signals[79]->hits = 5;
+	for (const auto i : {77u, 78u, 79u, 1u})
+		assert(*q.take() == i);
+	// Cold jobs can still finish in arrival order. Hits from the
+	// previous scene no longer give them permanent priority.
+	assert(*q.take() == 2);
+	q.clear();
+
+	// More than 256 pending jobs formerly left a permanently unscanned
+	// middle. A hot job there must be noticed without draining either end.
+	for (unsigned i = 0; i < 512; ++i)
+		q.push(std::make_shared<uwp_work::draw_demand>(i == 224), i);
+	std::array<bool, 512> taken{};
+	for (unsigned i = 0; i < taken.size(); ++i)
+	{
+		auto job = q.take();
+		assert(job && !taken.at(*job));
+		taken[*job] = true;
+		if (i == 2) assert(taken[224]);
+	}
+	assert(!q.take() && q.clear().deep == 1);
+
+	// One claim per token, including while new work enters the queue.
+	std::array<std::atomic<unsigned>, 512> seen{};
+	std::atomic<unsigned> ready{};
+	std::array<std::thread, 4> consumers;
+	for (auto& worker : consumers)
+	{
+		worker = std::thread([&]
+		{
+			for (unsigned i = 0; i < 128; ++i)
+			{
+				auto tokens = ready.load();
+				while (!tokens || !ready.compare_exchange_weak(tokens, tokens - 1))
+					tokens = ready.load();
+				auto job = q.take();
+				assert(job && *job < seen.size());
+				++seen[*job];
+			}
+		});
+	}
+	for (unsigned i = 0; i < seen.size(); ++i)
+	{
+		q.push(signals[i % signals.size()], i);
+		++signals[(i + 11) % signals.size()]->hits;
+		++ready;
+	}
+	for (auto& worker : consumers) worker.join();
+	for (const auto& item : seen) assert(item == 1);
+	assert(!ready && !q.take());
+
+	static_assert(uwp_work::assist(0, 0) && uwp_work::assist(1, 0));
+	static_assert(!uwp_work::assist(2, 959) && uwp_work::assist(2, 960));
+	static_assert(!uwp_work::assist(3, 1151) && uwp_work::assist(3, 1152));
+	static_assert(!uwp_work::assist(uwp_work::private_lane, 4000));
+	static_assert(!uwp_work::assist(4, 1279) && uwp_work::assist(4, 1280));
+	static_assert(!uwp_work::assist(5, 1407) && uwp_work::assist(5, 1408));
+	static_assert(!uwp_work::assist(4, 4096, true) && !uwp_work::assist(5, 4096, true));
+	static_assert(uwp_work::draw_lanes == 8 && uwp_work::private_lane >= uwp_work::draw_lanes);
+	static_assert(uwp_work::shared_pool(true, 2, 8) && !uwp_work::shared_pool(false, 2, 8));
+	static_assert(!uwp_work::shared_pool(true, 2, 7) && !uwp_work::shared_pool(true, 8, 8));
+	static_assert(!uwp_work::assist(6, 1791) && uwp_work::assist(6, 1792));
+	static_assert(!uwp_work::assist(6, 4096, true));
+	static_assert(!uwp_work::assist(7, 2047) && uwp_work::assist(7, 2048));
+	static_assert(!uwp_work::assist(7, 4096, true));
+	static_assert(uwp_work::assist(4, 1301) && !uwp_work::assist(5, 1301) &&
+		!uwp_work::assist(6, 1301) && !uwp_work::assist(7, 1301));
+	static_assert(uwp_work::assist_delay(6, 1792, false, false, true) == 0);
+	static_assert(uwp_work::assist_delay(6, 1792, false, true, true) == 16'000);
+	static_assert(uwp_work::assist_delay(6, 1792, true, true, true) == 500'000);
+	static_assert(uwp_work::assist_delay(5, 1407, false, true, true) == 500'000);
+	static_assert(uwp_work::assist_delay(5, 1408, false, true, false) == 500'000);
+	static_assert(uwp_work::assist_delay(3, 1152, true, true, true) == 0);
+
+	// Simulate an LBP1 scene change. A repeat HUD miss should get ahead
+	// of a handful of scenery misses without displacing a whole model.
+	std::array<uwp_work::demand, 143> cold;
+	for (unsigned i = 0; i < cold.size(); ++i)
+	{
+		cold[i] = std::make_shared<uwp_work::draw_demand>(0);
+		q.submit(i % 4, 1, cold[i], i);
+	}
+	cold[100]->hits += 4 * uwp_work::miss_weight(false);
+	cold[140]->hits += 20 * uwp_work::miss_weight(false);
+	cold[142]->hits += uwp_work::miss_weight(true);
+	assert(*q.take(6, 1000) == 140);
+	assert(*q.take(6, 1001) == 142);
+	assert(*q.take(6, 1002) == 100);
+	cold[141]->hits += uwp_work::miss_weight(true);
+	assert(*q.take(6, 1003) == 0); // oldest job still gets its turn
+	assert(*q.take(6, 1004) == 141);
+	while (q.take(6, 1005)) {}
+	assert(q.pending() == 15 && q.clear().cold_claims == 128);
+	for (unsigned i = 0; i < 12; ++i)
+		q.submit(0, 0, std::make_shared<uwp_work::draw_demand>(0), i);
+	assert(*q.take(5) == 0 && !q.take(5));
+	for (unsigned i = 1; i <= 6; ++i) assert(*q.take(4) == i);
+	assert(!q.take(4) && q.pending() == 5);
+	for (unsigned i = 7; i < 12; ++i) assert(*q.take(1) == i);
+	assert(!q.take());
+	q.clear();
+
+	uwp_work::draw_priority priority;
+	priority.select(1, 100, 100, 120'000, 500'000);
+	assert(!priority.normal);
+	priority.select(0, 2, 100, 120'000, 500'000);
+	assert(!priority.normal);
+	priority.select(0, 3, 1, 120'000, 500'000);
+	assert(!priority.normal);
+	priority.select(0, 3, 2, 33'332, 500'000);
+	assert(!priority.normal);
+	priority.select(0, 3, 2, 33'333, 500'000);
+	assert(priority.normal);
+	priority.finished(1'500'000);
+	priority.select(0, 16, 4, 200'000, 1'500'001);
+	assert(!priority.normal);
+	priority.select(0, 16, 4, 200'000, 1'849'999);
+	assert(!priority.normal);
+	priority.select(0, 16, 4, 200'000, 1'850'000);
+	assert(priority.normal);
+	priority.finished(3'000'000);
+	priority.select(0, 16, 4, 200'000, 6'000'000);
+	assert(!priority.normal); // even a long pause cannot promote two in a row
+
+	// Model the captured 192-job backlog with no further submissions.
+	// No helper was assigned work, but both can claim directly, including
+	// a recently requested job from the end of the queue.
+	auto& shared = uwp_work::shared_draws<unsigned>;
+	std::array<uwp_work::demand, 192> requests;
+	for (unsigned i = 0; i < requests.size(); ++i)
+	{
+		requests[i] = std::make_shared<uwp_work::draw_demand>(0);
+		shared.submit(i % 2, i, requests[i], i);
+	}
+	assert(shared.pending() == 192 && shared.assigned(0) == 96 && shared.assigned(1) == 96);
+	assert(!shared.assigned(2) && !shared.assigned(3));
+	++requests[191]->hits;
+	assert(*shared.take(2, 400) == 191);
+	++requests[100]->hits;
+	assert(*shared.take(3, 500) == 100);
+	assert(shared.assigned(0) == 95 && shared.assigned(1) == 95);
+	std::array<std::atomic<unsigned>, 192> claimed{};
+	++claimed[191];
+	++claimed[100];
+	std::array<std::thread, uwp_work::draw_lanes> lanes;
+	for (unsigned lane = 0; lane < lanes.size(); ++lane)
+		lanes[lane] = std::thread([&, lane]
+		{
+			while (auto job = shared.take(lane, 1000))
+				++claimed.at(*job);
+		});
+	for (auto& worker : lanes) worker.join();
+	for (const auto& count : claimed) assert(count == 1);
+	for (unsigned i = 0; i < lanes.size(); ++i) assert(!shared.assigned(i));
+	assert(!shared.pending());
+	const auto stats = shared.clear();
+	assert(stats.peak == 192 && stats.claimed == 192 && stats.deep == 2);
+	assert(stats.longest_us == 1000 && stats.helpers >= 2);
+
+	// Bursts above the bounded scan length still see both ends. An
+	// abandoned session cannot leave a ticket or callback for the next.
+	for (unsigned i = 0; i < 400; ++i)
+		shared.submit(1, 0, std::make_shared<uwp_work::draw_demand>(i == 399), i);
+	assert(*shared.take(0, 1) == 399);
+	shared.clear();
+	assert(!shared.take() && !shared.assigned(1) && !shared.pending());
+	assert(!shared.clear().claimed);
+}
+
+static void test_persistent_scene()
+{
+	using namespace uwp_work;
+	scene_promotions = 0;
+	// A draw seen 128 times in one frame has not yet persisted. A
+	// once-per-frame material has, including over an unsigned wrap.
+	scene_frame = UINT32_MAX;
+	draw_demand sample;
+	for (unsigned i = 0; i < 128; ++i) sample.observe(false);
+	assert(!sample.persistent(UINT32_MAX));
+	scene_frame = 0;
+	sample.observe(false);
+	assert(sample.persistent(0) && sample.persistent(1) && !sample.persistent(2));
+	scene_frame = 2;
+	sample.observe(true);
+	assert(!sample.persistent(2) && sample.hits == 137);
+
+	// A scene transition queues a burst of one-frame variants followed
+	// by three materials that are still missing on the next frame.
+	// Manual lanes retain the old policy. In either order all 91 jobs
+	// must finish once, and every fourth turn must take the oldest.
+	for (const unsigned lane : {private_lane, 0u})
+	{
+		draw_queue<unsigned> queue;
+		std::array<demand, 91> records;
+		std::array<bool, 91> done{};
+		for (unsigned i = 0; i < records.size(); ++i)
+		{
+			records[i] = std::make_shared<draw_demand>();
+			queue.submit(lane, 1, records[i], i);
+			if (i < 88)
+				for (unsigned n = 0; n < 64; ++n) records[i]->observe(false);
+		}
+		++scene_frame;
+		for (unsigned i = 88; i < 91; ++i) records[i]->observe(i == 90);
+		unsigned first_wave = 0;
+		for (unsigned n = 1; n <= records.size(); ++n)
+		{
+			const auto job = queue.take(lane, 2);
+			assert(job && !done.at(*job));
+			if (n % 4 == 0)
+				for (unsigned i = 0; i < *job; ++i) assert(done[i]);
+			if (n <= 6 && *job >= 88) ++first_wave;
+			if (lane == 0 && n == 1) assert(*job == 90); // HUD weight remains active
+			done[*job] = true;
+		}
+		assert(!queue.pending() && queue.clear().claimed == records.size());
+		assert(first_wave == (lane == 0 ? 3u : 0u));
+		assert(scene_promotions == first_wave);
+	}
+
+	// Across a change of scene, the old streak no longer outranks
+	// material demand from the newly visible scene.
+	draw_queue<unsigned> queue;
+	auto old = std::make_shared<draw_demand>();
+	auto next = std::make_shared<draw_demand>();
+	queue.submit(1, 1, old, 0);
+	queue.submit(1, 1, next, 1);
+	++scene_frame;
+	old->observe(false);
+	scene_frame += 2;
+	next->observe(false);
+	next->observe(false);
+	assert(*queue.take(0) == 1 && *queue.take(0) == 0);
+
+	record_ready(1, 110);
+	record_ready(3, 80);
+	record_ready(30, 20);
+	assert(scene_ready_us.exchange(0) == 109);
+	record_ready(2, UINT64_MAX);
+	assert(scene_ready_us.exchange(0) == UINT32_MAX);
+}
+
+static void test_busy_scenes()
+{
+	uwp_graphics::scheduler s{};
+	auto frame = [&](unsigned now, unsigned idle, unsigned draws, bool enabled = true)
+	{
+		s.current.draws = draws;
+		s.observe_submission(now, idle);
+		s.next_frame(enabled, false);
+		return s.active();
+	};
+	assert(!frame(1, 0, 900));
+	assert(!frame(50'001, 0, 900)); // isolated slow frame
+	assert(!frame(115'001, 44'000, 900)); // producer idle
+	assert(!frame(175'001, 44'000, 50)); // too few draws
+	assert(!frame(400'001, 44'000, 900)); // pause
+	assert(!frame(460'001, 43'000, 900)); // counter reset
+	assert(!frame(520'001, 44'000, 900));
+	assert(frame(580'001, 45'000, 900));
+	assert(frame(613'334, 45'000, 900));
+	assert(frame(646'667, 45'000, 900));
+	assert(!frame(680'000, 45'000, 900));
+	assert(!frame(730'000, 45'000, 900, false));
+	assert(!frame(780'000, 45'000, 900, false));
+}
+
+static void test_pipeline_burst()
+{
+	uwp_rsx::reflection_sampling r{};
+	r.begin("BCUS98148", true, 100);
+	auto& jobs = r.pipelines;
+	std::array<unsigned, 8> queue{};
+	const auto load = [&](unsigned i) { return queue.at(i); };
+
+	// A quiet scene, a manual limit or a smaller pool cannot recruit spares.
+	queue = {3, 1};
+	assert(jobs.select(0, 2, 8, true, load) == 1);
+	queue = {2, 3};
+	assert(jobs.select(0, 2, 8, false, load) == 0);
+	assert(jobs.select(0, 2, 7, true, load) == 0);
+	assert(jobs.select(0, 1, 8, true, load) == 0);
+	assert(!jobs.spare_jobs);
+	assert(jobs.select(0, 2, 8, true, load) == 2);
+	queue[2] = 1;
+	assert(jobs.select(0, 2, 8, true, load) == 3);
+	assert(jobs.spare_jobs == 2 && jobs.peak_outstanding == 6);
+	queue[4] = queue[5] = 1;
+	jobs.select(0, 2, 8, true, load);
+	assert(jobs.peak_outstanding == 8);
+	queue[6] = queue[7] = 1;
+	jobs.select(0, 2, 8, true, load);
+	assert(jobs.peak_outstanding == 10);
+	// A manual selection or undersized pool cannot read borrowed slots.
+	auto limited = [](unsigned i) { assert(i < 2); return i; };
+	assert(jobs.select(0, 2, 7, true, limited) == 0);
+	assert(jobs.select(0, 2, 8, false, limited) == 0);
+
+	// Model the 89-job first scene with no completions between submissions.
+	queue = {};
+	r.begin("BCUS98148", true, 100);
+	for (unsigned n = 0; n < 89; ++n)
+	{
+		const unsigned index = jobs.select(n, 2, 8, true, load);
+		assert(index < (n < 4 ? 2u : 4u));
+		++queue.at(index);
+	}
+	assert(jobs.requests == 89 && jobs.peak_outstanding == 88);
+	for (unsigned i = 0; i < 4; ++i)
+		assert(queue[i] >= 22 && queue[i] <= 23);
+	queue = {0, 1, 4, 3};
+	assert(jobs.select(3, 2, 8, true, load) == 0);
+
+	// A new title must not inherit either the mode or its counters.
+	jobs.skipped[1] = jobs.skipped_other = 17;
+	r.begin("BCUS98372", true, 100);
+	assert(!r.enabled && !r.pair.wide && !jobs.requests && !jobs.spare_jobs &&
+		!jobs.peak_outstanding && !jobs.skipped[1] && !jobs.skipped_other);
+	queue = {2, 3};
+	{
+		uwp_work::optimizer_wait pressure;
+		pressure.begin();
+		assert(jobs.select(0, 2, 8, true, load) == 0 && !jobs.spare_jobs);
+		jobs.free_mib = 959;
+		assert(jobs.select(0, 2, 8, true, load) == 0 && jobs.peak_outstanding == 5);
+		jobs.free_mib = 960;
+		queue = {1, 1};
+		assert(jobs.select(0, 2, 8, true, load) == 2);
+		queue = {3, 3, 2, 0};
+		assert(jobs.select(0, 2, 8, true, load) == 0);
+		jobs.free_mib = 1152;
+		assert(jobs.select(0, 2, 8, true, load) == 3);
+		queue = {3, 3, 2, 2};
+		assert(jobs.select(0, 2, 8, true, load) < 2);
+		assert(jobs.select(0, 2, 8, false, load) < 2);
+		queue = {};
+		jobs.free_mib = 1000;
+		for (unsigned i = 0; i < 60; ++i)
+			++queue.at(jobs.select(i, 2, 8, true, load));
+		assert(queue[0] == 27 && queue[1] == 27 && queue[2] == 6 && queue[3] == 0);
+		queue = {2, 3};
+		jobs = {};
+	}
+	assert(jobs.select(0, 2, 8, true, load) == 2 && jobs.spare_jobs == 1);
+}
+
+static void test_sample_pairs()
+{
+	using pair = uwp_rsx::sample_pair;
+	uwp_rsx::reflection_sampling r{};
+	r.begin("BCUS98148", true, 100);
+	auto& p = r.pair;
+	p.bind(r.enabled, true, 1280, 720);
+	assert(p.candidate && !p.wide && !p.draw(1, true));
+	assert(p.masks[1] == 1 && p.alpha_coverage == 1);
+	p.requested = true;
+	p.bind(r.enabled, false, 1280, 720);
+	assert(!p.wide && !p.draw(2, false));
+	p.bind(r.enabled, true, 640, 360);
+	assert(!p.wide);
+	p.bind(r.enabled, true, 1280, 720);
+	assert(p.wide && !r.direct_grid(false, 1, 0, 0, 2560, 720, 2560, 720));
+	assert(r.copy_color(true, 1, 1, 4, 0, 0, 2560, 720));
+	assert(!r.copy_color(false, 1, 1, 4, 0, 0, 2560, 720));
+
+	// Execute both one-lane passes, a zero mask and an unmasked draw.
+	std::array<unsigned, 2560> row{};
+	for (unsigned mask : {0xffffu, 0x5555u, 0xaaaau, 0u})
+	{
+		const auto ctrl = p.draw(mask, false);
+		assert((ctrl & pair::active) && !(ctrl & ~pair::bits));
+		const unsigned lanes = pair::lanes(ctrl);
+		assert(lanes == (mask & 3u));
+		for (unsigned x = 0; x < row.size(); ++x)
+		{
+			const float frag = x + 0.5f;
+			const float guest_x = frag - 0.5f * frag;
+			assert(guest_x == (x / 2) + ((x & 1) ? 0.75f : 0.25f));
+			if (lanes == 3 || (lanes && (x & 1u) == lanes - 1u))
+				row[x] = mask;
+		}
+		if (lanes == 3) assert(row.front() == mask && row.back() == mask);
+	}
+	for (unsigned x = 0; x < row.size(); ++x)
+		assert(row[x] == ((x & 1) ? 0xaaaau : 0x5555u));
+	p.bind(r.enabled, false, 1280, 720);
+	assert(!p.wide && !p.draw(1, true));
+	r.begin("BCUS98245", true, 100);
+	assert(!r.enabled && !p.requested && !p.targets);
+}
+
+static void test_lbp2_mlaa_alternates()
+{
+	using namespace uwp_spu_images;
+	struct segment { unsigned p_type, p_vaddr, p_filesz, p_memsz, p_offset, p_flags; };
+	struct synthetic_elf
+	{
+		struct
+		{
+			unsigned e_ehsize = 52, e_phoff = 52, e_phentsize = 32, e_phnum = 2;
+			unsigned e_shoff = 0, e_shentsize = 40, e_shnum = 0;
+		} header;
+		// Deliberately differ from the original program's file and LS offsets.
+		std::array<segment, 2> progs{{
+			{1, 0x3200, 0x600, 0x640, 0x200, 5},
+			{1, 0x4000, 0x100, 0x100, 0x800, 6}
+		}};
+	};
+	constexpr std::string_view serial = "BCUS98372";
+	constexpr std::string_view title = "Disable SPU MLAA - LittleBigPlanet 2 (01)";
+	constexpr std::string_view early = "SPU-976d2128f08c362731413b75c934101b76c3d73b";
+	constexpr std::string_view shared = "SPU-702d0205a89d445d15dc0f96548546c4e2e7a59f";
+	const std::vector<std::uint8_t> blank(0x900, 0xcc);
+	for (auto id : {early, shared})
+	{
+		const auto* recipe = alternate_for(id, serial);
+		assert(recipe && recipe->number == (id == early ? 8u : 10u));
+		assert(managed_key(id, serial, title));
+		assert(managed_key("BCUS98372-" + std::string(id), serial));
+		assert(!managed_key("BCUS98362-" + std::string(id), serial));
+		assert(!managed_key(id, serial, title, true));
+		assert(!managed_key(id, serial, "My custom patch"));
+		assert(!managed_key(id, "BCUS98362", title));
+		auto image = blank;
+		const synthetic_elf elf{};
+		std::vector<std::uint32_t> applied;
+		auto different = std::string(id);
+		different.back() = '0';
+		assert(apply_alternate(different, serial, image, elf, false, applied) == result::absent);
+		assert(apply_alternate(id.substr(0, 12), serial, image, elf, false, applied) == result::absent);
+		for (const auto other : {"", "BCUS98148", "BCUS98245", "BCUS98362", "BCUS98372X"})
+			assert(apply_alternate(id, other, image, elf, false, applied) == result::absent);
+		assert(apply_alternate(id, serial, image, elf, true, applied) == result::restored);
+		assert(applied.empty() && image == blank);
+		applied.push_back(0x1234);
+		assert(apply_alternate(id, serial, image, elf, false, applied) == result::rejected);
+		assert(applied == std::vector<std::uint32_t>{0x1234} && image == blank);
+		applied.clear();
+		const auto reject = [&](auto change)
+		{
+			auto copy = elf;
+			change(copy);
+			assert(apply_alternate(id, serial, image, copy, false, applied) == result::rejected);
+			assert(applied.empty() && image == blank);
+		};
+		reject([](auto& e) { e.progs[0].p_type = 4; });
+		reject([](auto& e) { e.progs[0].p_flags = 4; });
+		reject([](auto& e) { e.progs[0].p_vaddr = 0xfffffffcu; });
+		reject([](auto& e) { e.progs[0].p_offset = 0xfffffffcu; });
+		reject([](auto& e) { e.progs[0].p_offset += 2; });
+		reject([](auto& e) { e.progs[0].p_vaddr = 0x3400; });
+		reject([](auto& e) { e.progs[0].p_memsz = 0x500; });
+		reject([](auto& e) { e.progs[0].p_filesz = 0x300; }); // second word file-backed, first in BSS
+		reject([](auto& e) { e.progs[1] = e.progs[0]; });
+		reject([](auto& e) { e.progs[1].p_vaddr = 0x3600; });
+		reject([](auto& e) { e.progs[1].p_offset = 0x600; });
+		reject([](auto& e) { e.header.e_phoff = 0x400; });
+		reject([](auto& e) { e.header.e_shoff = 0x600; e.header.e_shnum = 1; });
+		assert(apply_alternate(id, serial, std::span(image).first(0x7ff), elf, false, applied) == result::rejected);
+		assert(applied.empty() && image == blank);
+		const auto state = apply_alternate(id, serial, image, elf, false, applied);
+		assert(state == result::fast);
+		auto expected = blank;
+		const std::uint8_t first[]{0x40, 0x80, 0, static_cast<std::uint8_t>(id == early ? 29 : 28)};
+		const std::uint8_t second[]{0x40, 0x80, 0, 5};
+		const auto v1 = id == early ? 0x36d4u : 0x36bcu;
+		const auto v2 = id == early ? 0x33d0u : 0x33c0u;
+		std::copy_n(first, 4, expected.begin() + (v1 - 0x3000));
+		std::copy_n(second, 4, expected.begin() + (v2 - 0x3000));
+		assert(image == expected && applied.size() == 2 && applied[0] == v1 && applied[1] == v2);
+		record(state, recipe->number);
+		assert(current == result::fast && variant == recipe->number);
+		current = result::absent;
+		variant = 0;
+	}
+	assert(!alternate_for(mlaa_hash, serial));
+}
+
+static void test_spu_images()
+{
+	using namespace uwp_spu_images;
+	const std::string id(mlaa_hash);
+	catalog index;
+	const key a{"BCUS98372", "01.06"}, b{"BCUS98148", "01.01"};
+	index.observe(a, id);
+	index.observe(a, id);
+	index.observe(a, "SPU-abc");
+	index.observe(a, "PPU-" + id.substr(4));
+	index.observe(a, "SPU-" + std::string(40, 'z'));
+	assert(index.snapshot(a) == hashes{id});
+	assert(index.snapshot(b).empty());
+	assert(index.snapshot({a.first, "01.33"}).empty());
+	index.observe(b, id);
+	index.begin(a);
+	assert(index.snapshot(a).empty() && index.snapshot(b) == hashes{id});
+
+	// Reproduce the segment table, never the contents, of the observed program.
+	struct segment { unsigned p_type, p_vaddr, p_filesz, p_memsz, p_offset; };
+	const std::array<segment, 4> table{{
+		{1, 0x3000, 0x8aa0, 0x8aa0, 0x100},
+		{1, 0xbb00, 0x20, 0x20, 0x8c00},
+		{1, 0xbc00, 0, 0x32170, 0x8c00},
+		{4, 0, 0x34, 0x34, 0x8c20}
+	}};
+	const std::vector<std::uint8_t> untouched(0x92b4, 0xcc);
+	auto image = untouched;
+	auto wrong = id;
+	wrong.back() = '1';
+	assert(managed_key(id, a.first));
+	assert(managed_key(a.first + "-" + id, a.first));
+	assert(!managed_key(b.first + "-" + id, a.first));
+	assert(!managed_key(a.first + "-" + wrong, a.first));
+	assert(!managed_key(id + "0", a.first));
+	assert(!managed_key("PPU-" + id.substr(4), a.first));
+	assert(uwp_spu_images::apply(wrong, image, table, false) == result::absent);
+	assert(uwp_spu_images::apply(id, image, table, true) == result::restored);
+	assert(uwp_spu_images::apply(id, std::span(image).first(0x8b9f), table, false) == result::rejected);
+	for (unsigned segment::*field : {&segment::p_type, &segment::p_offset, &segment::p_vaddr, &segment::p_filesz, &segment::p_memsz})
+	{
+		auto malformed = table;
+		++(malformed[0].*field);
+		assert(uwp_spu_images::apply(id, image, malformed, false) == result::rejected);
+	}
+	auto duplicate = table;
+	duplicate[1] = table[0];
+	assert(uwp_spu_images::apply(id, image, duplicate, false) == result::rejected);
+	assert(image == untouched);
+	assert(uwp_spu_images::apply(id, image, table, false) == result::fast);
+	auto expected = untouched;
+	const std::uint8_t r30[]{0x40, 0x80, 0, 0x1e}, r6[]{0x40, 0x80, 0, 6};
+	std::copy_n(r30, 4, expected.begin() + 0x844);
+	std::copy_n(r6, 4, expected.begin() + 0x530);
+	assert(image == expected);
+	record(result::fast);
+	record(result::fast);
+	record(result::absent);
+	assert(current == result::fast);
+	record(result::rejected);
+	assert(current == result::mixed);
+	current = result::absent;
+}
+
+static void test_sampler_checks()
+{
+	using uwp_graphics::sampler_checks;
+	enum source { shader_read, framebuffer_storage, blit, dma };
+	enum class operation { nop, copy };
+	struct descriptor
+	{
+		source upload_context = shader_read;
+		bool image_handle = true, uwp_color_source{}, is_cyclic_reference{};
+		unsigned samples = 1;
+		struct
+		{
+			operation op = operation::nop;
+			bool do_not_cache{}, force_bg_load{}, external_handle{};
+		} external_subresource_desc;
+	};
+	const descriptor plain{};
+	sampler_checks checks;
+	const auto remember = [&]
+	{
+		checks.checked(checks.fragment, 0, plain, true);
+		checks.checked(checks.fragment, 15, plain, true);
+		checks.checked(checks.vertex, 3, plain, true);
+	};
+	const auto reuse = [&] { return checks.reusable(2, 7, false, 0x8001, 0, 8, 0); };
+	assert(!reuse());
+	remember();
+	for (int draw = 0; draw < 10'000; ++draw) assert(reuse());
+	assert(!checks.reusable(2, 7, false, 0x8003, 0, 8, 0));
+	assert(!checks.reusable(2, 7, false, 1, 0, 1, 0));
+	// An unreferenced unit can change, then return on a different shader.
+	assert(checks.reusable(2, 7, false, 1, 0x8000, 8, 0) && !reuse());
+	remember();
+	assert(!checks.reusable(2, 7, false, 1, 0, 8, 8) && !reuse());
+	remember();
+	assert(!checks.reusable(2, 7, true, 1, 0, 0, 0) && !reuse()); // write, unmap, trim
+	remember();
+	assert(!checks.reusable(2, 8, false, 1, 0, 8, 0)); // new render targets
+	remember();
+	assert(!checks.reusable(3, 8, false, 1, 0, 8, 0)); // recycled command buffer
+	remember();
+	assert(!checks.reusable(0, 8, false, 1, 0, 8, 0));
+	remember();
+	assert(!checks.reusable(0, 8, false, 1, 0, 8, 0));
+	checks = {}; // renderer changes context
+	assert(!reuse());
+	const auto reject = [&](auto change, bool color = true)
+	{
+		remember();
+		assert(reuse());
+		auto d = plain;
+		change(d);
+		checks.checked(checks.fragment, 15, d, color);
+		assert(!reuse() && checks.fragment == 1 && checks.vertex == 8);
+	};
+	for (auto context : {framebuffer_storage, blit, dma})
+		reject([&](auto& d) { d.upload_context = context; });
+	reject([](auto& d) { d.image_handle = false; });
+	reject([](auto& d) { d.samples = 2; });
+	reject([](auto& d) { d.uwp_color_source = true; });
+	reject([](auto& d) { d.is_cyclic_reference = true; });
+	reject([](auto& d) { d.external_subresource_desc.op = operation::copy; });
+	reject([](auto& d) { d.external_subresource_desc.do_not_cache = true; });
+	reject([](auto& d) { d.external_subresource_desc.force_bg_load = true; });
+	reject([](auto& d) { d.external_subresource_desc.external_handle = true; });
+	reject([](auto&) {}, false);
+}
+
+static void test_upload_boundaries()
+{
+	using namespace uwp_graphics;
+	using point = scheduler::upload_point;
+	using type = scheduler::upload_type;
+	constexpr word limit = scheduler::large_upload;
+	{
+		scheduler first;
+		first.uploaded(3, limit / 2, type::plain);
+		first.pending = 255;
+		assert(!first.burst_ready());
+		first.pending = 256;
+		assert(first.burst_ready() && first.upload_ready());
+		assert(!first.at_closed_upload(3, point::after_clause, false, true));
+		assert(first.at_closed_upload(3, point::after_clause, false, false));
+		assert(first.current.burst_splits == 1 && first.current.large_splits == 1);
+		assert(!first.at_closed_upload(3, point::after_clause, false, false));
+		first.pending = 8;
+		assert(!first.at_label_wait(5332) && first.at_label_wait(5333));
+		assert(first.current.early_labels == 1 && first.current.batches == 2);
+		first.pending = 40;
+		assert(!first.at_label_wait(19000));
+	}
+	scheduler s;
+	const auto draw = [&](word count, us start)
+	{
+		while (count--) s.drew([&] { return start; });
+	};
+	const auto check = [&]
+	{
+		const auto& f = s.current;
+		assert(f.batches <= 2 && f.batches == f.target_splits + f.mixed_splits + f.large_splits + f.overlapped);
+		assert(f.transfer_only_splits + f.clause_upload_splits <= f.large_splits);
+		assert(f.transfer_only_splits <= 1 && f.mixed_splits <= 1 && !f.dense_splits);
+	};
+
+	// A synthetic distribution of the 77,437,441-byte transition. A
+	// target bind can follow guest BEGIN before the first draw is recorded.
+	s.next_frame(true, false);
+	s.uploaded(1, limit - 1, type::deswizzle);
+	assert(!s.at_closed_upload(1, point::before_draw, true, false));
+	s.uploaded(1, 1, type::plain);
+	assert(!s.at_closed_upload(1, point::after_clause, false, false));
+	assert(!s.at_closed_upload(1, point::blit_or_wait, true, false));
+	assert(!s.at_closed_upload(1, point::before_draw, true, true));
+	assert(s.at_closed_upload(1, point::before_draw, true, false));
+	assert(s.current.transfer_only_splits == 1 && s.current.batches == 1);
+	check();
+	s.uploaded(2, 2 * limit, type::swap);
+	assert(!s.at_closed_upload(2, point::before_draw, true, false));
+	draw(32, 1);
+	assert(!s.at_closed_upload(2, point::before_draw, true, false));
+	assert(!s.at_closed_upload(2, point::after_clause, true, false));
+	assert(!s.at_closed_upload(2, point::after_clause, false, true));
+	assert(s.pending == 32 && s.upload_ready());
+	assert(s.at_closed_upload(2, point::after_clause, false, false));
+	assert(!s.pending && !s.upload_bytes && s.current.clause_upload_splits == 1);
+	s.uploaded(3, 77'437'441 - 3 * limit, type::deswizzle);
+	draw(603, 2);
+	assert(!s.at_closed_upload(3, point::after_clause, false, false));
+	assert(s.current.draws == 635 && s.current.host_upload_bytes == 77'437'441);
+	assert(s.current.batches == 2 && s.current.large_splits == 2);
+	check();
+
+	// An ordinary flush, a DMA restart or an invalid command recording
+	// must never leave byte credit available on the next recording.
+	s.next_frame(true, false);
+	check();
+	for (std::uint64_t next : {0u, 5u})
+	{
+		s.uploaded(4, limit, type::plain);
+		draw(96, 3);
+		assert(!s.at_closed_upload(next, point::after_clause, false, false));
+		assert(!s.upload_ready(true) && !s.pending && !s.current.batches);
+	}
+	s.uploaded(6, limit, type::plain);
+	s.submitted();
+	assert(!s.at_closed_upload(6, point::before_draw, true, false));
+	check();
+
+	// An isolated 15 MiB burst should not consume both opportunities
+	// on two nearby passes. No prior stream or dense history is required.
+	s.next_frame(true, false);
+	s.next_frame(true, true);
+	assert(!s.previous_stream && !s.dense_frames);
+	s.uploaded(7, 15'715'848, type::plain);
+	draw(384, 1);
+	assert(s.at_mixed_boundary(7, 384));
+	draw(96, 5'000);
+	assert(!s.at_target_change(9'000));
+	draw(1'951, 10'000);
+	assert(!s.at_target_change(16'999));
+	draw(1, 16'999);
+	assert(s.at_target_change(16'999));
+	draw(5'740 - 384 - 2'048, 17'000);
+	assert(!s.at_target_change(40'000));
+	assert(s.current.mixed_splits == 1 && s.current.target_splits == 1);
+	check();
+
+	// The same reservation expires by 12 ms. Labels and large
+	// transfers remain immediate even while the second hint is held.
+	for (unsigned mode = 0; mode < 3; ++mode)
+	{
+		s.next_frame(true, true);
+		s.uploaded(8, limit, type::plain);
+		draw(1, 1);
+		assert(s.at_closed_upload(8, point::after_clause, false, false));
+		draw(96, 2);
+		assert(!s.at_target_change(12'001));
+		if (!mode) assert(s.at_target_change(12'002));
+		else if (mode == 1) assert(s.at_label_wait(1'000));
+		else
+		{
+			s.uploaded(9, limit, type::plain);
+			assert(s.at_upload_boundary());
+		}
+		assert(s.current.batches == 2);
+		check();
+	}
+}
+
+int main()
+{
+	{
+		using scheduler = uwp_graphics::scheduler;
+		scheduler s;
+		const auto copy = scheduler::upload_type::plain;
+		const auto point = scheduler::upload_point::before_draw;
+		s.observe_submission(1000, 0);
+		s.current.draws = 1100;
+		s.uploaded(1, 7372800, copy);
+		assert(!s.upload_ready(true));
+		s.observe_submission(317750, 0);
+		s.next_frame(true, false);
+		s.uploaded(2, 3686400, copy);
+		assert(s.stream_ready() && s.upload_ready(true) && !s.upload_ready());
+		assert(!s.at_closed_upload(2, point, true, true));
+		assert(s.at_closed_upload(2, point, true, false));
+		assert(s.current.stream_splits == 1 && s.current.transfer_only_splits == 1);
+		s.uploaded(3, 3686400, copy);
+		assert(!s.stream_ready());
+		s.current.draws = 1200;
+		s.observe_submission(590000, 100);
+		s.next_frame(true, false);
+		s.uploaded(4, 3686400, copy);
+		assert(!s.at_closed_upload(5, point, true, false) && !s.stream_ready());
+		s.observe_submission(1100000, 200);
+		assert(!s.stream_frames);
+		s.next_frame(false, true);
+		assert(!s.active() && !s.stream_ready());
+	}
+	test_upload_boundaries();
+	test_sampler_checks();
+	test_spu_images();
+	test_lbp2_mlaa_alternates();
+	test_transform_updates();
+	test_input_trace();
+	test_hud_streams();
+	test_texture_protection();
+	test_pipeline_burst();
+	test_pipeline_store();
+	test_scene_queue();
+	test_persistent_scene();
+	test_busy_scenes();
+	test_sample_pairs();
+	test_color_rebind();
+	using namespace uwp_graphics;
+
+	// Half-sample offsets would be truncated by a blit. Leave those,
+	// real hardware MSAA and scaled renderers on their original paths.
+	uwp_rsx::reflection_sampling glass;
+	glass.begin("BCUS98148", true, 100);
+	assert(glass.copy_color(true, 1, 1, 4, 0, 0, 1280, 720));
+	assert(!glass.copy_color(false, 1, 1, 4, 0, 0, 1280, 720));
+	assert(glass.copy_color(false, 1, 2, 4, 0, 1, 2560, 719));
+	assert(glass.copy_color(false, 1, 4, 4, 2, 4, 2560, 1440));
+	assert(!glass.copy_color(true, 1, 4, 4, 1, 0, 2560, 1440));
+	assert(!glass.copy_color(false, 1, 4, 4, 0, 0, 2560, 719));
+	assert(!glass.copy_color(true, 1, 4, 4, 0, 0, 4096, 4096));
+	assert(!glass.copy_color(true, 4, 4, 4, 0, 0, 1280, 720));
+	glass.begin("BCUS98148", true, 150);
+	assert(!glass.enabled);
+	glass.begin("BCUS98148", false, 100);
+	assert(!glass.enabled);
+	glass.begin("BCUS98148", true, 100);
+	++glass.feedback;
+	glass.begin("BCUS98372", true, 100);
+	assert(!glass.enabled && !glass.feedback);
+	assert(!glass.copy_color(true, 1, 1, 4, 0, 0, 1280, 720));
+
+	assert(!glass.direct_grid(false, 2, 0, 0, 2560, 720, 1280, 720));
+	glass.begin("BCUS98148", true, 100);
+	assert(glass.direct_grid(false, 2, 0, 0, 2560, 720, 1280, 720));
+	assert(glass.direct_grid(false, 4, 0, 0, 2560, 1440, 1280, 720));
+	assert(!glass.direct_grid(true, 4, 0, 0, 2560, 1440, 1280, 720));
+	assert(!glass.direct_grid(false, 4, 0, 2, 2560, 1440, 1280, 720));
+	assert(!glass.direct_grid(false, 2, 0, 0, 1280, 720, 1280, 720));
+
+	// Compare single-fetch coordinates against explicitly duplicated texels
+	// for both edge clamp and repeat, including negative coordinates.
+	for (bool repeat : {false, true})
+	{
+		auto sample = [&](double p, int copies)
+		{
+			auto pixel = [&](int i)
+			{
+				const int n = copies * 7;
+				const int k = (repeat ? (i % n + n) % n : std::clamp(i, 0, n - 1)) / copies;
+				return (k * k + 7 * k) % 11;
+			};
+			const double x = copies * p - 0.5;
+			const int i = static_cast<int>(std::floor(x));
+			return pixel(i) + (x - i) * (pixel(i + 1) - pixel(i));
+		};
+		for (int k = -2048; k <= 4096; ++k)
+		{
+			const double p = k / 256.;
+			const double f = 2 * (p - std::floor(p));
+			const double corrected = std::floor(p) + std::min(f, .5) + std::max(f - 1.5, 0.);
+			assert(std::abs(sample(corrected, 1) - sample(p, 2)) < 1.e-9);
+		}
+	}
+
+	using uwp_rsx::tile_banks;
+	static_assert(tile_banks(131072, 0, 512 * 64).length == 65536);
+	static_assert(tile_banks(131072, 32768, 65536).offset == 0);
+	static_assert(tile_banks(131072, 32768, 65536).length == 131072);
+	static_assert(tile_banks(131072, 98304, 65536).length == 65536);
+	static_assert(tile_banks(131072, 131072, 64).length == 0);
+	static_assert(tile_banks(1u << 26, 0, 768 * 5120).length == 768 * 5120);
+	using uwp_rsx::tile_window;
+	assert(tile_window(64u << 20, 0, 4u << 20, true) == (4u << 20));
+	assert(tile_window(1u << 20, 65536, 983040, true) == 983040);
+	assert(!tile_window(1u << 20, 65536, 983041, true));
+	assert(!tile_window(1u << 20, 0xffff0000u, 131072, true));
+	assert(!tile_window(1u << 20, 0, 65536, false));
+	assert(!tile_window(1u << 20, 0, 0, true));
+
+	uwp_rsx::upload_plan texture;
+	constexpr auto base = 16u << 20;
+	constexpr auto fallback = 4 * base + 256;
+	texture.add(0, 0, base, base);
+	assert(texture.bytes(fallback) == 2 * base);
+	texture.add(0, 1, base / 4, base / 4);
+	assert(texture.bytes(fallback) == 40u << 20);
+	texture.add(0, 2, 129, 128);
+	assert(texture.bytes(fallback) == (40u << 20) + 384);
+	assert(texture.bytes(1024) == 1024);
+	texture.add(1, 0, base, base);
+	assert(texture.bytes(fallback) == fallback);
+	texture = {};
+	texture.add(0, 0, 32768, 1024);
+	assert(texture.bytes(fallback) == 65536);
+	texture.add(0, 2, 123, 123);
+	assert(texture.bytes(fallback) == fallback);
+	texture = {};
+	texture.add(0, 0, 512, 1024);
+	assert(texture.bytes(fallback) == fallback);
+
+	uwp_rsx::blit_batch uploads;
+	uploads.begin("BCUS98372");
+	assert(!uploads.record(2048, 1024, 4, true));
+	assert(!uploads.record(2048, 1024, 4, false));
+	assert(uploads.record(32, 1, 4, true));
+	uploads.submitted();
+	assert(!uploads.bytes && uploads.splits == 1);
+	assert(!uploads.record(1024, 1024, 4, true));
+	uploads.submitted();
+	assert(!uploads.record(2048, 1024, 4, true));
+	uploads.begin("BCUS98148");
+	assert(uploads.enabled && !uploads.bytes && !uploads.splits);
+	assert(!uploads.record(2048, 1024, 4, true));
+	assert(!uploads.record(2048, 1024, 4, false));
+	assert(uploads.record(1, 1, 4, true));
+	uploads.submitted();
+	assert(!uploads.bytes && uploads.splits == 1);
+	assert(!uploads.record(2048, 1024, 4, true));
+	uploads.submitted();
+	assert(!uploads.record(2048, 1024, 4, true));
+	uploads.begin("BCUS98245");
+	assert(!uploads.bytes && !uploads.splits && !uploads.record(4096, 4096, 4, true));
+
+	{
+		uwp_rsx::activity first(uwp_rsx::dma_waits);
+		assert(uwp_rsx::dma_waits.load() == 1);
+		uwp_rsx::activity other(uwp_rsx::dma_waits);
+		assert(uwp_rsx::dma_waits.load() == 2);
+	}
+	assert(uwp_rsx::dma_waits.load() == 0);
+
+	constexpr int timeout = 2;
+	unsigned calls = 0, reports = 0, copies = 0;
+	auto run_dma = [&](int result, unsigned delay)
+	{
+		calls = reports = 0;
+		const int status = uwp_rsx::await_dma(timeout,
+			[&] { return ++calls <= delay ? timeout : result; },
+			[&](unsigned n, int) { assert(n == calls); ++reports; });
+		if (!status) ++copies;
+		return status;
+	};
+	assert(run_dma(0, 0) == 0 && calls == 1 && !reports && copies == 1);
+	assert(run_dma(0, 1) == 0 && calls == 2 && reports == 2 && copies == 2);
+	assert(run_dma(-4, 0) == -4 && calls == 1 && copies == 2);
+	assert(run_dma(-4, 1) == -4 && calls == 2 && copies == 2);
+	assert(run_dma(0, 20) == timeout && calls == uwp_rsx::dma_attempts && copies == 2);
+
+	struct overlay { word type_index; std::atomic<bool> visible; word status_flags; };
+	overlay message{3, false, 0}, cursor{7, false, 0}, dialog{9, false, 0};
+	std::vector<overlay*> views;
+	const auto composite = [&] { return needs_compositor(views, 3, 7, 1u); };
+	assert(!composite());
+	views = {&message, &cursor};
+	assert(!composite());
+	for (auto* item : views)
+	{
+		item->visible = true;
+		assert(composite());
+		item->visible = false;
+		item->status_flags = 1;
+		assert(composite());
+		item->status_flags = 0;
+		assert(!composite());
+	}
+	views.push_back(&dialog);
+	assert(composite());
+	for (unsigned flags = 0; flags < 64; ++flags)
+		assert(copy_under_overlay(flags, true, false, false, true) == (flags == 4));
+	static_assert(!copy_under_overlay(4, false, false, false, true));
+	static_assert(!copy_under_overlay(4, true, true, false, true));
+	static_assert(!copy_under_overlay(4, true, false, true, true));
+	static_assert(!copy_under_overlay(4, true, false, false, false));
+	static_assert(direct_copy(true, true, false, 1280, 720, 1280, 720, 0, 0, 1280, 720));
+	static_assert(direct_copy(true, true, false, 1920, 1080, 1920, 1080, 0, 0, 1920, 1080));
+	static_assert(!direct_copy(false, true, false, 1280, 720, 1280, 720, 0, 0, 1280, 720));
+	static_assert(!direct_copy(true, false, false, 1280, 720, 1280, 720, 0, 0, 1280, 720));
+	static_assert(!direct_copy(true, true, true, 1280, 720, 1280, 720, 0, 0, 1280, 720));
+	static_assert(!direct_copy(true, true, false, 1280, 720, 1920, 1080, 0, 0, 1920, 1080));
+	static_assert(!direct_copy(true, true, false, 1280, 720, 1280, 720, 1, 0, 1280, 720));
+	static_assert(!direct_copy(true, true, false, 1280, 720, 1280, 720, 0, 0, 1280, 719));
+	static_assert(!direct_copy(true, true, false, 0, 0, 0, 0, 0, 0, 0, 0));
+
+	// Include an unaligned start, a non-vector tail and every byte value.
+	for (const unsigned count : {0u, 1u, 7u, 257u, 1280u * 720u, 1920u * 1080u})
+	{
+		std::vector<std::uint8_t> src(4 * count + 2), dst(src.size(), 0x67);
+		for (unsigned i = 0; i < 4 * count; ++i) src[i + 1] = (i * 31 + i / 4) % 256;
+		copy_rgba_as_bgra(dst.data() + 1, src.data() + 1, count);
+		assert(dst.front() == 0x67 && dst.back() == 0x67);
+		for (unsigned i = 1; i <= 4 * count; i += 4)
+		{
+			assert(dst[i] == src[i + 2] && dst[i + 1] == src[i + 1]);
+			assert(dst[i + 2] == src[i] && dst[i + 3] == src[i + 3]);
+		}
+	}
+	scheduler s;
+	unsigned reads = 0;
+	auto draw = [&](unsigned count, us then)
+	{
+		while (count--) s.drew([&] { ++reads; return then; });
+	};
+	draw(500, 0);
+	assert(!s.at_target_change(20'000) && reads == 0 && s.current.draws == 500);
+	s.next_frame(false, true);
+	assert(!s.active() && !s.current.draws);
+	s.next_frame(true, true);
+	draw(95, 1);
+	assert(!s.at_target_change(10'000));
+	s.submitted(); // existing mid-frame submission consumed all 95
+	draw(96, 20'001);
+	assert(!s.at_target_change(20'000) && !s.at_target_change(24'000));
+	assert(s.at_target_change(24'001) && !s.at_target_change(28'002));
+	draw(200, 25'000);
+	assert(s.at_target_change(31'000));
+	draw(200, 32'000);
+	assert(!s.at_target_change(42'000) && reads == 3 && s.current.batches == 2);
+	assert(!s.at_label_wait(10'000));
+	s.current.direct = true;
+	for (unsigned i = 1; i <= 8; ++i)
+	{
+		s.next_frame(true, false);
+		assert(s.active() == (i < 8) && !s.current.batches && !s.current.direct && !s.pending);
+	}
+	draw(31, 0);
+	assert(!s.at_label_wait(1000));
+	draw(1, 0);
+	assert(!s.at_label_wait(999) && s.at_label_wait(1000));
+	assert(s.current.overlapped && s.current.batches == 1 && !s.pending && reads == 3);
+	draw(500, 0);
+	assert(!s.at_label_wait(90'000));
+	s.next_frame(true, true);
+	draw(99, 1);
+	assert(s.at_label_wait(1500));
+	draw(96, 2);
+	assert(s.at_target_change(4002) && s.current.batches == 2);
+
+	// A small batch is eligible only after a prolonged non-flip wait;
+	// never submit an empty batch or exceed the existing per-frame cap.
+	s.next_frame(true, false);
+	assert(!s.at_label_wait(90'000));
+	draw(1, 0);
+	assert(!s.at_label_wait(14'999));
+	assert(s.at_label_wait(15'000));
+	assert(s.current.overlapped && s.current.batches == 1 && !s.pending);
+	draw(1, 0);
+	assert(!s.at_label_wait(120'000));
+
+	// Two consecutive dense frames can spread out the second generic
+	// submission, without creating any extra submission opportunities.
+	{
+		scheduler dense;
+		auto record = [&](unsigned count, us start)
+		{
+			while (count--) dense.drew([&] { return start; });
+		};
+		auto first_pass = [&]
+		{
+			record(96, 1);
+			assert(dense.at_target_change(4'001));
+			assert(dense.current.batches == 1 && !dense.pending);
+		};
+		record(10'000, 1);
+		dense.next_frame(true, true);
+		first_pass();
+		record(96, 5'000);
+		assert(dense.at_target_change(9'000)); // one large frame is insufficient
+		record(4096 - 192, 10'000);
+		dense.next_frame(true, true);
+		first_pass();
+		record(1023, 5'000);
+		assert(!dense.at_target_change(9'000));
+		record(1, 9'000);
+		assert(dense.at_target_change(9'000));
+		record(10'000, 10'000);
+		assert(!dense.at_target_change(30'000) && dense.current.batches == 2);
+		dense.next_frame(true, true);
+		first_pass();
+		record(1023, 5'000);
+		dense.submitted(); // a required flush consumes the previous work
+		record(96, 9'000);
+		assert(!dense.at_target_change(20'999));
+		assert(dense.at_target_change(21'000)); // bounded on slower passes
+		record(10'000, 22'000);
+		dense.next_frame(true, true);
+		first_pass();
+		record(96, 5'000);
+		assert(!dense.at_target_change(9'000));
+		assert(dense.at_label_wait(1'000) && dense.current.batches == 2);
+		record(10'000, 10'000);
+		dense.next_frame(true, true);
+		first_pass();
+		record(96, 5'000);
+		assert(!dense.at_target_change(9'000));
+		dense.uploaded(1, 8u << 20, scheduler::upload_type::deswizzle);
+		dense.uploaded(1, 8u << 20, scheduler::upload_type::deswizzle);
+		assert(dense.at_upload_boundary() && dense.combined_splits == 1);
+		assert(dense.current.batches == 2);
+		dense.next_frame(true, true); // previous frame was light
+		first_pass();
+		record(96, 5'000);
+		assert(dense.at_target_change(9'000));
+		record(10'000, 10'000);
+		dense.next_frame(false, true);
+		record(10'000, 1);
+		assert(!dense.at_target_change(30'000));
+		dense.next_frame(true, false);
+		assert(!dense.active());
+	}
+
+	// Ordinary draw boundaries still require a completed draw and share
+	// both existing early-submit opportunities.
+	scheduler uploads_in_pass;
+	auto& u = uploads_in_pass;
+	auto issue = [&] { u.drew([] { return 10; }); };
+	u.next_frame(true, false);
+	u.uploaded(1, (16u << 20) - 1, scheduler::upload_type::deswizzle);
+	u.uploaded(0, 16u << 20, scheduler::upload_type::deswizzle);
+	issue();
+	assert(!u.upload_ready() && !u.large_uploads);
+	u.submitted();
+	u.uploaded(1, 16u << 20, scheduler::upload_type::deswizzle);
+	assert(!u.upload_ready() && !u.at_upload_boundary());
+	u.uploaded(1, 16u << 20, scheduler::upload_type::deswizzle);
+	issue();
+	assert(!u.active() && u.upload_ready() && u.at_upload_boundary());
+	assert(!u.upload_ready() && !u.at_upload_boundary() && !u.pending);
+	assert(u.current.batches == 1 && u.large_uploads == 2 && u.upload_splits == 1);
+	u.uploaded(1, 22u << 20, scheduler::upload_type::deswizzle);
+	issue();
+	assert(u.at_label_wait(15'000) && !u.upload_ready());
+	u.uploaded(1, 16u << 20, scheduler::upload_type::deswizzle);
+	issue();
+	assert(!u.at_upload_boundary() && u.current.batches == 2);
+	u.next_frame(true, true);
+	issue();
+	assert(!u.upload_ready() && !u.at_upload_boundary());
+	u.uploaded(1, 16u << 20, scheduler::upload_type::deswizzle);
+	assert(u.upload_ready());
+	u.submitted();
+	issue();
+	assert(!u.upload_ready() && u.upload_splits == 1 && !u.combined_splits);
+
+	// Group small primary uploads in low latency mode. A normal submission, frame
+	// boundary or discarded list must not transfer its credit to the next.
+	constexpr auto half = scheduler::large_upload / 2;
+	static_assert(scheduler::track_upload(true, true, true, false, 1));
+	static_assert(!scheduler::track_upload(false, true, true, false, 1));
+	static_assert(!scheduler::track_upload(true, false, true, false, 1));
+	static_assert(!scheduler::track_upload(true, true, false, false, 1));
+	static_assert(!scheduler::track_upload(true, true, true, true, 1));
+	static_assert(!scheduler::track_upload(true, true, true, false, 6));
+	u.next_frame(true, false);
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
+	u.submitted();
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
+	issue();
+	assert(!u.upload_ready() && u.upload_bytes == half);
+	u.next_frame(true, false);
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
+	u.uploaded(1, half - 1, scheduler::upload_type::deswizzle);
+	u.uploaded(0, 1, scheduler::upload_type::deswizzle);
+	issue();
+	assert(!u.upload_ready() && u.upload_bytes == scheduler::large_upload - 1);
+	u.uploaded(1, 1, scheduler::upload_type::deswizzle);
+	assert(u.upload_ready());
+	// The pass boundary can remain unsafe for many more conversions.
+	for (unsigned i = 0; i < 1024; ++i) u.uploaded(1, half, scheduler::upload_type::deswizzle);
+	assert(u.upload_bytes == scheduler::large_upload && u.at_upload_boundary());
+	assert(!u.upload_bytes && !u.at_upload_boundary() && u.combined_splits == 1);
+	assert(u.current.batches == 1 && u.upload_splits == 2);
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
+	assert(!u.at_upload_boundary());
+	u.uploaded(1, ~0u, scheduler::upload_type::deswizzle);
+	issue();
+	assert(u.at_upload_boundary() && u.combined_splits == 1);
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
+	u.uploaded(1, half, scheduler::upload_type::deswizzle);
+	issue();
+	assert(!u.at_upload_boundary() && u.current.batches == 2);
+	u.next_frame(false, false);
+	issue();
+	assert(!u.upload_ready() && !u.upload_bytes);
+
+	// Packed rather than padded bytes. The first case holds BC blocks,
+	// the second RGBA texels. Neither scratch nor padding earns credit.
+	using type = scheduler::upload_type;
+	scheduler::host_color packed;
+	packed.valid = true;
+	packed.add(0, 0, 1, 1024, 1024, 8, 8256, 8256 * 1024);
+	packed.add(0, 1, 1, 512, 512, 8, 4096, 4096 * 512);
+	assert(packed.valid && packed.levels == 2 && packed.bytes == (10u << 20));
+	scheduler::host_color plain;
+	plain.valid = true;
+	plain.add(0, 0, 1, 2048, 768, 4, 8192, 8192 * 768);
+	assert(plain.valid && plain.bytes == (6u << 20));
+	for (auto i = 0u; i < 7; ++i)
+	{
+		scheduler::host_color invalid;
+		invalid.valid = true;
+		invalid.add(i == 0, i == 1, i == 2 ? 2 : 1, i == 3 ? 0 : 1024,
+			i == 4 ? 0 : 1024, i == 5 ? 16 : 4, i == 6 ? 0x40001000 : 4096, 4u << 20);
+		assert(!invalid.valid);
+		invalid.add(0, 0, 1, 2048, 2048, 4, 8192, 8192 * 2048);
+		assert(!invalid.valid && !invalid.bytes);
+	}
+
+	// Transfer-only trigger is opt-in at a closed, safe boundary. It
+	// precedes the first draw at most once per frame. It is mutually
+	// exclusive with a label/target split of the same submitted list.
+	scheduler streaming;
+	streaming.next_frame(true, false);
+	streaming.uploaded(71, packed.bytes, type::plain);
+	streaming.uploaded(71, plain.bytes, type::swap);
+	assert(!streaming.upload_ready() && streaming.upload_ready(true));
+	assert(!streaming.at_upload_boundary() && streaming.at_upload_boundary(true));
+	assert(streaming.plain_splits == 1 && streaming.swap_splits == 1 && streaming.upload_splits == 1);
+	assert(!streaming.large_uploads && streaming.current.host_upload_bytes == scheduler::large_upload);
+	assert(streaming.current.transfer_only_splits == 1 && streaming.current.batches == 1);
+	assert(!streaming.at_upload_boundary(true) && !streaming.at_label_wait(50000));
+	streaming.uploaded(72, scheduler::large_upload, type::plain);
+	assert(!streaming.at_upload_boundary(true));
+	streaming.drew([] { return 3; });
+	assert(streaming.at_upload_boundary(true));
+	assert(streaming.current.batches == 2 && streaming.current.transfer_only_splits == 1);
+	streaming.uploaded(73, ~word{}, type::plain);
+	assert(streaming.current.host_upload_bytes == ~word{} && !streaming.at_upload_boundary(true));
+	streaming.next_frame(true, false);
+	assert(!streaming.current.batches && !streaming.current.host_upload_bytes && !streaming.current.transfer_only_splits);
+	streaming.uploaded(74, half, type::plain);
+	streaming.uploaded(75, half, type::plain); // Rotated by a required DMA flush.
+	assert(streaming.upload_bytes == half && !streaming.upload_ready(true));
+	streaming.uploaded(75, half, type::swap);
+	assert(streaming.upload_ready(true));
+	streaming.check_recording(76);
+	assert(!streaming.at_upload_boundary(true) && streaming.current.host_upload_bytes == half * 3);
+
+	// In a dense pass, a transfer burst can retain the second hint
+	// after 1024 draws, up to the original 12 ms deadline.
+	streaming.next_frame(true, true);
+	streaming.dense_frames = 2;
+	streaming.current.batches = 1;
+	streaming.uploaded(76, half, type::plain);
+	for (unsigned i = 0; i < 1024; ++i) streaming.drew([] { return 1; });
+	assert(!streaming.at_target_change(4001));
+	assert(!streaming.at_target_change(12000));
+	assert(streaming.at_target_change(12001) && !streaming.upload_bytes);
+
+	// The .97 stall samples reported 10,595,080 and 15,715,848 bytes
+	// respectively. Model one eligible recording, not inferred timings.
+	for (const word bytes : {10'595'080u, 15'715'848u})
+	{
+		scheduler burst;
+		const auto record = [&](word count, us start = 1)
+		{
+			while (count--) burst.drew([&] { return start; });
+		};
+		burst.next_frame(true, false);
+		burst.uploaded(1, bytes, type::plain);
+		record(383);
+		assert(!burst.at_mixed_boundary(1, 383));
+		record(1);
+		assert(!burst.active() && burst.upload_ready(true) && burst.mixed_candidate());
+		assert(burst.burst_ready() && !burst.stream_ready());
+		assert(!burst.at_closed_upload(1, scheduler::upload_point::after_clause, false, true));
+		assert(!burst.at_mixed_boundary(0, 384) && !burst.at_mixed_boundary(2, 384));
+		assert(!burst.at_mixed_boundary(1, 95));
+		assert(burst.at_mixed_boundary(1, 96));
+		assert(!burst.upload_bytes && !burst.pending && !burst.current.transfer_only_splits);
+		assert(burst.current.batches == 1 && burst.upload_splits == 1 && burst.plain_splits == 1);
+		assert(burst.mixed_splits == 1 && burst.combined_splits == 0);
+		burst.uploaded(2, bytes, type::plain);
+		record(512);
+		assert(!burst.at_mixed_boundary(2, 512)); // Once a frame
+		assert(burst.at_label_wait(1'000)); // Required dependencies take priority
+		assert(burst.current.batches == 2);
+
+		burst.next_frame(true, true);
+		assert(burst.previous_stream);
+		record(384);
+		assert(burst.at_target_change(4'001));
+		record(1024, 5'000);
+		assert(!burst.at_target_change(9'000)); // Keep last opportunity open
+		burst.uploaded(4, (2u << 20) - 1, type::swap);
+		assert(!burst.at_mixed_boundary(4, 1024));
+		burst.uploaded(4, 1, type::swap);
+		assert(burst.at_mixed_boundary(4, 1024));
+		assert(burst.current.batches == 2 && burst.swap_splits == 1);
+		assert(burst.mixed_splits == 2 && burst.combined_splits == 0);
+		record(512);
+		burst.uploaded(5, bytes, type::plain);
+		assert(!burst.at_mixed_boundary(5, 512));
+		burst.next_frame(true, true);
+		record(384);
+		assert(burst.at_target_change(4'001));
+		record(96, 5'000);
+		assert(!burst.at_target_change(16'999));
+		assert(burst.at_target_change(17'000)); // Never postpone past 12 ms
+		burst.next_frame(true, false);
+		assert(!burst.previous_stream);
+		record(512);
+		burst.uploaded(6, (4u << 20) - 1, type::plain);
+		assert(!burst.at_mixed_boundary(6, 512));
+		burst.uploaded(7, 1, type::plain);
+		assert(!burst.at_mixed_boundary(7, 512) && !burst.pending);
+		burst.uploaded(7, bytes, type::plain);
+		assert(!burst.at_mixed_boundary(7, 512) && !burst.upload_ready(true));
+		record(96);
+		burst.submitted();
+		assert(!burst.at_mixed_boundary(7, 96));
+		burst.next_frame(false, true);
+		assert(!burst.previous_stream && !burst.mixed_candidate());
+	}
+}

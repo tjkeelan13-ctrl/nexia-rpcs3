@@ -6,6 +6,9 @@
 #include "Emu/RSX/RSXThread.h"
 #ifdef RPCS3_UWP
 #include "Emu/RSX/uwp_rsx_sampler.h"
+#include "Emu/RSX/uwp_rsx_wake.h"
+#include "Emu/Cell/lv2/sys_rsx_event_wait.hpp"
+#include "uwp/app/uwp_pacing.h"
 #endif
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/lv2/sys_rsx.h"
@@ -85,6 +88,9 @@ namespace rsx
 			m_async_flip_request.requested |= flip_request::emu_requested;
 
 			m_pump->eng_interrupt_mask |= rsx::display_interrupt;
+#ifdef RPCS3_UWP
+			uwp_pacing::notify_renderer_work();
+#endif
 
 			if (m_pump->state & cpu_flag::exit)
 			{
@@ -349,6 +355,9 @@ namespace rsx
 			u64 vblank_period = 1'000'000 + u64{g_cfg.video.vblank_ntsc.get()} * 1000;
 
 			u64 local_vblank_count = 0;
+#ifdef RPCS3_UWP
+			sys_rsx_internal::blank_pressure pressure{};
+#endif
 
 			// TODO: exit condition
 			while (!m_pump->is_stopped() && !m_pump->has_unsent_gcm_events() && thread_ctrl::state() != thread_state::aborting)
@@ -388,6 +397,20 @@ namespace rsx
 						}
 
 						post_vblank_event(post_event_time);
+#ifdef RPCS3_UWP
+						const bool paced = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+						if (pressure.yield_after_tick(paced || !m_pump->isHLE,
+							current - post_event_time, vblank_period / vblank_rate))
+						{
+							// Preserve the existing timed handoff. For other LV2
+							// queues just give the consumer a chance to run without
+							// adding a fixed sleep to each group of overdue ticks.
+							if (paced)
+								thread_ctrl::wait_for(1'000);
+							else
+								std::this_thread::yield();
+						}
+#endif
 					}
 				}
 				else if (wait_sleep)

@@ -1,14 +1,12 @@
-# RPCS3 for Xbox (UWP, Dev Mode)
+# Nexia RPCS3 for Xbox Developer Mode
 
-Unofficial proof-of-concept port of the RPCS3 PlayStation 3 emulator to a UWP app for Xbox
-Series X|S in Developer Mode. Not supported by the RPCS3 team; don't ask them for help with it.
-For installing a release, see the [main README](../README.md); this page is the technical side.
+This technical guide covers the Nexia fork of the experimental RPCS3 Xbox port. The compatibility table below comes from upstream console tests.
 
-The port is one app package (`RPCS3Xbox`): a XAML controller menu (games, installs, settings) plus
+The port is one development package (`NexiaRPCS3.Dev`): a XAML controller menu (games, installs, settings) plus
 the full emulator. It is built on Linux with a zig/clang cross toolchain, needs no Qt and no Windows
 PC, and is installed through the Xbox Device Portal.
 
-## Current state (2026-10-24)
+## Upstream console results (2026-10-24)
 
 | What | Status |
 | --- | --- |
@@ -24,16 +22,14 @@ PC, and is installed through the Xbox Device Portal.
 | Plants vs. Zombies Garden Warfare (BLES02021) | Main menu at 5-7 fps with the PS3 network off (EA servers are gone). Not playable |
 | Stats overlay | Settings > Stats overlay (FPS, CPU, GPU, top right) |
 
-Cold first start of the XMB compiles its PPU code with LLVM (~8.5 min); later starts reuse the cache.
+The first XMB launch compiles required PPU code locally with LLVM. Later starts reuse the cache. See the Home cache settings below for timing and worker counts.
 
 ### Known issues
 - ~3 s and ~2.8 s pauses right after the XMB appears (guest polling, not compile time). PR #7 has
   diagnostics; deprioritised behind Watch Dogs performance.
 - Game mode gives the app 5 GB of RAM (App mode only 1 GB). Big games hit that limit; see PR #9.
 - The XMB "Corrupted Data" entry is normal (same on RPCS3 for PC).
-- The app's own storage (`LocalState`, drive Q:) has only a few MB free, so compiled code and caches
-  go to the drive with the most free space (normally a USB drive, `E:/RPCS3/cache/`). A new or wiped
-  USB drive means the caches are recompiled on the next start.
+- Keep the same writable cache drive connected for repeat launches. Automatic selection follows the game drive, normally `E:/RPCS3/`, and records the cache location in `LocalState/cache_home`. If the drive is unavailable the cache can fall back to LocalState. The `storage` override takes precedence. Switching drives preserves any previous LocalState cache.
 - If the app data is reset, re-check that the renderer is Vulkan (since b92d610 it is forced).
 - RPCN (online play) is set up from Settings > RPCN account; not yet tested on the console.
 - The Xbox GPU only exposes D3D12 feature level 11_0 / SM 6.4 to apps.
@@ -106,24 +102,24 @@ Garden Warfare crash). Release builds use LTO (`-DUSE_LTO=ON`) for the XMB's 60 
 
 ```sh
 export UWP_EXTRA_FILES=build-dzn/src/microsoft/vulkan/vulkan_dzn.dll:/path/dxil.dll:/path/dxcompiler.dll:/path/DXIL-LICENSE.txt
-MAKEMSIX=/path/to/makemsix uwp/package/package.sh build-uwp RPCS3Xbox.appx cert.pfx <password>
+MAKEMSIX=/path/to/makemsix uwp/package/package.sh build-uwp NexiaRPCS3.appx cert.pfx <password>
 ```
 
-`dxil.dll`/`dxcompiler.dll` come from the NuGet package Microsoft.Direct3D.DXC. Bump `Version=` in
-`uwp/package/AppxManifest.xml` for every build you install (builds are numbered 0.1.34.x now).
+`dxil.dll` and `dxcompiler.dll` come from the Microsoft.Direct3D.DXC NuGet package. The package version displayed by the menu comes from `uwp/package/AppxManifest.xml`. Increase it when preparing an upgrade to an installed build.
 
 ## Installing on the Xbox
 
+Download and extract the **NexiaRPCS3-Xbox-Beta** artifact from a successful [Xbox beta package build](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/actions/workflows/xbox-beta.yml).
+
 1. Put the console in Developer Mode and open the Device Portal (`https://<xbox-ip>:11443/`).
-2. Home > Add, pick the `.appx` (first time: as a dependency also
-   `Microsoft.UI.Xaml.2.8.appx` (x64) from the Microsoft.UI.Xaml 2.8.7 NuGet package,
-   `tools/AppX/x64/Release`), install.
-3. In Dev Home, select RPCS3Xbox > View details and set **App type: Game** (5 GB RAM instead of 1 GB).
+2. In **Home > Add**, select `NexiaRPCS3-Xbox-Beta.appx`. On first install add the included `Microsoft.UI.Xaml.2.8.appx` as a dependency, then install.
+3. In Dev Home, select Nexia RPCS3 > View details and set **App type: Game** (5 GB RAM instead of 1 GB).
    A reinstall can reset this.
-4. Start the app. Install firmware from the Install tab (`PS3UPDAT.PUP` on a USB drive), then boot
-   the XMB or a game from the Games tab.
+4. On **Install**, confirm **Install PS3 firmware 4.93 from PlayStation**, or select a local `PS3UPDAT.PUP`. The download is checked against a pinned size and SHA-256, then stored in `RPCS3/firmware/Nexia/PS3UPDAT-4.93.PUP` on the selected game drive. LocalState is the fallback. When 4.93 is already installed, **Save PS3 firmware 4.93 for offline use** only saves a copy. Select **Repair** to reinstall from a verified backup. Keep the drive connected and update the app in place to preserve settings and pairing. Removing the app erases its LocalState. Boot the XMB or a game from **Games**.
 
 ## Using the menu
+
+Profiles are separate from controller slots. In **Settings → Profiles**, use **Create profile** to add a user, then pick a player slot to assign them. You can store up to 16 profiles and use four at a time. After quitting a game, **Reset profile saves** keeps a backup. **Delete data** permanently clears the selected profile's native saves across all games after confirmation and leaves the profile itself in place.
 
 - **Games**: the XMB, game folders and `.iso` files in `LocalState/games/`, games installed into the
   emulated HDD, and folders/ISOs in `GAMES/`, `PS3ISO/` or the root of a USB drive. Encrypted
@@ -139,49 +135,32 @@ MAKEMSIX=/path/to/makemsix uwp/package/package.sh build-uwp RPCS3Xbox.appx cert.
   the Xbox system keyboard (Enter or Menu confirms, A reopens it, B cancels; a USB keyboard works
   too). If the system keyboard can't be shown, the menu draws its own (A type, B delete, X shift,
   Y symbols, Menu done, View shows a password).
-  A successful login sets PSN to RPCN. The login is saved in `LocalState/rpcs3/rpcn.yml` (the
-  same file as desktop RPCS3's, so one can be copied over), with the password stored hashed.
+  A successful login sets PSN to RPCN. The Xbox build protects the whole local login in
+  `LocalState/rpcs3/rpcn.yml` with the Windows user’s data protection key. This is a binary file.
+  Install updates over the existing app. On first use Nexia migrates the previous standard Xbox
+  config after locally verifying that it can decrypt the new copy. If protection fails the old
+  file remains in place and the account screen shows a warning. Do not share either file.
+  People playing under the same Xbox app user share the emulator’s RPCN account.
 
-- **Settings > Send logs to the developer** (telemetry, asked once on the first start, Yes focused):
-  see "Telemetry" below.
+### Before uninstalling or resetting Nexia
 
-### Telemetry
+Under **Settings → RPCN account → Back up RPCN login**, choose a unique recovery phrase of 12–64 bytes and keep it somewhere separate from the drive. The encrypted file is `<drive>/RPCS3/Nexia-RPCN.backup`. It contains one login, including the activation token if present. It uses AES-256-GCM and a fresh salt with PBKDF2-HMAC-SHA256 (600,000 rounds). Replace it when your login changes. Removing the local account leaves the drive copy intact. Keep both the file and phrase private.
 
-`uwp/app/uwp_telemetry.cpp` sends events and gzip-compressed logs to `https://rpcs3.emelinhabibovic.de`
-(API: [TELEMETRY_API.md](TELEMETRY_API.md); the server is a separate repository) on one low-priority
-thread with libcurl, only while the user's answer is Yes:
+After reinstalling, connect the game drive, select the same RPCN server and choose **Restore RPCN login**. Enter the recovery phrase. Restore checks the encrypted file before replacing the local login. **Check the login** tests access and can enable RPCN. A missing backup, lost phrase or changed server credentials may require signing in again. The backup covers only RPCN. Keep separate copies of games and saves.
 
-| When | Event | Logs |
-| --- | --- | --- |
-| The user says Yes (first time per install) | `install`, `app_start` | RPCS3.log so far (`app_start`) |
-| Every app start | `app_start` (console model from `AnalyticsInfo.DeviceForm`, OS, firmware, build) | |
-| A game, homebrew or the XMB starts | `game_launch` (title, kind, renderer, decoders, scale, frame limit, shader mode, build) | |
-| Every 10 s while it runs (sent once a minute) | `perf` (fps, longest frame, RSX/GPU/present time, draws, new shaders, busiest PPU threads, SPU load, app memory) and up to 5 `stutter` events (frames of 100 ms or more and 2.5x the average, with the frame's own breakdown and the 1 ms RSX sampler's phases) | |
-| Every minute while it runs | | the new lines of RPCS3.log (`rpcs3_live`, `periodic`) |
-| It stops | `game_exit` (duration, avg/min fps, stutters) | the rest of RPCS3.log (`rpcs3_live`, `game_exit`); the whole RPCS3.log if the server refuses live logs |
-| A fatal error | `crash` (scrubbed message) | the rest of RPCS3.log (`rpcs3_live`, `crash`), or the whole log as above |
-| Start after a run that ended during a game | `crash` (`ended_during_game`) | RPCS3.prev.log, mesa.prev.log, memory.prev.log |
+### Choosing game storage
 
-LocalState files: `telemetry_id` (the anonymous UUID v4, shown above the firmware line),
-`telemetry` (`on`/`off`; missing = ask), `telemetry_installed` (the install event was sent) and
-`telemetry_session` (exists while a game runs). Every log line goes through
-`uwp_telemetry_scrub.cpp` first: the RPCN name/password hash/token from `rpcn.yml` and XMB user names
-are replaced wherever they appear, and user folders in paths, emails, IPv4/IPv6/MAC addresses,
-`password=`/`token:`-style values and other players' names in RPCN/NP lines are replaced by
-`<labels>`. Host test: `c++ -std=c++20 -I uwp/app uwp/app/uwp_telemetry_scrub.cpp uwp/app/test/telemetry_scrub_test.cpp`.
-Patch server JSON reader: `c++ -std=c++20 -I uwp/app uwp/app/uwp_patches_json.cpp uwp/app/test/patches_json_test.cpp`.
-Logs over 112 MB are sent as their first 16 and last 96 MB. Failed uploads are retried with backoff
-while the app runs (429 and 5xx; other 4xx are dropped); nothing is queued on disk. The TLS roots
-for curl are compiled in (`uwp_telemetry_roots.inc`), since the Xbox gives apps no system store.
+After confirming a QR link or choosing a shared file, select **USB** or **Xbox local**. The menu shows reported free space and usable space after a 128 MiB reserve. **Refresh storage** checks again. The transfer rechecks the destination and never switches drives automatically. ISO downloads and single-disc ZIP contents stay in `E:/PS3ISO/` on the default USB drive or `LocalState/games/` on Xbox. The Games tab identifies `D:` as Xbox internal developer storage. Existing installations on other letters keep their saved paths. Uninstalling the app removes local copies. Keep your existing drive connected for saved data, updates and play. For a PKG, the choice is temporary download space. The package installs into the mounted PS3 system drive so games, patches and DLC share the same installation.
+
+### Local diagnostics
+
+The XAML game panel wakes on newly submitted PS3 frames. During a static image or loading screen it reuses the displayed picture and refreshes the surface once per second. When testing, watch the Pod and Popit for flicker and confirm that the picture resumes immediately after the Xbox pause menu closes.
+
+The Nexia app excludes the upstream log uploader from its build. The `startup PPU modules ready` line in `LocalState/rpcs3/RPCS3.log` measures startup analysis and initialization. Compare it with time to the first interactive screen on the same console and drive.
 
 ### Version and update notice
 
-The menu header shows the app's version left of the firmware line. On every app start
-`uwp/app/uwp_update.cpp` reads `https://api.github.com/repos/emelin2004/rpcs3-xbox/releases?per_page=10`
-(no login; pre-releases count, unlike `/releases/latest`) and compares the highest `vX.Y.Z.W` tag with
-the package version: green = current, orange with an "Update ... available" line = a newer release
-exists, grey = no answer (offline). It runs whether or not telemetry is on and sends nothing else.
-Publishing a GitHub release tagged `v0.1.34.xx` is all an update notice needs.
+The version badge checks for uploaded Xbox packages at launch and when returning from a game after four hours. **Settings → Nexia updates** lets you check again or scan the release QR code. Download the newer NexiaRPCS3-Xbox-Beta.appx and install it in place with Xbox Device Portal. Keep the existing app installed to preserve its local data. Checks include betas and report connection failures separately. [Release history](https://github.com/tjkeelan13-ctrl/nexia-rpcs3/releases)
 
 ### Controls
 
@@ -205,10 +184,10 @@ Empty files in the app's `LocalState` folder (via Device Portal file explorer):
 - `system_styles`: keep the standard (Windows 10) control styles instead of WinUI 2's.
 - `legacy_ui`: use the earlier software-drawn menu instead of the XAML one (no pause menu; hold View + Menu stops the game).
 - `precompile`: turn LLVM precompilation back on.
-- `no_background_compile`: don't compile the firmware's PRX modules in the background once the XMB
-  has run for 30 s (on by default; `background_compile_done` remembers a finished run per app
-  version, firmware and cache folder; delete it to run again).
+- `background_compile` enables extra firmware preparation after the XMB has run for 30 seconds and produced frames. It defaults to off. The older `no_background_compile` override still takes priority. A completed pass is remembered for the firmware, cache location and compilation mode.
+- `xmb_standard` selects normal compilation for Home. Both options are available under **Settings > PS3 Home cache**.
 - `no_network`, `null_audio`, `null_renderer`, `heap_guard`, `ext_host_mem`: debugging switches.
+- `detailed_memory` enables process memory scans, allocation caller totals and Direct3D resource tracing on the next app launch. Remove the file and restart to turn tracing off. Leave it off for gameplay tests.
 - `compile_headroom`, `compile_job_mb`: a new PPU/SPU compile job starts only while
   headroom + job_mb per running job is left of the app's memory (defaults 1280 and 128 MB).
 - `default_timer`: don't raise the system timer resolution (the app raises it to the finest the
@@ -230,16 +209,18 @@ Per-game settings: Menu on a game in the Games tab opens the pause menu's settin
 size, SPU loop detection, write color buffers and network, for that game only. They are saved to
 `LocalState/rpcs3/config/custom_configs/config_<serial>.yml` with only the settings that differ from
 the app's (the file can also be written by hand, as any subset of config.yml). It overrides everything.
-The app has no built-in settings for single games: the ones some games need are listed in
-[GAME_SETTINGS.md](GAME_SETTINGS.md).
+For suggested per-game settings, see [GAME_SETTINGS.md](GAME_SETTINGS.md).
+Starting in .76, the tested US discs BCUS98148 and BCUS98372 always use low-latency pacing.
+BCUS98148 uses the built-in glass and particle fixes with compatible rendering settings at 100% scale.
+BCUS98372 uses adaptive SPU wakeups. Nexia handles the verified SPU MLAA program automatically
+wherever its full digest and segment layout match. The MLAA label in the pause menu is informational.
 "Use the app's settings" in that menu removes the file. Its Patches section holds RPCS3's community
 patches (as the desktop Patch Manager): "Download patches" fetches `patch.yml` from rpcs3.net into
 `LocalState/rpcs3/config/patches/` (checked against its SHA-256 and by the patch engine first; later
 the menu checks for a newer list once per app start), and each patch listed for the game's serial and
 version (a disc game's installed update counts) has a switch. Switches are saved to
 `patch_config.yml` and apply from the game's next start; turning one on turns off the others of its
-patch group. Patches for all games (serial "All") and adjustable patch values are not shown here (their
-defaults apply); `imported_patch.yml` and `<serial>_patch.yml` files in that folder are listed too. A setting changed in the pause menu goes to the
+patch group. Shared SPU patches appear after launching that game version in this app session. The menu excludes the SPU program managed by the built-in MLAA fix. A shared toggle applies to that exact binary in every game. Adjustable values keep their defaults. The menu also lists entries from `imported_patch.yml` and `<serial>_patch.yml` in that folder. A setting changed in the pause menu goes to the
 game's file when the game has that setting of its own, otherwise to config.yml.
 
 Logs: `LocalState/rpcs3/RPCS3.log` and `LocalState/mesa.log`; the previous run's are kept as
@@ -247,7 +228,966 @@ Logs: `LocalState/rpcs3/RPCS3.log` and `LocalState/mesa.log`; the previous run's
 `RPCS3.game.log` (written when the game stops, or at the next launch). `LocalState/memory.log` (and `memory.prev.log`) keeps the
 app memory trend even when RPCS3.log has hit its size cap. A fatal error shows its log line on the red screen.
 
+## Xbox graphics event queue
+
+Beta 0.1.35.24 backports [RPCS3 #20139](https://github.com/RPCS3/rpcs3/pull/20139) to this fork's context API. A full graphics event queue used to leave the sender holding the context lock during the retry delay. The interrupt handler can now acquire it to drain the queue. Before resending, the sender reacquires the lock and checks the context ID, driver and event port. A lost or replaced context cancels the retry.
+
+Report bit 2048 indicates that a full queue triggered this path at least once during a session. A retry can be normal. The intended hardware test is to launch the same game with the same settings, keep the cache, and confirm whether loading completes. This does not change SPU settings, networking or the memory limit.
+
+## Private Xbox crash reports
+
+The beta saves diagnostic counters in LocalState/diagnostics. Uploads are off by default. The fork owner can open [Nexia Xbox Diagnostics](https://nexia-xbox-diagnostics.yummy-badge-3091.chatgpt.site/), sign in, and generate a single-use eight-digit code. On Xbox select **Settings → Crash reports → Pair Xbox**. A test report confirms delivery. Disconnect in the same menu to stop sending. Revoke the pairing on the site to invalidate the console credential. Keep the local pairing file private.
+
+A watchdog samples independently of the game loop. It flags 90 seconds without frames and compiler progress, or a stopped compositor while game frames continue. Pause and suspension suppress stall reports. A long load can be a false positive. The watchdog records subsequent recovery and never stops a game. A checkpoint every five seconds during active play supports recovery on a later launch. An interrupted run can also mean a forced quit. The first upgrade can summarize recognized categories from the tail of an older retained game log. That summary is historical and cannot establish a crash.
+
+Pairing sends any saved reports plus future incidents to the fork owner's private inbox. There are eight offline queue slots and one last report. The client retries pending deliveries while open. The report contains a random event identifier, app version, event type, fault flags, device removal code and up to 13 rows of numeric counters. No game names, filenames, credentials, raw logs, URLs or game data are included. The web service stores at most 100 reports and supports clearing them. As with other HTTPS requests the hosting provider handles the network connection.
+
+Each row records elapsed seconds, frames, seconds since a frame / compiler change / main loop / overlay / successful Present, used and allowed MiB, completed PPU jobs, linked objects, jobs waiting for the memory gate, jobs compiling, PPU done and total, files done and total, last RSX queue observation (0 unknown, 1 empty, 2 pending), and pause state. Timers start with the watchdog's first sample. The last RSX value comes from the existing limited stall logger and can be stale. The schema and fault bits are defined in uwp_watchdog.h and uwp_diagnostics.h.
+
+### Reviewing diagnostics before each Xbox build
+
+Compare the latest paired reports with the previous build. If a failure still has multiple plausible causes, add a low-cost measurement that distinguishes them across games. Keep collection off the render path where possible. Test recovery after interruption and verify that the receiver still reads earlier reports. Keep raw logs, credentials and game content local.
+
+When the monitor wakes late, the incident history retains its last active observation before the gap. It also preserves the highest sampled memory reading when the timestamps allow. Check the waits on both sides of the gap. A recorded wait indicates activity at that instant. A period when the monitor itself could not sample leaves the intervening work unknown.
+
 ## Branches
 
-- `main`: console-tested work only. Packages are published on the Releases page.
-- `claude/*`: work in progress, reaches main through PRs.
+- `main` is the base for console-tested changes.
+- Experimental changes are reviewed and tested on a separate branch.
+
+## Xbox beta 0.1.35.25
+
+The Xbox builds SPU code locally. A cold game cache can use up to about six seconds of speculative compilation for embedded functions, plus time for in-flight work. The full firmware scan stays off. A warm start replays existing per-game records with buffered reads, retaining CRC and analyzer checks. Background workers account for private batches when distributing new blocks.
+
+This build includes the [SPU compilation race fix](https://github.com/RPCS3/rpcs3/pull/20172) and [audio queue checks](https://github.com/RPCS3/rpcs3/commit/e0ab89bfbc82391d1f95695bf25f7a2a4301f392) from upstream RPCS3. It adapts the [SPU function bounds fix](https://github.com/RPCS3/rpcs3/commit/3707d20f22124ab1b43098b1561754fb84436561) for Xbox. The Xbox video decoder uses padded packets, bounded slice threading, direct planar copies when formats match, and repeat-field timing. Its invalid-data recovery still acknowledges input to the guest.
+
+Automatic reports keep the first 19 fields and append eight numeric counters per sample. They count cached SPU functions, successful startup builds, queued and optimized runtime SPU blocks, video packets, decoded pictures, output pictures and decoder errors. These are activity counts. A title using a different decoder can show zero. Early checkpoints are saved about once a second for three minutes. Only recognized failure flags from the last run can supplement an interrupted checkpoint. No raw text leaves the console.
+
+For a hardware comparison, leave the cache intact, run the same intro twice with the stats overlay and check both runs for sustained frame rate, A/V sync and unexpected exits. On an exit, reopen once to deliver the last checkpoint. Performance and stability still need Xbox testing.
+
+## Xbox beta 0.1.35.26
+
+### PS3 Home
+
+Open **Settings > PS3 Home cache**. Quick mode uses lighter LLVM code generation for newly compiled Home code and Home plugins. It reads compatible objects from earlier versions and stores new quick objects under separate names. Games and shared system libraries keep standard optimization. Choose Standard if menu performance regresses. It may need to compile additional code.
+
+Normal startup allows up to six workers by default, subject to hardware, the LLVM thread setting, available jobs and memory. The last Home startup measurement shows PPU setup time, cache reuse and peak active workers. It excludes time spent on later plugins. A fully cached launch may use zero workers. New objects are saved on disk. When memory allows, up to 32 MiB of the new objects are passed directly to the linker during startup.
+
+Extra background preparation is optional. One file is analyzed at a time, using up to two low-priority PPU workers for separate chunks if at least three compiler slots are available. Otherwise it uses one. Leaving this off avoids a long firmware sweep. A plugin can still pause the menu on its first use.
+
+### Performance and local multiplayer
+
+In a game, open the pause menu with **View + Menu**. It shows frame arrivals at the Xbox shell over the first 30 seconds from the first frame and the latest completed window of about five seconds. Loading screens can contribute frames. Pausing and suspending break the time interval. These measurements exclude repeated UI refreshes. They stay on the console. Compare the same point in a game on consecutive runs with the same drive and settings. Check long frame gaps as well as the 30 FPS target.
+
+SPU workers now keep at most one job waiting behind the active job so the profiler can reprioritize other blocks. The video scaler reuses its alpha plane. This build brings over RPCS3 changes for [video buffer validation](https://github.com/RPCS3/rpcs3/commit/1df616a952cafdb6d89813b0deb5cec5abff0614), [PAMF thread ownership](https://github.com/RPCS3/rpcs3/commit/13f4e0d760ddef6b0a920e36fce2282e434ec3a7), [ZCULL synchronization](https://github.com/RPCS3/rpcs3/commit/4ccbf5801cad9844d460d7b5ba35dfa6abfb4ce4), [depth format selection](https://github.com/RPCS3/rpcs3/commit/26c0f450b42c28a9fe745fdfe8ff4246543a36c5) and [Vulkan compiler shutdown](https://github.com/RPCS3/rpcs3/commit/df2dd9c3de730bb9a4044873ab94e6ca0b7de196).
+
+Connect the pads, then open **Settings > Controllers**. Hold RT on each pad to identify its slot. Choose a connected pad to swap with P1 during this session. The default profile maps up to four pads. If an older profile has empty slots, use **Enable unused player slots**. The **Only P1 can open pause** switch restricts the shortcut. Use the game's local join prompt. Multiplayer support depends on the title.
+
+These are experimental Xbox changes. Verify the menu twice, intro playback and two-player controls on hardware before treating them as stable.
+
+## Xbox beta 0.1.35.27
+
+### Game startup and frame pacing
+
+**Settings > Game SPU cache** defaults to **Quick**. Both modes read the existing per-game SPU instructions, validate them and rebuild all valid blocks on the console. Leave the same cache drive connected. No cache wipe or firmware reinstall is required. An empty cache still has the cold preparation allowance described above.
+
+Quick uses lighter LLVM machine code generation during startup, reuses a private pass pipeline per worker, clears analysis results between blocks and builds one dispatch tree per occupied prefix after workers join. The interpreter, live LLVM optimization level, graphics quality, decoder and memory gate are unchanged. **Standard** restores the previous game startup compiler path if a title regresses. Both modes use the same cache format and the same table-based checksum. During play the optimizer registers a burst of SPU work under one profiler lock and compares the live counters directly when choosing the next block.
+
+After exiting a game, the cache menu shows the last successful game SPU setup time in this app session, saved blocks, successful builds and peak simultaneous jobs admitted by the memory gate. The timer includes the cache read, interpreter setup and dispatch work. It excludes PPU preparation and gameplay. New code can still cause pauses on a first visit.
+
+### Stick response
+
+**Settings > Controllers > Stick response** toggles **Responsive** and **Classic** for the stock Xbox stick curves on all four slots. Responsive holds the center steady through 7% of left travel and 8% of right travel. It reaches a 13% output at 14% and 16% respectively. The radial curve keeps full travel and adds no smoothing delay. Custom deadzones and anti-deadzones are preserved. The mode stays on the Xbox across launches. Use Classic for the original response.
+
+### Upstream changes
+
+These are three selected batches of five RPCS3 commits. The Xbox toolchain and renderer stay on their existing versions.
+
+- Batch 1 covers [PSF bounds](https://github.com/RPCS3/rpcs3/commit/66f94a1b616efe0d0c97b2e3f878d67e610ab040), [PSF integer comparisons](https://github.com/RPCS3/rpcs3/commit/73782cb3fae6dbc4a2ba4955129ce507d7e75af2), [partial FIFO packets](https://github.com/RPCS3/rpcs3/commit/c3e2fff0317235aefc84df45f76f372ee220728e), [neutral pad initialization](https://github.com/RPCS3/rpcs3/commit/e61d5eaf0f7135e578a5280b2bb2bd5c8a1c439f), [RSX tile bank](https://github.com/RPCS3/rpcs3/commit/9b8974d32e73c897a5fcd6bdf69413ca7e436b01).
+- Batch 2 covers [game data callback timing](https://github.com/RPCS3/rpcs3/commit/006c39a8b5520f3315d720e5782d09929aa769a5), [save flags](https://github.com/RPCS3/rpcs3/commit/3bfac607760d39dcdbe77eb137ab6dbb723b3b36), [ISO parent paths](https://github.com/RPCS3/rpcs3/commit/d264e2f19ff82d8313474549a8e78ae8f03b8060), [empty SPU thread sets](https://github.com/RPCS3/rpcs3/commit/0ca5eb0efe50ec4e8aa07892ab86d57842246eb4), [pending reboot](https://github.com/RPCS3/rpcs3/commit/36b12f94af5aae3a3c4d797b7e463393d368e0cc).
+- Batch 3 covers [JPEG output stride](https://github.com/RPCS3/rpcs3/commit/4e670cb0f8fb84f33f2d134f52795c4fce433680), [Zstandard allocation](https://github.com/RPCS3/rpcs3/commit/8382e81c45811cfc894efb692599793f7541b21d), [Zstandard cleanup](https://github.com/RPCS3/rpcs3/commit/a6f13d7e27d3a439a7c57daf287c6d7583770e2e), [Windows directory rename](https://github.com/RPCS3/rpcs3/commit/6ecaa5607ad51159291a82ba78d54fae2fcb8f35), [fragment shader control flow](https://github.com/RPCS3/rpcs3/commit/a997a0fc32ffac901efe1c93314d11c5fd644238).
+
+### Series X checks
+
+Update in place. Compare Quick and Standard on the same drive with the same settings and an already populated cache. Replay the same section twice before comparing. For LittleBigPlanet, check the intro, Pod and first playable level. Repeat for LittleBigPlanet 2 and 3 as available. Use **View + Menu** during the same stretch of gameplay to compare the recent FPS, gaps over 50 ms and longest gap. Check for idle drift, slow walks, direction changes, jumps and a second pad joining. Check that progress saves and reloads. The 30 FPS goal and title compatibility require hardware testing.
+
+## Xbox beta 0.1.35.28
+
+### Stutter when entering new areas
+
+This build includes the Quick SPU startup mode and stick settings above. The Xbox distributes graphics work according to queued and active jobs. Waiting SPU blocks stay eligible for priority changes until a worker is free. The graphics cache writer can delay its snapshot during a burst, up to two minutes between save attempts.
+
+Play through the same scene twice with the same settings and cache drive. After at least five seconds of steady play, hold **View + Menu**. Compare the latest FPS, gaps over 50 ms and longest gap. The same window now counts newly queued SPU blocks and completed graphics or compute pipelines. A pipeline can finish using cached data. Overlap with a long frame is a lead for investigation. The counts alone cannot identify a cause. These extra measurements stay on the console.
+
+### LittleBigPlanet Online
+
+1. Highlight LittleBigPlanet, LittleBigPlanet 2 or LittleBigPlanet 3 under **Games**. Press **Menu**, then choose **Network → LittleBigPlanet Online**. The shortcut recognizes the standard English titles and common editions. Other titles still have the regular network settings.
+2. Install the matching game updates in order from the **Install** tab and check that the updated game boots. Keep a backup of your saves and game data.
+3. Use **RPCN account** to set up an emulator account. Signing in from that account screen can enable RPCN globally. **Enable RPCN for this game** sets Connected and RPCN only for this title. **Check RPCN login** tests the saved account without changing settings. A successful login confirms RPCN authentication only. Do not enter Sony account credentials.
+4. Pick one community server. Scan the [Beacon](https://www.lbpunion.com/beacon/) or [Bonsai](https://docs.lbpbonsai.com/rpcs3.html) guide and follow its registration and Patchwork instructions. Quit Nexia before disconnecting the drive. **Prepare the game drive** shows which dev_hdd0 folder to select in [Refresher](https://github.com/LittleBigRefresh/Refresher/releases) on a computer. Choose its LBP1/2/3 RPCS3 mode. Keep the community server address separate from the RPCN account host.
+5. Reconnect the drive before restarting Nexia. Reopen the screen to check the game version and presence of game files, the Patchwork plugin and server file. These checks cannot verify the game patch, update level or live service. Test community level browsing before multiplayer. Follow the chosen provider's instructions again after an update if necessary.
+
+With the Refresher 2.3.4 RPCS3 build of Patchwork 1.3 installed, reopen **LittleBigPlanet Online** and choose **Switch to Beacon** or **Switch to Bonsai**. Nexia recognizes the plugin by SHA-256 and matches the server URL and digest to the two providers’ published settings. It leaves other plugin versions and custom configurations alone. Use **Repair interrupted change** if a drive went offline during a change. Server settings apply to all patched LBP games on that drive. Community progress and account approval are provider-specific. A server switch preserves the join key. The game endpoints use HTTP.
+
+**Set a join key** takes a unique, shared value of 1–15 ASCII letters, digits, hyphens or underscores. Patchwork stores it in readable form on the drive. Share only with trusted players and never use an account password or token. **Remove join key** restores randomized keys. Recheck the community guide after any update to the game, plugin or server configuration.
+
+The community QR codes are static HTTPS addresses. They contain no account or game data. The Xbox does not install Patchwork or sign up for a community service automatically. Neither server is operated by Nexia. Reachability and matchmaking on Series X need hardware testing.
+
+## Xbox beta 0.1.35.29
+
+### Game launches and new scenery
+
+- During a normal LLVM game launch, the compiler can pass fresh PPU objects straight to the linker after saving them. This uses the same 32 MiB allowance and memory checks as Home. Full precompilation, debugging and background work keep their usual path. The game keeps its normal optimization level.
+- On repeat launches, preload workers share reads of the same vertex and fragment programs. Each entry owns its bytes. The temporary index retains up to 4 MiB of program data per stage and goes away before pipeline linking. It skips missing, short and misaligned reads. All valid pipelines still go through the regular compilation step.
+- While playing, an asynchronous graphics worker makes a finished pipeline available before saving its inputs. A small per-session index avoids repeated file checks for the same shader and size. It checks the file again after 63 hits and retries failed writes. A synchronous compilation still waits for its own cache write.
+
+### Five RPCS3 graphics backports
+
+- [Preserve non-finite fragment constants](https://github.com/RPCS3/rpcs3/commit/ea602f81f0ba5fc8f1628c50f6a5d055628abd4f)
+- [Detect 8-bit framebuffers](https://github.com/RPCS3/rpcs3/commit/94dbb7b5858a52fce4ea69c9ca7b7bb49223d157)
+- [Keep fragment output inputs through register annotation](https://github.com/RPCS3/rpcs3/commit/e4375a5f2eff045488e43c148e5e5da41c95e215)
+- [Correct source and destination register precision](https://github.com/RPCS3/rpcs3/commit/0b3bf15d6dbd7b27e0bb69893ff312d1467d67ab)
+- [Use the matching programmable blend flag](https://github.com/RPCS3/rpcs3/commit/c05ef180e787fa162ff0506231bafb5f69d53748)
+
+### Series X test
+
+Keep the same cache drive and settings. Time the game from launch to the first interactive scene twice, without clearing caches. For LittleBigPlanet, use the Pod. Enter a new area and then replay the same route. Hold **View + Menu** immediately after each pass to compare the latest five seconds of gameplay, especially gaps over 50 ms, longest gap, FPS and new pipelines. Check the intro and effects for visual changes. A faster repeat pass can also come from an already warm cache. Compare the same populated cache on both builds when measuring a version change.
+
+## Xbox beta 0.1.35.30
+
+### Gameplay and frame delivery
+
+**Settings > Game SPU cache > Gameplay** uses full LLVM optimization for saved game code while keeping the shared compiler setup and batched dispatch from Quick. This is the default on new installs and upgrades from Quick. An existing Standard selection stays on Standard. A launch can take longer with Gameplay. Select Quick for lighter startup compilation or Standard for the original unbatched path. Changes take effect on the next game launch. All three modes read the same cache.
+
+The frame copy worker now waits for the GPU to finish the current image and sends it to the Xbox shell immediately. Previously it needed another game frame before it could start. The renderer keeps one copy in flight and waits before reusing its buffer. A failed GPU wait skips the readback. For a comparison, an empty `LocalState/sync_present_copy` file retains the earlier synchronous path. Restart the app after adding or removing this file.
+
+When the graphics pipeline cache is over budget, the renderer records when a pipeline could next become eligible for eviction. It can skip full scans until then. The default 512-pipeline budget and ten-second idle threshold are unchanged.
+
+### Upstream changes
+
+This build includes ten selected changes from RPCS3 through December 9. The Xbox port still uses its own Vulkan integration and toolchain.
+
+- [Guest memory cleanup](https://github.com/RPCS3/rpcs3/commit/a90588e7ee8dc10aeaaa9441df674edd48d0d271), [video format pointer](https://github.com/RPCS3/rpcs3/commit/0cf5fa5777a88597a754643abf9629fbf2804a0f), [game data status](https://github.com/RPCS3/rpcs3/commit/46be76f751026674bd5dd0b0842ab9d9656c5538), [parallel patch application](https://github.com/RPCS3/rpcs3/commit/67d376314e61f6505b59cbe63734dacbac8528b4) and [serialization buffer reuse](https://github.com/RPCS3/rpcs3/commit/df28607d0bab0a298fc35bc07bbe7d40e01e7e38).
+- [Vulkan adapter fallback](https://github.com/RPCS3/rpcs3/commit/37ef930888784724fbf59a77efe4139c2ef523af), [3D texture scale](https://github.com/RPCS3/rpcs3/commit/10714e5f6158ae72c1cd444dda3d524ce29b156b) with the Xbox cubemap fallback, [fragment interpreter branches](https://github.com/RPCS3/rpcs3/commit/746c8b694fefc7bf654f77dc5abcabbcd24eaaad) and [loops](https://github.com/RPCS3/rpcs3/commit/07fc5bc0117c754782df3bf52bb89802b9e55d75), plus only the shared [SPU stop notification](https://github.com/RPCS3/rpcs3/commit/b42e424bfda29b12c35a9f7f704d5a4edb304e01) from the ARM64 update. The default shader mode remains the asynchronous recompiler.
+
+### Comparing builds on Xbox
+
+Keep the game update, cache drive and graphics settings fixed. In LittleBigPlanet, replay the same section of a story level twice after visiting the Pod. Hold **View + Menu** during the same stretch of steady play on each run. Check the picture during pauses, scene transitions and after restarting the game. Compare Quick on .29 and .30 first, then repeat on .30 with Gameplay.
+
+The pause menu shows the last completed window of about five seconds. Compare gaps over 50 ms and the longest gap alongside FPS. **GPU fence** and **Frame copy** show the readback wait and the copy into the shell for the frame ending that longest gap. They can overlap other work. They do not cover the whole rendering process. SPU jobs queued and pipelines completed cover the full window. The extra timings stay on the console. Hardware tests are needed to measure the effect on gameplay.
+
+## Xbox beta 0.1.35.31
+
+### Speech, music and frame pacing
+
+**Settings > Audio buffer length** now defaults to 100 ms. On the first launch this replaces the old global 34 ms value when buffering is enabled, including a manually selected 34 ms. Other values, per-game overrides, disabled buffering and time stretching preferences are preserved. A larger reserve adds sound delay. Try 75 ms if you hear a delay or 150 ms if you still hear gaps and the pause menu shows a shortage. You can return to 34 ms. The mixer gives a silent port less time to hold back ready audio on other ports. The XAudio2 backend retains each submitted buffer until playback releases it and fades the edges of short callbacks.
+
+**Settings > Xbox output** defaults to 720p in the XAML shell. This cuts the final BGRA transfer from 8,294,400 to 3,686,400 bytes per frame and uploads directly to the display buffer. The internal resolution setting stays the same. The image may look softer. Select 1080p and restart Nexia to use the previous path. The legacy shell stays at 1080p. The Xbox Vulkan renderer checks only outstanding primary command buffers for cleanup, and the background RSX sampler runs less often.
+
+The host tests model an initially full audio reserve, a 48 kHz producer with 256-sample blocks and a 10 ms output callback. A simulated 121.2 ms interruption produced 92 ms of missing output at 34 ms and 26 ms at 100 ms. The command-buffer test compared 24,000 queue switches with variable completion delays and identical outstanding work. It visited 101,608 candidates versus 12,264,000 previously. These results cover isolated components. Xbox gameplay, multi-controller load and audio latency still need console measurements.
+
+For a repeatable comparison, replay the same tutorial section with warm caches and the same players. Compare the number of gaps over 50 ms per minute, p95/p99 frame times and audio shortage per minute. The pause menu shows a five-second sample and the worst interval in it. A long submit gap points to work before delivery. RSX idle can include deliberate waiting. CPU and GPU timings can overlap. Audio short measures unfilled output time before fading. A decoded track can still be silent even when that counter is zero.
+
+### Private reports
+
+**Settings > Crash reports** shows Paired or Local only. Pairing is optional. Paired installations, including existing pairings, automatically send numeric summaries of all games to the owner's private inbox. Use Disconnect to stop and clear pending gameplay summaries. Unpaired installations have no gameplay uploads. Raw logs, recordings, images, titles, save data, usernames and paths are excluded. Reports contain a random per-report ID, build number and counters. The background monitor can queue four gameplay summaries separately from eight incident reports while offline.
+
+The first window ends after 30 seconds of game frames. Additional windows end after five minutes of active frames, at a pause with 30 or more new seconds, or on normal stop with at least five new seconds. Pauses are excluded. A hard exit may lose an unfinished window. Format 7 contains one row of 30 unsigned integers and zero fault flags and GPU error.
+
+| Zero-based fields | Meaning in order |
+| --- | --- |
+| 0–6 | Elapsed ms, frame intervals, gaps over 50 and 100 ms, p95 and p99 rounded up to ms (capped at 1000), longest interval in µs |
+| 7–8 | Last sampled memory use and limit in MiB |
+| 9–14 | Worst interval in µs for submit spacing, RSX idle, renderer fence waits, queue submissions, final frame fence and shell copy |
+| 15–16 | Completed pipelines and queued SPU jobs |
+| 17–20 | XAudio requested ms, unfilled µs, short callbacks and rejected requests |
+| 21–23 | Mixed, untouched and partially untouched guest blocks. Untouched blocks can be intentional silence |
+| 24–26 | Audio target ms (0 when disabled), time stretching flag and display height |
+| 27–28 | Intervals over 50 ms with short callbacks and with pipeline completions. These indicate overlap only |
+| 29 | Window ending at first 30 seconds (1), regular interval (2), pause (3) or stop (4) |
+
+## Xbox beta 0.1.35.32
+
+### Local PS3 profiles
+
+Update in place and keep the same storage drive. In 0.1.35.34 and later, open **Settings > Profiles > Rename profile** and choose the original user (00000001) to change its name without moving any data. New names use 3–16 letters A–Z or a–z, digits, hyphens or underscores. To start with separate saves, pick **Player 1 > Create profile**. Each player has a real local PS3 user folder under `dev_hdd0/home`, including their savedata, trophies and licenses. Installing a license uses the selected Player 1. New accounts start empty. Assignments are stored beside dev_hdd0 in `nexia-players-v1`. If the selected owner becomes unavailable, check the drive and select the correct Player 1 before launching.
+
+In any game in the Xbox XAML shell, press **View + Menu > Profiles**. Hold RT to identify each controller. Assign Players 2–4, or choose Guest to remove a binding. Assignments follow the controller slots across launches. A second player pressing Start can highlight their user for the next eight seconds if a game opens the native PS3 user list, offers that user and leaves focus unspecified. Confirm the choice in the game. A slot alone cannot make a game save for a second user.
+
+Games decide when to save. The pause menu counts completed PS3 savedata writes this run. A game may store several saves in one folder or use its own filesystem. Player 1 changes during play apply only after quitting to Games and launching again. Restart keeps the current owner. New users have separate save state directories. The first user's old states stay in place.
+
+The selected username supplies PS3 user lookups, the local nickname and the simulated online display name. A title may display a saved character name or an online ID. Renaming keeps the same numeric user, existing account IDs and real RPCN identity. Profile names, controller assignments and saves stay out of diagnostic reports.
+
+### Audio and frame timing
+
+**Settings > Audio recovery** defaults to the LittleBigPlanet platform trilogy. Choose All games to try other titles, or Off to compare the standard mixer. Recovery requires buffering of at least 75 ms and yields to manual time stretching. It gives a late block another chance after a quiet stream resumes. SoundTouch temporarily lowers tempo by up to 12% while preserving pitch when the queue runs low. After 8 ms of cumulative unfilled output, a shorter target rises to 150 ms for the session. Longer settings stay unchanged. This may add audible delay or tempo changes and cannot restore missing source audio. The pause menu shows the current target as Adaptive when active.
+
+Detailed graphics thread sampling is opt-in with a LocalState/rsx_trace file. Normal pause counters and optional paired summaries remain available. For a repeatable comparison, press **View + Menu > 30-second test** at the same point in a level. Play for 30 active seconds and pause again to see the result. Do two warm runs with the same players and settings. Compare gaps over 50 ms and audio shortage alongside FPS. The same menu works during PS3 system menu testing. A paired console sends the completed test as format 7 with field 29 set to 5. Paused time is excluded. An incomplete run can still end as an ordinary stop report. No game title is transmitted. Compare runs of the same scene separately from startup and system menus.
+
+## Xbox beta 0.1.35.33
+
+### PS3 certificate loading
+
+This hotfix addresses a loading crash reported as `Function aborted: cellSslCertificateLoader`. Update in place with the same drive. Keep the firmware, profiles and compiled caches. Launch the same game with the same settings. Check whether it reaches the title screen and the first interactive section. Only then use **View + Menu → 30-second test** to compare audio and frame pacing.
+
+The PS3 certificate loader now counts requested firmware files without reading their contents during size queries. It preserves the normal certificate order, reads binary data into a bounded temporary bundle, checks the supplied capacity and uses the emulator's checked memory writes. A zero or short destination cannot trigger a large clear or partial copy. Empty selections need no copy. An unavailable set, incomplete read or unwritable destination returns a PS3 error. No replacement trust roots are supplied. Network certificate checks and the Xbox connection to the diagnostics service are unchanged.
+
+Paired reports can now identify a certificate loader abort (4096) or a guest access violation (8192). The additional flags below are cumulative outcomes since boot. They can appear in ordinary gameplay reports as well as incidents. A title can make several calls. A rejected request can be followed by a successful copy. These flags do not include certificate bytes, addresses, paths or user information.
+
+| Flag | Outcome |
+| ---: | --- |
+| 16384 | Size returned |
+| 32768 | Bundle copied |
+| 65536 | Empty selection |
+| 131072 | None of the requested certificates were available |
+| 262144 | Read failed or bundle exceeded the size limit |
+| 524288 | Missing or zero-length output |
+| 1048576 | Buffer too short |
+| 2097152 | Guest destination unavailable |
+
+The host tests cover size queries, certificate ordering, exact fits, missing files, empty requests, a file growing after the size query, short reads, invalid destinations and guard bytes around the output. They cannot determine which arguments a particular game passed on a console. Existing audio recovery and profile behavior are unchanged.
+
+## Xbox beta 0.1.35.34
+
+### Choose names and correct player mix-ups
+
+Open **Settings > Profiles**, or hold **View + Menu** for a second during a game and select **Profiles**. Hold **RT** on a controller to see its player number.
+
+| What you want to do | How it works |
+| --- | --- |
+| Give a friend their own profile | Choose their player number, then **Create profile**. Use 3–16 letters, digits, underscores or hyphens. |
+| Change any name | Select **Rename profile** and pick the user, even if they have no controller assigned. You can also select an assigned player and choose **Rename**. |
+| Remember who belongs in each slot | Choose a player and select **Use** for an available profile or **Swap profiles with** for another assigned player. The game drive remembers the assignments. **Guest** clears a secondary slot. |
+| Fix who controls each character right now | Choose a player, **Swap controllers**, then the other controller. This exchanges the two connected pads for this session. Names, save folders and assignments stay in place. |
+
+Renaming only updates the local username. New nickname and simulated display-name lookups see the change. Games that cache a name may need a rejoin or relaunch. RPCN identity and game-specific character names stay unchanged.
+
+**Player 1 owns the current session's saves.** Changes to Player 1 take effect after quitting to Games and launching again. Restart keeps the current owner. In games that offer the PS3 user picker, press Start on a secondary pad and confirm the highlighted account. Each game decides whether additional players can save separately.
+
+### If the game returns to Games after caching
+
+Update in place with the same game drive. Launch LittleBigPlanet normally. If the app cannot read any PS3 certificate files, choose **Repair and play**. It checks a saved PS3 firmware 4.93 copy first when available. Otherwise it offers the official PlayStation download (about 197 MiB). Confirming replaces the installed firmware. Both paths verify the full package against the pinned SHA-256. The app checks for firmware and readable certificate files again before starting the game. To use your own PS3UPDAT.PUP, cancel and use **Install**.
+
+If a game closes after requesting missing certificates without a successful size query or copy, **Repair firmware** checks the requested selection after installation. Relaunch from Games. Certificate selection stays in memory on the Xbox. The installer leaves saved games, local profiles and compiled caches in place.
+
+To check on console, reach the first playable scene, hold RT on two controllers, swap them and verify that the characters respond to the intended pads. Rename a secondary profile and rejoin. Let the game save, quit to Games, relaunch and verify the same Player 1 progress. Host tests cover the profile files, controller slots and certificate selections. Actual game and multiplayer behavior still need Xbox testing.
+
+## Xbox beta 0.1.35.35
+
+### Measuring the 50 ms goal
+
+In LittleBigPlanet 1–3, **Settings → LBP frame pacing** defaults to **Responsive**. The RSX thread checks for deferred work after an idle sleep. Pending reports can also request another check every 100 µs while the FIFO is idle. On supported CPUs the short wait for new commands can end when the producer updates PUT. The normal OS backoff resumes after 1 ms. Up to two short PPU sleeps can use hardware timing for deadlines from 501 through 1100 µs at the default margin. Explicit sleep tuning and guest deadlines remain in effect.
+
+Use **Standard** to compare against the previous timing behavior. Stop the game and launch it again after changing the setting. Other games retain the previous timing behavior. Existing profiles, saves, audio options, and paired reporting settings carry forward.
+
+1. Load a level and let the startup work finish. Pick the same scene, route and player count for both passes.
+2. Pause, select **30-second test**, play for 30 seconds, then pause to read the result. This is a separate measurement from **First 30 s**.
+3. Compare **Max**, gaps over 50 ms, gaps over 100 ms, FPS and missing audio. Repeat each mode to check for occasional spikes. A pass requires every measured game frame interval to be at most 50.000 ms. Repeated displays of the same image do not count as new game frames. The target is a test criterion. Hardware results will vary.
+
+### Paired performance reports
+
+Gameplay rows keep the existing 30 counters and append 12 numbers. The first seven record the pacing mode (1 for Responsive), FIFO idle, jump-to-self wait, semaphore wait, longest file read of 2 ms or more completed during the worst interval, extra RSX checks and how many had pending reports. The next four count over-50 ms intervals with at least half their time in FIFO or jump waits, at least half in semaphore waits, a completed read of 20 ms or more, or an untouched audio block. The last value sums the time beyond 50 ms across all late intervals. Durations here are in microseconds. These timings can overlap, and a concurrent read or quiet audio block does not establish a cause. No filenames, profile names, game titles, audio or save contents are added. Older queued reports are accepted.
+
+## Xbox beta 0.1.35.36
+
+### LittleBigPlanet synchronization
+
+The previous timing experiment has been removed. Both modes now use the earlier PPU timer and idle FIFO behavior. **Settings → LBP frame pacing** offers **Low latency** by default for LittleBigPlanet 1–3. A saved **Standard** choice still selects the original behavior. Other titles keep the standard wait policy.
+
+In Low latency mode the renderer checks the actual PS3 semaphore again after handling graphics work. If the label was updated during that call, the renderer can continue immediately. A display request, a Vulkan flush or a completed SPU transfer overlapping the watched label can wake a sleeping renderer. The wake is a request to recheck the signal. The renderer always checks the label again. Ordinary guest writes still have a timed fallback. Supported CPUs can monitor a guest-written label briefly after the first millisecond, with a shared budget for these extra checks. The app preserves the driver timeout, pause, stop and context shutdown checks.
+
+For a comparison, stop the game after changing modes and launch the same level again. After caching, hold **View + Menu** and choose **30-second test**. Play the same route with the same player count, then pause. Compare **Max**, the counts over 50 and 100 ms, FPS and missing audio. The first 30 seconds of startup are separate. The target remains zero frame gaps over 50.000 ms. These changes need testing on Xbox.
+
+**Sync max** is the largest total semaphore time in any measured frame. **Single** is the longest individual wait segment. The count over 30 ms uses the total for each frame. A frame at exactly 30.000 ms of sync meets the sync goal. No timeout is shortened to force a pass.
+
+### Reading a paired report
+
+The Xbox still sends only numbers and the existing report identifiers. The two retired FIFO check counters are zero. Pacing mode 1 now denotes Low latency. The 18 appended counters cover the following measurements.
+
+- For the longest interval, the number of semaphore wait segments, longest segment, time waiting for the flip label, renderer service time, total timed sleep, number of timed sleeps and longest timed sleep.
+- Counts of late intervals where at least half was spent in a single wait, a flip wait, a renderer callback or timed sleep. These categories overlap.
+- Counts of sleeps that observed a renderer notification and waits that saw the required value after servicing the renderer, plus whether hardware monitoring was available during any wait.
+- Maximum total semaphore time per frame, maximum individual segment, number of frames with over 30 ms of synchronization, and completed SPU writes that overlapped the watched label.
+
+Durations are in microseconds. A renderer callback can itself submit an image. In that case the wait is split at submission so time already measured does not carry over to the following frame. No semaphore addresses, values, game data or filenames are sent. Older queued reports remain supported.
+
+## Xbox beta 0.1.35.37
+
+### LittleBigPlanet graphics and audio
+
+**Settings → LBP frame pacing → Low latency** keeps the resolution, filtering, effects and game frame rate settings you selected. This mode is on by default in the three PS3 platformers. **Standard** switches off these graphics changes and the targeted wake-ups from .36. Stop and relaunch the game after switching.
+
+- When the game already supplies a full-screen, single-sample BGRA image matching the output, the Xbox renderer can read it directly into the existing frame buffer. This removes an intermediate full-screen blit. Scaling, color correction, stereo, overlays, FSR and captures keep the original path. Both paths wait for the graphics fence before showing the frame.
+- A readback wait above 30 ms lets the renderer send finished work to the GPU at a render target change while it prepares the next part of the frame. This lasts up to eight frames after a slow readback. Each early submission requires at least 96 draws and 4 ms of recording since the first draw in the pending batch. There are at most two per frame. Active queries keep their usual ordering.
+- With **Audio recovery**, the mixer tracks which audio ports the game filled last period. When one goes missing and at least 50 ms of sound is queued, the mixer can check again until 2.5 periods have elapsed since the previous block (about 13.3 ms total at 48 kHz). A port that stays quiet loses that extra allowance. Audio callbacks never wait for the game.
+
+### Test the same part of the level
+
+After caching, hold **View + Menu** and choose **30-second test** just before the customization narration. Play through the same lines with the same number of players. Pause again to read the result. **Max** measures the worst gap between delivered game frames. The targets remain 50 ms or less per frame and 30 ms or less for **Sync max**. **Fence** is the longest readback wait in the test. **Late** counts gaps over 50 ms where that wait covered at least half the interval. **Direct** counts avoided blits and **Early** counts early submissions. Zero means that path did not trigger. Listen for missing words and music as well. A full Xbox audio queue can contain silence.
+
+### Paired diagnostics
+
+The existing opt-in gameplay report appends 18 numbers to the .36 layout. In order these measure internal scale percent, fence-heavy late frames, waits over 50 ms, maximum and total fence time in microseconds, peak sampled Vulkan allocation and budget in MiB, proactive texture cache trims and their total time in microseconds, peak sampled app usage in MiB and its sample count, direct transfers, early submissions, completed draw groups, blocks where a late port returned, blocks given extra time, very quiet mixed blocks and frames with early submissions. Peak samples can miss short spikes. The GPU allocation uses part of the app budget. Timing categories can overlap. The report includes no audio, images, profile names or game files.
+
+## Xbox beta 0.1.35.38
+
+### LittleBigPlanet tutorial timing
+
+Update in place to keep your profiles, game data and report pairing. Keep **LBP frame pacing → Low latency** and **Audio recovery → LittleBigPlanet** selected. Leave manual time stretching off for adaptive recovery. Stop the game and relaunch after changing these settings.
+
+- LittleBigPlanet 1–3 can now send completed graphics work to the GPU during a game synchronization wait. This requires 32 pending draws and 1 ms of waiting. It can happen once per frame and shares the existing limit of two early submissions. Active queries, conditional draws, flip waits and unfinished draws are excluded.
+- The renderer watches for SPU writes from the beginning of the wait. It yields sooner on a repeated SPU label with the default sleep setting. A recent writer can briefly monitor a reservation before sleeping, up to 16 checks of 30 microseconds per 33 ms per worker. Required game values and graphics fences are still checked. **Standard** turns these changes off.
+- The Xbox frame copier can use two of the existing three images during a slow GPU readback. The renderer can prepare the next frame while the worker checks the earlier fences in order. No image is reused before the copy finishes. A failed fence stops later copies until the swapchain is rebuilt. An extra frame in flight can increase input latency under load. **Standard** retains a single outstanding readback.
+- A larger source image with padding can use the direct path when its visible rectangle matches the full output pixel for pixel. Both BGRA8 and RGBA8 UNORM are supported. The shell swaps the red and blue channels for RGBA during the existing copy. Calibration, overlays, stereo, scaling and capture still use the compositor. Resolution and effects settings stay unchanged.
+- The ATRAC3+ decoder incorporates RPCS3’s [host state separation](https://github.com/RPCS3/rpcs3/commit/3514b821a71b1c92f11b722d09ce1d4e7cc6e697), [channel and frame bounds checks](https://github.com/RPCS3/rpcs3/commit/c2e7c03a2a6693c9350368b5908052929e93d1e0) and [decoder layout follow-up](https://github.com/RPCS3/rpcs3/commit/1808e241d7b1bfb1c521e392b4c51a7d5494e9ca). The Xbox reports do not identify the codec used by a given game.
+- Xbox port volume now ramps in the requested direction. Adaptive audio checks fresh front-channel data, smooths tempo changes and keeps the mix close to its normal 256-sample period. A missing stream gets up to 1 ms past its normal deadline with 50 ms in reserve. A miss suspends these extra waits for 32 blocks. When all streams are untouched, up to three blocks may draw on buffered sound while keeping at least 50 ms queued. Explicit silence still mixes normally. The mixer cannot reconstruct speech the game never supplied.
+
+After caching, start **View + Menu → 30-second test** just before the narrator explains customization. Repeat the same route with the same players for a comparison. Check FPS, gaps over 50 ms, Max, Sync max and how the speech and music sound. A zero audio shortfall means the Xbox output received samples. Those samples may still contain silence. The 50 ms frame and 30 ms synchronization goals are measured without clipping long waits.
+
+### Optional performance reports
+
+With reporting enabled, gameplay summaries append 18 numbers to the 78 fields from .37. Older queued reports are accepted.
+
+- Waits with an observed SPU write, maximum time before and after the first overlapping write in microseconds, counts above 30 ms before and 1 ms after, reservation checks and changes seen. A write may overlap the label without satisfying it. Time after a write includes any further game work.
+- Frames with a graphics submission during a wait, direct reads from padded sources and combined fallback flags (1 calibration or stereo, 2 format, 4 effects or capture, 8 rectangle, 16 multisampling, 32 no source).
+- Empty periods covered by the reserve, volume fade requests, mixed periods with fresh front-only data and mixer intervals of at least 10 ms.
+- Frames submitted with an earlier copy outstanding, maximum and total time in the handoff to the copier in microseconds, and direct RGBA copies. A queued frame can arrive close to the previous frame when a stall clears. Measurements reflect delivery to the shell, which can present only the most recent image at each refresh.
+
+Reports contain counts and timings. No label addresses, profile names, voice recordings or game content are included.
+
+## Xbox beta 0.1.35.39
+
+### Tutorial speech and frame pacing
+
+Update in place to keep profiles, saves and report pairing. In **Settings**, keep **LBP frame pacing → Low latency** and **Audio recovery → LittleBigPlanet**. Keep manual time stretching off to use adaptive recovery. Changes to these settings take effect at the next game launch.
+
+- After a pause the Xbox primes the mixer to its learned playable depth, including the time SoundTouch needs before returning samples. A mixer interruption of at least 30 ms can now raise the target to 150 ms before the first dropout. A larger reserve can add audio delay. Larger manually configured buffers keep their target.
+- The mixer spreads a late wake over subsequent periods while sound is available, retaining at most ten periods of missed time. It still advances and notifies the game once per block. A recently active stream keeps its ordinary deadline. Repeated unsuccessful extra waits back off. With enough reserve, up to six completely untouched blocks can draw on buffered sound. Deliberately written silence still plays. Missing dialogue cannot be reconstructed.
+- In LittleBigPlanet 1–3, a small SPU memory transfer during a renderer wait can now wake SPUs waiting on the affected memory line. A recent signal writer can make further short hardware checks when its previous ones saw changes, up to 24 checks of 30 microseconds per 33 ms per worker. The renderer remembers up to eight recently observed labels for 250 ms, including alternating labels. A missed write clears that hint. Wakes always recheck guest data. **Standard** disables these pacing changes. Resolution, effects, frame limits and required graphics fences are unchanged.
+
+After caching, use **View + Menu → 30-second test** just before the customization narration. Compare the same section with the same players. Check **Max** against 50 ms and **Sync max** against 30 ms. Listen for skipped words, music dropouts or sound trailing the picture. The output counter alone cannot distinguish every audible problem.
+
+### Optional report fields
+
+The gameplay summary appends eight values to the 96 fields from .38. In order, they count active mixer blocks with less than 30 ms queued, mixer intervals of at least 30 ms, total time beyond the nominal period for intervals of at least 10 ms (microseconds), mixes scheduled with catch-up, reservation wake notifications from SPU transfers, waits on recently learned labels, those waits with another observed write, and frame gaps over 50 ms sharing a delivery interval with a mixer interruption of at least 30 ms. Coincidence does not establish causation. The report contains no audio samples, guest addresses, profile names or game files. Older queued reports remain readable.
+
+## Xbox beta 0.1.35.40
+
+Install over the existing app on the same drive to retain saves, profiles and report pairing. For LittleBigPlanet 1–3, use **Settings → LBP frame pacing → Low latency** and **Audio recovery → LittleBigPlanet** with manual time stretching off. Relaunch the game after changing settings. Resolution, effects and frame limits are unchanged.
+
+- The Xbox shell leaves detailed memory tracing off during normal use. This avoids shared counter updates on every C++ allocation and release, individual Direct3D object tracking and periodic address-space scans. Memory budgets, the memory trend log, crash reporting and heap corruption checks still run. For local debugging, create an empty `LocalState/detailed_memory` file and restart the app. Caller totals cover allocations made after the switch is read. A bounded lookup groups overflow under "other".
+- In Low latency mode, a changed PPU conditional store can notify a waiting SPU immediately when its full cache line matches and the renderer is awaiting a game signal. The worker still checks guest data. A hidden message or cursor manager can now stay registered without forcing a second full-frame transfer. Visible and unknown overlays, captures, scaling and calibration retain the compositor. **Standard** disables both changes.
+- With audio recovery enabled, the mixer can repay up to 18 late periods. Below three quarters of the target reserve, a completely written block can advance by up to an extra sixth of a period. This can temporarily increase mixer work after a stall. The buffer target and pitch limits are unchanged. Before clearing an apparently empty block, the mixer checks for samples between its normal markers. Audio the game never produces cannot be restored.
+
+After caching, run **View + Menu → 30-second test** just before the customization narration with the same player count. Check the number of gaps over 50 ms, **Max**, **Sync max** and **Audio short**. Listen for skipped words and music breaks. Compare a repeat pass through the same section. The goals remain a 50 ms maximum gap and 30 ms maximum sync time.
+
+### Optional .40 report fields
+
+The 104 existing fields are followed by four counts, in order. They record PPU notifications brought forward, blocks with audio outside the normal markers that would have been discarded, complete blocks scheduled for faster refill and direct copies made with only hidden message or cursor overlays present. Older queued reports remain readable. These counters contain no audio, images, addresses or profile names.
+
+## Xbox beta 0.1.35.41
+
+Install the update over the existing app on the same drive to keep your profiles, saves, caches and report pairing. For LittleBigPlanet 1–3, keep **LBP frame pacing → Low latency** and **Audio recovery → LittleBigPlanet** selected with manual time stretching off. Restart the game after changing a setting.
+
+### Narration and timing
+
+- While the renderer waits for a game signal, the mixer can recheck a recently active stream for up to one extra block before clearing it. If another stream is playing, the extension is limited to half a block. This check requires a healthy reserve and has a 16-block cooldown. It never runs on the device callback.
+- When the game leaves an entire block untouched, recovery can use up to 18 blocks of queued sound in one burst, about 96 ms at 48 kHz. It keeps at least 50 ms in reserve at the decision point. The guest read position and MIX events still advance. Silence written by the game is played normally. The mixer cannot recreate words that the game never supplies.
+- Four consecutive covered blocks can raise the rolling target to 150 ms, as an interruption could in .40. This can add audio latency. Only longer gaps earn extra refill time and only complete blocks can use it. A full guest MIX event queue suspends accelerated scheduling for eight periods.
+- While a non-flip signal is pending, a changed liblv2 store or SPURS workload update can wake a matching worker. A worker woken by a changed reservation can earn a short hardware check within the existing budget of 24 checks of up to 30 microseconds per worker per 33.3 ms. Workers still verify guest data and the renderer still waits for the actual signal. **Standard** disables these scheduling changes. Graphics quality and frame limits are unchanged.
+
+After caching, choose **View + Menu → 30-second test** just before the customization narration. Keep the same player count. Listen for missing words, a music gap at the same instant and delayed sound after the line. Compare **Max**, gaps above 50 ms, gaps above 100 ms, **Sync max** and **Audio short** on the same route. The goals are a maximum frame gap of 50 ms and Sync max of 30 ms. Zero host shortfall can coexist with missing game audio.
+
+### Optional .41 report fields
+
+Paired reports append eight numeric measurements to the 108 existing fields. In order, they record silence blocks added after exhausting coverage, longest consecutive untouched run, longest consecutive very quiet mix, blocks given extra time during a signal wait, blocks where a waiting stream arrived, full MIX queue responses, SPURS workload notifications and worker probe credits. Runs count 256-sample blocks and may start before the window. A quiet mix can be intentional. These measurements contain no audio, profile names, memory addresses or game files. Older reports remain readable.
+
+## Xbox beta 0.1.35.42
+
+Install over .41 on the same drive to retain saves, profiles, caches and report pairing. For LittleBigPlanet 1–3 use **LBP frame pacing → Low latency**, **Audio recovery → LittleBigPlanet** and leave manual time stretching off. Restart the game after changing settings.
+
+### Keeping late streams in order
+
+- During a pending game signal, the mixer can keep the current slot open for a recently active stream. At 48 kHz the extra check window is about 21 ms if another stream is playing or 43 ms if all streams are late. Poll timing depends on the host scheduler. A signal release shortens the remaining window to half a block. This can delay the next MIX event, so the mixer limits the wait to one slot and keeps the 16-block cooldown.
+- The mixer looks ahead at the audio markers without moving the read position. It lets playback proceed if the late channel already has another block ready, a writer is about to wrap around, or the event queue is full. It ends the extra wait as the playback reserve runs down. The most aggressive refill step normally requires a second slot ready on every port. A low output reserve can still trigger emergency refill.
+- The existing maximum of 96 ms of reserve coverage for entirely untouched blocks is unchanged. There is no new mixing, recording or waiting on the XAudio callback. A missing word can be preserved only if the game supplies the samples in time.
+- Low latency mode can try one more hardware monitor after two successful handoffs on the same SPU reservation line. Repeated misses shorten future checks. The limit remains 24 checks of up to 30 microseconds per worker per 33.3 ms. Guest synchronization, resolution, effects and frame limits remain in place.
+
+After caching, start **View + Menu → 30-second test** just before the customization narration with the same player count. Listen for whether sentences finish, whether the music continues underneath and whether the voice lags behind the prompts. Check **Max** and **Sync max** against the 50 ms and 30 ms targets. Audio short measures what the device could not pull from the queue. It cannot tell whether the narrator was present in the mix.
+
+### Optional .42 report fields
+
+Eight numeric fields follow the existing 116. They count extended audio checks, late streams present after an extended check, checks bypassed because of data ahead or pressure, the longest observed recheck past the nominal deadline in microseconds, the longest run of partial blocks, very quiet partial mixes, second worker checks and second checks that observed a change. The longest run can start before the window. These counters cannot identify a speaker or prove that a particular word played. Older report formats are still accepted. No sound, names, file paths or memory addresses are sent.
+
+## Xbox beta 0.1.35.43
+
+Update .42 in place. Keep **App type → Game**, **LBP frame pacing → Low latency** and **Audio recovery → LittleBigPlanet**. Leave manual time stretching off and start with the default 100 ms buffer. Restart the game after changing these options. Xbox manages the app deployment drive. This update keeps the same package identity, PS3 data selection, saves, profiles and report pairing.
+
+### Speech and music
+
+- A missing block can delay the next MIX event that the game needs to produce audio. At 48 kHz the mixer initially allows about 2.7 ms of extra time for a late port during a pending signal, or 4 ms for a completely empty block. After a miss it backs off for 32 to 256 blocks, even if the signal is still pending. The actual wake time depends on the scheduler.
+- If the same port returns during a check, the next check can allow up to 13.3 ms of extra time. Two successes can raise that to 21.3 ms. This requires another port playing and enough queued audio to complete the remaining check with at least 65 ms left. When a graphics signal clears, the mixer allows up to one more millisecond within the original deadline for a write that follows it. Credit expires after 384 blocks without a new success, about two seconds at 48 kHz. A miss, data already ahead or pressure can cut it short. Unpredictably late speech can still be lost. When every port leaves a block empty the mixer checks the actual playable reserve on each advance. It protects the last 50 ms and limits total coverage to 24 blocks at 48 kHz (128 ms), up from 18 blocks (96 ms). Once the reserve runs short, it waits for a fresh write before using it again.
+- On CPUs with a timed hardware wait, the mixer can use up to 650 microseconds of it at the end of a scheduled sleep. The XAudio callback does no extra waiting.
+- The mixer tracks how much playable audio drains between refills, how long it goes between mixes and how much sound the device runs short. It adds a 50 ms safety margin to the observed interruption and rounds up to whole milliseconds. The configured buffer is the floor. Automatic growth stops at 180 ms and larger manual settings stay in effect. A longer queue can add audible delay.
+- When the queue stays at least three quarters full and clear of the safety margin for five seconds without a mixer delay of 10 ms or more, the target eases back by up to 4 ms per second. No samples are dropped to shrink it. Pause keeps the target, and a new game resets it. The pause menu shows the current target next to **Adaptive**.
+- **Audio short** measures device shortages. A full device stream can still contain a gap in the voice track. Listen for complete sentences and whether background music also drops out.
+
+### Frame pacing
+
+- Low latency mode uses one short check of the SPU reservation followed by the normal validation. The limit stays at 24 checks of up to 30 microseconds per SPU per 33.3 ms. The check no longer needs the shared waiter registry. Blocking waits still register and recheck their data.
+- After an SPU waits on a memory line during a graphics signal, the PPU can wake a registered waiter on a changed store to that same line for up to 75 ms. The limit is eight early notifications per PPU thread per 33.3 ms. Only the game can satisfy the signal. **Standard** disables these LBP optimizations. Graphics quality and frame limits are unchanged.
+
+After caching, start **View + Menu → 30-second test** just before the same customization speech with the same player count. Compare **Max** with 50 ms and **Sync max** with 30 ms. Check the number of gaps over 50 and 100 ms, even when the average approaches 30 FPS.
+
+### Optional .43 report fields
+
+Eight numeric readings follow the existing 124. Five peaks in microseconds cover mixer intervals of at least 10 ms, wake lateness, processing before MIX notifications, notification time and port marker checks. The last three count wakes and notification batches at least 30 ms late or long, and early worker prompts. The retired second-check counts stay at zero. No voice recordings, user names, file paths or memory addresses are added.
+
+## Xbox beta 0.1.35.44
+
+Update in place from .42 or .43 with the same storage connected. Keep **App type → Game**, **Audio recovery → LittleBigPlanet**, a 100 ms starting buffer and manual time stretching off. Restart the game after changing settings. The .43 adaptive reserve and **LBP frame pacing → Low latency** remain enabled for supported games.
+
+### Keeping a second audio stream playing
+
+- A late port may need the next MIX notification to produce audio. The mixer keeps the short first check. If a single port that supplied both previous blocks stays empty while another port is playing, it can recheck the same port on up to three following blocks. Each block still advances normally and sends its scheduled notifications. An already long first check reduces the number of retries.
+- A return during a recheck can earn earlier protection on the next gap for that port for about two seconds. A return already available at the next notification cannot earn this credit. The mixer backs off after a failed hold. Missing ports with data already ahead, a full event queue, a writer about to wrap or too little queued audio bypass the extra checks. An unmarked short or left-only sound is checked before treating the port as absent across notifications.
+- Each new check is limited to 20 ms past the normal deadline and protects at least 65 ms of queued audio when scheduling the wait. If an interruption threatens half the current target, the new checks shorten to 13 ms for five seconds. Actual wake times depend on the scheduler. On a busy system this can still increase the time between mixer notifications. No speech is invented, duplicated or recorded.
+- The existing numeric reports count extended checks and returns across these follow-up slots. The report format, graphics, CPU scheduling and controller profiles remain the same as .43.
+
+### Listening test
+
+Start **View + Menu → 30-second test** just before the customization tutorial after the caches have warmed. Use the same player count. Listen for the end of each sentence, music under the voice and whether the sound is delayed. Compare **Max** and **Sync max** to 50 ms and 30 ms. An **Audio short** reading of zero alone cannot establish that every word played.
+
+## Xbox beta 0.1.35.45
+
+### Original tempo and mixed audio
+
+- Recognized LittleBigPlanet 1–3 titles now use **100% tempo** even with a saved time stretching setting or recovery off. Recovery also uses direct PCM when explicitly enabled for other games. Other titles with manual time stretching keep their own setting. The device consumes the original number of samples per supplied block. The emulator cannot reconstruct speech that the game never supplied.
+- Start with **Audio recovery → LittleBigPlanet**, buffering on and **100 ms**. Restart the game after changing settings. Recovery needs a base of at least 75 ms. The mixer primes before playback starts and keeps real blocks that arrive before the first device callback. The target adapts to queue drain, repeated empty blocks and late mixer wakes. It can rise to 180 ms with the default settings, adding delay. It eases back toward the base after sustained healthy output. A higher user-selected base remains in effect.
+- Only ready, complete blocks qualify for early refill. A second complete slot on every active port allows faster refill. Two successive fully empty blocks temporarily suspend extra waits so the game can get the next MIX event. A longer or recurring stall extends this backoff.
+- When a previously active port disappears during a pending frame dependency after starvation, the mixer can draw on already buffered sound across an exactly zero partial mix. This is limited to nine partial slots within a run of 27 slots, with at least 65 ms queued, no queue pressure or imminent wrap, and no next block waiting on the missing port. Complete silent mixes and nonzero mixes are never removed by this rule. A genuine silent pause on a partly missing mix could be shortened. There is no looping or generated speech.
+
+### Frame timing
+
+**LBP frame pacing → Low latency** drops speculative early worker wakeups. Worker registration comes before the short probe again. The SPU can leave a repeated host wait to recheck a changed reservation generation, even with identical data. During an outstanding frame dependency, the scheduler varies which waiting workers it checks first. On supported devices a thread can use up to 2 ms per 33.333 ms for interruptible hardware waits on short guest sleeps. Normal deadlines and signal checks still apply. Rendering resolution, frame cap, saves and controller assignments are unchanged.
+
+### Checking a run
+
+Warm the caches, then start **View + Menu → 30-second test** just before the customization narration. Keep the same scene and player count. Listen for complete sentences, gaps in the music and any extra sound delay. Compare the count of gaps over 50 ms, **Max** and **Sync max** against the previous run. The goals are 30 FPS, at most 50 ms per frame and at most 30 ms for sync. **Audio short** measures device starvation. Missing game audio can still be audible when this reads zero.
+
+If paired reports are enabled, gameplay fields 132–139 add counts of covered zero partial mixes, newly missing ports during backoff, direct blocks committed during playback, mean queued microseconds and its sample count, reservation rechecks, short hardware waits and short sleeps over 1 ms late. These are numeric summaries. They contain no sound recordings.
+
+## Xbox beta 0.1.35.46
+
+### Customization TV and other mixed audio
+
+This update builds on .45. It keeps LittleBigPlanet 1–3 at **100% tempo** and leaves the rendering settings alone. Update the installed package in place. Keep the same storage connected and retain **App type → Game** in Dev Home.
+
+- Keep **Audio recovery → LittleBigPlanet**, buffering on, and a **100 ms** base, then restart the game. The media changes need recovery and a base of at least 75 ms. Other games keep their normal guest mixer.
+- Mono goes to both fronts. Stereo keeps its left and right gain. An eight-channel port going to stereo now includes the center in both speakers and the side and rear channels on their respective sides, even when the guest requested no downmix or Type B. This fallback preserves front gain and limits extra signal to available headroom. Explicit Type A still uses the PS3 stereo coefficients.
+- 5.1 picks up the rear pair. Native 7.1 keeps side and rear separate. The bass effects channel stays separate on layouts that carry it and is excluded from ordinary stereo. The Xbox output now specifies multichannel speaker positions and corrects the 4.1 bass position. It retries the legacy format if necessary.
+- A malformed sample is isolated to its own input. Before clearing a missing port, the media mixer also checks for samples between the ordinary write markers. Port mute and gain ramps still apply.
+
+### Scheduling during playback
+
+Multiple active ports or recent audio/video decoding select a clock based on 256 frames per guest block. At 48 kHz that means 5,625 advances in 30 seconds of uninterrupted playback. A low device buffer alone no longer makes the guest run through dialogue early. After a scheduling interruption, complete blocks can recover elapsed time. A consistently dormant port can also allow catch-up if every supplying port has its next block ready.
+
+If every port stops supplying audio while a frame is waiting for a signal, the mixer can briefly use already queued sound to give the writer time. This needs more than 60 ms queued, ends on a return or signal release, keeps a three-callback margin, and stops after at most 60 ms. A failed attempt causes a two-second backoff. No other track has to wait for an absent voice. A genuinely absent block can still sound silent. Blank media slots occupy their time, so repeated source gaps can be more apparent than in .45.
+
+**LBP frame pacing → Low latency** gives a recently productive worker one more check inside the existing probe budget. A thread with measured timer overruns can use more short, interruptible waits while a frame is pending. The video queue wakes a waiting decoder when it first has space. None of these paths bypass the game's synchronization signal.
+
+### Checking a run
+
+Start **View + Menu → 30-second test** just before the customization TV starts talking. Listen to the complete first sentence, the music underneath, and the next line. Check whether sound follows the picture. Compare the same scene with the same player count and warm caches. Check maximum frame time, gaps over 50 ms, and waits over 30 ms. A zero output shortage only means the device received enough samples. Those samples can include silence.
+
+With reports enabled, fields 140–155 count media periods, multi-port periods, limited refills, center fallback blocks, signal on the first and other ports, later port writes and mutes, decoded audio available and read, errors and empty reads, video pictures decoded and output, and extra worker probes and hits. Active port order can change. A game can decode privately and bypass the decoder counters. The report contains no audio samples, recordings or speaker identities.
+
+## Xbox beta 0.1.35.47
+
+This audio test build keeps the .46 rendering settings and **100% tempo**. Install the update in place with the same storage connected and **App type → Game**. Keep **Audio recovery → LittleBigPlanet**, buffering on with the **100 ms** base, and **LBP frame pacing → Low latency**. Relaunch the game after changing settings. Automatic buffering can still reach 180 ms.
+
+### Keeping late audio in the mix
+
+The media mixer checks each active PS3 port independently. A recently audible writer can be late while the music continues. If enough audio is already queued, the mixer can keep the current guest slot open for the late write. It checks again every half millisecond without holding the port lock. The Xbox playback callback continues consuming the queue. An eligible writer can return even after a graphics wait ends. The maximum wait is 120 ms for an established writer or a stall, 32 ms for a less established writer and 6 ms for a qualifying whole-block gap with no recent sound. The actual limit depends on the remaining queue.
+
+A low queue, a pending ring wrap, event pressure or a change in active ports ends the hold. A ready successor rules out waiting for its writer. Unsuccessful probes back off independently. A continuously absent port eventually lets other ports recover lost time. Written silence is respected. No samples are repeated to replace missing dialogue. A writer that never supplies a block can still leave a gap.
+
+### Checking the customization TV
+
+Start **View + Menu → 30-second test** just before the TV starts talking. Use the same number of players and warm cache. Listen for the end of the first sentence and the transition into the next line. Check whether the music or picture also breaks up.
+
+During media playback the last test line shows the following readings.
+
+- **Empty** counts guest periods when every active port was unwritten at mix time.
+- **Partial** counts mixed blocks with at least one unwritten port. An unused port can raise this count even when dialogue is intact.
+- **Recovered** counts blocks where at least one initially missing writer supplied signal during a hold. Multiple returning writers can share a block. Written zeros alone do not count.
+- **Quiet** measures near-silence across every channel in accepted XAudio2 buffers, in roughly 1 ms slices. Music can mask missing speech. Intentional pauses can register as quiet. **Audio short** still measures how much output was unavailable.
+
+For paired reports, fields 156–171 include the initial empty and partial counts, completed holds, returning sound, wait costs, reasons for skipping a hold, quiet output, and gaps under other sound. Fields 172–219 separate the eight physical port numbers into active, missing, audible, recovered, interrupted and longest interrupted run. A port can change roles. Fields 220–243 group empty, partial, recovered and quiet readings into six intervals by the start time of the display frame. The report contains counters only. Zero gaps cannot establish whether a particular line was present in the audio the game supplied.
+
+## Xbox beta 0.1.35.48
+
+The LittleBigPlanet customization TV can go quiet while XAudio2 continues to receive every requested sample. In the .47 test, the most active PS3 audio port repeatedly had no block ready. A second port was silent even when written. The counters cannot identify a narrator or prove what the game intended to play.
+
+### Keeping the playback position moving
+
+An audible writer gets its usual opportunity to supply a late block. If it fails, no other stream was audible on the previous period and there is no MIX subscriber, later eligible probes have a 1.5 ms budget after backoff. A successful rescue or 188 consecutive written periods restores the normal budget. Two simultaneous audible writers keep their independent recovery window. An always silent port no longer holds up all the read indices. The budget controls when to stop polling. Host scheduling can still deliver a poll late.
+
+The mixer publishes the PS3 read indices before prompting a worker registered on the same memory line. If a recently audible port lacks a following block, the mixer also opens a 6 ms window for prompt worker notification, without waiting for a graphics stall. Low latency mode rechecks worker reservations after registration and before sleeping. On supported CPUs the extra hardware waits use at most 24 requests of 50 microseconds each per worker per 33.3 ms, with a cooldown after misses. Each worker still checks the guest data and reservation normally. The emulator never completes a graphics signal on the game's behalf.
+
+### Checking a run
+
+Update in place. Use **Game** mode, **Audio recovery → LittleBigPlanet**, buffering enabled at **100 ms** and **LBP frame pacing → Low latency**. Keep the existing cache and the same number of players. The adaptive reserve may rise during play. Output stays at 100% tempo. Resolution and rendering quality are unchanged.
+
+Start **View + Menu → 30-second test** just before the customization TV speaks. Check the end of the first sentence and whether speech continues while the picture moves. Compare **Quiet**, **Empty**, **Partial**, gaps above 50 ms and the longest frame. A partial block can involve a silent port. The counters alone cannot certify intact speech.
+
+Paired gameplay reports append the following totals. No audio samples, dialogue, addresses or profile names are sent.
+
+| Fields, starting at zero | Counts in order |
+| --- | --- |
+| 244–247 | Periods without MIX listeners, calls for early producer help, short holds, read index notifications |
+| 248–251 | Extra worker checks, changes found after a check, changes already present at registration, audio-only PPU prompts |
+| 252–255 | Missing input with no audible port, those periods during a graphics wait, complete writes with no signal, periods with sound on a port missing in the preceding period |
+
+## Xbox test package 0.1.35.49
+
+This package targets missing speech at the beginning and end of clips on the LittleBigPlanet customization TV. With LittleBigPlanet audio recovery enabled, starting a port preserves samples the game queued in advance. The mixer publishes the new read position when it consumes the old block and checks for a late write before committing silence. Pausing retains queued audio. The game can still cancel a clip by stopping its port.
+
+The host regression check uses synthetic samples and a simulated audio device. Run `bash uwp/app/test/audio_ports/run.sh` to check the working tree. Use `--baseline` with .48 in the local Git history to reproduce the original losses. These checks cannot establish which words the game supplies on a Series X.
+
+Update .48 in place and keep the same settings and cache. Start **View + Menu → 30-second test** just before the customization TV speaks. Listen for the first and last words of each line, especially as the picture changes. The report contains counts only. Output remains at 100% tempo.
+
+## Xbox test package 0.1.35.50
+
+This prerelease targets missing words when the LittleBigPlanet tutorial TV speaks over background sound. If a stream previously carried sound and then supplied quiet blocks, the mixer can give its next missing block one extra chance to arrive. The wait depends on queued audio and ends on ring pressure. The existing recovery window for active streams is preserved. Playback stays at 100% tempo and graphics settings are unchanged.
+
+Update .49 in place with the same drive connected. Keep **Audio recovery → LittleBigPlanet**, buffering enabled and **LBP frame pacing → Low latency**. Start **View + Menu → 30-second test** just before the customization TV speaks. Listen for complete sentences and check whether different words disappear on repeat plays.
+
+When one previously audible port falls quiet while another plays, the test can now show the longest such interval and how much of it had no input. A quiet port can also reflect an intentional pause. This detail stays on the console and does not identify a particular voice.
+
+Run `bash uwp/app/test/audio_ports/run.sh` to check the mixer and simulated output device with delayed samples. Run it with `--previous` and the .49 commit in local Git history to compare. The test exercises packet delays from 0.5 to 60 ms at the start, middle and end of a synthetic phrase. Gameplay results still need Xbox testing.
+
+## Xbox test package 0.1.35.51
+
+This build reduces redundant SPU startup work. Saved programs are sorted by descending size and then by their existing code comparison, with duplicate removal in the same pass sequence. Embedded-function preparation indexes the drained list of code sections once, then finds the correct section by binary search instead of scanning the list for each function. Workers still validate every saved program before compilation. The cold-start time budget, LLVM optimization modes, cache format, memory gate, runtime worker count, graphics quality and audio settings are unchanged.
+
+Install over .50, keep the same cache drive and compare the **Game SPU cache** setup time and time from launch to the first interactive screen. Test LittleBigPlanet 1 first, then 2 and 3 if available. Compare repeated launches with the same settings; improvements may be more apparent on large caches or games containing many SPU sections. No FPS gain is assumed without console measurements. The host startup regression test checks equivalent ordering and duplicate removal, empty sections, and section-boundary lookups.
+
+## Xbox test package 0.1.35.52
+
+Includes .51's SPU startup improvements. In LittleBigPlanet media mode, a block whose tags are still changing at the mixer deadline now has a bounded opportunity to finish. If a scheduling stall has already consumed the old four-period deadline, an observed active writer gets up to two fresh guest periods (about 10.7 ms at 48 kHz), subject to actual queued audio. Keep the existing four-period grace when it is longer, cap the hold at 24 ms, and end it on ring pressure or when the playable reserve approaches 26 ms. A stopped hold cannot reopen for that block. While waiting, request the existing bounded producer wake hint. The separate missing-writer check now uses a fresh timestamp and queue depth after the tag scan. The ordinary paths for other games and explicit disable-sampling-skip retain their previous behavior.
+
+Update in place from .50 or .51 with the same drive and settings. Keep **Audio recovery → LittleBigPlanet**, buffering on, **LBP frame pacing → Low latency**, and 100% tempo. Repeat the customization TV narration and the 30-second test, listening for random clipped words when a frame stalls. Compare audio shortage, maximum frame gap, sync wait, and quiet/partial blocks. The host regression test covers late writes, reserve exhaustion and queue pressure. It does not demonstrate that the game supplies every word or establish a console performance improvement.
+
+## Xbox test package 0.1.35.53
+
+Build .52 reduced the longest isolated quiet-port run in one LittleBigPlanet test, but the same trial still had substantial guest synchronization delays. This version enables the existing bounded SPU producer handoff and SPURS workload wake hints during an active audio deadline as well as an outstanding graphics dependency. Confirmed reservation changes and registered waiters remain required; no guest synchronization events are fabricated. The existing per-worker limits and opt-out via Standard frame pacing remain in place.
+
+The cellAudio media clock also stops treating a protected, recently audible writer with a missing current slot as dormant for accelerated catch-up. Ordinary nominal-rate mixing, buffer limits, the .52 bounded partial-write guard, and resolution remain unchanged. Host tests cover expired and disabled audio hints and protected missing writers. Update in place and repeat the customization TV and 30-second gameplay test at the same settings. Check whether missing words coincide with stutters, and whether music is affected. Console validation is required; the changes cannot recover audio that the guest never supplied.
+
+## Xbox test package 0.1.35.54
+
+Includes the .51 cache, .52 audio partial-write, and .53 audio-driven producer improvements. This build adds three related scheduling changes for LittleBigPlanet low-latency mode. Background tier-2 SPU LLVM workers run at reduced native priority; a live graphics or audio dependency skips the extra compiler-relaxation sleep and proceeds through the usual guest reservation wait. The existing four-line reservation scan rotates during an audio deadline too. Foreground startup optimization levels, runtime worker count and memory limits are unchanged.
+
+For a genuinely empty RSX FIFO, the puller can use a 100 us hardware monitor on the actual PUT value rather than an OS sleep. This is limited to 2 ms of requested monitor time per 33.333 ms, requires hardware support and the default 200 us backoff, and excludes watched self-jumps. The normal read and backoff paths are retained. During a non-flip semaphore wait, the Vulkan renderer may submit a nonempty small batch after 15 ms rather than requiring at least 32 pending draws. The existing safety checks, one overlap submission per frame and shared two-batch cap remain; no guest semaphore is bypassed or rewritten.
+
+Regression tests cover the FIFO budget and fallback gates, audio deadline gating, and delayed small-batch submission. Install in place with the same cache drive and settings. Repeat the customization TV test and compare the average FPS, gaps over 50/100 ms, maximum sync wait, and dialogue continuity. No change to 720p or original playback tempo is required. The lower optimizer priority can trade background compilation throughput for guest latency; actual frame pacing and audio improvement require Xbox measurements.
+
+## Xbox test package 0.1.35.55
+
+This beta preserves .54's audio recovery policy. A proposed blanket MIX deadline was rejected after deterministic tests showed it would remove recovery opportunities for independently late audio writers. It remains a lab experiment only, not enabled in the mixer.
+
+Large SPU DMA PUTs now check the six existing reservation registrations for overlaps during urgent frame or audio dependencies, instead of ignoring transfers larger than 128 bytes. Notifications are bounded, deduplicated, and require live matching waiters. Guest data, reservation stamps, and event semantics are unchanged. The host tests cover 1,024 generated transfer ranges, stale registrations, boundary cases, and duplicates.
+
+The mixer now uses the actual host time for writer recovery bookkeeping rather than the earlier guest MIX timestamp. The 30-second test displays the maximum missing-writer hold and observed label first-write and post-write delays. These are independent maxima, not a decomposition of one frame. No new guest samples or personal data are transmitted.
+
+The development lab's regression and ASan/UBSan tests passed on the source candidate before this documentation update. Xbox frame timing and dialogue continuity still require hardware validation. Install over .54 with the same settings and cache drive, then repeat the customization TV test. No reduction in graphics quality or playback speed is intended.
+
+## Xbox test package 0.1.35.56
+
+Goal: zero unintended empty or partial guest audio blocks, zero lost host blocks and output glitches, and stable 30 FPS in LittleBigPlanet 1–3. The .55 hardware report had more audio loss and slow frames than .54 in a single comparison, despite fast renderer notification after observed label writes.
+
+Balanced (default) disables .55 bulk DMA wakeups and requests audio producer help for actually missing or actively written slots, instead of continually boosting assistance for an audible but ready port. Existing audio recovery deadlines are unchanged; late writers that are already being held still receive the assistance hint. Settings > LBP comparison profile exposes four launch-time combinations: Balanced, Legacy, Balanced + bulk, and Legacy + bulk. Legacy uses broad assistance without bulk wakes (.54-like), and Legacy + bulk approximates .55's assistance. These are controlled comparisons, not byte-identical old builds. Keep the same warm cache, scene, audio recovery, resolution, and tempo; restart the game after changing profiles. There is no need to reinstall between trials.
+
+The mixer checks whether the entire next PCM block fits before consuming the guest slot. It waits briefly for output space (bounded to 20 ms per continuous full-ring episode), then retains the existing progress fallback if the device does not drain. A rejected ring commit is explicitly counted, never counted as a delivered block. Intentional silence remains valid PCM; empty and partial guest counters are not suppressed.
+
+The same manual 30-second test now reports audio block loss overlapping slow frames, PCM decoder empty/error counts, ring losses/holds, engine-reported XAudio2 glitches and query count, callback mutex misses, and rejected device submissions. These distinguish guest starvation from host delivery failures; overlap is not causation, a lock miss can occur during a control transition, and zero engine polls means the glitch metric is unavailable. Engine counters are sampled outside the callback about every two seconds. The existing cloud telemetry wire format is unchanged; these added counts are local. ASan/UBSan and host checks exercise profile selection, deadlines, sample order and output rejection; actual Xbox improvement requires hardware measurement.
+
+Start with Balanced and the same settings as .55. Repeat the customization TV test, then use Legacy if Balanced regresses. Compare the bulk profiles only if needed. Preserve all previous audio recovery and quality settings; no change to 100% tempo, rendering resolution, or SPU optimization levels is required.
+
+## Xbox test package 0.1.35.57
+
+The .56 Balanced hardware trial reported 26.8 FPS, 78 frame gaps above 50 ms (65 overlapping missing guest audio), 373 empty and 491 partial audio periods, and 146.8 ms maximum observed label-write latency. The output ring, PCM decoder and sampled XAudio2 device reported no failures. Individual trials are not controlled performance benchmarks. The new candidate targets guest execution rather than increasing audio buffering.
+
+- Remove the manual LBP comparison profile and ignore the old profile marker. Use broad producer assistance without experimental bulk DMA wakeups automatically.
+- On Xbox, run the background tier-two SPU optimizer below gameplay priority from worker creation. Remove the desktop compiler-relaxation sleeps from guest SPU waits, and leave stale reservation waits when the stamp changes (without changing guest event semantics).
+- Expand the UWP reservation waiter registry from six to sixteen, avoid exclusive atomic operations on unrelated registrations, and rotate the bounded LV2 reservation scan regardless of immediate graphics/audio pressure.
+- Re-arm a backed-off audio writer only after four consecutive complete audible periods with a supplied successor. Retain existing backoff for silent or interrupted writers and preserve the original PCM and playback tempo.
+- Record wait completion counts, totals, peaks and over-30-ms counts for SPU reservation/GETLLAR, PPU event/park, guest timer lateness, mixer writer/partial/ring waits and registry misses. The existing manual test also samples actual PPU/SPU host CPU time and guest readiness at 100-ms intervals, tracks the host queue, and displays the percentage of complete guest audio periods.
+- Export up to 4,096 frame-correlated records to LocalState/diagnostics/guest-trace.csv when the completed test is displayed. Waits are attributed by completion; CPU samples can span several frames, so their repeated values must not be summed. Zero CPU-valid count means unavailable timing, not zero CPU usage. No raw guest addresses, samples, names or credentials are included. The new trace remains local; the cloud schema is unchanged.
+
+Install in place with the same writable cache and repeat the customization TV trial with the default game configuration. No profile switching, slower playback or reduced rendering quality is required. The goal is stable native 30 FPS and zero unintended missing guest audio periods; hardware validation remains necessary. Synthetic tests cover writer recovery across 256 modeled arrival delays, bounded trace recording, CSV field consistency, and reservation scan fairness. The changes are based on inspection of the current upstream RPCS3 synchronization paths, not an upgrade of the PS3 firmware.
+
+## Xbox test package 0.1.35.58
+
+The .57 console trial produced 855 frames over 30.03 seconds (28.5 FPS), with 39 frames exceeding 50 ms and 15 exceeding 100 ms. Its 280 empty/partial guest audio block counts were concentrated around stutters: 279 occurred within a slow-frame interval or the following 200 ms. No compiler or shader activity, PCM decoder failure, host-ring loss or device submission rejection was observed. The sampled CPU time increased on SPUs around slow frames, while PPU parks and guest timer lateness tracked frame delays much more closely than reservation waits. These observations support investigation of scheduling, not proof of an individual causal thread.
+
+- Prioritize native PPU execution and brief LV2 timer worker activity one step above normal on Xbox. Do not modify the guest's priorities, runnable-thread limit, clock scale, or SPU compilation level.
+- Register accurate 1–50 ms unity-clock guest sleeps in the existing LV2 deadline queue as a second wake path. Refresh guest time before checking expired deadlines; do not wake before a registered guest deadline. Sub-millisecond, long, non-unity-clock and ordinary low-accuracy sleeps retain their existing paths.
+- Keep .57's audio mixer recovery logic unchanged. Report event-send-to-receipt latency, scheduler suspend-acknowledgment barrier duration, requested timer duration, and timer-dispatch lateness separately.
+- Automatically export the completed 30-second trace on the main worker, outside the frame lock, even without opening the test result. The local CSV remains at `LocalState/diagnostics/guest-trace.csv`.
+- When already paired to the private diagnostics inbox, queue at most three complete numeric traces separately from normal reports. The uploader requires a positive capability acknowledgment from the same authenticated origin before transmitting the CSV. Unsupported/unavailable servers leave files local and normal crash/gameplay reporting is unchanged. See GUEST_TRACE_API.md; the private server must implement that extension before cloud delivery can be verified.
+
+The host tests exercise timer policy boundaries, wrap-safe event timing, scheduler barrier accounting, and the numeric trace wire format. Console gameplay and real private-server delivery still require validation. No graphics reduction, slower tempo, or game-specific profile selection is required. Keep .57 installed if the candidate regresses.
+
+## Xbox test package 0.1.35.59
+
+The .58 Series X hardware trial reached 29.9 FPS over 30 seconds and 30.0 FPS in the last five seconds, with zero empty or partial guest audio blocks and zero output shortage in the measured window. The owner progressed beyond the tutorial. Preserve the exact .58 package, tag and source at xbox/stable-03558 (commit 6c9b211fc397b675fa611636468b3726415d6527). This new beta does not alter the .58 CPU scheduler, audio recovery, compilation or graphics behavior.
+
+- The Xbox shell now captures gamepad input before requesting the asynchronous emulator pause. Connected guest controllers receive neutral inputs while the shell owns input; each controller requires a neutral reading after resuming. View + Menu is reserved for the shell on eligible pads, including staggered release. Menu A/B, controller swaps and held Start cannot trigger unintended guest joins.
+- Native PS3 profile selection only suggests a guest when exactly one recent Start press identifies an assigned, permitted user; simultaneous requests and explicit game-supplied focus are left to the actual user picker. Existing localusername and simulated PSN display-name hooks are retained. Real RPCN account identities are not replaced.
+- Save ownership remains the explicit user requested by the game, or the pinned Player 1 for normal saves. The Profiles menu now reports actual native user selections, completed loads and committed saves per user. Host regression tests use separate mock costume and game-progress files, check assignment persistence and verify names can change without moving or overwriting data. This does not prove that LittleBigPlanet calls the per-user APIs for every local costume or progress operation.
+- Pod glass: upstream RPCS3 issues #11818 and #17383 describe similar MSAA/transparency problems. The expensive forced hardware resolve or strict rendering workarounds are not enabled. The new startup diagnostic records MSAA configuration, alpha-to-one support, color writeback and scale so the visual issue can be isolated. No claimed graphics fix yet.
+
+Hardware validation: install in place, use the same cache drive, pause in the Pod and start a 30-second test without sending A to the game; then join with a second controller using a distinct named profile, change each costume, complete a checkpoint and exit normally. Relaunch, verify both names and costumes and check which users the game actually loads/saves. Keep .58 available if any regression appears. The cloud trace endpoint remains a separate deployment requirement.
+
+## Xbox beta 0.1.35.68
+
+For the .67 Series X run, LittleBigPlanet 2 Special Edition (BCUS98372) reached the tutorial after LittleBigPlanet (BCUS98148) closed in the same process. The 589 recorded intervals averaged 51.0 ms and 30.56 ms elapsed before the first SPU write to the graphics label. These are baseline observations. The impact of .68 needs console testing.
+
+- **LBP2 SPU wakeups** defaults to **Adaptive** for BCUS98372 in Low latency mode. One waiting SPU at a time can check other registered reservations while a graphics signal is pending. The shared budget allows up to 100 additional 50 µs hardware waits per 33.33 ms. After a successful unchanged conditional store advances the generation, the writer can notify a registered waiter. The usual guest checks still decide when to resume. **Classic** restores .67 scheduling on the next launch.
+- **Game SPU cache** can use eight startup workers for large saved caches on eight or more logical CPUs when the memory probe shows adequate headroom. Gameplay and Quick retain their optimization levels. Older configurations stored both Automatic and six as 6. Choose **Use LLVM thread limit** to keep the previous ceiling. Startup logs report the worker decision and the phase timings separately.
+- **LBP1 glass** defaults to **Classic**. At 100% scale on BCUS98148, **Experimental** uses adjacent horizontal samples for 720p two-sample targets on the single-sample backend. It separates masked lighting writes and approximates the sample locations. It can increase GPU cost and memory use. Interpreter modes and CPU buffer read/write options disable the experiment. See [RPCS3 issue 11818](https://github.com/RPCS3/rpcs3/issues/11818) for background.
+
+To compare, update in place and keep the same drive, cache, 720p output and player count. Try Experimental before starting LBP1. Check the Pod windows, Popit and score bubbles. Quit to the game list, launch LBP2, skip the intro and run the 30-second test at the same tutorial sign. Compare frame time, gaps over 50 ms and audio shortfalls. The local game log includes the SPU assist totals at test completion and glass counters at renderer shutdown. Each setting can be reverted independently. The .67 release is preserved.
+
+## Xbox beta 0.1.35.69
+
+Settings now shows both choices for **LBP1 glass**, **LBP2 SPU wakeups**, **Game frame pacing** and **Xbox output**. In .68 the button caption could stay unchanged after a press had already saved the opposite choice. The new dropdowns open on the saved value. Selecting that value again leaves it alone.
+
+To test the Pod, open **Settings → LBP1 glass**, choose **Experimental** and launch LBP1 at 100% scale. If Experimental is already selected, just launch the game. Choose **Classic** before the next launch to revert. The glass effect remains experimental. This update leaves game rendering, scheduling, caches and audio unchanged.
+
+## Xbox beta 0.1.35.70
+
+- **LBP1 glass → Normal** is the default. This keeps the paired lighting tested in .68 for BCUS98148 at 100% scale with the single-sample renderer. The interpreter and CPU buffer overrides still disable it. The previous settings saved only an Experimental opt-in, so both existing opt-ins and installations with no marker start on Normal. Select **Classic** once if you prefer the old appearance. The choice applies on the next launch.
+- With automatic shader threads on the eight-thread console, paired draws can use two additional low-priority workers when both regular queues have at least two outstanding jobs. The game log now records dispatches and skipped draws at shutdown. Shader output, resolution and cache keys are unchanged.
+- **LBP2 SPU wakeups → Adaptive** on BCUS98372 in Low latency lets independent reservations keep making progress when one backs off. The shared time budget and guest checks remain in place. A bounded retry can recover a lost waiter registration. The 30-second test writes the new counters to the local game log.
+- If background SPU optimization waits for memory, Adaptive can request up to two collections of pipelines idle for at least 30 seconds. These use the renderer's deferred disposal path. A manual pipeline limit disables the extra collections. The compiler keeps its existing memory reserve and polls less often during contention. **Classic** disables these LBP2 changes.
+- On eight-thread systems, Gameplay mode uses the normal LLVM startup worker count for these two discs. Increasing the default from six to eight did not improve either full cache replay in the comparison runs. Quick retains the previous adaptive behavior.
+
+Update in place and keep the same cache drive. Compare the Pod and the first level on first and repeat visits. Check glass, bubble reflections, the score and the page controls during loading. Quit to the games list and start LBP2 in the same session. Compare the same 30-second scene, especially first-write delay, frames over 50 ms, empty or partial audio blocks and completed optimizations. The changes need console validation.
+
+## Xbox beta 0.1.35.71
+
+- **Game SPU cache → Gameplay** keeps the full LLVM optimization level. On BCUS98148 and BCUS98372, the first replay of a populated SPU cache saves relocatable LLVM objects for programs of at least 128 words. Later launches still analyze and verify the program and build fresh symbol mappings. A match on the optimized IR, app and core build, LLVM version, target CPU and features can skip native code generation. An invalid or changed entry falls back to compilation. Quick and Standard bypass this layer.
+- A single checksum-protected file per game in private LocalState is capped at 24 MiB. Saving requires at least 256 MiB free. Treat these files as executable code and never import them. Close the app and add an empty `LocalState/no_spu_objects` file to bypass this cache. Existing game data and the SPU program and shader caches stay on their current drives. The game log reports hits, misses, skipped objects and save time. Unchanged driver snapshots can also skip repeat writes during play.
+- During replay, validated SPU programs keep their original compact buffers. In **LBP2 SPU wakeups → Adaptive** with **Low latency**, the background compiler assigns work according to available memory. Extra pipeline reclamation requires stalled optimization and no running compiler. It can retire up to 48 cold entries per pass, twice. Waiting SPUs can check a new reservation generation within the existing time budget. Guest checks still decide whether a wait ends. Classic retains the earlier wake policy.
+- **LBP1 glass → Normal** keeps paired lighting. With adequate app memory, the automatic pipeline limit can rise from 512 to 768 to keep preloaded graphics available through startup. A manual limit takes precedence. Small blended HUD draws refresh potentially stale vertex data. LBP2 applies read-only texture protections immediately to catch updates to the import prompt. These changes need console validation.
+
+Update in place, keep the same output and cache drive, and compare the first and repeat launches. In LBP1 check the Pod glass, bubble reflections and multiplier in a new area. Switch directly to LBP2 and check the profile prompt if it appears. Run the 30-second test at the same tutorial location. Compare slow frames, first-write delays, audio blocks and SPU phase times. A new build or changed instructions can cause a cache miss.
+
+## Xbox beta 0.1.35.72
+
+- **Game frame pacing → Low latency** can wake an SPU waiting on a reservation when a peer or a yielding PPU observes a changed generation during a graphics wait. The PPU checks at most once every 50 microseconds across threads. The game still decides when each wait completes. Early successful checks can return unused time to the shared budget. **LBP2 SPU wakeups → Adaptive** starts this policy immediately on BCUS98372. Other games can activate it after four of five long waits before the first signal. Standard pacing and the LBP2 Classic switch bypass the new policy.
+- The Xbox graphics command parser reuses cached words and checks for incoming work before sleeping. Automatic pipeline scheduling can borrow two spare compiler threads during a backlog across games, unless the SPU compiler is waiting for memory. With enough free app memory, the automatic limit can retain up to 768 pipelines. Every game keeps its own cache. Manual limits still take precedence.
+- **Game SPU cache → Gameplay** compresses individual relocatable objects and gives matching entries priority when updating the private cache. The cache now accepts title IDs of four uppercase letters and five digits. Limits are 24 MiB per title, 256 MiB overall, and at least 256 MiB of free disk after staging a write. The first launch after updating rebuilds the private pack. Keep existing SPU programs and shaders. The background worker limit adapts to memory across titles in Low latency.
+- The Xbox renderer now retains multiple constant writes per instance and uses the correct uniform buffer window for mid-draw updates. LBP1 keeps Normal glass. Its local game log includes aggregate counts of recent SPU reads overlapping small render targets or blits on exit. This diagnostic cannot see every compiled transfer. The effect on particle direction needs console confirmation.
+
+For comparison, keep the same cache drive, scene and 720p output. Break a score bubble and a rope in LBP1, then quit to the games list and start LBP2. Run the 30-second test in the same spot after loading. Compare frame times, slow frames, label waits and audio. The local log includes SPU relay statistics. Compare loading again on the second launch.
+
+## Xbox beta 0.1.35.73
+
+- **LBP1 particles → Synced** is the default on BCUS98148. At 100% scale the renderer protects single-sample, tightly packed local A8R8G8B8 targets of 256×128 and 512×256 for on-demand readback. These dimensions match candidate inputs seen in the Xbox trace. Their role in the simulation still needs confirmation. This leaves the paired reflection surfaces, depth buffers and global writeback setting alone. Choose **Classic** and relaunch to compare with .72 while keeping **LBP1 glass → Normal**.
+- **Low latency** can now monitor changes to the actual 128-byte SPU reservation, including ordinary writes that leave the generation unchanged. A single eligible worker checks alternating halves in 32 µs slices while a graphics signal is pending. It shares up to 12 ms of monitor time per 33.3 ms across workers and stops for audio pressure or a change of label. Guest validation still decides whether the wait completes. Repeated guest sleeps of 1–100 µs can also check pending reservations within the existing timer deadline and scan limit. BCUS98372 starts with this policy under **LBP2 SPU wakeups → Adaptive**. Other titles can activate it through the same sustained wait detector as .72.
+- The shared Xbox SPU compiler uses register blends for masked variable integer lanes on AVX2 without AVX-512. Short fixed-size DMA reads can use unaligned 32-byte transfers with an exact final 16-byte transfer when needed. The normal MMIO, ordering, accurate DMA and write paths remain in place. The first launch after an update can rebuild the private SPU object pack. Keep existing program and shader caches.
+- For a comparison on Series X, pop a score bubble and break a rope. Check the first frame of the burst and its direction, along with the Pod glass and HUD. Quit to Games, launch LBP2 without restarting Nexia, and run the 30-second test in the same scene at 720p. Compare the first label delay, frame gaps, audio and the second launch. In the local game log, the RSX input lines separate protected binds, read faults and queued downloads. The SPU translation counts describe emitted code sites. The manual test reports long reservation waits by starting phase, data-only resumes and short PPU sleep counts. Wait times overlap across threads.
+- The optional Linux AVX2 check in `uwp/app/test/spu_insert_codegen.py` compares both IR forms with a scalar reference and examines generated Windows and Linux code. It requires a native LLVM shared library. The graphics and pacing tests cover selection, session changes, missing signals, deadlines and monitor budgets. Hardware testing remains necessary for visuals and frame rate.
+
+## Xbox beta 0.1.35.74
+
+- **LBP1 particles → Synced** now protects the two small 128×72 color buffers observed in mapped main memory on the US disc (BCUS98148) at 100% resolution. The larger local surfaces from .73 showed no direct guest read faults, so they return to normal GPU handling. The renderer can stage a download at a safe pass boundary when recent access predicts a read. **Classic** turns off this extra synchronization on the next launch. Keep **LBP1 glass → Normal** for reflections. The direction of the burst still needs a console test.
+- The input log now distinguishes two buffers sharing one 64 KiB page and separates queued downloads, completed flushes, guest read faults, and RSX memory-to-memory copies. These counters are local and contain no captured texture data.
+- **Low latency** extends SPU wake checks to guest heap allocations. One waiting worker monitors the VM notification and reservation generation, with a shorter time limit for unproductive attempts. It uses the existing time budget and stops on audio pressure. During rapid short PPU polls, time spent handing a sleep to the scheduler now counts toward the original deadline. Keep **LBP2 SPU wakeups → Adaptive** for the US Special Edition. Other games can use the same paths after recurring long graphics waits.
+- The shared Xbox SPU compiler can fold address arithmetic into the AVX2 lane comparisons introduced in .73. Large texture conversions can submit earlier between draws in Low latency, using the normal per-frame submission limit. Output resolution, texture detail, audio settings and guest frame targets are unchanged.
+- Update in place and keep your caches. The private SPU object pack can rebuild once per title after updating. Check a score bubble and a rope in LBP1, quit to Games, then start LBP2 in the same session. Check the first large scene transition and run the 30-second test in the same spot after loading. Quit the game to finish the log. Compare frame times, gaps over 50 ms and audio along with the new heap, poll and texture counters.
+
+## Xbox beta 0.1.35.75
+
+- **Settings → SPU MLAA → Fast** skips the CPU edge smoothing pass for the exact embedded SPU program observed in LittleBigPlanet 2 Special Edition 01.06. Fast is the beta default. It uses [Whatcookie's SPU_MLAA_09 recipe](https://github.com/DestinationHome/Destination-Home-Online/blob/801bceb6cb6bd1365ef3a0d9032a513cef37811c/RPCS3/Patches/patch.yml#L9172-L9181) on the loaded memory copy. The checks require the full program digest and matching segment layout. The game files, resolution, audio settings and shader caches stay unchanged. Edges may look sharper or more jagged at 720p.
+- The pause screen reports **MLAA Fast** only after application. For a comparison, exit the game, select **Original**, relaunch and look for **MLAA Original**. Check the same warmed-up scene in each mode with the 30-second test. **External** means a manually enabled patch touched this program and takes priority in either mode. **Restored** and **Skipped** mean no automatic change. If there is no match, there is no MLAA badge. No patch download is required for this test.
+- All games use the same SPU discovery path. Shared catalog entries appear in the title's Patches menu after its version has been launched in this Nexia session. The eight visible hash digits identify the program. Changes to these switches apply to all titles with that exact full program hash. Xbox warmup now receives the code after patching.
+- The local game log groups the longest observed pre-write wait per frame by SPU worker index and last saved code offset during the 30-second test. A queued transfer can finish later than the recorded instruction. The report alone cannot identify all work on the critical path. No extra fields are uploaded.
+
+## Xbox beta 0.1.35.76
+
+Update in place to keep your profiles, saves and caches. The graphics and timing fixes tested in .75 now apply automatically.
+
+### Profiles
+
+- **Settings → Profiles → Create profile** saves a new local user without changing any controller assignment. Keep up to 16 profiles with four players active at once. Choose **Player 1–4 → Use [name]** to switch. Player 1 changes take effect when you quit to Games and launch again. Games control which guests can save.
+- **Settings → Profiles → Delete data** lets you select a saved profile even when it has no controller. Quit the game first. Confirming permanently deletes that user's native saves across all games, including progress and costumes stored there. The profile, assignments, other players' saves, trophies, licenses, existing backups and emulator save states stay on the drive.
+- Choose **Reset profile saves** to start fresh with a backup instead.
+
+### Built-in fixes
+
+- **LittleBigPlanet** on BCUS98148 keeps the paired reflections and synchronized particle buffers. The existing graphics compatibility checks still apply. Use 100% resolution scale for the tested path.
+- **LittleBigPlanet 2 Special Edition** on BCUS98372 keeps adaptive SPU wakeups. The exact MLAA program tested on version 01.06 uses the built-in optimization before SPU warmup. The pause screen reports **MLAA Fast** when the optimization applies. This skips edge smoothing and can make edges appear more jagged.
+- Both tested discs use low-latency pacing even if an earlier installation selected Standard. Other games retain the saved pacing preference.
+- The four comparison switches have been removed. Old choices and duplicate manual patches cannot override the built-in fixes. Other SPU programs and save-state restores retain their original handling.
+
+This remains an Xbox beta. LittleBigPlanet 3 and inFAMOUS still need console testing.
+
+## Xbox beta 0.1.35.77
+
+Update in place. Keep your game drive connected and leave the existing caches intact. This build retains the automatic graphics and timing defaults and the 16 saved profiles from .76.
+
+### Loading busy scenes
+
+- Graphics workers share a queue for missing draw pipelines. Repeated requests raise priority while a pipeline is waiting. Workers inspect up to 64 entries and always select the oldest on every fourth turn. Startup preloading and synchronous rendering keep their original paths.
+- Automatic scheduling can bring in a third worker as soon as both main workers are occupied. If the background SPU compiler is waiting for memory, extra queues have a depth limit and require at least 960 MiB of available app memory for a third worker or 1,152 MiB for a fourth. Manual compiler limits and LLVM memory reserves are unchanged.
+- A smaller hash speeds up the search for a live graphics pipeline. Full state comparison still decides every match. The disk shader keys are unchanged.
+- On a game switch, the renderer discards any unfinished queue after the compiler threads stop. The driver cache now prefers LocalState/rpcs3/driver-cache, keyed by the existing game and executable cache path. Each private file is limited to 64 MiB. Staging and saved files share 256 MiB with at least 256 MiB of free space reserved. The original drive cache can still load and receive background updates. Game files and saves stay in place.
+
+### Heavy effects
+
+- Low latency can submit batches earlier after two consecutive busy frames, even if final readback is fast. It reuses safe render target changes, with at most two early batches per frame. Zero-duration PPU sleeps can also deliver an outstanding wake to a waiting SPU after a matching store. The original yield remains in place.
+- The 30-second test appends graphics submission, wait, read, draw and missing-pipeline counters to the local guest-trace.csv. The existing paired report format and fields are unchanged.
+
+For a console comparison, enter a busy area for the first time and watch when level pieces, outfits and characters appear. Repeat the same route with the cache warm. For timing, run the 30-second test during the same tutorial and effects. Quit to Games before copying the game log and trace. Changes in visibility, frame rate and loading times still need Xbox confirmation.
+
+## Xbox beta 0.1.35.78
+
+Install over .77 to keep profiles, saves and warm caches. These changes apply automatically to the Xbox renderer. No per-game setting is required.
+
+- The automatic graphics queue looks for recently requested materials across up to 256 waiting jobs. One in four claims goes to the oldest job. Two spare workers can keep helping after requests stop arriving, with a fresh memory check before each job. One primary worker can run at normal priority for a repeatedly missed material during a sustained backlog.
+- The resident pipeline budget counts completed objects. Requests still being compiled no longer displace ready graphics. Fragment output masks now match across lookup, creation and persistence. Saved variants distinguish target order and vertex jump tables. Existing cache entries can still load.
+- Small graphics descriptor tables reserve less CPU storage. An exact match can reuse a binding within the same command recording and descriptor pool generation. The renderer keeps the existing output resolution, timing, audio, couch co-op and reflection paths.
+- A growing driver cache skips redundant hashing. If a previous save is stuck at shutdown, a separate worker can try to save the latest bounded snapshot locally when the write lock is available. An unavailable drive or quota may still prevent a save.
+- A previously paired console sends 30-second results and detailed frame traces automatically. Tests and normal game exits also send numeric diagnostics extracted from up to the last 4 MiB of the current session log. No raw text, images, usernames, paths or game files are uploaded. Pair before starting the game. To stop sharing or check delivery, open **Settings → Crash reports**.
+- The private inbox keeps 100 reports and 48 detailed records. Traces and test log counters share a random ID. Offline consoles queue up to eight traces and sixteen log extracts and retry while running. A hard shutdown before collection or a full queue can prevent delivery. Use **Quit to Games** after playing for the end-of-session counters.
+
+To compare versions, watch the same busy cutscene on first encounter and on replay. Open Popit twice and run the 30-second test during visible effects. The new queue statistics record actual helper claims, selections beyond the old 64-job search, and maximum time waiting for a worker. A long compilation on a worker differs from a long displayed frame. Compare both rendering completeness and frame times on the console.
+
+## Xbox beta 0.1.35.79
+
+- The renderer keeps recent requests visible to the next workers and rotates through the middle of long material queues. It still assigns every fourth claim to the oldest job. The previous graphics and pacing defaults are unchanged.
+- On a paired console the next launch can recover filtered numeric log counters from a matching interrupted session. The local session marker and the rotated log must agree. No raw log, account file or backup is uploaded.
+- Regression check on Xbox — play the LBP2 introduction through the Negativitron, then open Popit and try a new material. Check whether each model appears complete on first use. If the app exits, reopen it to deliver the interruption report. Follow with a return to LBP1 and verify the Pod and couch co-op.
+
+## Xbox beta 0.1.35.80
+
+Install over .79 to keep profiles, saves and existing shader caches. Graphics changes apply automatically to Xbox games.
+
+- Select a game in **Games** and press **X** on a controller or **Delete** on a keyboard. Check the title and Xbox local or USB path, then confirm **Uninstall**. This permanently deletes the selected image or folder, including any updates or DLC inside that folder. Separate copies, saves, profiles, trophies and keys stay in place. Keep the drive connected. An unverified, busy or read-only copy can block removal. A disconnected drive during removal may leave a partial folder.
+- The renderer can hold up to 1,152 ready pipelines when memory permits. With less room, it steps down to 1,024, 768 or 512. The existing manual limit takes priority. Normal retirement above 512 spreads across frames, while pressure can reclaim cold pipelines immediately.
+- Two additional preload workers can help with large bursts when memory and audio allow. Repeatedly missing draws get priority earlier. Compatible render passes can share a pipeline when only attachment layouts differ. The actual render pass, image transitions, resolution, blending and output masks are unchanged.
+- When there is enough memory, Nexia compares a driver snapshot with the previously loaded or saved bytes before replacing the cache. Background saves wait for frame progress and a break in compilation. Temporary files use 512 KiB writes. Incomplete writes leave the previous cache in place.
+- A failed Vulkan submission triggers error handling without waiting for an unsignaled fence. A long untimed GPU wait switches from polling to short blocking waits. A wait timeout alone never indicates successful completion.
+- Paired interruption reports can distinguish a live RSX event retry, busy GPU and display calls, driver cache phases and late monitoring polls. These are numeric observations. No raw logs, paths or game content are added.
+
+For a console comparison, play the LBP2 introduction through the wooden claw handoff into the next playable scene. Compare the first appearance of characters, Popit and materials on the first visit and on replay. Check the LBP1 Pod, reflections and couch co-op. If the app closes, reopen it for automatic reporting. The exact cause of the scene interruption and the effect on Xbox load times still need console verification.
+
+## Xbox beta 0.1.35.81
+
+Install over .80 to keep your profiles, saves and caches. For a clean LBP2 comparison, play the introduction through the wooden claw transition **before installing any game updates**. If Xbox returns to the dashboard, reopen Nexia so paired reporting can finish. There is no need to repeat the LBP1 test.
+
+- **PS3 game updates**. At startup Nexia checks PlayStation for recognized game IDs and versions after scanning Xbox and USB storage. A newer version appears in Games. Press **Menu → DLC & Updates** to review, retry or install. Firmware is required. Nexia checks the download size, SHA-1, game and version for each package. Completed updates stay installed if a later download stops. Community patch definitions also refresh at startup. Individual switches remain under **Patches** and can depend on the game version.
+- **DLC**. Search or browse 397 US LittleBigPlanet and LittleBigPlanet 2 catalog entries, including Special Edition indicators. The list is partial. Catalog entries supply names and IDs only. To install, provide packages you own and any matching licenses. Nexia also matches exact game IDs outside the catalog. A recognized, single-file add-on in a dedicated DLC directory can be disabled and enabled again for all profiles.
+- **Sources**. Use PKG and exdata on USB, or select packages in the new NexiaGameShare.py and connect from DLC & Updates. License sharing is optional. Only use it on a trusted private network. Review one add-on or all ready packages before installing. Refresh Games with Y after changing drives.
+- **Phone links**. If the source returns HTTP 400 before any data arrives, Nexia retries once on a fresh connection. Partial files and license requests are excluded.
+- **Renderer and reports**. The renderer rechecks late GPU signals before recovery and protects in-flight work from early reuse. Fixed a mismatched release in the optional multithreaded RSX path. Paired reports can distinguish a delayed monitor, the last display step, GPU waits and certain native exits. The LBP2 interruption still needs console verification. LBP1 graphics settings and cache limits are unchanged.
+
+## Xbox beta 0.1.35.82
+
+Install over .81. Keep your existing games, profiles and saves.
+
+- **Automatic game updates are on by default.** Nexia checks recognized local and USB games, then downloads and installs their PS3 updates one game at a time while the menu is idle. Downloads may total several gigabytes. **B** pauses the queue after the current safe step. Installed updates remain in place and may change compatibility with community patches. Under **Games → Menu → DLC & Updates → Automatic game updates**, adjust the library or a single game. **Check for game updates** refreshes the list manually. If an update is still available at launch you can update and play or use the installed version.
+- **Update connection.** Nexia handles the exact redundant Sony root certificate in the PS3 update service response. It still verifies server identity and trust. If the service is unavailable, 31 editions have built-in update lists. The backup index covers 4,220 serials with matching XML hashes from two archives. Other supported lists can be retrieved from fixed GitHub snapshots. Backup lists may lag Sony. Packages come from PlayStation and are checked for game, version, size and digest.
+- **Disc startup.** Playable discs skip optional demo and extras folders on boot. Nexia now installs required built-in packages in order and reports which step failed. Try existing LBP3 and inFAMOUS copies before replacing any files.
+- **Official DLC.** Use **Games → Menu → DLC & Updates → Download DLC**. The US LBP1 and LBP2 catalog has 397 official entries, with included items marked separately. Nexia requests the selected file from PlayStation using community-maintained metadata and checks its full digest, size and content ID. Availability of older files varies. Installing a package does not guarantee in-game access. Personal matching .rap files from USB or a private Nexia Game Share session can be paired during installation. No licenses are included.
+- **Search.** Click the left stick or press F3 to search. Search DLC covers the complete list across pages. Search fields also filter Games, Install, Settings and long lists. Use B to clear a list filter or return.
+
+The certificate replay, simulated installation and menu tests do not replace a live Xbox test. For LBP2 Special Edition, the backup list includes 26 packages from 1.06 to 1.33 totaling 3.31 GB.
+
+## Xbox beta 0.1.35.83
+
+Install over .81 or .82 to keep your data. This build includes .82's automatic PS3 game updates, manual checks, searchable DLC catalog and disc startup changes.
+
+### LittleBigPlanet Online
+
+Highlight a supported game in Games, press Menu and choose **LittleBigPlanet Online**. Offline play remains available.
+
+1. Install game updates before patching. **Prepare Refresher on USB** downloads [Refresher 2.3.4](https://github.com/LittleBigRefresh/Refresher/releases/tag/v2.3.4) for Windows x64 to the RPCS3 folder on your existing drive. Nexia checks the archive's SHA-256 and leaves existing files intact. The download QR opens the upstream release page for other platforms.
+2. Back up your game data and fully quit Nexia before moving the drive. Extract the archive on a computer. In Refresher choose **Patch LBP1/2/3 for RPCS3**, select the drive's RPCS3/dev_hdd0 folder, then select the right game and provider. [Beacon's setup guide](https://www.lbpunion.com/beacon/) covers its supported patcher. Nexia cannot run the desktop program on Xbox.
+3. Return the drive to Xbox and choose **Check this game’s patch**. This checks the active game file and the shared Patchwork setup, including signs of a stale backup after a game update. A successful file check does not confirm live connectivity.
+4. Create or check your RPCN account and enable RPCN for the selected game. For Beacon, use **Register with Beacon** on your phone. Use the exact RPCN name with a separate password, verify the email and follow Beacon's account prompts. The QR codes contain only public links.
+5. Try connecting in the patched game. If the first attempt needs approval, open **Approve Beacon connection**, sign in, rescan if needed and approve only your own recent RPCS3 connection. Retry in the game.
+6. **Enter friends’ join code** sets Patchwork's shared Join Key on compatible setups. Enter 1–15 letters, numbers, hyphens or underscores. This key is stored in plain text for patched games on the drive. Never use a password, email token or verification code.
+
+### DLC
+
+- **Games → Menu → DLC & Updates → Official level kits** groups the US LBP1 and LBP2 kits. Pick one, or review the remaining PlayStation downloads together. The batch excludes installed kits, items included with your edition and user-supplied packages. Downloads, compatibility and in-game access can vary.
+- For an LBP1 or LBP2 DLC collection on USB or Game Share, choose **Ready to install**. Nexia reviews the region and number of EDAT files before extraction. It rejects conflicting files in the shared DLC directory. Keep a backup in case a failed install leaves partial files. **Installed** reports individual detected items. A collection can still appear under **Ready to install** while its source is connected.
+- No DLC archives or license keys are included in this public release. A protected item may require a separate license. Console testing is still needed for live downloads, in-game access and community matchmaking.
+
+## Xbox beta 0.1.35.84
+
+Install over your current beta. Includes .82 and .83 changes.
+
+- Startup game updates run in the background by default while you browse Nexia. The footer shows the game, package and download percentage. Press **Y** or **F5** to see details. Select **Run in background** to return to the library. With progress open, **B** pauses automatic updates.
+- Select a game and choose **Pause and play** to interrupt the queue. The current download can stop. An installation already writing files must finish before the game starts. Updates resume after returning to Nexia. Completed packages are kept. An interrupted download restarts from the beginning of that package.
+- Under **Games → Menu → DLC & Updates → Automatic game updates**, toggle **Run startup updates in background**. The library and per-game switches still control automatic installs. **Resume automatic updates** restarts the queue after a manual pause.
+- Keep Nexia open and the USB drive connected. Other installation and drive-management operations wait for the active job. Manual installs and **Update and play** keep their progress screen. The app does not perform installs during gameplay or while suspended by the Xbox dashboard.
+
+## Xbox beta 0.1.35.85
+
+Install this update over your current Nexia beta on the same drive. Keep your games, profiles and saves in place.
+
+- Fixes an issue introduced in .82 where pressing **A** played the click sound and animation without launching the game or opening an Install entry. Nexia now accepts a click on the row or its content and ignores clicks on rows removed by a search or scan.
+- **Menu → Start game** is a second way to launch the highlighted copy. A game update check or USB scan can refresh the list without dropping controller focus from the selected entry.
+- Includes background startup game updates, enabled by default while browsing Nexia. Press **Y** to view progress, **A** to return to browsing or **B** to pause. Select a game and choose **Pause and play** to resume updates after gameplay. An active extraction finishes first. Interrupted downloads restart just the current package.
+- Change this under **Menu → DLC & Updates → Automatic game updates → Run startup updates in background**. Keep Nexia open and the drive connected. Installs pause during gameplay. Xbox suspension stops background work.
+
+The first console check is to launch an existing game with A, then try Menu → Start game. Also try a filtered result once the automatic update check finishes.
+
+## Xbox beta 0.1.35.86
+
+Install over the current beta on the same drive. Leave your saves and caches in place.
+
+- **Games → Menu → LittleBigPlanet Online → Fully offline** disconnects Network and PSN for just that title. If LBP1 blocks LittleBigStore, try this before launching, then check **My Content**. An installed pack still needs the matching game region, version and any required license. Some packs only add costumes. Community play requires an online connection.
+- **Online via RPCN** reconnects the selected game. There is also a switch under **Network**. For a first setup, update the game, choose **Prepare Refresher on USB**, follow the Windows steps, reconnect the drive and choose **Check this game’s patch**. Complete account approval and review the server terms yourself.
+- Compatible Patchwork setups can select **Beacon**, **Bonsai (Refresh)** or **Infinite** with the controller. The server and friends’ join code are shared by all patched games on the drive. Switching servers requires confirmation. These independent services use HTTP in game. Refresher advises caution with Infinite. Use a separate password and clear the join code before switching if you want to keep it private.
+- Startup checks continue. Automatic installs pause for that title when Nexia detects an executable backup, a potentially modified executable, an unreadable installation or an enabled matching community patch. Review the update under **DLC & Updates**. An approved update can still replace the active executable and require repatching. Keep backups and check the game version before reusing an old original.
+- Additional checks screen DLC package contents before installation. The installer rejects entries named EBOOT.BIN.ORIG. No game files or licenses are bundled.
+- LBP1 (BCUS98148) can borrow another graphics worker during large backlogs when memory and audio allow, prioritizes repeated HUD requests and adjusts long waits in the pod. Resolution and effects stay the same. After a game update, new code may still need a first compile. PPU startup now schedules branch-heavy jobs earlier and records cache hits and phase timings in the local log.
+
+For a console comparison, revisit the pod after the first load, then quit the game normally and launch it again. Compare the second load and one minute standing still in the pod.
+
+## Xbox beta 0.1.35.87
+
+- USB disc downloads default to **E:/PS3ISO/**. Games on D: are labeled **Xbox internal D:**. If E: is missing, selecting USB will never send downloads to D:.
+- If you moved your games, connect the USB drive before opening Nexia. Keep **RPCS3/dev_hdd0** and **PS3ISO** at the root of E:. Nexia recognizes an existing profile with installed game data or saves on E: and follows it when the previous D: library is gone or empty. No file edits are needed.
+- When both libraries contain game data, Nexia keeps the previously selected library and leaves the other copy intact. Reconnect a missing saved drive and restart Nexia before playing. Confirm your player profile and game version before saving.
+- In **Games → Menu → LittleBigPlanet Online → How to patch on PC**, verify the active PS3 folder. Back up the data and fully quit Nexia before moving the drive. Select the USB's **RPCS3/dev_hdd0** folder in Refresher on Windows. Reconnect the drive and choose **Check this game’s patch**.
+
+## Xbox beta 0.1.35.88
+
+- LittleBigPlanet 2 (BCUS98372) gives the game more CPU time during heavy SPU compilation and spaces out display timing retries when the event queue is full. Skipping the narrated intro still works through the game's own controls. The dashboard exit needs a Series X retest.
+- A background writer saves shader data so compiler workers can handle new graphics while disk writes finish. If the queue fills, a shader can stay usable in memory without being saved for next launch.
+- Nexia can reuse compatible local Vulkan caches after moving a game library between internal storage and USB. It checks the game executable and driver identity and ignores empty snapshots. The renderer also checks fragment constant bounds before copying data.
+- Install over .87 in Game mode with the same drive connected. Keep the existing caches, online patch and graphics settings for the first comparison. Skip the narrated LBP2 movie once and check whether the game reaches playable movement.
+
+## Xbox beta 0.1.35.89
+
+- Already paired under **Settings → Crash reports**? Nexia now sends SPU startup timings and automatic snapshots when guest frames stop for about 3, 10 and 30 seconds. It also records when frames resume. The monitor ignores normal pauses, suspend transitions and time before the first game frame. A slow load can trigger a snapshot.
+- Snapshots include numeric wait categories, graphics and SPU activity, video progress and memory usage. A random ID groups each launch. No player names, game files, raw logs, URLs or guest addresses are included. Delivery retries in the background. Disconnect in Crash reports to turn uploads off.
+- Gameplay SPU mode can read previously saved code while preparing the interpreter when memory allows. Startup also avoids unnecessary debug output and extra buffer copies. The first run after updating may have to rebuild some objects.
+- During heavy LittleBigPlanet 2 compilation on automatic settings, some spare graphics workers can briefly yield when several driver calls run long and frames stop advancing. This is a targeted change for the intro transition. A fix for the freeze is still unconfirmed.
+- Update over .88 in Game mode. Keep your existing caches, USB library, graphics settings and online patch. No manual test or log upload is required.
+
+## Xbox beta 0.1.35.90
+
+- Graphics that stay missing across frames get priority in the automatic compiler queue. Equally urgent jobs can favor a different shader pair when workers are already translating the same pair. Older requests keep reserved turns.
+- If the exact pipeline becomes available during the existing thread yield, Nexia can draw the object immediately. Some new effects and scenery may still appear late on first use.
+- A clean game exit can save translated shaders privately on the Xbox. The next launch can reuse matching translations on this build. A mismatch or damaged cache triggers normal compilation. The cache is capped at 8 MiB per game and 96 MiB overall. An empty LocalState/no_spirv_cache file turns this extra cache off.
+- LittleBigPlanet 2 can wake a waiting SPU sooner when repeated late signals hold up the renderer. Gameplay mode also reuses SPU analysis memory and prioritizes recently active code during large compilation bursts.
+- Paired diagnostics now measure frames with skipped draws, consecutive affected frames, pipeline preparation time and cache reuse. They contain counters and timings only. Missing graphics can still have other causes.
+- Update over .89 in **Game** mode. Keep the same caches, library, online patch, audio and graphics settings. The first run on a new build may recompile some code. Exit the game through Nexia to save the new cache. The goal is smoother 30 FPS gameplay with fewer missing objects. Xbox results are still being evaluated.
+
+## Xbox beta 0.1.35.91
+
+- Update over .90 in **Game** mode. Keep the existing app, game library, saves, online patches and caches. Quit running games through Nexia before updating so it can save new shader translations.
+- Nexia automatically reuses compatible .90 shader translations and Gameplay SPU objects on the same Xbox. Future package version changes alone no longer invalidate those private caches. The two compilers have separate compatibility checks. New effects, changed game code, different compiler inputs or damaged files can still require work. Startup still analyzes SPU programs and links native objects.
+- LittleBigPlanet 1 (BCUS98148) keeps the previous glass and particle buffer fixes. Nexia now renews protection after a read and prepares new shaders for those small buffers before using them. Ordinary scenery still compiles in the background. Preparing a new input shader can briefly delay a frame. The direction of bubble and rope particles still needs confirmation on Xbox.
+- Automatic reports retain SPU cache hits and startup times, shader reuse, missed draws and frame timing. The extra per-buffer counts are local. For a useful comparison, pop a few score bubbles in a level, exit through Nexia and revisit it. No cache reset is needed.
+
+## Xbox beta 0.1.35.92
+
+- Install over .91 in **Game** mode. Keep your saves, game updates, online patch and caches. No new pairing, USB changes or cache reset are needed.
+- **LittleBigPlanet (BCUS98148)** keeps the .74 two-buffer synchronization and paired glass. The renderer now tracks color writes to those inputs throughout the pass, including writes between a read and the next lock. This works with **Write color buffers** on or off. It also recognizes relocated 128 × 72 inputs when both ends map back to the same guest memory. These changes target the recurring upper-left bursts from bubbles, ropes and explosions.
+- **LittleBigPlanet 2 Special Edition (BCUS98372)** uses the game's registered main-memory tiles by default, even with a custom online configuration. An explicit per-game setting still wins. You can change **Game Settings → Advanced → RSX memory tiling** and relaunch. When the spacing between rows changes, the Xbox renderer now rebinds color and depth buffers. The LBP2 display path also rejects incompatible cached row layouts and respects the first pixel offset when copying a linear image.
+- LBP2 can reuse a recent SPU wake opportunity during repeated late frames. The fast MLAA path also recognizes two additional exact programs on this edition, using [Whatcookie's existing recipes](https://github.com/DestinationHome/Destination-Home-Online/blob/801bceb6cb6bd1365ef3a0d9032a513cef37811c/RPCS3/Patches/patch.yml#L9161-L9192). It checks the loaded image and leaves game files untouched. As with the original optimization, edges may look sharper when active.
+- **SPU startup** can fill spare cache space with short blocks previously compiled each time. Larger blocks have priority. The first launch populates new entries for subsequent launches. The reviewed .90 and .91 objects and shader translations remain eligible.
+- **Paired diagnostics** now flag inactive buffer transfers, track skipped input draws, display sources and MLAA status, and distinguish synchronization from presentation delays on frames over 34 through 50 ms. The last gameplay interval goes into the local queue before a clean exit. Only numeric measurements are sent. No screenshots or raw logs are collected.
+- Automated checks cover the data paths. Correct particle direction, the tutorial image and sustained 30 FPS still need Xbox confirmation.
+
+## Xbox beta 0.1.35.93
+
+- **LittleBigPlanet and LittleBigPlanet 2 Special Edition** (BCUS98148 and BCUS98372) can put spare graphics workers to use sooner when several new materials appear together. Automatic mode counts graphics jobs already running as well as those waiting. It keeps the existing worker limits, memory checks, audio handoffs and LBP2 stall protection.
+- Menu-like draws receive priority on their first request, including in LBP2. The renderer recognizes a common draw pattern that can also occur outside Popit. A pipeline still missing across consecutive frames can receive a temporary priority boost even at the end of a short queue. LBP1 keeps its vertex refresh, glass and particle fixes.
+- On Xbox, when another worker is preparing a shared vertex shader, a worker can start its own fragment shader first. The renderer still requires the matching shaders and render state. Resolution, effects, audio settings and existing cache formats are unchanged.
+- Update over .92 in **Game** mode and keep your caches. Check the first Popit open and a new area, then revisit both. Some effects can still appear late while the driver compiles them for the first time. Console timing is unverified.
+
+## Xbox beta 0.1.35.94
+
+- In LittleBigPlanet 2 Special Edition (BCUS98372) and the original inFamous, automatic graphics compilation favors materials the current scene still requests. During large bursts, every eighth claim goes to the oldest job. The renderer yields less often on repeated misses and still checks for a matching completed pipeline. It can still take time for new scenery to appear.
+- In LittleBigPlanet (BCUS98148), large bursts of completed graphics copies can go to the GPU earlier. LBP2 can group small texture conversions toward the same 16 MiB threshold and submit at an existing safe pass boundary. The resolution, glass, particle synchronization and audio settings are unchanged.
+- inFamous now shares CPU time between SPU optimization and new graphics. An empty SPU cache learns blocks from gameplay instead of guessing them at boot. Previously saved blocks still load. The logo crash and performance in busy areas need a console retest.
+- The automatic optimizer counts jobs still running when its memory budget shrinks. Compatible .92 and .93 caches remain eligible. Manual compiler limits still apply.
+- Paired private crash reports now cover the restart loading path, link a fatal incident with numeric log counters from that launch and identify a SPURS kernel or zero STOP with a zero opcode. No raw logs, messages or thread names are uploaded.
+- Update over .93 in Game mode. Keep existing caches and settings. The main comparisons are LBP2's first Popit open and end of the tutorial, LBP1's level entry, and the first busy area in inFamous.
+
+## Xbox beta 0.1.35.95
+
+- Automatic graphics compilation can borrow up to eight existing workers in deep queues. The extra two need 16 and 32 waiting jobs respectively, adequate app memory and spare guest CPU time. Real draws take precedence over predictions. The first visible burst can get a priority boost without waiting for another frame. Manual thread limits stay in effect.
+- With automatic graphics and the disk cache enabled, Nexia learns the order in which each executable first uses its pipelines. It saves at most 4,096 numeric hints in a small local file on clean exit. After two nearby matches on a later run, it favors the next 64 likely pipelines when trimming the cache and can rebuild one previously evicted pipeline in the background. Only exact validated pipeline keys can be used for drawing. A new scene still needs to compile any never-seen programs.
+- Heavy scenes can spread two early GPU submissions farther apart. Low-latency games can submit accumulated uploads earlier. Repeated blend constants and stencil references on the same pipeline can skip redundant commands within a render pass. The rendering resolution, edge smoothing, frame limits and synchronization checks are unchanged.
+- Direct updates to small mask textures and rewritten single-level color textures can invalidate stale graphics sooner. This targets missing text such as story credits. The existing LittleBigPlanet 2 protection stays enabled.
+- Update over .94 in Game mode and keep your caches. Compare the first visit to a new scene with a repeat visit after a normal exit. Check story credits and level entry in LittleBigPlanet, the first Popit and end of the tutorial in LittleBigPlanet 2, and the title screen and opening sequence in inFamous. The local log reports how many predicted pipelines were ready before use.
+
+## Xbox beta 0.1.35.96
+
+- Busy scenes do less work per draw. The renderer updates changed descriptor slots, reuses up to 16 recent resource sets per eligible table and can bind just the changed vertex or fragment set. A cache hit requires the same command recording, pool generation and full resource identity. Timing, viewport, texture and render pass checks also avoid redundant work.
+- When a visible overlay is the only reason an exact BGRA8 frame needs an intermediate image, the renderer can copy that image before drawing the overlay. Scaling, calibration, capture and multisample paths keep their existing behavior.
+- Automatic pipeline management now uses the learned scene order when choosing what to discard under memory pressure. It can favor up to 256 upcoming states, use existing cache timestamps to fill gaps in the order and revisit previously evicted states. Actual rendering still requires an exact pipeline match. The local log separates repeat misses from new states and new shader work.
+- Mounted read-only ISO files can read ahead up to 64 KiB for adjacent small reads. Contended or unsuccessful speculative reads fall back to normal reads. A full dedicated VBlank queue backs off on repeated retries while mixed events stay urgent.
+- Update over .95 in Game mode and keep the caches. Graphics quality, timing defaults and per-game settings are unchanged. For comparisons, check the inFamous title screen and first sequence after Start, LittleBigPlanet level entry, and LittleBigPlanet 2 tutorial videos and the first Negativatron appearance. Let the game exit normally to save its learned order.
+
+## Xbox beta 0.1.35.97
+
+- During sustained heavy drawing, the Xbox renderer can send up to two extra batches to the GPU at safe boundaries. Groups of ordinary texture uploads can also reach the GPU earlier. Consecutive compatible draws reuse an index buffer binding, and the shell defers refreshing an old image during readback for up to five seconds.
+- Scene prediction resists switching back to an earlier scene on a single material match. Visible work can supersede queued predictions. With sufficient memory and disk budget, a second shader pack can hold up to 8 MiB of additional translated shaders. Existing packs remain usable.
+- Paired automatic reports now associate the longest final GPU wait in each sample with its draw counts, geometry, uploads and preceding frame. They also separate texture transfer waits from cleanup waits and record why shader entries could not be saved. The longest gap between displayed frames can occur on a different frame.
+- Update over .96 in **Game** mode and keep existing caches. The changes leave image quality, frame limits and game settings unchanged. Compare the first sequence after Start in inFamous, level entry in LittleBigPlanet and the transition from the wooden machine to the planet in LittleBigPlanet 2. A repeat visit after a normal exit helps measure what the caches saved.
+
+## Xbox beta 0.1.35.98
+
+- Paired consoles wake the incident monitor on a fatal error. A dedicated sender handles fatal and interrupted runs ahead of routine gameplay uploads. The report identifies the first recognized error and source using numeric codes. If the app closes before sending, the next launch checks the saved incident and matching log for evidence. A sudden exit can still leave no fatal signal. Raw messages, paths and addresses stay on the console.
+- Reports preserve the last observation before a monitor delay and the highest sampled memory reading when timestamps allow. The audio report now counts eight-channel blocks, surround and bass activity, bass-only blocks and audio suppressed by gain. It never records sound.
+- Games using a single audio port can get up to 10 ms to supply a late block when the output buffer has enough sound. In scenes with heavy drawing, a burst of texture uploads can reach the GPU earlier using an existing submission slot. The shader compiler rejects invalid modules before linking and preserves cached code on memory or device errors.
+- Update over .97 in **Game** mode and keep your caches and pairing. Graphics quality, frame limits and channel routing are unchanged. Check the inFamous opening for impact sounds alongside voices, the LittleBigPlanet 2 wooden-machine cutscene and LittleBigPlanet level entry. If a game returns to the dashboard, reopening Nexia lets it send queued reports.
+
+## Xbox beta 0.1.35.99
+
+- The Xbox mixer retains the actual guest times of the last 32 committed blocks per port. Looking up a recent playback tag after a stall or catch-up now uses the original time. Opening a port or reconfiguring the backend clears its transient history. The mix and channel routing are unchanged.
+- The renderer can submit completed uploads at a closed pass after a draw group or before the first draw at a framebuffer change. Large uploads still use the original two early submission slots. Ordinary target changes reserve the second slot during bursts. No new quality or frame limit setting is required.
+- The translation cache can use a third 8 MiB pack when sufficient memory is available beyond the compiler reserve. The original two files remain compatible. New entries persist after a clean exit, subject to the existing disk quota.
+- Paired reporting keeps short end and recovery windows that can otherwise disappear after a full minute rolls over. A delayed monitor poll preserves activity across the gap, including audio requests, graphics completions and display events. Guest observations continue at a lower frequency after 31 seconds on one frame. Reports remain numeric. No samples, audio signatures, file paths or guest addresses are sent.
+- New gameplay rows have 402 fields. Indexes 365–374 cover historical timestamps, repeated mixes and output health. Indexes 375–379 record submission causes, with bits 1, 2, 4, 8 and 16 for target change, mixed upload, large upload, post-clause upload and label wait on the peak fence. Indexes 380–386 track excess time above 34 ms in intervals through 50 ms, sound after supplied quiet and overlap with long frames, short reads and adjacent repeated blocks. Indexes 387–396 describe the longest observed monitor gap of at least two seconds including a stale heartbeat mask for frames, main, overlay, presentation and shell. Indexes 397–401 cover front and center activity, left/right differences, matching sequences and their maximum period in blocks. A repeated phrase can be deliberate. Counters alone do not identify dialogue. A 365-field fallback keeps the 4 KiB transport limit.
+- Compare the same scenes at default settings. Check a LittleBigPlanet level entrance and speech, the LittleBigPlanet 2 online connection and end of the tutorial, and the first inFamous sequence after Start. A console retest is still needed for timing, audio and stability.
+
+## Xbox beta 1.4.0.0
+
+- This is the first 1.4 release of Nexia RPCS3 for Xbox. Update over .99 in Game mode and keep your pairing, saves, caches and settings. The app identity, resolution, antialiasing, frame limits and audio routing stay the same.
+- During repeated video-sized uploads, a late frame can now trigger an earlier transfer at a safe pass boundary. A sustained heavy scene can start its first geometry batch sooner. Both paths share the existing submission limits. They apply by workload across games.
+- When several polling audio ports go empty together and two long waits fail to recover anything, the mixer can shorten subsequent retries to 12 ms. This resets on recovery or a port restart. Partial writes and the first waits keep their previous protection.
+- On Quit, the renderer still captures the final pipeline cache while the device is alive. A bounded worker can now finish local file checks and replacement after the renderer returns. An immediate restart can use the last complete cache while a write is pending.
+- Paired reports separate the longest gap between graphics submissions from the longest display wait. They include render-stage timings, repeated audio on individual ports, and the last shutdown step during a long gap. No audio samples, signatures or filenames are sent. A match can be an intentional loop.
+- Console timing and stability still need a retest. Check speech during a LittleBigPlanet level, the scoreboard video and cutscene in LittleBigPlanet 2, and the opening sequence in inFamous. If a game stops responding, reopening Nexia lets it send any queued reports.
+
+## Xbox beta 1.4.0.1
+
+- Update over 1.4.0.0. Graphics quality, game timing, save data, profiles, pairing and controls keep their previous defaults.
+- On paired consoles a separate local record preserves the first fatal classification and SPU context if the reporting worker loses its chance to run. Recovery checks the launch ID. It distinguishes C++ termination, allocation failure, heap guard faults and native exceptions. An interruption without positive evidence remains unconfirmed.
+- Gameplay reports now summarize the last 16 frames, the last renderer milestone, Vulkan presentation errors, memory headroom and audio progress. During a long watchdog gap the milestone is sampled when the monitor wakes. Busy or memory-heavy sessions checkpoint more often. No game assets, addresses, sound or raw logs are sent.
+- Dense scenes reuse recently matched descriptor sets and spread the existing two early submissions over more of the frame. Background pipeline saves defer during recent upload bursts or stalled frame delivery. Final saves are unchanged.
+- When every polled audio writer is missing and a graphics signal is pending, the first hold is limited to 24 ms. Existing shorter limits still win. Partial refills retain their usual protection.
+- Retest speech and level entrances in LittleBigPlanet, the scoreboard video and post-tutorial cutscene in LittleBigPlanet 2, and the intro through the first playable streets in inFamous. The GPU overlay estimates RSX thread activity. Physical GPU headroom and console frame rates still require measurement.
+
+## Xbox beta 1.4.0.2
+
+- Paired incident reports include the last instrumented operation and its source line across eight parts of the emulator, alongside the previous poll. Use the matching release tag to interpret line numbers. These are observations before calls, not stack traces. An interrupted session alone cannot prove a fatal error.
+- Quit now wakes the watchdog and retains recovery data when leaving the pause menu. Checkpoints distinguish shutdown stages and the current worker join number. A normal pause or suspension still suppresses freeze detection. Background pipeline snapshots stop starting once Quit is confirmed.
+- An initial mixed scene can submit 8 MiB of fresh uploads after 256 draws at an eligible boundary. Small useful batches can start earlier while the guest waits for a signal. The signal is still required.
+- Large, already late scenes can submit a third geometry batch under the existing safety checks. The inbox counts these submissions and samples graphics binding and program setup costs. No title checks, resolution changes or frame cap changes.
+- Test level entrances and speech in LittleBigPlanet, the post-tutorial transition in LittleBigPlanet 2, and the first streets and Quit in inFamous. If Xbox returns to the dashboard, relaunch once to recover any pending reports.

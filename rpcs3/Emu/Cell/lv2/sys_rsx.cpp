@@ -1,5 +1,11 @@
 #include "stdafx.h"
 #include "sys_rsx.h"
+#include "sys_rsx_event_wait.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_rsx_progress.h"
+#include <optional>
+#endif
 
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -200,7 +206,10 @@ static void set_rsx_dmactl(rsx::thread* render, rsx::context* ctx, u64 get_put)
 	}
 }
 
-bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 data3)
+// Backport of RPCS3/RPCS3#20139 (kd-11, 7ef112187). Retain this core's existing
+// thread::send_event entry point for callers outside sys_rsx_context_attribute.
+static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1, u64 event_flags, u64 data3,
+	std::unique_lock<shared_mutex>* lock)
 {
 	if (!ctx->fw.driver_info)
 	{
@@ -218,21 +227,68 @@ bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 
 		return true;
 	}
 
+	constexpr u64 vblank_event_flags = (SYS_RSX_EVENT_VBLANK | SYS_RSX_EVENT_SECOND_VBLANK_BASE | SYS_RSX_EVENT_SECOND_VBLANK_BASE * 2);
 	auto error = sys_event_port_send(ctx->fw.rsx_event_port, data1, event_flags, data3);
+#ifdef RPCS3_UWP
+	if (!error)
+		uwp_rsx_progress::delivered();
+	std::optional<uwp_rsx_progress::retry_scope> progress;
+	sys_rsx_internal::blank_pressure pressure{};
+#endif
 
 	while (error + 0u == CELL_EBUSY)
 	{
+#ifdef RPCS3_UWP
+		uwp_diagnostics::event_retry retrying;
+		constexpr u64 flip_event_flags = SYS_RSX_EVENT_FLIP_BASE | SYS_RSX_EVENT_FLIP_BASE * 2;
+		if (!progress)
+			progress.emplace(uwp_diagnostics::millis(), uwp_rsx_progress::classify(event_flags, vblank_event_flags, flip_event_flags));
+		else
+			progress->again();
+#endif
 		auto cpu = get_current_cpu_thread();
 
+#ifdef RPCS3_UWP
+		const bool blank = sys_rsx_internal::dedicated_blank(!cpu && lock && lock->owns_lock(),
+			event_flags, vblank_event_flags);
+		const auto wait = [&]()
+		{
+			// Descheduling a PPU can immediately run the event consumer.
+			// Never hold the context mutex over that scheduler handoff.
+			if (cpu && cpu->get_class() == thread_class::ppu)
+				lv2_obj::sleep(*cpu, 100);
+			thread_ctrl::wait_for(pressure.retry_us(blank));
+		};
+#else
 		if (cpu && cpu->get_class() == thread_class::ppu)
 		{
 			// Deschedule
 			lv2_obj::sleep(*cpu, 100);
 		}
+		const auto wait = []() { thread_ctrl::wait_for(100); };
+#endif
 
-		// Wait a bit before resending event
-		thread_ctrl::wait_for(100);
+#ifdef RPCS3_UWP
+		if (lock && lock->owns_lock() && !(uwp_diagnostics::flags.fetch_or(uwp_diagnostics::rsx_queue_busy) & uwp_diagnostics::rsx_queue_busy))
+			sys_rsx.notice("UWP: released RSX context lock to let a full event queue drain");
+#endif
+		if (!sys_rsx_internal::wait_for_event_space(ctx, lock, wait,
+			[&](auto& guard)
+			{
+#ifdef RPCS3_UWP
+				progress->mark(uwp_rsx_progress::stage::relock);
+#endif
+				return _sys_rsx_lock_context_calls(render, guard);
+			},
+			[render](u32 id) { return _sys_rsx_get_lv2_context(render, id); }))
+		{
+			// Shutdown or the original context disappeared while unlocked.
+			return false;
+		}
 
+#ifdef RPCS3_UWP
+		progress->mark(uwp_rsx_progress::stage::check_state);
+#endif
 		if (cpu && cpu->get_class() == thread_class::rsx)
 			cpu->cpu_wait({});
 
@@ -242,13 +298,19 @@ bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 
 			break;
 		}
 
+#ifdef RPCS3_UWP
+		progress->mark(uwp_rsx_progress::stage::port_send);
+#endif
 		error = sys_event_port_send(ctx->fw.rsx_event_port, data1, event_flags, data3);
+#ifdef RPCS3_UWP
+		if (!error)
+			uwp_rsx_progress::delivered();
+#endif
 	}
 
 	if (error + 0u == CELL_EAGAIN)
 	{
 		// Thread has aborted when sending event (VBLANK duplicates are allowed)
-		constexpr u64 vblank_event_flags = (SYS_RSX_EVENT_VBLANK | SYS_RSX_EVENT_SECOND_VBLANK_BASE | SYS_RSX_EVENT_SECOND_VBLANK_BASE * 2);
 		ensure((ctx->fw.unsent_gcm_events.fetch_or(event_flags) & event_flags & ~vblank_event_flags) == 0);
 		return false;
 	}
@@ -259,6 +321,11 @@ bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 
 	}
 
 	return true;
+}
+
+bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 data3)
+{
+	return send_context_event(this, ctx, data1, event_flags, data3, nullptr);
 }
 
 // ---- Event Queue ----
@@ -896,7 +963,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		driverInfo.head[a3].flipFlags |= 0x40000000 | (1 << a4);
 
 		render->on_frame_end(ctx, static_cast<u32>(a4));
-		if (!render->send_event(ctx, 0, SYS_RSX_EVENT_QUEUE_BASE << a3, 0))
+		if (!send_context_event(render, ctx, 0, SYS_RSX_EVENT_QUEUE_BASE << a3, 0, &lock))
 		{
 			break;
 		}
@@ -1020,7 +1087,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		const u32 pitch = (((a5 >> 32) & 0xFFFFFFFF) >> 8) * 0x100;
 		const u32 comp = ((a5 & 0xFFFFFFFF) >> 26) & 0xF;
 		const u32 base = (a5 & 0xFFFFFFFF) & 0x7FF;
-		//const u32 bank = (((a4 >> 32) & 0xFFFFFFFF) >> 4) & 0xF;
+		const u32 bank = (((a4 >> 32) & 0xFFFFFFFF) >> 4) & 0x3;
 		const bool bound = ((a4 >> 32) & 0x3) != 0;
 
 		const auto range = utils::address_range32::start_length(offset, size);
@@ -1074,7 +1141,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		tile.pitch = pitch;
 		tile.comp = comp;
 		tile.base = base;
-		tile.bank = base;
+		tile.bank = bank;
 		tile.bound = bound;
 		break;
 	}
@@ -1167,7 +1234,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		// NOTE: Realhw resets 16 bytes of this semaphore for some reason
 		vm::_ptr<atomic_t<u128>>(ctx->fw.label_addr + 0x10)->store(u128{});
 
-		render->send_event(ctx, 0, SYS_RSX_EVENT_FLIP_BASE << 1, 0);
+		send_context_event(render, ctx, 0, SYS_RSX_EVENT_FLIP_BASE << 1, 0, &lock);
 		break;
 	}
 	case 0xFED: // hack: vblank command
@@ -1203,7 +1270,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		if (render->enable_second_vhandler)
 			event_flags |= SYS_RSX_EVENT_SECOND_VBLANK_BASE << a3; // second vhandler
 
-		render->send_event(ctx, 0, event_flags, 0);
+		send_context_event(render, ctx, 0, event_flags, 0, &lock);
 		break;
 	}
 
@@ -1226,7 +1293,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 			driverInfo.userCmdParam = intr_cause;
 		}
 
-		render->send_event(ctx, 0, SYS_RSX_EVENT_USER_CMD, 0);
+		send_context_event(render, ctx, 0, SYS_RSX_EVENT_USER_CMD, 0, &lock);
 		break;
 	}
 

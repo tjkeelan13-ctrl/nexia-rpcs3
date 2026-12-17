@@ -1,11 +1,116 @@
 #include "stdafx.h"
 #include "rpcn_config.h"
 #include "Utilities/File.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rpcn_files.h"
+#include "uwp/app/uwp_rpcn_protection.h"
+#include "uwp/app/uwp_rpcn_record.h"
+#endif
 
 cfg_rpcn g_cfg_rpcn;
 
 LOG_CHANNEL(rpcn_log, "rpcn");
 
+#ifdef RPCS3_UWP
+namespace
+{
+	constexpr std::string_view sealed_header = "Nexia.RPCN.local.1\n";
+}
+
+bool cfg_rpcn::save_protected(bool replace_locked) const
+{
+	if ((!replace_locked && storage_state() == storage::locked) || !fs::create_path(fs::get_config_dir(true)))
+		return false;
+
+	std::string plain = to_string(), sealed;
+	uwp_rpcn_files::wipe_at_exit clear{plain};
+	if (!uwp_rpcn_protection::seal(plain, sealed))
+		return false;
+
+	// Verify a round trip before replacing even a legacy, unprotected login.
+	std::string verified;
+	uwp_rpcn_files::wipe_at_exit clear_verified{verified};
+	if (!uwp_rpcn_protection::open(sealed, verified) || verified != plain ||
+		!uwp_rpcn_files::write_local(get_path(), std::string(sealed_header) + sealed))
+		return false;
+	m_storage = storage::protected_local;
+	return true;
+}
+
+void cfg_rpcn::load()
+{
+	// The client also calls load() while validating tentative credentials.
+	// Read once on the emulator's startup thread and reuse the in-memory state.
+	std::call_once(m_loaded, [this]
+	{
+		from_default();
+		std::string bytes;
+		uwp_rpcn_files::wipe_at_exit clear{bytes};
+		switch (uwp_rpcn_files::read(get_path(), 33 * 1024, bytes))
+		{
+		case uwp_rpcn_files::read_result::absent:
+			m_storage = storage::empty;
+			return;
+		case uwp_rpcn_files::read_result::failed:
+			return;
+		case uwp_rpcn_files::read_result::ok:
+			break;
+		}
+
+		const bool sealed = bytes.starts_with(sealed_header);
+		if (sealed)
+		{
+			std::string unsealed;
+			if (!uwp_rpcn_protection::open(std::string_view(bytes).substr(sealed_header.size()), unsealed))
+				return;
+			bytes.swap(unsealed);
+		}
+
+		// Accept only complete records emitted by earlier Nexia/RPCS3 builds.
+		// Unknown containers, bad keys and truncated files stay untouched.
+		if ((!bytes.starts_with("Version: 2\n") && !bytes.starts_with("Version: 1\n")) ||
+			bytes.find("\nHost: ") == std::string::npos || bytes.find("\nNPID: ") == std::string::npos ||
+			bytes.find("\nPassword: ") == std::string::npos || bytes.find("\nToken: ") == std::string::npos ||
+			bytes.find('\0') != std::string::npos || !from_string(bytes) || !uwp_rpcn_record::valid_host(get_host()) ||
+			(version != 1 && version != 2))
+		{
+			from_default();
+			return;
+		}
+		// cfg::node::from_string is permissive. Never migrate a truncated
+		// record by silently substituting defaults for missing fields.
+		std::string canonical = to_string();
+		uwp_rpcn_files::wipe_at_exit clear_canonical{canonical};
+		if (canonical != bytes)
+		{
+			from_default();
+			return;
+		}
+		const bool old_format = version == 1;
+		if (old_format)
+		{
+			password.from_string("");
+			version.set(2);
+		}
+
+		if (!get_password().empty() &&
+			!uwp_rpcn_record::login{get_host(), npid.to_string(), get_password(), get_token()}.valid())
+		{
+			from_default();
+			return;
+		}
+		m_storage = sealed ? storage::protected_local : storage::legacy;
+		if ((!sealed || old_format) && !save_protected())
+			rpcn_log.warning("RPCN migration deferred. Existing file left intact.");
+	});
+}
+
+void cfg_rpcn::save() const
+{
+	if (!save_protected())
+		rpcn_log.error("Could not protect the RPCN settings. Existing file left intact.");
+}
+#else
 void cfg_rpcn::load()
 {
 	const std::string path = cfg_rpcn::get_path();
@@ -47,6 +152,7 @@ void cfg_rpcn::save() const
 		rpcn_log.error("Could not save config: %s (error=%s)", path, fs::g_tls_error);
 	}
 }
+#endif
 
 std::string cfg_rpcn::get_path()
 {
@@ -108,7 +214,9 @@ std::string cfg_rpcn::get_npid()
 	if (final_npid.empty())
 	{
 		final_npid = cfg_rpcn::generate_npid();
+#ifndef RPCS3_UWP
 		save();
+#endif
 	}
 
 	return final_npid;
@@ -213,6 +321,9 @@ bool cfg_rpcn::del_host(std::string_view del_description, std::string_view del_h
 
 std::optional<std::pair<std::string, u16>> parse_rpcn_host(std::string_view host)
 {
+#ifdef RPCS3_UWP
+	if (!uwp_rpcn_record::valid_host(host)) return std::nullopt;
+#endif
 	if (host.empty())
 	{
 		rpcn_log.error("RPCN host is empty!");

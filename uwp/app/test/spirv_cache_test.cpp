@@ -1,0 +1,341 @@
+#include "uwp_spirv_cache.h"
+#include <cassert>
+#include <thread>
+
+namespace
+{
+	using cache = uwp_shader::spirv_cache;
+	using code = cache::code;
+	using digest = cache::digest;
+	using word = cache::word;
+	// Deterministic test digest. The renderer supplies SHA-256.
+	bool hash(std::string_view bytes, digest& out)
+	{
+		std::uint64_t h = 14695981039346656037ull;
+		for (unsigned char c : bytes) h = (h ^ c) * 1099511628211ull;
+		std::memcpy(out.data(), &h, sizeof(h));
+		return true;
+	}
+
+	// Minimal framing used by the cache, never passed to a real Vulkan device.
+	code module(word model)
+	{
+		return {0x07230203, 0x00010500, 0, 2, 0, 0x0005000f, model, 1, 0x6e69616d, 0};
+	}
+
+	std::string seal(std::string bytes)
+	{
+		digest d{};
+		assert(hash(bytes, d));
+		bytes.append(reinterpret_cast<const char*>(d.data()), d.size());
+		return bytes;
+	}
+
+	void round_trip()
+	{
+		cache cold("private", {}, hash);
+		code words;
+		unsigned compiled = 0, called = 0;
+		const auto translate = [&] { ++compiled; words = module(0); return true; };
+		const auto create = [&] { ++called; return words == module(0); };
+		assert(cold.resolve(0, "same", words, translate, create));
+		assert(compiled == 1 && called == 1);
+		const auto saved = cold.snapshot();
+		assert(!saved.empty());
+		cache warm("private", {}, hash);
+		assert(warm.restore(saved));
+		words.clear();
+		assert(warm.resolve(0, "same", words, translate, create));
+		assert(compiled == 1 && called == 2 && warm.snapshot().empty());
+		assert(warm.resolve(0, "different", words, translate, create));
+		assert(compiled == 2);
+		assert(warm.resolve(4, "same", words, [&] { ++compiled; words = module(4); return true; },
+			[&] { return words == module(4); }));
+		assert(compiled == 3);
+
+		// A cached shader rejected by the driver retries with normal GLSL.
+		assert(warm.resolve(0, "same", words, translate, [&] { return ++called == 5; }));
+		assert(compiled == 4 && called == 5);
+		assert(!warm.resolve(0, "failure", words, [] { return false; }, create));
+		assert(!warm.resolve(0, "failure", words, translate, [] { return false; }));
+		assert(warm.resolve(0, "failure", words, translate, create));
+		assert(compiled == 6);
+		cache updated("private", digest{1}, hash);
+		assert(updated.restore(saved));
+		assert(updated.resolve(0, "same", words, translate, create));
+		assert(compiled == 7);
+	}
+
+	void malformed()
+	{
+		cache c("private", {}, hash);
+		code words;
+		assert(c.resolve(0, "A", words, [&] { words = module(0); return true; }, [] { return true; }));
+		auto bytes = c.snapshot();
+		cache target("private", {}, hash);
+		assert(!target.restore(bytes.substr(0, bytes.size() - 1)));
+		auto flipped = bytes;
+		flipped[cache::overhead] ^= 1;
+		assert(!target.restore(flipped));
+		bytes.resize(bytes.size() - sizeof(digest));
+		const auto record = bytes.substr(cache::magic.size() + sizeof(digest));
+		assert(!target.restore(seal(bytes + record))); // Duplicate key
+		assert(!target.restore(seal(bytes + "truncated")));
+		const auto data = cache::magic.size() + sizeof(digest) + cache::prefix;
+		for (auto index : {data - 1, data, data + 5 * sizeof(word), data + 6 * sizeof(word)})
+		{
+			auto bad = bytes;
+			bad[index] ^= 1;
+			assert(!target.restore(seal(bad)));
+		}
+		unsigned compiled = 0;
+		assert(target.resolve(0, "A", words, [&] { ++compiled; words = module(0); return true; }, [] { return true; }));
+		assert(compiled == 1);
+	}
+
+	void spill()
+	{
+		using namespace uwp_shader;
+		constexpr auto reserve = 1280ull << 20;
+		static_assert(cache::pack_limit(0, reserve) == 0);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 2 - 1, reserve) == 0);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 2, reserve) == 1);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 3 - 1, reserve) == 1);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 3, reserve) == 2);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 4 - 1, reserve) == 2);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 4, reserve) == 3);
+		static_assert(cache::pack_limit(~std::uint64_t{}, reserve) == 3);
+
+		// Synthetic workload sized to fit 299 of 523 distinct modules in
+		// the original pack. No driver is involved in this framing test.
+		constexpr unsigned initial = 299, total = initial + 224;
+		unsigned compiled = 0;
+		std::shared_ptr<const code> owner;
+		auto use = [&](cache& pack, unsigned i)
+		{
+			code words;
+			const auto stage = (i % 2) * 4;
+			assert(pack.resolve(stage, std::to_string(i), words, [&]
+			{
+				++compiled;
+				words = module(stage);
+				words.resize(7000, 0x00010000); // OpNop
+				words[2] = i;
+				return true;
+			}, [&]
+			{
+				const auto& blob = owner ? *owner : words;
+				return blob.size() == 7000 && blob[2] == i && blob[6] == stage;
+			}, &owner));
+		};
+		std::string primary, extra;
+		const unsigned prior = spirv_full.load();
+		{
+			cache one("private", {}, hash);
+			for (unsigned i = 0; i < total; ++i) use(one, i);
+			primary = one.snapshot();
+			assert(spirv_full.load() - prior == total - initial);
+			assert(compiled == total && !owner && one.snapshot(1).empty());
+			assert(!one.restore(primary, 1));
+		}
+		{
+			cache two("private", {}, hash, true);
+			assert(two.packs() == 2 && two.filename(0) == "private" && two.filename(1) == "private.extra");
+			assert(two.restore(primary));
+			assert(!two.restore(primary, 2));
+			compiled = 0;
+			for (unsigned i = 0; i < total; ++i) use(two, i);
+			assert(compiled == total - initial && owner && two.snapshot().empty());
+			const auto keep = owner;
+			use(two, total - 1);
+			assert(owner == keep); // Identical immutable data used by both shaders.
+			extra = two.snapshot(1);
+			assert(!extra.empty() && extra.size() < cache::max_file);
+			assert(spirv_bytes == primary.size() + extra.size());
+		}
+		assert(owner && owner->at(2) == total - 1); // Cache has shut down first.
+		{
+			cache reload("private", {}, hash, true);
+			assert(reload.restore(primary));
+			auto broken = extra;
+			broken.back() ^= 1;
+			assert(!reload.restore(broken, 1));
+			compiled = 0;
+			use(reload, 0); // A corrupt overflow never damages the base.
+			assert(!compiled);
+			assert(reload.restore(extra, 1));
+			for (unsigned i = 0; i < total; ++i) use(reload, i);
+			assert(!compiled && reload.snapshot().empty() && reload.snapshot(1).empty());
+			for (unsigned i = total; i <= 2 * initial; ++i) use(reload, i);
+			assert(!owner && spirv_full.load() - prior == total - initial + 1);
+			assert(spirv_bytes <= cache::max_file * 2);
+		}
+	}
+
+	void third_pack()
+	{
+		using namespace uwp_shader;
+		// Model 188 retained and 33 skipped translations with synthetic
+		// equal-sized modules. No actual game code or driver timings.
+		constexpr unsigned count = 22298;
+		constexpr auto per_bank = (cache::max_file - cache::overhead) / (cache::prefix + count * sizeof(word));
+		static_assert(per_bank == 94);
+		constexpr unsigned saved = 2 * per_bank, total = saved + 33;
+		unsigned compiled = 0;
+		auto use = [&](cache& pack, unsigned i)
+		{
+			code words;
+			std::shared_ptr<const code> owner;
+			assert(pack.resolve(4, std::to_string(i), words, [&]
+			{
+				++compiled;
+				words = module(4);
+				words.resize(count, 0x00010000);
+				words[2] = i;
+				return true;
+			}, [&]
+			{
+				const auto& blob = owner ? *owner : words;
+				return blob.size() == count && blob[2] == i;
+			}, &owner));
+			return !!owner;
+		};
+		const unsigned before = spirv_full.load();
+		std::string primary, extra, last;
+		{
+			cache old("private", {}, hash, 1);
+			for (unsigned i = 0; i < total; ++i) assert(use(old, i) == (i < saved));
+			assert(compiled == total && spirv_full == before + 33);
+			primary = old.snapshot();
+			extra = old.snapshot(1);
+			assert(old.snapshot(2).empty());
+		}
+		{
+			cache next("private", {}, hash, 2);
+			assert(next.packs() == 3 && next.filename(2) == "private.extra2");
+			assert(next.restore(primary) && next.restore(extra, 1));
+			assert(next.snapshot(2).empty());
+			compiled = 0;
+			for (unsigned i = 0; i < total; ++i) assert(use(next, i));
+			assert(compiled == 33 && spirv_full == before + 33);
+			assert(next.snapshot().empty() && next.snapshot(1).empty());
+			last = next.snapshot(2);
+			assert(!last.empty() && last.size() <= cache::max_file);
+			assert(spirv_bytes == primary.size() + extra.size() + last.size());
+		}
+		{
+			cache low("private", {}, hash, 1);
+			assert(low.restore(primary) && low.restore(extra, 1) && !low.restore(last, 2));
+			compiled = 0;
+			for (unsigned i = 0; i < total; ++i) assert(use(low, i) == (i < saved));
+			assert(compiled == 33 && spirv_full == before + 66);
+		}
+		{
+			cache warm("private", {}, hash, ~0u);
+			assert(warm.packs() == 3 && !warm.restore(last, 3));
+			assert(warm.restore(primary) && warm.restore(extra, 1));
+			last.back() ^= 1;
+			assert(!warm.restore(last, 2));
+			assert(spirv_bytes == primary.size() + extra.size());
+			last.back() ^= 1;
+			assert(warm.restore(last, 2));
+			compiled = 0;
+			for (unsigned i = 0; i < total; ++i) assert(use(warm, i));
+			assert(!compiled && warm.snapshot(2).empty());
+			for (unsigned i = total; i < 3 * per_bank; ++i) assert(use(warm, i));
+			assert(!use(warm, 3 * per_bank) && spirv_full == before + 67);
+			assert(spirv_bytes <= cache::max_file * 3);
+		}
+	}
+
+	void shared_rejection_and_duplicate()
+	{
+		using namespace uwp_shader;
+		cache pack("private", {}, hash, true);
+		code words;
+		std::shared_ptr<const code> first, second;
+		const auto old_rejected = spirv_rejected.load(), old_duplicate = spirv_duplicate.load();
+		const auto translate = [&] { words = module(0); return true; };
+		const auto ok = [] { return true; };
+		assert(pack.resolve(0, "odd", words, [&] { words = module(4); return true; }, ok, &first));
+		assert(!first && spirv_rejected == old_rejected + 1);
+		assert(pack.resolve(0, "valid", words, translate, ok, &first));
+		assert(first && *first == module(0));
+
+		// Device loss and memory pressure must preserve the warm entry.
+		const auto invalid = spirv_invalid.load(), misses = spirv_misses.load();
+		unsigned failed = 0;
+		assert(!pack.resolve(0, "valid", words, [] { assert(false); return false; },
+			[&] { ++failed; return false; }, &second, [] { return false; }));
+		assert(failed == 1 && !second && spirv_invalid == invalid && spirv_misses == misses);
+		assert(pack.resolve(0, "valid", words, [] { return false; }, ok, &second));
+		assert(first == second);
+
+		// Rejection drops the cache reference only. Existing shader and
+		// replacement keep independent immutable modules.
+		unsigned tries = 0;
+		assert(pack.resolve(0, "valid", words, translate, [&]
+		{
+			if (!tries++) { assert(first == second); return false; }
+			return !second && words == module(0);
+		}, &second));
+		assert(tries == 2 && second && first != second && *first == *second);
+
+		// Simulate two workers overlapping while the first is translating.
+		assert(pack.resolve(0, "race", words, [&]
+		{
+			assert(pack.resolve(0, "race", words, translate, ok, &second));
+			return translate();
+		}, ok, &first));
+		assert(!first && second && words == module(0) && spirv_duplicate == old_duplicate + 1);
+
+		// Downgrade and upgrade may leave one key in both files.
+		auto same = pack.snapshot();
+		cache reload("private", {}, hash, true);
+		assert(reload.restore(same) && reload.restore(same, 1));
+		assert(spirv_bytes == same.size());
+		assert(reload.resolve(0, "race", words, [] { return false; }, ok, &first));
+		assert(first && *first == module(0));
+	}
+
+	void concurrent()
+	{
+		cache c("private", {}, hash);
+		std::array<std::thread, 8> workers;
+		std::atomic<unsigned> builds{};
+		const auto use = [&](cache& pack)
+		{
+			for (unsigned i = 0; i < 64; ++i)
+			{
+				code words;
+				assert(pack.resolve(0, std::to_string(i), words, [&] { ++builds; words = module(0); return true; },
+					[&] { return words == module(0); }));
+			}
+		};
+		for (auto& t : workers) t = std::thread([&] { use(c); });
+		for (auto& t : workers) t.join();
+		assert(builds >= 64 && builds <= 512);
+		cache next("private", {}, hash);
+		assert(next.restore(c.snapshot()));
+		builds = 0;
+		use(next);
+		assert(!builds && next.snapshot().empty());
+	}
+}
+
+int main()
+{
+	assert(uwp_shader::spirv_path("", "BCUS98372").empty());
+	assert(uwp_shader::spirv_path("private/", "../S98372").empty());
+	assert(uwp_shader::spirv_path("private/", "BCUS98372") == "private/spirv-cache/BCUS98372.bin");
+	assert(!cache::fits(cache::max_file + 1, 0, cache::reserve + cache::max_file));
+	assert(!cache::fits(cache::max_file, cache::max_total - cache::max_file + 1, ~std::uint64_t{}));
+	assert(!cache::fits(4096, 0, cache::reserve + 4095));
+	assert(cache::fits(4096, 0, cache::reserve + 4096));
+	round_trip();
+	malformed();
+	spill();
+	third_pack();
+	shared_rejection_and_duplicate();
+	concurrent();
+}

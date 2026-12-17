@@ -14,6 +14,15 @@
 #include "util/video_provider.h"
 
 #ifdef RPCS3_UWP
+#include "uwp/app/uwp_gameplay.h"
+#include "uwp/app/uwp_compile_work.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_rsx_transfer.h"
+#include "uwp/app/uwp_scanout.h"
+#include "Emu/system_utils.hpp"
+#include "Emu/RSX/Overlays/overlay_cursor.h"
+#include "Emu/RSX/Overlays/overlay_message.h"
+namespace vk { extern atomic_t<u64> g_uwp_fence_wait_us, g_uwp_submit_us; }
 u32 g_uwp_pipeline_limit = 512; // LocalState/pipeline_limit (uwp_main.cpp)
 #endif
 #include "Emu/RSX/NV47/HW/context_accessors.define.h"
@@ -156,11 +165,49 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 {
 	ensure(ctx->present_image != umax);
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::flush, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	// Partial CS flush
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 17, __LINE__ + 2);
+#endif
 	ctx->swap_command_buffer->flush();
 
 	if (!swapchain_unavailable)
 	{
+#ifdef RPCS3_UWP
+		const auto submit_time = get_system_time();
+		m_uwp_graphics.current.scale = RSX(m_ctx)->resolution_scaling_config.scale_percent;
+		if (const auto resources = res())
+			resources->texture_cache.uwp_dma.collect(m_uwp_graphics.current);
+		const u64 idle = RSX(m_ctx)->performance_counters.idle_time.load();
+		if (m_uwp_graphics.current.host_upload_bytes >= (16u << 20) ||
+			(m_uwp_graphics.previous_submit && submit_time > m_uwp_graphics.previous_submit + 100'000))
+			uwp_diagnostics::burst_beat.beat();
+		m_uwp_graphics.observe_submission(submit_time, idle);
+		// Snapshot on the producer. The presentation worker must never
+		// inspect the live prediction tables, even on a game switch.
+		if (res() && m_prog_buffer)
+		{
+			auto& stats = m_uwp_graphics.current;
+			const auto& plan = m_prog_buffer->predictions();
+			stats.preload_reclaims = plan.from_preload;
+			stats.reclaims = plan.reclaims;
+			stats.unseen_retired = plan.unseen_retired;
+			stats.new_states = plan.new_states;
+			stats.new_stages = plan.new_stages;
+			stats.predicted_ready = plan.ready_hits;
+		}
+		uwp_gameplay::current_submit = {submit_time, idle,
+			vk::g_uwp_fence_wait_us.load(), vk::g_uwp_submit_us.load(), uwp_pacing::snapshot(submit_time),
+			m_uwp_graphics.current};
+		uwp_diagnostics::render(uwp_diagnostics::render_phase::present, m_uwp_graphics.current.geometry_draws,
+			m_uwp_graphics.current.host_upload_bytes);
+#endif
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 18, __LINE__ + 2);
+#endif
 		switch (VkResult error = m_swapchain->present(ctx->present_wait_semaphore, ctx->present_image))
 		{
 		case VK_SUCCESS:
@@ -174,6 +221,9 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 			swapchain_unavailable = true;
 			break;
 		default:
+#ifdef RPCS3_UWP
+			uwp_diagnostics::present_error(static_cast<int>(error));
+#endif
 			// Other errors not part of rpcs3. This can be caused by 3rd party injectors with bad code, of which we have no control over.
 			// Let the application attempt to recover instead of crashing outright.
 			rsx_log.error("VkPresent returned unexpected error code %lld. Will attempt to recreate the swapchain. Please disable 3rd party injector tools.", static_cast<s64>(error));
@@ -182,15 +232,27 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 		}
 	}
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::returned, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	// Presentation image released; reset value
 	ctx->present_image = -1;
 }
 
 void VKGSRender::advance_queued_frames()
 {
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::advance, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	// Check all other frames for completion and clear resources
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 19, __LINE__ + 2);
+#endif
 	check_present_status();
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::trim, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	// Run video memory balancer
 	m_device->rebalance_memory_type_usage();
 	vk::vmm_check_memory_usage();
@@ -201,6 +263,12 @@ void VKGSRender::advance_queued_frames()
 		resources->surface_cache.trim(*m_current_command_buffer, vk::vmm_determine_memory_load_severity());
 
 		// Texture cache is also double buffered to prevent use-after-free
+#ifdef RPCS3_UWP
+		uwp_diagnostics::render(uwp_diagnostics::render_phase::cache_end, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 20, __LINE__ + 2);
+#endif
 		resources->texture_cache.on_frame_end();
 	}
 	m_samplers_dirty.store(true);
@@ -225,12 +293,20 @@ void VKGSRender::advance_queued_frames()
 
 void VKGSRender::queue_swap_request()
 {
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::submit, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	ensure(!m_current_frame->swap_command_buffer);
 	m_current_frame->swap_command_buffer = m_current_command_buffer;
 
 	if (m_swapchain->is_headless())
 	{
-		m_swapchain->end_frame(*m_current_command_buffer, m_current_frame->present_image);
+#ifdef RPCS3_UWP
+		if (!m_uwp_graphics.current.direct)
+#endif
+		{
+			m_swapchain->end_frame(*m_current_command_buffer, m_current_frame->present_image);
+		}
 		close_and_submit_command_buffer();
 	}
 	else
@@ -243,9 +319,23 @@ void VKGSRender::queue_swap_request()
 
 	// Set up a present request for this frame as well
 	present(m_current_frame);
+#ifdef RPCS3_UWP
+	// Count rendered submissions here, independently of the readback worker.
+	uwp_work::scene_frame.fetch_add(1, std::memory_order_relaxed);
+	m_uwp_blits.next_frame();
+	m_uwp_graphics.next_frame(uwp_pacing::active.load(std::memory_order_relaxed),
+		uwp_graphics::slow_readback.exchange(false, std::memory_order_relaxed));
+#endif
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::next_buffer, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	// Grab next cb in line and make it usable
+#ifdef RPCS3_UWP
+	m_current_command_buffer = m_primary_cb_list.next_primary();
+#else
 	m_current_command_buffer = m_primary_cb_list.next();
+#endif
 	m_current_command_buffer->reset();
 #ifdef RPCS3_UWP
 	m_primary_cb_list.trim();
@@ -254,15 +344,27 @@ void VKGSRender::queue_swap_request()
 
 	// Set up new pointers for the next frame
 	advance_queued_frames();
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::recording, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 }
 
 void VKGSRender::frame_context_cleanup(vk::frame_context_t *ctx)
 {
 	ensure(ctx->swap_command_buffer);
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::cleanup, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	// Perform hard swap here
-	if (ctx->swap_command_buffer->wait(FRAME_PRESENT_TIMEOUT) != VK_SUCCESS)
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 21, __LINE__ + 2);
+#endif
+	if (const auto result = ctx->swap_command_buffer->wait(FRAME_PRESENT_TIMEOUT); result != VK_SUCCESS)
 	{
+#ifdef RPCS3_UWP
+		uwp_diagnostics::present_error(static_cast<int>(result));
+#endif
 		// Lost surface/device, release swapchain
 		swapchain_unavailable = true;
 	}
@@ -327,6 +429,11 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 
 	// Check the surface store first
 	const auto format_bpp = rsx::get_format_block_size_in_bytes(info->format);
+	const auto expected_format = RSX_display_format_to_vk_format(avconfig.format);
+#ifdef RPCS3_UWP
+	auto& stats = uwp_rsx::scanout;
+	const bool track = stats.record(info->width, info->height, info->pitch);
+#endif
 	const auto overlap_info = res()->surface_cache.get_merged_texture_memory_region(*m_current_command_buffer,
 		info->address, info->width, info->height, info->pitch, format_bpp, rsx::surface_access::transfer_read);
 
@@ -362,6 +469,9 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 			if (viable)
 			{
 				image_to_flip = section.surface->get_surface(rsx::surface_access::transfer_read);
+#ifdef RPCS3_UWP
+				if (track && image_to_flip) stats.render.fetch_add(1, std::memory_order_relaxed);
+#endif
 
 				std::tie(info->width, info->height) = rsx::apply_resolution_scale<true>(
 					RSX(m_ctx)->resolution_scaling_config,
@@ -376,15 +486,38 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 		// Hack - this should be the first location to check for output
 		// The render might have been done offscreen or in software and a blit used to display
 		image_to_flip = dynamic_cast<vk::viewable_image*>(surface->get_raw_texture());
+#ifdef RPCS3_UWP
+		if (track && image_to_flip)
+		{
+			// The surface store checks pitch, but this lookup matches only
+			// address and format. A previous view can have different rows.
+			const auto& caps = m_device->get_formats_support();
+			const bool can_upload = format_bpp == 4 && !avconfig.stereo_enabled &&
+				((expected_format == VK_FORMAT_B8G8R8A8_UNORM && caps.bgra8_linear) ||
+				 (expected_format == VK_FORMAT_R8G8B8A8_UNORM && caps.argb8_linear));
+			if (stats.reject_pitch(info->width, info->height, info->pitch, surface->get_rsx_pitch(),
+				surface->is_swizzled(), can_upload, info->address, rsx::constants::local_mem_base, RSX(m_ctx)->local_mem_size))
+			{
+				stats.pitch_rejected.fetch_add(1, std::memory_order_relaxed);
+				image_to_flip = nullptr; // Use the normal synchronized upload below.
+			}
+			else
+			{
+				stats.cached.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+#endif
 	}
 
-	// The correct output format is determined by the AV configuration set in CellVideoOutConfigure by the game.
-	// 99.9% of the time, this will match the backbuffer fbo format used in rendering/compositing the output.
-	// But in some cases, let's just say some devs are creative.
-	const auto expected_format = RSX_display_format_to_vk_format(avconfig.format);
-
+#ifdef RPCS3_UWP
+	auto& source_kind = m_uwp_graphics.current.display_source;
+	source_kind = uwp_rsx::display_path(source_kind, !overlap_info.empty(), image_to_flip != nullptr);
+#endif
 	if (!image_to_flip) [[ unlikely ]]
 	{
+#ifdef RPCS3_UWP
+		if (track) stats.linear.fetch_add(1, std::memory_order_relaxed);
+#endif
 		// Read from cell
 		const auto range = utils::address_range32::start_length(info->address, info->pitch * info->height);
 		const u32  lookup_mask = rsx::texture_upload_context::blit_engine_dst | rsx::texture_upload_context::framebuffer_storage;
@@ -442,9 +575,13 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 {
 #ifdef RPCS3_UWP
 	rsx::uwp_rsx_scope uwp_scope(rsx::uwp_phase_flip);
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::flip, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
 #endif
 	if (m_device->is_lost())
 	{
+#ifdef RPCS3_UWP
+		uwp_diagnostics::present_error(static_cast<int>(VK_ERROR_DEVICE_LOST));
+#endif
 		// A lost device presents nothing. The core replaces the renderer.
 		return false;
 	}
@@ -456,12 +593,62 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	}
 
 #ifdef RPCS3_UWP
-	// Every pipeline costs host memory in Dozen/D3D12 (about 1 MB on the Xbox) and RPCS3 never frees them:
-	// evict ones unused for 10 s once more than g_uwp_pipeline_limit exist.
-	static u64 s_evicted_pipelines = 0;
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::pipelines, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+	// Keep cache accounting local to this renderer when switching games.
+	auto& budget = m_uwp_graphics.pipelines;
 	if (m_prog_buffer)
-		s_evicted_pipelines += m_prog_buffer->evict_idle_pipelines(g_uwp_pipeline_limit, 10'000'000, m_program, m_prev_program,
-			[](std::unique_ptr<vk::glsl::program>& prog) { vk::get_gc()->dispose(prog); });
+	{
+		using gate = rpcs3::utils::uwp_compile_gate;
+		const bool automatic = !uwp_work::custom_pipeline_limit;
+		const bool adjustable = automatic && g_uwp_pipeline_limit == 512;
+		const bool adaptive = automatic && uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+		const u32 blocked = adjustable ? uwp_work::memory_waiters.load(std::memory_order_relaxed) : 0;
+		const u32 waiting = adaptive ? blocked : 0;
+		const auto& usage_frame = m_uwp_graphics.current;
+		const bool pressure = blocked || (usage_frame.budget_mib &&
+			u64{usage_frame.used_mib} * 100 >= u64{usage_frame.budget_mib} * 85);
+		const u64 now = adjustable || waiting ? get_system_time() : 0;
+		const auto normal = budget.normal(adjustable, g_uwp_pipeline_limit, now, gate::headroom_mb, [](auto& cap)
+		{
+			u64 limit = 0;
+			const auto probe = rpcs3::utils::g_uwp_app_memory;
+			const u64 usage = probe ? probe(&limit) : 0;
+			cap = limit;
+			return usage;
+		}, pressure);
+		if (auto* resources = res())
+		{
+			resources->texture_cache.uwp_reflections.pipelines.free_mib = adjustable ? budget.free_mib : 0;
+		}
+		m_uwp_graphics.current.free_mib = adjustable ? budget.free_mib : 0;
+		const u32 target = m_uwp_graphics.relief.target(waiting && gate::idle(), normal,
+			adaptive ? uwp_diagnostics::spu_optimized.load(std::memory_order_relaxed) : 0, now);
+		// Preserve active, previous and pending pipelines. Limit the two extra
+		// attempts to 48 idle objects each, without forcing a GPU fence.
+		// Spread normal retirement across flips. A memory-pressure pass
+		// keeps the original immediate reclamation behavior. Victim order
+		// can still protect imminent draws without reducing the trim.
+		const u32 batch = target ? 48 : (adjustable && normal > 512 ? 24 : 0);
+		uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 22, __LINE__ + 1);
+		const auto retired = m_prog_buffer->evict_idle_pipelines(target ? target : normal,
+			target ? 30'000'000 : 10'000'000, m_program, m_prev_program,
+			[](std::unique_ptr<vk::glsl::program>& prog) { vk::get_gc()->dispose(prog); }, batch,
+			adjustable);
+		budget.evicted += retired;
+		// Use spare capacity only after real demand has subsided. Never
+		// evict a working pipeline just to make room for a prediction.
+		if (info.emu_flip && adjustable && !retired && !target && m_prog_buffer->predictions().pending() &&
+			uwp_shader::predict_when_idle(budget.free_mib, gate::headroom_mb, usage_frame.pipeline_requests,
+				pressure, uwp_pacing::audio_pending(now), usage_frame.skipped_draws ||
+				uwp_graphics::slow_readback.load(std::memory_order_relaxed), m_prog_buffer->pipeline_count(), normal))
+		{
+			uwp_rsx::pipeline_burst background{};
+			background.free_mib = budget.free_mib;
+			m_prog_buffer->warm_next(normal, &background, vk::can_predict_draw);
+		}
+		if (target)
+			rsx_log.notice("UWP optimizer: %u waiting, no compiler running, target %u, retired %llu cold pipelines", waiting, target, static_cast<u64>(retired));
+	}
 
 	// Video memory by use every 10 s (it comes out of the app's 5 GB on the Xbox).
 	// The context resources do not exist yet while the shader cache loads (its progress dialog flips during on_init).
@@ -472,7 +659,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		rsx_log.notice("UWP VRAM: %s | pools MB: %s | texture cache %llu MB (%u unreleased), surface cache %llu MB | %s | %llu pipelines (%llu evicted)",
 			vk::get_current_mem_allocator()->get_heap_summary(), vk::vmm_get_usage_summary(),
 			resources->texture_cache.get_texture_memory_in_use() >> 20, resources->texture_cache.get_unreleased_textures_count(), resources->surface_cache.m_active_memory_used >> 20,
-			vk::get_descriptor_pool_stats(), m_prog_buffer ? m_prog_buffer->pipeline_count() : 0, s_evicted_pipelines);
+			vk::get_descriptor_pool_stats(), m_prog_buffer ? m_prog_buffer->pipeline_count() : 0, budget.evicted);
 	}
 #endif
 
@@ -593,6 +780,9 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	// Scan memory for required data. This is done early to optimize waiting for the driver image acquire below.
 	vk::viewable_image* image_to_flip = nullptr;
 	vk::viewable_image* image_to_flip2 = nullptr;
+#ifdef RPCS3_UWP
+	m_uwp_graphics.current.display_source = 0;
+#endif
 
 	if (res() && info.buffer < m_ctx->display_buffers_count && buffer_width && buffer_height)
 	{
@@ -607,7 +797,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		};
 		image_to_flip = get_present_source(&present_info, avconfig);
 
-		if (avconfig.stereo_enabled) [[unlikely]]
+		if (image_to_flip && avconfig.stereo_enabled) [[unlikely]]
 		{
 			const auto [unused, min_expected_height] = rsx::apply_resolution_scale<true>(RSX(m_ctx)->resolution_scaling_config, RSX_SURFACE_DIMENSION_IGNORED, buffer_height + 30);
 			if (image_to_flip->height() < min_expected_height)
@@ -710,7 +900,24 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	rsx::simple_array<vk::viewable_image*> calibration_src;
 
 	const auto overlay_manager = RSX(m_ctx)->overlay_manager();
+#ifdef RPCS3_UWP
+	const bool has_overlay = [&]()
+	{
+		if (!overlay_manager) return false;
+		// Snapshot under the list lock. Release it before capture, GPU
+		// submission or the render loop, which takes its own lock.
+		std::lock_guard lock(*overlay_manager);
+		if (!uwp_pacing::active.load(std::memory_order_relaxed)) return overlay_manager->has_visible();
+		const bool needed = uwp_graphics::needs_compositor(overlay_manager->get_views(),
+			stx::typeindex<id_manager::typeinfo, rsx::overlays::message>(),
+			stx::typeindex<id_manager::typeinfo, rsx::overlays::cursor_manager>(),
+			rsx::overlays::status_bits::invalidate_image_cache);
+		m_uwp_graphics.current.idle_overlay = !needed && !overlay_manager->get_views().empty();
+		return needed;
+	}();
+#else
 	const bool has_overlay = (overlay_manager && overlay_manager->has_visible());
+#endif
 	const bool user_asked_for_screenshot = g_user_asked_for_screenshot.exchange(false);
 	const bool user_is_recording = (g_recording_mode != recording_mode::stopped && m_frame->can_consume_frame());
 	const bool need_media_capture = user_asked_for_screenshot || user_is_recording;
@@ -873,11 +1080,25 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 	}
 
+#ifdef RPCS3_UWP
+	m_uwp_graphics.current.fallback = 32;
+#endif
 	if (image_to_flip)
 	{
 		const bool use_full_rgb_range_output = g_cfg.video.full_rgb_range_output.get();
+		const bool calibrate = !use_full_rgb_range_output || !rsx::fcmp(avconfig.gamma, 1.f) || avconfig.stereo_enabled;
+#ifdef RPCS3_UWP
+		const bool rgba = image_to_flip->format() == VK_FORMAT_R8G8B8A8_UNORM;
+		const bool effects = has_overlay || g_cfg.video.debug_overlay || need_media_capture ||
+			m_output_scaling == output_scaling_mode::fsr;
+		const bool exact = uwp_graphics::direct_copy(true, true, false, buffer_width, buffer_height,
+			m_swapchain_dims.width, m_swapchain_dims.height, aspect_ratio.x1, aspect_ratio.y1, aspect_ratio.x2, aspect_ratio.y2);
+		m_uwp_graphics.current.fallback = (calibrate ? 1u : 0u) |
+			(!rgba && image_to_flip->format() != VK_FORMAT_B8G8R8A8_UNORM ? 2u : 0u) | (effects ? 4u : 0u) |
+			(!exact ? 8u : 0u) | (image_to_flip->samples() != 1 ? 16u : 0u);
+#endif
 
-		if (!use_full_rgb_range_output || !rsx::fcmp(avconfig.gamma, 1.f) || avconfig.stereo_enabled) [[unlikely]]
+		if (calibrate) [[unlikely]]
 		{
 			if (image_to_flip) calibration_src.push_back(image_to_flip);
 			if (image_to_flip2) calibration_src.push_back(image_to_flip2);
@@ -917,6 +1138,18 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 
 			direct_fbo->release();
 		}
+#ifdef RPCS3_UWP
+		else if (uwp_pacing::active.load(std::memory_order_relaxed) && m_swapchain->is_headless() &&
+			!m_uwp_graphics.current.fallback &&
+			m_swapchain->read_surface(*m_current_command_buffer, m_current_frame->present_image, *image_to_flip))
+		{
+			// Read directly into this image's host buffer instead of blitting to
+			// an intermediate image and then transferring the same pixels again.
+			m_uwp_graphics.current.direct = true;
+			m_uwp_graphics.current.rgba = rgba;
+			m_uwp_graphics.current.padded = image_to_flip->width() != buffer_width || image_to_flip->height() != buffer_height;
+		}
+#endif
 		else
 		{
 			// Do raw transfer here as there is no image object associated with textures owned by the driver (TODO)
@@ -934,7 +1167,29 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 				target_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 			}
 
-			m_upscaler->scale_output(*m_current_command_buffer, image_to_flip, target_image, target_layout, rgn, UPSCALE_AND_COMMIT | UPSCALE_DEFAULT_VIEW);
+#ifdef RPCS3_UWP
+			// A live overlay requires the intermediate target. For an exact
+			// BGRA8 frame copy the base image without a filtered blit. The
+			// regular transfer barrier and overlay render pass still follow.
+			if (uwp_graphics::copy_under_overlay(m_uwp_graphics.current.fallback,
+				has_overlay || g_cfg.video.debug_overlay, need_media_capture, m_output_scaling == output_scaling_mode::fsr,
+				m_swapchain->is_headless() && image_to_flip->format() == VK_FORMAT_B8G8R8A8_UNORM &&
+				m_swapchain->get_surface_format() == image_to_flip->format() && target_image != image_to_flip->value &&
+				image_to_flip->width() >= buffer_width && image_to_flip->height() >= buffer_height))
+			{
+				VkImageCopy copy{};
+				copy.srcSubresource = rgn.srcSubresource;
+				copy.dstSubresource = rgn.dstSubresource;
+				copy.extent = { buffer_width, buffer_height, 1 };
+				image_to_flip->push_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+				vkCmdCopyImage(*m_current_command_buffer, image_to_flip->value, image_to_flip->current_layout, target_image, target_layout, 1, &copy);
+				image_to_flip->pop_layout(*m_current_command_buffer);
+			}
+			else
+#endif
+			{
+				m_upscaler->scale_output(*m_current_command_buffer, image_to_flip, target_image, target_layout, rgn, UPSCALE_AND_COMMIT | UPSCALE_DEFAULT_VIEW);
+			}
 		}
 	}
 
@@ -1032,6 +1287,21 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, present_layout, subresource_range);
 	}
 
+#ifdef RPCS3_UWP
+	// info belongs to the flip being submitted, unlike the live stats
+	// that may already have been reset for the next RSX frame.
+	auto& times = m_uwp_graphics.current;
+	times.setup_us = info.stats.setup_time;
+	times.vertex_us = info.stats.vertex_upload_time;
+	times.texture_us = info.stats.textures_upload_time;
+	times.draw_us = info.stats.draw_exec_time;
+	times.submits = static_cast<u32>(info.stats.submit_count);
+	times.vertex_requests = static_cast<u32>(info.stats.vertex_cache_request_count);
+	times.vertex_misses = static_cast<u32>(info.stats.vertex_cache_miss_count);
+#endif
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 23, __LINE__ + 2);
+#endif
 	queue_swap_request();
 
 	m_ctx->stats.flip_time = m_profiler.duration();

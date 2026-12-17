@@ -1,34 +1,16 @@
-RPCS3 for Xbox (UWP)
-====================
-Note 1:
-Please refrain from downloading this emulator from other sources! Those Version might be modified in a bad way. If you want to be 100% sure then feel free to compile this repo yourself, otherwise you can download the Package from the Release Tab of this Repo.
+# Nexia RPCS3 for Xbox
 
-Note 2:
-Could I please have a little favor from the ones who fork this Repo, either through git or by downloading it: PLEASE remove telemetry code from your forks. There is nothing hidden in how telemetry works, the code is public, but you are spamming my telemetry server with builds of yours which don’t even launch properly… If you are already using AI even for the Builds then Please at least ask it to stop sending random data to my servers. Thanks, Emelin. 
+Nexia RPCS3 is an experimental fork of Emelin's Xbox Series X|S Developer Mode port. The first run can download PS3 firmware directly from PlayStation after you confirm on the console. A local firmware file works offline. Game and firmware code is compiled on the Xbox and cached on your storage drive. [Original Xbox port](https://github.com/emelin2004/rpcs3-xbox) · [RPCS3](https://rpcs3.net)
 
-Note 3:
-Forks of this repository are not affiliated with this project, and I can't vouch for what they change. This project never downloads or distributes PS3 firmware: you have to get `PS3UPDAT.PUP` yourself from Sony's official PlayStation website. If a version of this emulator downloads the firmware for you, it is not an official build from this repo.
-
-**Proof of concept.** 
-This is an unofficial, experimental port of the [RPCS3](https://rpcs3.net)
-PlayStation 3 emulator to Xbox Series X|S as a UWP app (Developer Mode). It is **not** supported by
-the RPCS3 team, so please don't ask them for help with it. Expect crashes, slow games and rough edges.
-
-The port is about 99% vibecoded: written with AI assistance (Claude), steered and checked with my
-previous programming knowledge. :)
-
-**Video of it running on YouTube** (click the picture):
+**Upstream Xbox demonstration**
 
 [![RPCS3 for Xbox running on an Xbox Series X](https://img.youtube.com/vi/VAKe_y5I3iw/maxresdefault.jpg)](https://youtu.be/VAKe_y5I3iw)
 
-Downloads are on the [Releases](../../releases) page. Building, packaging, internals, all settings and
-known issues are in [uwp/README.md](uwp/README.md).
+Building, packaging and console installation are covered in the [Xbox build guide](uwp/README.md).
 
-## What works (October 2026)
+## Upstream compatibility observations (October 2026)
 
-Based on the developer's own tests and the opt-in telemetry from players' consoles (October 24–27,
-official builds 0.1.34.73 to 0.1.35.7). Speeds are typical averages on Series X and S; the first
-start of a game is always slower (see below).
+The following results came from the original port's builds 0.1.34.73 through 0.1.35.7. Nexia test results should include the build, console and game version.
 
 Many games below can stop with "Out of host memory". That is not real memory pressure: the Xbox's
 graphics driver rejects one frame. It is the main crash left, it affects the whole port, and it is
@@ -72,22 +54,45 @@ its code and shaders and can take several minutes; later starts use the cache.
 
 ## Installing on your Xbox
 
-You need an Xbox Series X|S in **Developer Mode**, a PC on the same network, a **USB drive or
-external hard drive** (the emulated PS3 hard drive, games and caches live there; the app's own
-storage is far too small), and your own PS3 firmware file (`PS3UPDAT.PUP`, 4.93 is tested) and games.
+Use an Xbox Series X|S in **Developer Mode**, a PC on the same network, an external storage drive and your own game dump.
 
 1. Put the console in Developer Mode (Microsoft's "Xbox Dev Mode" app and a developer account) and
    enable the Device Portal in Dev Home. Open it in a browser on your PC: `https://<your-xbox-ip>:11443/`.
-2. From the release, download the `.appx` and `Microsoft.UI.Xaml.2.8.appx`.
+2. The **Xbox beta package** Actions workflow produces a **NexiaRPCS3-Xbox-Beta** artifact after a successful build. Extract the app, public development certificate and x64 WinUI dependency on your PC. The test app installs alongside the original port, has its own LocalState and can reuse existing caches on your external drive.
 3. In Device Portal: **Home > Add**, choose the RPCS3 `.appx`, then on the next page add
    `Microsoft.UI.Xaml.2.8.appx` as a dependency, and install.
-4. In Dev Home on the Xbox, highlight **RPCS3 Xbox (Beta)**, press View > **View details** and set
-   **App type: Game** (gives the app 5 GB of RAM instead of 1 GB). Reinstalling can reset this.
-5. Plug in the USB drive and start the app. Copy `PS3UPDAT.PUP` to the root of the USB drive (or
-   `PS3/UPDATE/`), open the **Install** tab and install the firmware.
-6. Put games on the USB drive: game folders (with `PS3_GAME` inside) or `.iso` files in `GAMES/`,
-   `PS3ISO/` or the root, and `.pkg`/`.rap` files in `PKG/` or the root (install those from the
-   Install tab). Press Y in the menu to look again. Boot the XMB or a game from the **Games** tab.
+4. In Dev Home, highlight **Nexia RPCS3 (Xbox Beta)**, open **View details** and choose the **Game** app type.
+5. Connect the drive and start the app. In **Install**, select **Install PS3 firmware 4.93 from PlayStation** and confirm. B cancels the download. For an offline install, select your own `PS3UPDAT.PUP` from the drive root or `PS3/UPDATE/`. [Sony's firmware page](https://www.playstation.com/en-us/support/hardware/ps3/system-software/)
+6. Choose a game source below. Boot installed games from **Games**. Press **Y** to scan again.
+
+### Install games from the console
+
+Keep your external drive connected. Only use files you own and trust. The app does not include games, sign in to the PlayStation Store or supply licenses.
+
+- **Install → Send from phone or PC** opens a one-time local page. Scan the TV code with your phone on the same home network, or open the address on your PC. Paste a direct link and tap **Send to Xbox**. Verify the source on the console and confirm. You can also send a Game Share folder address. The receiver closes after one submission, after three minutes or when you press B. The page uses local HTTP. Only use it on a trusted private network, never forward ports, and keep account credentials out of links. If local connections are blocked, the manual link, shared folder and USB options still work.
+- **Install → Install a game from a link** accepts a direct HTTPS URL for an ISO, PS3 PKG or ZIP with a single ISO. The server must send the file size. Sign-in pages, split archives and password-protected files are unsupported. The built-in ZIP reader streams a stored or deflated ISO to the drive and verifies its size and CRC, including ZIP64 sizes. Use a simple single-disc archive. Extract unusual archives first.
+- **Install → Browse a shared folder** works with [Nexia Game Share](uwp/share/NexiaGameShare.py) on your PC or a simple HTTP file index. It lists up to 128 ISO, ZIP and PKG files. Enter a private IPv4 address and port such as `192.168.1.8:8000` on your home network or an HTTPS folder URL. Select a file and confirm. The list stays available until you exit. Use **Change or refresh folder** to reload it.
+- **USB** works offline. Put game folders containing `PS3_GAME` or ISO files in `GAMES/`, `PS3ISO/` or the drive root. Put PKG and RAP files in `PKG/` or the root, then select them on **Install**. Keep matching keys beside encrypted USB images.
+
+#### Personal disc keys
+
+A decrypted ISO needs no disc key. For encrypted downloads the installer checks your own .dkey or .key files in PS3KEYS and PS3ISO on the game drive and in RPCS3’s keys directory. When you choose an ISO or ZIP from Game Share you can explicitly include a same-name key in the share. People with the local share address can read it. Xbox only requests it when a key is needed and checks it against the image before saving it. This does not search public key collections.
+
+An encrypted image without a matching key remains on the drive as a .awaitkey file. Put your key in PS3KEYS, then choose **Install → Retry disc**. The completed image is reused. No key files are included with the app.
+
+#### Using a game folder on your PC
+
+1. Extract **NexiaGameShare.py** from the beta ZIP. Open it on your PC with Python 3.9 or later and Tkinter. Windows users with the Python launcher can run `py NexiaGameShare.py`.
+2. Select **Choose a game folder** and pick the folder containing **PS3_DISC.SFB** and **PS3_GAME**. You can also choose individual ISO, ZIP or PKG files. Only share trusted backups over a private home network.
+3. Confirm the share. In the Xbox app select **Install → Browse a shared folder** and enter the full address shown, including the port and number after the slash. Choose your game and confirm. A folder appears as an ISO because the helper creates a readable disc image as it transfers, without storing another copy on your PC.
+4. Keep both devices awake until the transfer completes, then close the PC window. The temporary HTTP address allows devices on the network with the link to read your selection. The helper does not change firewall settings. For disc folders it includes PS3_GAME, PS3_DISC.SFB and PS3_EXTRA if present.
+5. Select **Play now** or launch the game later from **Games**. For USB-only play, use a layout such as `GAMES/LittleBigPlanet/PS3_GAME/` with `PS3_DISC.SFB` beside PS3_GAME, or `PS3ISO/LittleBigPlanet.iso`. No PC helper is needed for USB or a direct link.
+
+#### Other file servers
+
+For a temporary home library, put just the game files in a dedicated folder on a computer with Python 3. From that folder run `python -m http.server 8000 --bind 192.168.1.8`, substituting the computer's private IPv4 address. Enter that address and port on Xbox. This shares every file in that folder without a password. Use only a trusted home network, avoid port forwarding, and stop sharing with Ctrl+C when done. An ordinary Windows network share alone does not provide an HTTP index.
+
+Press **B** during download to cancel. Keep the app open. The installer checks disc metadata before adding an ISO under its title ID in `PS3ISO/` on the game drive. Existing images at that path stay intact. A downloaded PKG needs room for the download and installed files. Check the title and confirm extraction. Some digital games require importing your corresponding RAP separately. Interrupted downloads restart from the beginning.
 
 ### Controls
 
@@ -99,32 +104,14 @@ storage is far too small), and your own PS3 firmware file (`PS3UPDAT.PUP`, 4.93 
 
 In the app menu: D-pad or left stick to move, A select, B back, LB/RB switch tabs, Y rescan.
 
-## Privacy and log sending (telemetry)
+## Testing startup on Series X
 
-On the first start the app asks whether it may send its logs to me, the developer, to help fix the
-emulator. Nothing is sent unless you choose **Yes**, and you can turn it off at any time in
-**Settings > Send logs to the developer**.
+1. Record your build and firmware versions, the game title ID and whether this drive already has a cache.
+2. Time a launch to the first controllable screen. Stop the game through the pause menu, fully quit the app, then repeat with the same drive, game version and settings. Keep existing caches and saves.
+3. With LittleBigPlanet, check the Pod, Popit and a story level. Spend five minutes in the level with **Stats overlay** enabled. Note the FPS range, sound and the exact point of any freeze.
+4. The local `LocalState/rpcs3/RPCS3.log` records the cache path and a `startup PPU modules ready` timing. After a crash, collect the log before another boot rotates it. Use the relevant timing and error lines when reporting results.
 
-When it is on, the app sends reports to `rpcs3.emelinhabibovic.de`, automatically:
-
-- when you agree (an "install" report, so I can count consoles) and when the app starts,
-- when a game, homebrew or the XMB starts and when it stops (with the emulator log),
-- after an emulator crash or fatal error, and on the next start after a run that ended while a game
-  was running (with that run's logs).
-
-**What is sent:** the emulator log (RPCS3.log, plus Mesa's graphics log and the app's memory log
-after a crash), the app version and build commit, the console model (e.g. Xbox Series S), the Xbox
-OS version, the PS3 firmware version, the emulator settings, the title ID and name of the game that
-ran, how long it ran, and an **anonymous ID**: a random number made on your console when the app
-first starts. It is shown at the top right of the menu, above the firmware, so you can mention it
-in a bug report. Reports are grouped by that ID only.
-
-**What is not sent:** your Xbox gamertag or Microsoft account, your RPCN username, password, token
-or email, other players' names, IP or MAC addresses, your location, or the list of games you have.
-The app removes these from the logs before uploading (`uwp/app/uwp_telemetry_scrub.cpp`), and the
-server filters them again. The server doesn't store IP addresses. Reinstalling the app makes a new
-anonymous ID and asks again. To have your reports deleted, open an issue or contact me with your
-anonymous ID.
+Nexia builds leave diagnostic logs on the console. The update indicator follows this fork's GitHub releases.
 
 ## Contributing
 
@@ -132,6 +119,8 @@ Pull requests are very welcome, and so are compatibility reports: if you try a g
 with the game's name and title ID, what happened (fps, crashes, glitches) and the app version.
 
 ## License and credits
+
+The local sharing screen uses [Project Nayuki’s QR Code generator v1.8.0](https://github.com/nayuki/QR-Code-generator/tree/v1.8.0/c). Its MIT license is included in the [vendored source](uwp/app/third_party/qrcodegen/qrcodegen.c).
 
 This port is based on [RPCS3](https://github.com/RPCS3/rpcs3) and keeps its license (GPL-2.0, see
 [LICENSE](LICENSE)); all emulation credit goes to the RPCS3 team and contributors. Graphics run on

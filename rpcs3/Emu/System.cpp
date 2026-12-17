@@ -41,6 +41,12 @@
 #include "Loader/ELF.h"
 #include "Loader/disc.h"
 
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_disc_install.h"
+#include "uwp/app/uwp_scanout.h"
+#endif
+
 #include "rpcs3_version.h"
 
 #include "Utilities/StrUtil.h"
@@ -51,6 +57,7 @@
 #include "util/sysinfo.hpp"
 #include "util/cctype.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <shared_mutex>
 
@@ -1777,6 +1784,13 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 		{
 			if (m_config_mode == cfg_mode::database_config || m_config_mode == cfg_mode::custom)
 			{
+#ifdef RPCS3_UWP
+				// Apply this title default before merging custom keys. An
+				// online-only custom file must not turn off the renderer fix.
+				// An explicit per-game setting always wins.
+				if (uwp_rsx::scanout_stats::tiled_default(m_title_id))
+					g_cfg.video.handle_tiled_memory.set(true);
+#endif
 				if (!m_db_config)
 				{
 					// Get database config if possible. This only happens if the database config hasn't been set by the UI (e.g. if booted with no-gui).
@@ -2394,14 +2408,34 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			std::string extra_dir = vfs::get("/dev_bdvd/PS3_EXTRA/");
 			fs::file lock_file;
 
+#ifdef RPCS3_UWP
+			// On a playable disc only INSDIR is a prerequisite for launch.
+			// PKGDIR and PS3_EXTRA contain separately selectable software,
+			// including demos with other serials. Never install them on boot.
+			const bool playable = fs::is_file(vfs::get("/dev_bdvd/PS3_GAME/USRDIR/EBOOT.BIN"));
+			if (playable)
+			{
+				pkg_dir.clear();
+				extra_dir.clear();
+			}
+#endif
 			for (const auto path_ptr : {&ins_dir, &pkg_dir, &extra_dir})
 			{
-				if (!fs::is_dir(*path_ptr))
+				if (!path_ptr->empty() && !fs::is_dir(*path_ptr))
 				{
 					path_ptr->clear();
 				}
 			}
 
+#ifdef RPCS3_UWP
+			const auto app_version = psf::get_string(disc_psf_obj, "APP_VER");
+			const bool record_install = playable && !ins_dir.empty() && uwp_disc_install::marker_safe(m_title_id, app_version);
+			// Use a distinct receipt so that skipped extras are never marked
+			// installed and an older empty-disc lock cannot hide required data.
+			const std::string lock_file_path = record_install ?
+				fmt::format("%s%s%s_v%s_insdir", hdd0_game, u8"＄locks/", m_title_id, app_version) : std::string{};
+			if (record_install) lock_file.open(lock_file_path);
+#else
 			const std::string lock_file_path = fmt::format("%s%s%s_v%s", hdd0_game, u8"＄locks/", m_title_id, psf::get_string(disc_psf_obj, "APP_VER"));
 
 			if (!ins_dir.empty() || !pkg_dir.empty() || !extra_dir.empty())
@@ -2413,6 +2447,7 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 					lock_file.open(lock_file_path);
 				}
 			}
+#endif
 
 			std::vector<std::string> pkgs;
 
@@ -2420,11 +2455,23 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			{
 				sys_log.notice("Found INSDIR: %s", ins_dir);
 
-				for (auto&& entry : fs::dir{ins_dir})
+				fs::dir entries{ins_dir};
+#ifdef RPCS3_UWP
+				if (!entries)
+				{
+					uwp_disc_install::fail(uwp_disc_install::failure::read);
+					return game_boot_result::install_failed;
+				}
+#endif
+				for (auto&& entry : entries)
 				{
 					std::string pkg_file = ins_dir + entry.name;
 
+#ifdef RPCS3_UWP
+					if (!entry.is_directory && uwp_disc_install::package_name(entry.name))
+#else
 					if (!entry.is_directory && entry.name.ends_with(".PKG"))
+#endif
 					{
 						pkgs.push_back(std::move(pkg_file));
 					}
@@ -2469,13 +2516,22 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 			if (!pkgs.empty())
 			{
+#ifdef RPCS3_UWP
+				if (!playable)
+				{
+					uwp_disc_install::fail(uwp_disc_install::failure::collection);
+					return game_boot_result::install_failed;
+				}
+				// Disc autoinstall packages use DATA000.PKG, DATA001.PKG, ...
+				// USB filesystem iteration order is not version order.
+				std::sort(pkgs.begin(), pkgs.end());
+				bool install_success = false;
+#else
 				bool install_success = true;
+#endif
 				BlockingCallFromMainThread([this, &pkgs, &install_success, launching_from_optical_drive]()
 				{
-					if (!g_emu_callbacks.on_install_pkgs(pkgs, launching_from_optical_drive))
-					{
-						install_success = false;
-					}
+					install_success = g_emu_callbacks.on_install_pkgs(pkgs, launching_from_optical_drive);
 				});
 				if (!install_success)
 				{
@@ -2484,12 +2540,17 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 				}
 			}
 
+#ifdef RPCS3_UWP
+			if (record_install && !pkgs.empty() && !lock_file.open(lock_file_path, fs::write_new))
+				sys_log.warning("Could not record the INSDIR installation for %s (%s)", m_title_id, fs::g_tls_error);
+#else
 			if (!lock_file)
 			{
 				// Create lock file to prevent double installation
 				// Do it after installation to prevent false positives when RPCS3 closed in the middle of the operation
 				lock_file.open(lock_file_path, fs::read + fs::create + fs::excl);
 			}
+#endif
 		}
 
 		// ISO has no USRDIR/EBOOT.BIN, and we've examined its PKGDIR and extras.
@@ -3369,6 +3430,9 @@ void Emulator::GracefulShutdown(bool allow_autoexit, bool async_op, bool savesta
 		sys_log.notice("Requesting game to exit...");
 	}
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 41, __LINE__ + 2);
+#endif
 	if (force_termination || !sysutil_send_system_cmd(0x0101 /* CELL_SYSUTIL_REQUEST_EXITGAME */, 0))
 	{
 		if (!force_termination)
@@ -3696,6 +3760,10 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 	// Enable logging
 	rpcs3::utils::configure_logs(true);
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 43, __LINE__ + 1);
+	uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::stopping;
+#endif
 	sys_log.notice("Stopping emulator...");
 
 	const bool continuous_savestate_mode = savestate && !g_cfg.savestate.suspend_emu;
@@ -3813,15 +3881,28 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			*closed_sucessfully = true;
 		}));
 
+#ifdef RPCS3_UWP
+		uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::joining;
+		uwp_diagnostics::join_index = 0;
+#endif
 		// Join threads
 		for (const auto& [type, data] : *g_fxo)
 		{
 			if (type.thread_op)
 			{
+#ifdef RPCS3_UWP
+				uwp_diagnostics::join_index.fetch_add(1, std::memory_order_relaxed);
+				uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 42, __LINE__ + 2);
+#endif
 				type.thread_op(data, thread_state::finished);
 			}
 		}
 
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 44, __LINE__ + 1);
+		uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::joined;
+		uwp_diagnostics::join_index = 0;
+#endif
 		for (const auto& spu : save_stage.paused_spus)
 		{
 			if (spu.first->pc != spu.second || spu.first->unsavable)
@@ -4258,22 +4339,42 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 
 		set_progress_message("Resetting Objects");
 
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 45, __LINE__ + 1);
+		uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::final_queue;
+#endif
 		// Final termination from main thread (move the last ownership of join thread in order to destroy it)
 		CallFromMainThread([join_thread = std::move(join_thread), reset_emu_state, verbose_message, stop_watchdog, init_mtx, allow_autoexit, return_to_big_picture_mode, this]()
 		{
+#ifdef RPCS3_UWP
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 46, __LINE__ + 1);
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::cleanup;
+#endif
 			cpu_thread::cleanup();
 
 			lv2_obj::cleanup();
 
+#ifdef RPCS3_UWP
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 47, __LINE__ + 1);
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::objects;
+#endif
 			g_fxo->reset();
 
 			sys_log.notice("Objects cleared...");
 
+#ifdef RPCS3_UWP
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 48, __LINE__ + 1);
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::memory;
+#endif
 			vm::close();
 
 			*stop_watchdog = thread_state::finished;
 			static_cast<void>(init_mtx->reset());
 
+#ifdef RPCS3_UWP
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 49, __LINE__ + 1);
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::jit;
+#endif
 			jit_runtime::finalize();
 
 			perf_stat_base::report();
@@ -4304,6 +4405,10 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			m_stop_ctr++;
 			m_stop_ctr.notify_all();
 
+#ifdef RPCS3_UWP
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 50, __LINE__ + 1);
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::reset;
+#endif
 			// Boot arg cleanup (preserved in the case restarting)
 			reset_emu_state();
 
@@ -4328,6 +4433,10 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 				};
 			}
 
+#ifdef RPCS3_UWP
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 51, __LINE__ + 1);
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::callback;
+#endif
 			g_emu_callbacks.on_stop();
 
 			// Always Enable display sleep, not only if it was prevented.
@@ -4365,6 +4474,11 @@ game_boot_result Emulator::Restart(bool graceful, bool reset_path)
 
 	Emu.after_kill_callback = [this, reset_path]
 	{
+#ifdef RPCS3_UWP
+		// The previous session has stopped. This path bypasses the shell's
+		// BootGame call, so arm the crash checkpoint before attempting Load.
+		uwp_diagnostics::begin();
+#endif
 		// Reset boot path in case of ISO
 		if (m_path.starts_with(iso_device::virtual_device_name))
 		{
@@ -4388,6 +4502,9 @@ game_boot_result Emulator::Restart(bool graceful, bool reset_path)
 		if (const auto error = Load(m_title_id); error != game_boot_result::no_errors)
 		{
 			sys_log.error("Restart failed: %s", error);
+#ifdef RPCS3_UWP
+			uwp_diagnostics::stop();
+#endif
 		}
 	};
 

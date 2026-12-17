@@ -1,0 +1,551 @@
+#pragma once
+#include "uwp_lbp_online.h"
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cmath>
+
+namespace uwp_recovery
+{
+	enum class mode { lbp, all, off };
+	inline std::atomic<mode> selected{mode::all};
+	inline constexpr const char* label(mode value)
+	{
+		return value == mode::all ? "All games" : value == mode::off ? "Off" : "LBP only";
+	}
+	inline constexpr mode parse(std::string_view text)
+	{
+		// Migrate the previous default (including its saved label) to all games.
+		// Keep a separately named compatibility fallback and honor explicit Off.
+		return text == label(mode::off) ? mode::off : text == label(mode::lbp) ? mode::lbp : mode::all;
+	}
+	inline bool enabled(mode value, std::string_view id, std::string_view title,
+		bool buffered, bool manual_stretch, std::uint64_t base_us)
+	{
+		if (!buffered || base_us < 75'000 || id.empty()) return false;
+		if (uwp_lbp::supported(id, title)) return value != mode::off;
+		return value == mode::all && !manual_stretch;
+	}
+
+	// A saved per-game stretch setting must not defeat a fixed-rate launch.
+	// Other titles keep their manual settings outside the recovery path.
+	inline bool fixed_rate(bool recovery, std::string_view id, std::string_view title)
+	{
+		return recovery || uwp_lbp::supported(id, title);
+	}
+
+	using us = std::uint64_t;
+	// Allocate once. Adjust the *playable* target without resizing a
+	// live device buffer or discarding samples when latency comes down.
+	constexpr us emergency_capacity(us base) { return std::max<us>(base, 180'000); }
+
+	// The Windows scheduler rounds a short sleep up to a tick. Leave
+	// part of the last tick for a timed hardware wait, and always use
+	// the original deadline on spurious wakes. The callback never waits.
+	struct mixer_wait
+	{
+		us park{}, tail{};
+	};
+
+	inline constexpr mixer_wait plan_wait(us left, us margin, bool hardware)
+	{
+		if (left <= margin) return {};
+		if (!hardware) return {left - margin, 0};
+		const us tail = std::min<us>(left - margin, 650);
+		return {left - margin - tail, tail};
+	}
+
+	// Re-read time after the OS wait. Keep hardware residency bounded
+	// even if the CPU keeps returning from its monitor immediately.
+	template<typename Clock, typename Park, typename Monitor>
+	inline us wait_until(us deadline, us margin, bool hardware, Clock now, Park park, Monitor monitor)
+	{
+		us current = now();
+		if (current >= deadline) return current - deadline;
+		const auto plan = plan_wait(deadline - current, margin, hardware);
+		if (plan.park)
+		{
+			park(plan.park);
+			current = now();
+		}
+		const us start = current;
+		for (unsigned n = 0; n < 4 && current - start < plan.tail && current < deadline && deadline - current > margin; ++n)
+		{
+			monitor(std::min(plan.tail - (current - start), deadline - current));
+			current = now();
+		}
+		return current > deadline ? current - deadline : 0;
+	}
+
+	// Measure the actual drained queue, including successive stalls that
+	// arrive before it refills. Timely audio on a quiet port still counts.
+	struct reserve
+	{
+		us target = 0, baseline = 0;
+		us floor{}, crest{}, shortfall{}, relax_at{};
+		us gap{}, gap_until{}, wake{}, wake_until{}, run{};
+
+		// Device scheduling and a stopped guest writer are independent.
+		// Remember both peaks for five seconds so that a mixer interruption
+		// immediately followed by empty slots has room for both. Only charge
+		// once per advance, even when the mixer polls the same slot.
+		void track(us now, us block, bool empty)
+		{
+			if (!empty) { run = 0; return; }
+			run = std::min(emergency_capacity(floor), run + block);
+			if (run < 2 * block) return;
+			gap = now < gap_until ? std::max(gap, run) : run;
+			gap_until = relax_at = now + 5'000'000;
+		}
+
+		void restart(us base, us missing, bool fresh)
+		{
+			if (fresh || !target || floor != base) target = base;
+			floor = base;
+			crest = target; // Primed on start and resume.
+			shortfall = relax_at = run = 0;
+			gap = gap_until = wake = wake_until = 0;
+			baseline = missing;
+		}
+
+		void observe(us timestamp, us queued, us missing, us elapsed)
+		{
+			const us loss = missing >= baseline ? missing - baseline : 0;
+			baseline = missing;
+			const us ceiling = emergency_capacity(floor);
+			// One outage may span several device callbacks and tag polls.
+			// Charge each missed sample only once. Discard the old deficit
+			// as soon as the device has a usable reserve again.
+			if (loss) shortfall = std::min(ceiling, shortfall + std::min(ceiling, loss));
+			else if (queued >= 50'000) shortfall = 0;
+			crest = std::min(target, std::max(crest, queued));
+			const us drained = crest - std::min(queued, crest) + shortfall;
+			if (elapsed >= 30'000)
+			{
+				wake = std::min(ceiling, timestamp < wake_until ? std::max(wake, elapsed) : elapsed);
+				wake_until = timestamp + 5'000'000;
+			}
+			const us combined = timestamp < wake_until && timestamp < gap_until ? wake + gap : 0;
+			// A run longer than four blocks eats into the user's normal
+			// reserve. Recover that depth plus the measured run and half
+			// a run for an overlapping interruption (bounded below).
+			const us buffer = timestamp < gap_until && gap >= 20'000 ? floor + gap + gap / 2 : 0;
+			const us interruption = std::max({combined, drained, std::min(ceiling, elapsed), loss ? floor + shortfall : us{}});
+			// Keep 50 ms scheduling margin. Round the target to whole ms.
+			const us need = std::min(ceiling, (std::max(buffer, interruption + 50'000) + 999) / 1000 * 1000);
+			// Don't shed reserve while repeated dips are still using the
+			// faster refill path. The next one may overlap a second stall.
+			if (!relax_at || need + 5'000 >= target || queued < target * 3 / 4 || elapsed >= 10'000)
+				relax_at = timestamp + 5'000'000;
+			if (need > target)
+			{
+				target = need;
+			}
+			else if (target > floor && timestamp >= relax_at)
+			{
+				// Ease back toward the user's setting by 4 ms per second.
+				target = std::max(floor, target - 1000);
+				relax_at = timestamp + 250'000;
+			}
+		}
+
+
+	};
+
+	// During a movie or a multi-port mix the guest must see the same
+	// 256-sample clock as the decoder. Refilling a host queue is not a
+	// reason to consume another guest slot. Carry the fractional part
+	// (5333, 5333, 5334 us at 48 kHz) and charge each index exactly once.
+	struct media_clock
+	{
+		us previous{}, due{}, fraction{}, through{};
+		unsigned pictures{}, audio{}, missing{}, repeats{};
+		bool active{};
+
+		bool select(us now, unsigned ports, unsigned frames, unsigned pcm)
+		{
+			if (frames != pictures || pcm != audio)
+				through = now + 500'000;
+			pictures = frames;
+			audio = pcm;
+			const bool use = ports > 1 || (ports && now < through);
+			if (!use && active)
+			{
+				previous = due = fraction = 0;
+				missing = repeats = 0;
+			}
+			active = use;
+			return use;
+		}
+
+		void finish(unsigned absent, bool written)
+		{
+			repeats = written && absent && absent == missing ? std::min(repeats + 1, 16u) : 0;
+			missing = absent;
+		}
+
+		// A continuously dormant port must not leave the active port
+		// behind forever after a scheduling interruption. Use the slow
+		// catch-up rate for event-driven writers without a successor.
+		bool dormant(unsigned absent, unsigned supplied, unsigned ahead, unsigned protected_writers = 0) const
+		{
+			// Do not accelerate through a hole in a recently audible
+			// producer that still has a chance to deliver its current block.
+			return !(absent & protected_writers) && missing == absent && supplied &&
+				repeats >= ((ahead & supplied) == supplied ? 8u : 16u);
+		}
+
+		us period(us last, us samples, us rate, us queued, us ceiling, bool complete, bool ahead)
+		{
+			const us numerator = samples * 1'000'000;
+			const us tick = numerator / rate;
+			if (!due || last != previous)
+			{
+				// Rebase across suspension or a stopped device. Retire no
+				// more than one queue of backlog, even after a long pause.
+				if (!due || last < previous || (last > due && last - due > ceiling))
+				{
+					due = last;
+					fraction = 0;
+				}
+				previous = last;
+				fraction += numerator;
+				due += fraction / rate;
+				fraction %= rate;
+			}
+			const us left = due > last ? due - last : 0;
+			// Catch up genuine lateness using only completed slots. A
+			// partial mix still gets a full period for its other writer.
+			const us minimum = !complete ? tick : ahead ? tick / 2 : tick - tick / 6;
+			if (queued > ceiling + 10'000)
+				return std::max(left, tick + std::min(tick / 5, (queued - ceiling) / 10));
+			return std::max(left, minimum);
+		}
+	};
+
+	// Recover missed mixer time gradually, only as long as real blocks
+	// arrive and the output queue has space. Each advance still corresponds
+	// to one guest period. Repeated tag polls must not change the deadline.
+	struct block_clock
+	{
+		us due{}, previous{}, interval{}, debt{}, recovery_step{};
+
+		us period(us last, us nominal, us queued, us target, bool supplied = true)
+		{
+			if (interval && last == previous) return interval;
+			const us shortfall = queued < target ? target - queued : 0;
+			const us excess = queued > target ? queued - target : 0;
+			const us late = due && last > due ? last - due : 0;
+			const us early = due > last ? std::min(due - last, nominal / 12) : 0;
+			// Do not accumulate time from an empty stream or a full queue.
+			const bool refill = supplied && shortfall > nominal * 2;
+			debt = refill ? std::min(nominal * 18, debt + std::min(late, nominal * 18)) : 0;
+			const us trim = supplied ? std::min(nominal / 20, shortfall / 100) : 0;
+			const us adjust = refill ? std::min(debt, nominal / 6 - trim) :
+				(supplied ? std::min(late, nominal / 12) : 0);
+			recovery_step = refill ? adjust : 0;
+			debt -= recovery_step;
+			interval = nominal + std::min(nominal / 5, excess / 25) + early - trim - adjust;
+			previous = last;
+			due = last + interval;
+			return interval;
+		}
+
+		// At unity tempo there is no stretch to pay back an empty slot.
+		// Refill only from complete blocks. Bound the rate and back
+		// off as the real queue approaches its target.
+		us ready_period(us nominal, us queued, us target, bool ahead = true) const
+		{
+			// A producer which writes one slot per notification may never
+			// have the next slot ready. Use up to a sixth of a period for
+			// that case. Never make an early empty/partial slot eligible.
+			const us minimum = ahead ? nominal / 2 : nominal - nominal / 6;
+			if (queued + nominal >= target || interval <= minimum) return interval;
+			const us refill = (target - queued - nominal) / 15;
+			return interval - std::min(interval - minimum, refill);
+		}
+
+		void accept(us scheduled)
+		{
+			if (scheduled >= interval) return;
+			debt -= std::min(debt, interval - scheduled);
+			due -= interval - scheduled;
+			recovery_step += interval - scheduled;
+			interval = scheduled;
+		}
+	};
+
+	// Some games keep a silent port open while an established audible
+	// stream stops writing. An output queue full of these blank partial
+	// mixes still sounds like a dropout. Bridge only a short, confirmed
+	// outage without touching complete mixes or a single nonzero sample.
+	struct partial_gap
+	{
+		unsigned previous{}, established{}, absent{}, span{}, partials{};
+
+		void advance(unsigned started, unsigned missing)
+		{
+			const unsigned supplied = started & ~missing;
+			if (!missing)
+			{
+				established = previous & supplied;
+				absent = span = partials = 0;
+			}
+			else
+			{
+				absent = (span ? absent : established) & missing;
+				// A run can begin with a completely empty mix. Those
+				// slots count against the whole outage, not the much
+				// smaller allowance for a partly supplied mix.
+				span = std::min(span + 1, 28u);
+				if (supplied) partials = std::min(partials + 1, 10u);
+			}
+			previous = supplied;
+		}
+
+		bool bridge(bool starved, bool pending, bool pressure, unsigned ahead, us queued,
+			const float* samples, unsigned count) const
+		{
+			if (!absent || !previous || span > 27 || partials > 9 || !starved || !pending || pressure ||
+				(absent & ahead) || queued < 65'000 || !count) return false;
+			for (unsigned i = 0; i < count; ++i)
+				if (samples[i] != 0.f) return false;
+			return true;
+		}
+	};
+
+	// A previously silent port may stay silent. Once *any* audio is back,
+	// a completely empty block gets its normal grace period again.
+	inline constexpr unsigned after_mix(unsigned expected, unsigned active)
+	{
+		return active ? std::min(expected, active - 1) : 0;
+	}
+
+	// A short first check preserves the next MIX notification. If the
+	// same port still has no data after that notification, recheck up
+	// to three subsequent slots. Each slot still advances and sends its
+	// ordinary event. A return during a check earns earlier protection
+	// on the next gap. A return already present at MIX time does not.
+	struct late_port
+	{
+		unsigned prior{}, candidate{}, follow{}, slots{}, checked{};
+		unsigned learned{}, lease{}, rest{}, misses{};
+		bool spent{};
+		us protect_until{}, extra = 20'000;
+		static constexpr us margin = 65'000;
+
+		void observe(us now, us elapsed, us target)
+		{
+			// A schedule interruption can overlap a late port. Protect
+			// refill for five seconds if half the target was at risk.
+			// Never lengthen an ongoing check when protection expires.
+			if (target && elapsed >= target / 2) protect_until = now + 5'000'000;
+			if (!checked) extra = now < protect_until ? 13'000 : 20'000;
+		}
+
+		bool check(unsigned late, unsigned missing, us age, us period, us queued)
+		{
+			unsigned port = follow & missing;
+			if (!follow && !rest && (late & prior) && !(late & (late - 1)))
+			{
+				if (queued >= margin + extra) candidate = late;
+				if (late == learned) port = late;
+			}
+			if (!port || age >= period + extra || queued < margin + (period + extra - age))
+				return false;
+			checked = port;
+			return true;
+		}
+
+		void finish(unsigned previous, unsigned written, bool bypass, bool held)
+		{
+			prior = previous;
+			if (rest) --rest;
+			if (lease && --lease == 0) learned = 0;
+			if (checked) spent = true;
+			if (checked && !bypass && (checked & written))
+			{
+				learned = checked;
+				lease = 384;
+				misses = 0;
+				rest = 48;
+				follow = slots = 0;
+			}
+			else if (follow)
+			{
+				if (!checked || !written || bypass || --slots == 0)
+				{
+					// Even when this slot was ready at its first check,
+					// charge a failed hold on a preceding slot in this gap.
+					if (spent && !checked && (written & follow))
+					{
+						// The next event delivered the port. Leave it alone
+						// for half a second without treating it as a lost
+						// stream that exhausted every retry.
+						rest = 96;
+						misses = 0;
+					}
+					else if (spent)
+					{
+						rest = 96u << misses;
+						misses = std::min(2u, misses + 1);
+					}
+					learned = lease = follow = slots = 0;
+				}
+			}
+			else if (candidate && !bypass && written && !(written & candidate))
+			{
+				follow = candidate;
+				slots = checked || held ? 2 : 3;
+			}
+			else if (bypass || !(written & learned))
+			{
+				learned = lease = 0;
+			}
+			if (!follow) spent = false;
+			checked = candidate = 0;
+		}
+	};
+
+	// A count of silent ports cannot distinguish a quiet effects channel
+	// from a newly late voice channel. Only protect ports written in the
+	// preceding period or tracked across a bounded partial gap.
+	struct stream_grace
+	{
+		late_port partial{};
+		unsigned last_written{}, waiting{};
+		unsigned empty_run{}, cooldown{}, consecutive_misses{};
+		unsigned guarded{}, guard_cooldown{};
+		// A missing whole mix means the producer itself fell behind.
+		// Do not withhold the next event it needs to resume. Lift this
+		// restriction after about a second of regular advances, or
+		// two after a longer or recurring stall. Count guest slots
+		// so a paused device cannot expire the guard.
+		unsigned starved{};
+		unsigned responsive{}, successes{}, lifetime{};
+		bool exhausted{}, advanced{};
+		us extension{}, release_end{};
+		unsigned extended{};
+
+		bool defer(unsigned missing, us age, us period, us queued, bool signal_pending = false,
+			bool all_missing = false, unsigned ahead = 0, bool pressure = false)
+		{
+			const unsigned late = missing & last_written;
+			const unsigned affected = late | (missing & partial.follow);
+			if (!affected || queued < 50'000) return false;
+			if (starved)
+			{
+				advanced = true;
+				return false;
+			}
+			// If the writer is already ahead of the reader, the current
+			// hole may be intentional. Never delay a nearly full ring.
+			if (pressure || (affected & ahead))
+			{
+				advanced = true;
+				return false;
+			}
+			if (!all_missing && !advanced && partial.check(late, missing, age, period, queued))
+			{
+				waiting |= partial.checked;
+				if (age > period) extension = age - period;
+				if (extension >= 1'000) extended |= partial.checked;
+				return true;
+			}
+			// A graphics stall is not evidence that audio will arrive. In
+			// particular, a producer can need the *next* MIX event. Allow
+			// more time only for the same returning stream, with another
+			// stream active and enough reserve. Misses revoke that credit.
+			if (!late || cooldown || partial.checked) return false;
+			const bool repeat = !all_missing && late == responsive;
+			// Two actual returns can earn the full partial-stream window.
+			// A single miss takes it back. Never extend a fully empty mix.
+			const us extra = all_missing ? period * 3 / 4 :
+				!repeat ? period / 2 : successes == 1 ? period * 5 / 2 : period * 4;
+			// Protect the device for the remaining wait, even if the user
+			// starts with a smaller buffer or the target recently fell.
+			const us remaining = period + extra - std::min(age, period + extra);
+			// An SPU can publish the graphics signal just before it writes
+			// the audio. Keep at most one more millisecond of the original
+			// window. A new signal cannot restart this deadline.
+			if (guarded && !signal_pending && !release_end) release_end = age + 1000;
+			if ((release_end ? age < release_end : signal_pending) && !guard_cooldown &&
+				queued >= 65'000 + std::max(period, remaining) && remaining)
+			{
+				guarded |= late;
+				if (age > period) extension = age - period;
+				if (extension >= 1'000) extended |= late;
+			}
+			else if (age >= period + 1'000) return false;
+			waiting |= late;
+			return true;
+		}
+
+		struct result
+		{
+			bool attempted, recovered, guarded, rescued;
+			bool extended, returned, advanced;
+			us extension;
+		};
+		result finish(unsigned written)
+		{
+			const result r{waiting != 0, (waiting & written) != 0, guarded != 0, (guarded & written) != 0,
+				extended != 0, (extended & written) != 0, advanced, extension};
+			if (!written && empty_run) starved = (starved || empty_run > 1) ? 376 : 188;
+			else if (starved) --starved;
+			partial.finish(last_written, written, advanced, extension >= 5'000);
+			advanced = false;
+			extension = release_end = 0;
+			extended = 0;
+			// Require an observed late return, not a timely slot or an
+			// unrelated channel. A new port starts with one success.
+			if (r.rescued && !r.advanced && (guarded & written) == guarded)
+			{
+				successes = responsive == guarded ? 2u : 1u;
+				responsive = guarded;
+				lifetime = 384;
+			}
+			else if (lifetime)
+			{
+				--lifetime;
+				if (!lifetime || (written & responsive) != responsive || r.advanced || (waiting & responsive))
+					responsive = successes = lifetime = 0;
+			}
+			if (guarded) guard_cooldown = 16;
+			else if (guard_cooldown) --guard_cooldown;
+			guarded = 0;
+			if (cooldown) --cooldown;
+			if (r.recovered) consecutive_misses = 0;
+			else if (r.attempted)
+			{
+				cooldown = 32u << consecutive_misses;
+				consecutive_misses = std::min(3u, consecutive_misses + 1);
+			}
+			if (written)
+			{
+				empty_run = 0;
+				exhausted = false;
+			}
+			last_written = written;
+			waiting = 0;
+			return r;
+		}
+
+		// Advance the game and notify its producers even when a block is
+		// missing. Use more of an already full reserve in a burst, but
+		// never bridge sustained silence or a low queue indefinitely.
+		// Explicitly written silence always goes through the normal mix.
+		bool bridge(us queued, us period)
+		{
+			// Direct PCM has no SoundTouch batching delay. Leave six
+			// blocks (about 32 ms at 48 kHz) or three device callbacks,
+			// whichever is larger. Keep a finite cap if output stops.
+			const us margin = std::max<us>(30'000, 6 * period);
+			if (period && margin < emergency_capacity(0) &&
+				empty_run < (emergency_capacity(0) - margin) / period) ++empty_run;
+			else exhausted = true;
+			if (queued < margin + period) exhausted = true;
+			return !exhausted;
+		}
+	};
+}

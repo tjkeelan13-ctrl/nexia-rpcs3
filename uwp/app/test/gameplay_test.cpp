@@ -1,0 +1,739 @@
+#include "uwp_watchdog.h"
+#include "uwp_guest_trace.h"
+#include "uwp_trace_upload.h"
+#include "uwp_frame_timing.h"
+#include "uwp_output.h"
+#include <cassert>
+#include <cstdio>
+
+int main()
+{
+	{
+		using namespace uwp_gameplay;
+		window probe{};
+		counters start{}, mid{}, end{};
+		start.rsx.time = 1000;
+		mid.rsx.time = 317750;
+		mid.rsx.graphics.texture_us = 178000;
+		mid.rsx.graphics.host_upload_bytes = 7372800;
+		mid.rsx.graphics.geometry_draws = 1100;
+		mid.mixed = 59;
+		end.rsx.time = 330000;
+		end.rsx.graphics.geometry_draws = 7328;
+		end.rsx.graphics.early_dense = 1;
+		end.rsx.graphics.stream_splits = 1;
+		end.mixed = mid.mixed;
+		probe.add(316600, 168, 502, start, mid);
+		probe.add(600000, 586000, 900, mid, end);
+		const auto& r = probe.data;
+		assert(r[402] == 316750 && r[405] == 178000 && r[407] == 1100 && r[409] == 7372800);
+		assert(r[324] == 7328 && r[63] == 586000 && r[416] == 1 && r[417] == 1);
+		assert(r[423] == 1 && r[426] == 1 && r[430] == 1 && r[431] == 1);
+	}
+	{
+		using namespace uwp_guest_trace;
+		recorder trace;
+		trace.begin();
+		start();
+		const auto generation = current();
+		us now = 100;
+		{ span wait(spu_reservation, [&] { return now; }); now += 32'000; }
+		record(ppu_event, generation, 2000);
+		record(ppu_park, generation, 999);
+		record(registration_full, generation, 0);
+		const auto ticket = make_ticket(generation, 0xfffffff0ull);
+		finish_ticket(event_delivery, ticket, 0x100000820ull);
+		gate_observer gate;
+		gate.observe(generation, 1000, true);
+		gate.observe(generation, 2000, true);
+		gate.observe(generation, 9000, false);
+		trace.cpu.interval = 100'000;
+		trace.cpu.ppu_valid = 1;
+		trace.add(frame{});
+		assert(trace.rows.size() == 1);
+		assert(trace.totals[spu_reservation].peak == 32'000 && trace.totals[spu_reservation].severe == 1);
+		assert(trace.totals[ppu_event].total == 2000 && !trace.totals[ppu_park].count);
+		assert(trace.totals[registration_full].count == 1);
+		assert(trace.totals[event_delivery].count == 1 && trace.totals[event_delivery].total == 2096);
+		assert(trace.totals[scheduler_barrier].count == 1 && trace.totals[scheduler_barrier].total == 8000);
+		assert(trace.rows[0].cpu.ppu_valid == 1);
+		stop();
+		record(ppu_event, generation, 3000);
+		start();
+		record(ppu_event, generation, 3000);
+		trace.add(frame{});
+		assert(trace.totals[ppu_event].total == 2000);
+		const auto table = csv(trace.rows, false);
+		writer_report writers;
+		auto& f = trace.rows[0];
+		writers.add(f);
+		assert(!writers.frames);
+		f.observed = 2;
+		writers.add(f);
+		f.writer = writer_site::make(5, 0x3fffc);
+		assert(f.writer.worker() == 5 && f.writer.pc() == 0x3fffc);
+		assert(!writer_site::make(0, 0x10a).value && !writer_site::make(0, 0x40000).value);
+		assert(!writer_site::make(255, 0).value);
+		assert(table == csv(trace.rows, false)); // writer identity remains local
+		f.label_before = 29'500;
+		f.duration = 50'000;
+		writers.add(f);
+		f.label_before = 40'500;
+		f.duration = 50'001;
+		writers.add(f);
+		assert(writers.observed == 6 && writers.frames == 3 && writers.unknown == 1);
+		const auto& primary = writers.sites[0];
+		assert(primary.site.value == f.writer.value && primary.count == 2 && primary.total == 70'000);
+		assert(primary.peak == 40'500 && primary.slow == 1);
+		for (word i = 0; i < writers.sites.size(); ++i)
+		{
+			f.writer = writer_site::make(0, i * 4);
+			writers.add(f);
+		}
+		assert(writers.overflow == 1);
+		f.writer = primary.site;
+		writers.add(f);
+		assert(primary.count == 3 && writers.overflow == 1);
+		const std::string id(32, 'a');
+		const auto wire = uwp_trace_upload::encode(id, "0.1.35.58", table);
+		assert(!wire.empty() && uwp_trace_upload::valid(wire));
+		assert(uwp_trace_upload::encode("bad", "0.1.35.58", table).empty());
+		assert(uwp_trace_upload::encode(id, "0.1.35.58/path", table).empty());
+		assert(uwp_trace_upload::encode(id, "0.1.35.58", table + "user@example.com\n").empty());
+		assert(uwp_trace_upload::encode(id, "0.1.35.58", table.substr(0, table.size() - 1)).empty());
+		assert(uwp_trace_upload::encode(id, "0.1.35.58", csv({}, false)).empty());
+		const auto first = table.find('\n');
+		const auto second = table.find('\n', first + 1);
+		assert(first != std::string::npos && second != std::string::npos);
+		assert(std::count(table.begin(), table.begin() + first, ',') == 29 + stages * 4);
+		assert(std::count(table.begin() + first, table.begin() + second, ',') == 29 + stages * 4);
+		// An idle reset contributes only its visible tail. Other clock resets
+		// cannot wrap, and the draw counters are already per submission.
+		uwp_gameplay::submission prior{10'000, 8'000, 800, 900};
+		prior.detail.fifo = 100;
+		prior.detail.jump = 200;
+		prior.graphics.skipped_draws = 99;
+		auto next = prior;
+		next.time += 42'001;
+		next.idle = 502;
+		next.wait += 303;
+		next.submit += 104;
+		next.detail.fifo += 805;
+		next.detail.jump += 606;
+		next.detail.longest_read = 2'707;
+		next.detail.enabled = true;
+		next.graphics.draws = 458;
+		next.graphics.batches = 2;
+		next.graphics.skipped_draws = 31;
+		next.graphics.pipeline_requests = 7;
+		next.graphics.spare_jobs = 3;
+		const auto upload = csv(trace.rows, true);
+		f.render = uwp_gameplay::render_interval(prior, next);
+		const auto local = csv(trace.rows, true, csv_format::local);
+		assert(csv(trace.rows, true) == upload);
+		assert(!uwp_trace_upload::encode(id, "0.1.35.77", upload).empty());
+		assert(uwp_trace_upload::encode(id, "0.1.35.77", local).empty());
+		const auto header = local.find('\n');
+		const auto row = local.find('\n', header + 1);
+		assert(header != std::string::npos && row != std::string::npos);
+		assert(std::count(local.begin(), local.begin() + header, ',') == 29 + stages * 4 + 13);
+		assert(std::count(local.begin() + header, local.begin() + row, ',') == 29 + stages * 4 + 13);
+		assert(local.substr(0, header).ends_with(",submit_gap_us,rsx_idle_us,gpu_wait_us,gpu_submit_us,fifo_us,jump_us,"
+			"file_read_max_us,draws,batches,skipped_draws,pipeline_requests,spare_jobs,pacing_enabled"));
+		assert(local.substr(0, row).ends_with(",42001,502,303,104,805,606,2707,458,2,31,7,3,1"));
+		assert(local.ends_with(",0,0,0,0,0,0,0,0,0,0,0,0,0\n"));
+		const auto initial = uwp_gameplay::render_interval({}, next);
+		assert(!initial.submit_gap && !initial.idle && !initial.gpu_wait && !initial.gpu_submit &&
+			!initial.fifo && !initial.jump && initial.draws == 458);
+		next.idle = prior.idle + 17;
+		next.wait = next.submit = next.detail.fifo = next.detail.jump = 0;
+		const auto reset = uwp_gameplay::render_interval(prior, next);
+		assert(reset.idle == 17 && !reset.gpu_wait && !reset.gpu_submit && !reset.fifo && !reset.jump);
+		for (unsigned i = 0; i < recorder::capacity; ++i) trace.add(frame{});
+		assert(trace.truncated && trace.rows.size() == recorder::capacity);
+		stop();
+	}
+
+	{
+		using namespace uwp_continuity;
+		port_history stream;
+		port_gaps gaps;
+		stream.push(7, 0, 5, 0);
+		gaps.resume(stream);
+		// No sound on the third port inside the test yet. Never
+		// count a quiet companion just because another port plays.
+		for (int i = 0; i < 10; ++i) stream.push(7, 0, 1, 0);
+		gaps.collect(stream);
+		assert(!gaps.longest.length);
+		stream.push(7, 0, 5, 0);
+		for (int i = 0; i < 500; ++i)
+		{
+			if (i % 23 == 0) gaps.collect(stream);
+			stream.push(7, i < 15 ? 4 : 0, 1, 0);
+		}
+		gaps.collect(stream);
+		assert(gaps.longest.length == 500 && gaps.longest.port == 2);
+		assert(gaps.longest.missing_blocks == 15 && !gaps.incomplete);
+		stream.push(7, 4, 1, 4);
+		stream.push(7, 0, 1, 0);
+		gaps.collect(stream);
+		assert(!gaps.live[2].length && gaps.longest.length == 500);
+		stream.push(7, 0, 5, 0);
+		stream.push(7, 4, 1, 0);
+		stream.push(7, 7, 0, 0);
+		gaps.collect(stream);
+		assert(!gaps.live[2].length);
+		for (unsigned i = 0; i <= stream.capacity; ++i) stream.push(7, 0, 5, 0);
+		gaps.collect(stream);
+		assert(gaps.incomplete);
+	}
+	{
+		uwp_gameplay::window w;
+		uwp_timing::meter m;
+		uwp_gameplay::counters a{};
+		m.start_test();
+		m.frame(1, 0, 0, 0, 0, {}, 0, &a);
+		for (unsigned j = 0; j < 600; j++)
+		{
+			auto b = a;
+			b.empty += 1;
+			b.partial += 2;
+			b.media_ticks += 9;
+			for (unsigned i = 0; i < b.dispatch.size(); ++i) b.dispatch[i] += i + 1;
+			for (unsigned i = 0; i < b.sound.size(); ++i) b.sound[i] += i + 1;
+			b.sound[uwp_continuity::device_peak_us] = 500u - (j % 500);
+			w.add(50'000, 0, 0, a, b);
+			m.frame(1 + (j + 1) * 50'000, 0, 0, 0, 0, {}, 0, &b);
+			a = b;
+		}
+		auto r = w.summarize(5);
+		assert(m.trial.empty == r[22] && m.trial.partial == r[23] && m.trial.media == r[140]);
+		assert(m.trial.rescued_sound == r[160] && m.trial.quiet_us == r[167] && r[168] == 500);
+		assert(r[219] == 600 * 64 && r[172] == 600 * 17);
+		for (unsigned i = 0; i < a.dispatch.size(); ++i) assert(r[244 + i] == (i + 1) * 600);
+		for (unsigned i = 220; i < 244; i += 4)
+			assert(r[i] == 100 && r[i + 1] == 200 && r[i + 2] == 500 && r[i + 3] == 1200);
+	}
+	{
+		uwp_gameplay::collector c;
+		c.begin();
+		uwp_gameplay::counters values{};
+		c.frame(0, 0, 0, values, 720);
+		assert(!c.checkpoint());
+		for (unsigned i = 0; i < 160; ++i) c.frame(33'333, 0, 0, values, 720);
+		const auto before = c.checkpoint();
+		assert(before && (*before)[29] == 4 && (*before)[1] == 160);
+		assert(c.checkpoint() == before && !c.take());
+		for (unsigned i = 0; i < 800; ++i) c.frame(33'333, 0, 0, values, 720);
+		const auto complete = c.take();
+		assert(complete && (*complete)[29] == 1);
+	}
+	using namespace uwp_gameplay;
+	{
+		collector c;
+		c.begin(42, 10'000);
+		counters x{};
+		x.loading.promotions = 500; // Initial process total, including a prior launch.
+		c.frame(0, 0, 0, x, 720);
+		x.rsx.graphics.skipped_draws = 20;
+		x.rsx.graphics.pipeline_requests = 3;
+		x.rsx.detail.longest_read = 25'000;
+		x.loading.promotions += 2;
+		x.loading.ready_us = 130'000;
+		x.loading.hits = 115;
+		x.loading.misses = 9;
+		x.loading.scans = 7;
+		x.loading.wakes = 3;
+		x.loading.gfx_queue = 70;
+		x.loading.spu_queue = 260;
+		x.loading.recovered = 3;
+		++x.interrupted;
+		c.frame(1'000'000, 0, 0, x, 720);
+		x.rsx.graphics.draws = 22;
+		x.rsx.graphics.pipeline_requests = 0;
+		x.rsx.detail.longest_read = 0;
+		c.frame(45'000, 0, 0, x, 720);
+		x.rsx.graphics.skipped_draws = 0;
+		x.loading.ready_us = 0;
+		x.loading.gfx_queue = 0;
+		c.frame(40'000, 0, 0, x, 720);
+		x.loading.now = 16'085;
+		for (int i = 0; i < 150; ++i) c.frame(33'333, 0, 0, x, 720);
+		auto snap = c.checkpoint();
+		assert(snap);
+		auto r = *snap;
+		assert(r[256] == 42 && r[257] == 6085 && r[258] == 40 && r[259] == 2 && r[260] == 2);
+		assert(r[261] == 85'000 && r[262] == 1 && r[263] == 3 && r[264] == 130'000 && r[265] == 2);
+		assert(r[268] == 115 && r[269] == 9 && r[272] == 7 && r[273] == 3 && r[277] == 1);
+		assert(r[278] == 3 && r[279] == 70 && r[280] == 260 && r[283] == 3 && r[284] == 1 && r[285] == 1);
+		assert(r[286] == 1000 && r[287] == 1045);
+		const auto encode = [&] { return uwp_diagnostics::encode_gameplay("0123456789abcdef0123456789abcdef", "0.1.35.90", r); };
+		const auto body = encode();
+		assert(uwp_diagnostics::valid(body) && body.size() < 4096);
+		auto legacy = body;
+		for (std::size_t i = 320; i < r.size(); ++i) legacy.resize(legacy.rfind(','));
+		assert(uwp_diagnostics::valid(legacy));
+		r[259] = r[258] + 1;
+		assert(!uwp_diagnostics::valid(encode()));
+		c.begin(54, 20'000);
+		x.loading.now = 26'085;
+		for (int i = 0; i < 160; ++i) c.frame(33'333, 0, 0, x, 720);
+		auto next = c.checkpoint();
+		assert(next && (*next)[256] == 54 && !(*next)[259] && !(*next)[265] && !(*next)[283]);
+	}
+	static_assert(uwp_output::choose(true, false).height == 720);
+	static_assert(!uwp_output::choose(true, true).direct && !uwp_output::choose(false, false).direct);
+	uwp_audio::totals.target_ms = 100;
+	counters before{{1'000, 100, 200, 300}};
+	counters after{{121'100, 30, 3'300, 1'500}, 120'000, 26'000, 3, 0, 18, 3, 1, 2, 0};
+	after.rsx.detail = {51'000, 12'000, 90, 20'000, true, {2, 70, 20, 5, 40, 2, 30, 1, 1, true}};
+	auto steady = after;
+	steady.rsx.detail.waits = {};
+	after.rsx.graphics = {100, 1100, 1536, 516, 2, 810, true, true};
+	after.recovered = 2;
+	after.grace = 3;
+	after.quiet = 4;
+	steady.rsx.graphics = {100, 980, 1536, 40};
+	steady.recovered = 2;
+	steady.grace = 3;
+	steady.quiet = 4;
+	window w;
+	w.add(121'200, 3200, 1100, before, after);
+	for (unsigned i = 0; i < 98; ++i) w.add(33'333, 0, 0, steady, steady);
+	w.add(50'000, 0, 0, steady, steady);
+	auto s = w.summarize(1);
+	assert(s[1] == 100 && s[2] == 1 && s[3] == 1 && s[4] == 34 && s[5] == 50 && s[6] == 121'200);
+	assert(s[9] == 120'100 && s[10] == 30 && s[11] == 3100 && s[12] == 1200 && s[13] == 3200 && s[14] == 1100);
+	assert(s[15] == 2 && !s[16] && s[17] == 120 && s[18] == 26000 && s[19] == 3 && !s[20]);
+	assert(s[21] == 18 && s[22] == 3 && s[23] == 1 && s[24] == 100 && s[27] == 1 && s[28] == 1);
+	assert(s[30] && s[31] == 51'000 && s[32] == 12'000 && s[33] == 90 && s[34] == 20'000);
+	assert(!s[35] && !s[36] && s[37] == 1 && !s[38] && s[39] == 1 && s[40] == 1 && s[41] == 71'200);
+	assert(s[42] == 2 && s[43] == 70 && s[44] == 20 && s[45] == 5 && s[46] == 40 && s[47] == 2 && s[48] == 30);
+	assert(s[53] == 1 && s[54] == 1 && s[55] == 1);
+	assert(s[56] == 90 && s[57] == 70 && !s[58] && !s[59]);
+	assert(s[60] == 100 && !s[61] && !s[62] && s[63] == 3200 && s[64] == 3200);
+	assert(s[65] == 1100 && s[66] == 1536 && s[67] == 1 && s[68] == 810);
+	assert(s[71] == 1 && s[72] == 2 && s[73] == 516 + 99*40 && s[77] == 1);
+	assert(s[74] == 2 && s[75] == 3 && s[76] == 4);
+	auto extra = after;
+	auto& waits = extra.rsx.detail.waits;
+	waits.observed = 2;
+	waits.before_max = 31000;
+	waits.after_max = 2000;
+	waits.before_late = waits.after_late = 1;
+	waits.attempted = 3;
+	waits.changed = 2;
+	extra.rsx.graphics.overlapped = extra.rsx.graphics.padded = true;
+	extra.rsx.graphics.queued = extra.rsx.graphics.rgba = true;
+	extra.rsx.graphics.handoff_us = 400;
+	extra.bridged = 2;
+	extra.fades = 3;
+	extra.front_mix = 4;
+	extra.delayed_periods = 5;
+	extra.shallow = 9;
+	extra.interrupted = 2;
+	extra.delay_us = 65'000;
+	extra.catchup = 8;
+	extra.unmarked = 5;
+	extra.accelerated = 13;
+	extra.inserted = 1;
+	extra.empty_peak = 2;
+	extra.quiet_peak = 3;
+	extra.guarded = 5;
+	extra.rescued = 4;
+	extra.queue_full = 6;
+	waits.spurs = 7;
+	waits.assisted = 8;
+	extra.extended = 4;
+	extra.returned = 2;
+	extra.advanced = 11;
+	extra.hold_peak = 24'000;
+	extra.partial_peak = 12;
+	extra.partial_quiet = 6;
+	waits.rechecks = 7;
+	waits.second_changes = 5;
+	extra.period_peak = 40001;
+	extra.oversleep_peak = 35780;
+	extra.advance_peak = 873;
+	extra.send_peak = 612;
+	extra.tag_peak = 47;
+	extra.long_sleeps = 4;
+	extra.long_sends = 3;
+	waits.early = 11;
+	extra.partial_covered = 3;
+	extra.starvation_skips = 17;
+	extra.direct_blocks = 22;
+	extra.queue_samples = 28;
+	extra.queue_us = 28 * 94'213;
+	extra.stamp_exits = 12;
+	extra.short_monitors = 113;
+	extra.late_timers = 9;
+	extra.media_ticks = 40;
+	extra.multi_ticks = 41;
+	extra.media_limited = 42;
+	extra.center_blocks = 43;
+	extra.primary_sound = 44;
+	extra.other_sound = 45;
+	extra.other_written = 46;
+	extra.other_muted = 47;
+	extra.surround_ports = 90;
+	extra.side_sound = 37;
+	extra.bass_sound = 28;
+	extra.bass_only = 9;
+	extra.muted_sound = 6;
+	extra.pcm_ready = 48;
+	extra.pcm_taken = 49;
+	extra.pcm_errors = 50;
+	extra.pcm_empty = 51;
+	extra.video_decoded = 52;
+	extra.video_output = 53;
+	extra.extra_checks = 54;
+	extra.extra_hits = 55;
+	extra.rsx.graphics.idle_overlay = extra.rsx.graphics.direct = true;
+	waits.ppu = 4;
+	waits.wakes = 7;
+	waits.known = 3;
+	waits.confirmed = 2;
+	window more;
+	more.add(40'000, 500, 400, before, extra);
+	const auto t = more.summarize(1);
+	assert(t[360] == 90 && t[361] == 37 && t[362] == 28 && t[363] == 9 && t[364] == 6);
+	assert(t[78] == 2 && t[79] == 31000 && t[80] == 2000 && t[81] == 1 && t[82] == 1);
+	assert(t[83] == 3 && t[84] == 2 && t[85] == 1 && t[86] == 1 && !t[87]);
+	assert(t[88] == 2 && t[89] == 3 && t[90] == 4 && t[91] == 5);
+	assert(t[92] == 1 && t[93] == 400 && t[94] == 400 && t[95] == 1);
+	assert(t[96] == 9 && t[97] == 2 && t[98] == 65'000 && t[99] == 8);
+	assert(t[100] == 7 && t[101] == 3 && t[102] == 2 && !t[103]);
+	assert(t[104] == 4 && t[105] == 5 && t[106] == 13 && t[107] == 1);
+	assert(t[108] == 1 && t[109] == 2 && t[110] == 3 && t[111] == 5);
+	assert(t[112] == 4 && t[113] == 6 && t[114] == 7 && t[115] == 8);
+	assert(t[116] == 4 && t[117] == 2 && t[118] == 11 && t[119] == 24'000);
+	assert(t[120] == 12 && t[121] == 6 && t[122] == 7 && t[123] == 5);
+	assert(t[124] == 40001 && t[125] == 35780 && t[126] == 873 && t[127] == 612);
+	assert(t[128] == 47 && t[129] == 4 && t[130] == 3 && t[131] == 11);
+	assert(t[132] == 3 && t[133] == 17 && t[134] == 22 && t[135] == 94'213);
+	for (unsigned i = 140; i < 156; ++i) assert(t[i] == i - 100);
+	assert(t[136] == 28 && t[137] == 12 && t[138] == 113 && t[139] == 9);
+	more.add(50'001, 0, 0, before, extra);
+	more.add(60'000, 0, 0, extra, extra);
+	assert(more.data[103] == 1);
+	assert(more.data[108] == 2 && more.data[109] == 2 && more.data[110] == 3 && more.data[115] == 24);
+	window stalls;
+	uwp_timing::window screen;
+	for (const auto& [gap, fence] : {std::pair{266'675, 266'168}, {50'000, 50'000},
+		{50'001, 25'000}, {50'001, 25'001}, {300'000, 100}})
+	{
+		stalls.add(gap, fence, 0, steady, steady);
+		screen.add(gap, fence);
+	}
+	assert(stalls.data[61] == 2 && stalls.data[62] == 1 && stalls.data[63] == 266'168);
+	assert(screen.max_fence == stalls.data[63] && screen.fence_late == stalls.data[61] && screen.fence_us == 100);
+	window boundary;
+	uwp_timing::window display;
+	auto next = after;
+	next.rsx.detail.semaphore += 25'001;
+	next.rsx.detail.waits = {1, 25'001, 25'001, 0, 25'001, 1, 25'001};
+	next.rsx.detail.longest_read = 19'999;
+	for (unsigned us : {49'999, 50'000, 50'001, 100'000, 100'001})
+	{
+		boundary.add(us, 0, 0, after, next);
+		display.add(us);
+		assert(display.longest == boundary.data[6] && display.slow == boundary.data[2] && display.severe == boundary.data[3]);
+		if (us <= 50'000) assert(!display.slow);
+		if (us == 50'001) assert(display.slow == 1 && boundary.data[41] == 1);
+	}
+	assert(display.slow == 3 && display.severe == 1 && boundary.data[38] == 1);
+	assert(!boundary.data[37] && !boundary.data[39] && !boundary.data[40] && boundary.data[41] == 100'002);
+	assert(boundary.data[49] == 1 && boundary.data[50] == 1 && !boundary.data[51] && boundary.data[52] == 1);
+	window overflow;
+	overflow.add(2'001'234, 0, 0, after, before);
+	assert(overflow.percentile(99) == 1000 && !overflow.data[19] && !overflow.data[9]);
+
+	collector c;
+	c.begin();
+	c.sample_memory(4096);
+	c.frame(0, 0, 0, before, 720);
+	c.sample_memory(2620);
+	c.sample_memory(2608);
+	c.frame(121'200, 3200, 1100, after, 720);
+	for (unsigned i = 0; i < 896; ++i) c.frame(33'333, 0, 0, steady, 720);
+	assert(!c.take());
+	c.frame(33'333, 0, 0, steady, 720);
+	auto data = c.take();
+	assert(data && (*data)[69] == 2620 && (*data)[70] == 2);
+	assert(data && (*data)[29] == 1 && (*data)[1] == 898 && (*data)[18] == 26'000 && !c.take());
+	// Pauses exclude both wall time and any callbacks during the pause.
+	c.boundary(false);
+	c.frame(60'000'000, 0, 0, before, 1080);
+	for (unsigned i = 0; i < 600; ++i) c.frame(50'000, 0, 0, before, 1080);
+	c.boundary(false);
+	auto paused = c.take();
+	assert(paused && (*paused)[29] == 3 && (*paused)[0] == 30'000 && !(*paused)[2] && !(*paused)[18]);
+	c.frame(0, 0, 0, after, 1080);
+	for (unsigned i = 0; i < 6000; ++i) c.frame(50'000, 0, 0, after, 1080);
+	auto periodic = c.take();
+	assert(periodic && (*periodic)[29] == 2 && (*periodic)[26] == 1080);
+	for (unsigned i = 0; i < 100; ++i) c.frame(50'000, 0, 0, after, 1080);
+	c.boundary(true);
+	assert(c.take().value()[29] == 4);
+	c.begin();
+	for (unsigned i = 0; i < 110; ++i) c.frame(50'000, 0, 0, before, 720);
+	c.boundary(true);
+	c.clear();
+	assert(!c.take());
+
+	// The explicit test must measure the same intervals on the Xbox and in
+	// the inbox, even when the user pauses halfway through the run.
+	c.begin();
+	c.start_test();
+	uwp_timing::meter meter;
+	meter.start_test();
+	for (unsigned part = 0; part < 2; ++part)
+	{
+		for (unsigned i = 0; i <= 300; ++i)
+		{
+			c.frame(i ? 50'000 : 60'000'000, 0, 0, before, 720);
+			meter.frame(1 + part * 75'000'000 + i * 50'000);
+		}
+		if (!part) assert(!c.take() && meter.trial.time == 15'000'000);
+		meter.gap();
+		c.boundary(false);
+	}
+	auto trial = c.take();
+	assert(trial && (*trial)[29] == 5 && (*trial)[0] == 30'000 && (*trial)[1] == 600 && !(*trial)[2]);
+	assert(meter.trial.time == 30'000'000 && meter.trial.count == 600 && meter.trial.fps() == 20.0);
+	meter.frame(99'000'000);
+	meter.frame(99'200'000);
+	assert(meter.trial.time == 30'000'000);
+	// Local-only timing exposes independent maxima, not a fabricated
+	// decomposition of the single worst stall. Ignore paused intervals.
+	{
+		uwp_timing::meter local;
+		uwp_gameplay::counters observation{};
+		local.start_test();
+		observation.sound[uwp_continuity::peak_us] = 120'000;
+		local.frame(1, 0, 0, 0, 0, observation.rsx, 0, &observation);
+		observation.sound[uwp_continuity::peak_us] = 12'000;
+		observation.rsx.detail.waits.observed = 2;
+		observation.rsx.detail.waits.before_max = 30'000;
+		observation.rsx.detail.waits.after_max = 1000;
+		local.frame(33'334, 0, 0, 0, 0, observation.rsx, 0, &observation);
+		observation.sound[uwp_continuity::peak_us] = 6000;
+		observation.rsx.detail.waits.observed = 1;
+		observation.rsx.detail.waits.before_max = 1000;
+		observation.rsx.detail.waits.after_max = 20'000;
+		local.frame(66'667, 0, 0, 0, 0, observation.rsx, 0, &observation);
+		assert(local.trial.writer_hold_max == 12'000);
+		assert(local.trial.label_observed == 3 && local.trial.label_before_max == 30'000 && local.trial.label_after_max == 20'000);
+		local.gap();
+		observation.sound[uwp_continuity::peak_us] = 100'000;
+		local.frame(9'000'000, 0, 0, 0, 0, observation.rsx, 0, &observation);
+		assert(local.trial.writer_hold_max == 12'000 && local.trial.label_observed == 3);
+		local.start_test();
+		assert(!local.trial.writer_hold_max && !local.trial.label_observed);
+	}
+	// Distinguish raw block loss overlapping slow frames from device
+	// rejection and decode failure; ignore counts before the trial or
+	// across pause/resume. The existing cloud row stays unchanged.
+	{
+		uwp_timing::meter local;
+		uwp_gameplay::counters observed{};
+		local.start_test();
+		observed.empty = 10;
+		observed.ring_rejected = 9;
+		local.frame(1, 0, 0, 0, 0, observed.rsx, 0, &observed);
+		observed.empty += 3;
+		observed.partial += 2;
+		observed.ring_rejected += 1;
+		observed.pcm_empty += 2;
+		observed.engine_queries += 1;
+		local.frame(80'001, 0, 0, 0, 0, observed.rsx, 0, &observed);
+		observed.partial += 1;
+		observed.engine_glitches += 2;
+		observed.callback_lock_misses += 1;
+		observed.rejected += 2;
+		local.frame(113'334, 0, 0, 0, 0, observed.rsx, 0, &observed);
+		assert(local.trial.empty == 3 && local.trial.partial == 3);
+		assert(local.trial.audio_stutters == 1 && local.trial.audio_regular == 1);
+		assert(local.trial.ring_rejected == 1 && local.trial.pcm_empty == 2);
+		assert(local.trial.engine_queries == 1 && local.trial.engine_glitches == 2);
+		assert(local.trial.callback_lock_misses == 1 && local.trial.device_rejected == 2);
+		local.gap();
+		observed.empty += 100;
+		observed.engine_glitches += 100;
+		local.frame(10'000'000, 0, 0, 0, 0, observed.rsx, 0, &observed);
+		assert(local.trial.empty == 3 && local.trial.engine_glitches == 2);
+	}
+	// The largest semaphore delay need not be in the longest frame.
+	// Sum by frame, count only values over 30 ms, and ignore paused time.
+	meter.start_test();
+	c.start_test();
+	counters signal{};
+	std::uint64_t now = 1;
+	auto emit = [&](unsigned interval, unsigned waited, unsigned longest)
+	{
+		now += interval;
+		signal.rsx.detail.semaphore += waited;
+		signal.rsx.detail.waits.longest = longest;
+		signal.rsx.detail.waits.dma = waited ? 1 : 0;
+		meter.frame(now, 0, 0, 0, 0, signal.rsx);
+		c.frame(interval, 0, 0, signal, 720);
+	};
+	emit(0, 0, 0);
+	emit(33'333, 30'000, 30'000);
+	emit(40'000, 30'001, 16'000);
+	c.boundary(false);
+	meter.gap();
+	emit(10'000'000, 8'000'000, 8'000'000);
+	emit(49'000, 40'000, 20'000);
+	emit(80'000, 10'000, 10'000);
+	while (meter.trial.time < 30'000'000) emit(33'333, 0, 0);
+	const auto sync = c.take().value();
+	assert(sync[6] == 80'000 && sync[33] == 10'000 && sync[43] == 10'000);
+	assert(sync[56] == 40'000 && sync[57] == 30'000 && sync[58] == 2 && sync[59] == 4);
+	assert(sync[56] == meter.trial.sync_max && sync[57] == meter.trial.single_max && sync[58] == meter.trial.sync_misses);
+	using namespace uwp_diagnostics;
+	const std::string id(32, 'a');
+	{
+		collector tail;
+		tail.begin(42, 1000);
+		counters now{};
+		now.loading.now = 1000;
+		tail.frame(0, 0, 0, now, 720);
+		now.mixed = now.quiet = 7;
+		now.loading.now = 1040;
+		tail.frame(40'000, 20, 0, now, 720);
+		now.mixed += 15;
+		now.tag_hits = 2;
+		now.tag_corrections = 1;
+		now.tag_correction_peak = 68'968;
+		now.repeat_blocks = now.repeat_peak = 3;
+		now.first_loops = 3;
+		now.other_loops = 2;
+		now.port_lag = 501;
+		now.queue_peak = 91234;
+		now.phrase_repeats = 8;
+		now.phrase_lag = 187;
+		now.front_active = 15;
+		now.center_active = 4;
+		now.stereo_difference = 14;
+		now.rsx.detail.small_reads = 9;
+		now.rsx.detail.small_us = 7'100;
+		now.rsx.graphics.batches = now.rsx.graphics.mixed_splits = 1;
+		now.loading.now = 1120;
+		tail.frame(80'000, 1000, 0, now, 720);
+		uwp_diagnostics::render(uwp_diagnostics::render_phase::upload, 512, 13000);
+		tail.monitor_gap({20'000,19'995,0,0,0,0,0,0,4,31});
+		uwp_diagnostics::render(uwp_diagnostics::render_phase::returned, 4, 0);
+		tail.monitor_gap({2'000,0,0,0,0,0,0,0,1,0});
+		assert(!tail.checkpoint());
+		const auto saved = tail.checkpoint(nullptr, true).value();
+		assert(saved[0] == 120 && saved[1] == 2 && saved[29] == 4 && saved[257] == 120);
+		assert(saved[365] == 2 && saved[366] == 1 && saved[367] == 68'968 && saved[368] == 3 && saved[369] == 3);
+		assert(saved[376] == 1 && saved[379] == 2 && saved[380] == 6000 && saved[381] == 1 && saved[382] == 1);
+		assert(saved[383] == 9 && saved[384] == 7100 && saved[385] == 1 && saved[386] == 1);
+		assert(saved[455] == 2 && saved[457] == 512 && saved[458] == 13000);
+		assert(saved[441] == 2 && saved[442] == 120000 && saved[443] == 80000 && saved[454] == 1000);
+		assert(saved[387] == 20000 && saved[395] == 4 && saved[396] == 31);
+		assert(saved[418] == 3 && saved[419] == 2 && saved[420] == 501 && saved[421] == 1 && saved[422] == 91234);
+		assert(saved[400] == 8 && saved[401] == 187);
+		assert(saved[397] == 15 && saved[398] == 4 && saved[399] == 14);
+		auto encode_short = [&](row r) { return encode_gameplay(id, "0.1.35.99", r); };
+		assert(valid(encode_short(saved)));
+		for (const auto& [key,value] : {std::pair{29, 2}, {378, 1}, {379, 32}, {381, 3}, {382, 2}, {385, 2}, {386, 2}, {395, 8}, {396, 32}, {401, 376}, {416, 1}, {417, 1}, {420, 751}, {421, 2}, {423, 1}, {426, 2}, {433, 3}, {440, 6}, {441, 17}, {455, 16}, {463, 8}, {464, 4}, {465, 1}, {466, 1}, {467, 3}, {470, 1}, {472, 3}})
+		{
+			auto invalid = saved;
+			invalid[key] = value;
+			assert(!valid(encode_short(invalid)));
+		}
+		row maximum{};
+		maximum.fill(UINT32_MAX);
+		const auto fallback = encode_short(maximum);
+		assert(fallback.size() <= 4096 && std::count(fallback.begin(),fallback.end(),',') == 364);
+		tail.boundary(true);
+		assert(tail.take().value() == saved);
+		tail.begin(43, 2000);
+		assert(!tail.checkpoint(nullptr, true));
+	}
+	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.50", values); };
+	const auto body = encode_row(*data);
+	auto legacy = body;
+	assert(valid(encode_row(sync)));
+	assert(sync[317] == 2 && !sync[319]);
+	for (unsigned trailing : {8, 32, 31, 37, 5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	{
+		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
+		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));
+	}
+	assert(valid(encode_gameplay(id, "0.1.35.32", *trial)));
+	(*trial)[0] = 29'999;
+	assert(!valid(encode_row(*trial)));
+	assert(valid(body) && valid(encode_row(*paused)) && valid(encode_row(*periodic)));
+	assert(!valid("1" + body.substr(1)) && !valid(body + ",1") && !valid(body + ";1") && !valid(body + "/private"));
+	assert(!valid(body.substr(0, body.size() - 1)) && !valid(encode_gameplay(id, "0.1.35.31/name", *data)));
+	for (const auto& [index, n] : {std::pair{25, 2}, {26, 480}, {4, 1001}, {27, 5}, {3, 50}, {29, 0}, {29, 6},
+		{30, 2}, {35, 1}, {36, 10}, {37, 2}, {38, 2}, {39, 2}, {40, 2}, {41, 1}, {48, 41},
+		{49, 2}, {50, 2}, {51, 2}, {52, 2}, {55, 2}, {56, 89}, {57, 69}, {58, 1},
+		{60, 24}, {60, 801}, {61, 2}, {62, 1}, {63, 3199}, {64, 1000}, {67, 0},
+		{69, 0}, {70, 0}, {71, 899}, {72, 3}, {77, 0}, {81, 1}, {82, 1}, {85, 2}, {86, 2}, {87, 64}, {92, 899}, {93, 1}, {95, 2},
+		{102, 1}, {103, 1}, {107, 2}, {288, 32}, {299, 65}, {306, 64}, {316, 5}, {316, 1793}, {317, 899}, {318, 899}, {319, 899}})
+	{
+		auto bad = *data;
+		bad[index] = n;
+		assert(!valid(encode_row(bad)));
+	}
+	// A late GPU signal can occur on a different frame from the longest
+	// FIFO gap. Never mix the two workloads or carry one into a new window.
+	{
+		window burst{};
+		counters a{}, b{}, d{};
+		a.rsx.time = 1;
+		a.rsx.graphics.geometry_units = 413;
+		a.rsx.graphics.host_upload_bytes = 8192;
+		b.rsx.time = 414021;
+		auto& g = b.rsx.graphics;
+		g.geometry_draws = 10320;
+		g.geometry_passes = 49;
+		g.geometry_run = 3000;
+		g.geometry_units = (1ull << 33);
+		g.geometry_peak = 4096;
+		g.dense_splits = 2;
+		g.host_upload_bytes = 20480;
+		g.display_source = 2;
+		g.dma_event_us = 125;
+		g.dma_event_attempts = 1;
+		g.dma_submit_us = 42;
+		g.dma_submit_attempts = 1;
+		g.batches = g.transfer_only_splits = 1;
+		g.reclaims = 61;
+		g.preload_reclaims = 44;
+		b.loading.cache_full = 189;
+		b.loading.cache_bytes = 8387900;
+		burst.add(3983976, 3983546, 399, a, b);
+		d.rsx.time = 7284021;
+		d.rsx.graphics.dma_event_us = 3300000;
+		d.rsx.graphics.dma_event_attempts = 2;
+		d.rsx.graphics.display_source = 3;
+		burst.add(6870152, 222, 416, b, d);
+		auto r = burst.summarize(2);
+		r[26] = 720;
+		assert(r[6] == 6870152 && r[13] == 222 && r[63] == 3983546 && r[320] == 3983);
+		assert(r[321] == 3983976 && r[322] == 414020 && r[324] == 10320 && r[325] == UINT32_MAX);
+		assert(r[327] == 49 && r[330] == 2 && r[331] == 20480 && r[332] == 2 && r[333] == 125);
+		assert(r[337] == 413 && r[338] == 8192 && r[340] == 3300000 && r[341] == 2 && r[342] == 42);
+		assert(r[344] == 2 && r[345] == 1 && r[346] == 1 && r[352] == 189 && r[355] == 8387900);
+		assert(r[356] == 44 && r[357] == 61 && valid(encode_row(r)));
+		for (auto [index, value] : std::initializer_list<std::pair<unsigned, unsigned>>{
+			{320, 11000}, {321, 7000000}, {328, 10321}, {329, 3}, {330, 3}, {332, 4},
+			{341, 5}, {343, 5}, {344, 5}, {345, 2}, {346, 3}, {347, 0}, {356, 62}})
+		{
+			auto invalid = r;
+			invalid[index] = value;
+			assert(!valid(encode_row(invalid)));
+		}
+		burst = {};
+		burst.add(30000, 3000, 95, a, a);
+		assert(!burst.data[344] && !burst.data[352] && !burst.data[356]);
+	}
+	std::puts(body.c_str());
+}

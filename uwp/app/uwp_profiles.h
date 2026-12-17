@@ -1,0 +1,230 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <mutex>
+#include <map>
+#include <string>
+#include <string_view>
+
+namespace uwp_profiles
+{
+	using id = std::uint32_t;
+	using bindings = std::array<id, 4>;
+	constexpr bindings original{1, 0, 0, 0};
+	constexpr id limit = 16; // CELL_USERINFO_USER_MAX
+	constexpr id max_id = 99'999'999;
+
+	inline std::string folder(id user)
+	{
+		if (!user || user > max_id) return {};
+		const auto s = std::to_string(user);
+		return std::string(8 - s.size(), '0') + s;
+	}
+
+	inline constexpr id parse_id(std::string_view s)
+	{
+		if (s.size() != 8) return 0;
+		id value = 0;
+		for (char ch : s)
+		{
+			if (ch < '0' || ch > '9') return 0;
+			value = value * 10 + (ch - '0');
+		}
+		return value;
+	}
+
+	inline constexpr bool valid_name(std::string_view s)
+	{
+		if (s.size() < 3 || s.size() > 16) return false;
+		for (char ch : s)
+			if (!(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') &&
+				!(ch >= '0' && ch <= '9') && ch != '_' && ch != '-') return false;
+		return true;
+	}
+
+	// Treat existing directories without a username as occupied. They may
+	// contain saves from another installation or an interrupted setup.
+	template <typename Occupied>
+	id free_id(Occupied occupied)
+	{
+		for (id n = 2; n <= limit; ++n)
+			if (!occupied(n)) return n;
+		return 0;
+	}
+
+	inline unsigned assigned_to(const bindings& slots, id user)
+	{
+		for (unsigned i = 0; user && i < slots.size(); ++i)
+			if (slots[i] == user) return i;
+		return slots.size();
+	}
+
+	inline bool assign(bindings& slots, unsigned index, id user)
+	{
+		if (index >= slots.size() || user > max_id || (!index && !user)) return false;
+		// Taking an occupied slot is an explicit exchange. Never leave P1
+		// empty, even when initiating a swap from an unassigned controller.
+		const unsigned from = assigned_to(slots, user);
+		if (!from && !slots[index]) return false;
+		if (from < slots.size()) slots[from] = slots[index];
+		slots[index] = user;
+		return true;
+	}
+
+	inline std::string encode(const bindings& slots)
+	{
+		std::string text = "NX1";
+		for (id user : slots) text += user ? folder(user) : "00000000";
+		return text;
+	}
+
+	inline std::optional<bindings> decode(std::string_view text)
+	{
+		if (text.size() != 35 || !text.starts_with("NX1")) return {};
+		bindings slots{};
+		for (unsigned i = 0; i < slots.size(); ++i)
+		{
+			const auto field = text.substr(3 + 8 * i, 8);
+			const id user = parse_id(field);
+			if (!user && (!i || field != "00000000")) return {};
+			for (unsigned j = 0; user && j < i; ++j) if (slots[j] == user) return {};
+			slots[i] = user;
+		}
+		return slots;
+	}
+
+	// Only a stopped emulator can change the save owner. Guest slots are
+	// suggestions for a game's native PS3 user selection dialog, never a
+	// replacement of the game's user ID in a save request.
+	inline std::atomic<id> active{1};
+	inline std::mutex name_mutex;
+	inline std::string current_name;
+
+	inline void set_name(const std::string& name)
+	{
+		std::lock_guard lock(name_mutex);
+		current_name = name;
+	}
+
+	inline std::string display_name()
+	{
+		std::lock_guard lock(name_mutex);
+		return current_name;
+	}
+
+	inline std::array<std::atomic<id>, 4> guests{};
+	inline std::array<std::atomic<std::uint64_t>, 4> pending_join{};
+	inline std::atomic<id> last_write{}, writes{}, last_read{}, reads{}, last_selected{}, selections{};
+
+	// These are observations of real PS3 calls, not ownership overrides.
+	// Imported user IDs remain valid; bound the local activity map.
+	struct activity { unsigned writes{}, reads{}, selections{}; };
+	inline std::mutex activity_mutex;
+	inline std::map<id, activity> session_activity;
+	inline void note(id user, unsigned activity::*field)
+	{
+		if (!user || user > max_id) return;
+		std::lock_guard lock(activity_mutex);
+		if (auto found = session_activity.find(user); found != session_activity.end())
+			++(found->second.*field);
+		else if (session_activity.size() < limit)
+			++(session_activity[user].*field);
+	}
+	inline activity activity_for(id user)
+	{
+		std::lock_guard lock(activity_mutex);
+		const auto it = session_activity.find(user);
+		return it == session_activity.end() ? activity{} : it->second;
+	}
+	inline void clear_joins()
+	{
+		for (auto& join : pending_join) join = 0;
+	}
+	inline void clear_join(unsigned index)
+	{
+		if (index < pending_join.size()) pending_join[index] = 0;
+	}
+
+	inline std::uint64_t now_ms()
+	{
+		return std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
+	inline void refresh_guests(const bindings& slots)
+	{
+		clear_joins();
+		for (unsigned i = 1; i < slots.size(); ++i)
+			guests[i] = slots[i] == active.load() ? 0 : slots[i];
+	}
+
+	inline void begin(const bindings& slots)
+	{
+		active = slots[0];
+		writes = reads = selections = 0;
+		last_write = last_read = last_selected = 0;
+		{
+			std::lock_guard lock(activity_mutex);
+			session_activity.clear();
+		}
+		refresh_guests(slots);
+	}
+
+	inline void record_save(id user)
+	{
+		last_write = user;
+		++writes;
+		note(user, &activity::writes);
+	}
+	inline void record_load(id user)
+	{
+		last_read = user;
+		++reads;
+		note(user, &activity::reads);
+	}
+	inline void record_selection(id user)
+	{
+		if (!user) return;
+		last_selected = user;
+		++selections;
+		note(user, &activity::selections);
+	}
+
+	inline std::string state_root(const std::string& base, id user)
+	{
+		// Preserve pre-profile save states at the old path for the original user.
+		return user == 1 ? base : base + "profiles/" + folder(user) + "/";
+	}
+
+	inline void start_pressed(unsigned index, std::uint64_t now)
+	{
+		if (index < pending_join.size()) pending_join[index] = now + 1;
+	}
+
+	template <typename List>
+	id preferred(id requested, const List& allowed, std::uint64_t now)
+	{
+		id suggestion = 0;
+		unsigned recent = 0;
+		for (unsigned port = 0; port < pending_join.size(); ++port)
+		{
+			const auto stamp = pending_join[port].exchange(0);
+			if (!stamp || stamp - 1 > now || now - (stamp - 1) > 8000) continue;
+			// A title does not expose which controller requested this
+			// picker. Two simultaneous presses are ambiguous, including P1.
+			++recent;
+			if (!port) continue;
+			const id user = guests[port].load();
+			if (user && user != active && std::find(allowed.begin(), allowed.end(), user) != allowed.end())
+				suggestion = user;
+		}
+		// Never override a specific focus supplied by the game, or auto
+		// suggest one friend when another could have requested the dialog.
+		return recent == 1 && suggestion && (!requested || requested == UINT32_MAX) ? suggestion : requested;
+	}
+}

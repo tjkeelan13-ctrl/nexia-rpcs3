@@ -9,6 +9,9 @@
 #include "../Common/texture_cache.h"
 #include "../Common/tiled_dma_copy.hpp"
 #include "../Utils/image_utils.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_inputs.h"
+#endif
 
 #include <memory>
 #include <vector>
@@ -40,6 +43,11 @@ namespace vk
 
 		// DMA relevant data
 		std::unique_ptr<vk::event> dma_fence;
+#ifdef RPCS3_UWP
+		bool wait_for_dma_readback();
+		u32 m_tile_dma_start = 0;
+		u32 m_tile_dma_length = 0;
+#endif
 		vk::render_device* m_device = nullptr;
 		vk::viewable_image* vram_texture = nullptr;
 
@@ -107,7 +115,7 @@ namespace vk
 
 			if (surface->is_depth_surface())
 			{
-				gcm_format = (surface->get_surface_depth_format() != rsx::surface_depth_format::z16) ? CELL_GCM_TEXTURE_DEPTH16 : CELL_GCM_TEXTURE_DEPTH24_D8;
+				gcm_format = (surface->get_surface_depth_format() == rsx::surface_depth_format::z16) ? CELL_GCM_TEXTURE_DEPTH16 : CELL_GCM_TEXTURE_DEPTH24_D8;
 				swap_bytes = true;
 			}
 			else
@@ -300,8 +308,12 @@ namespace vk
 		{
 			AUDIT(synchronized);
 
-			// Synchronize, reset dma_fence after waiting
+#ifdef RPCS3_UWP
+			// Never copy a partially written staging range into guest memory.
+			if (!wait_for_dma_readback()) return;
+#else
 			vk::wait_for_event(dma_fence.get(), GENERAL_WAIT_TIMEOUT);
+#endif
 
 			// Calculate smallest range to flush - for framebuffers, the raster region is enough
 			const auto range = (context == rsx::texture_upload_context::framebuffer_storage) ? get_section_range() : get_confirmed_range();
@@ -315,7 +327,13 @@ namespace vk
 				flush_length = std::min(max_content_size, available_tile_size);
 			}
 
-			vk::flush_dma(range.start, flush_length);
+#ifdef RPCS3_UWP
+			// Use the actual preloaded range, including both partial banks.
+			if (m_tile_dma_length)
+				vk::flush_dma(m_tile_dma_start, m_tile_dma_length);
+			else
+#endif
+				vk::flush_dma(range.start, flush_length);
 
 #if DEBUG_DMA_TILING
 			// Are we a tiled region?
@@ -363,6 +381,10 @@ namespace vk
 					rsx_log.error("Unexpected swizzled texture format 0x%x", gcm_format);
 				}
 			}
+#ifdef RPCS3_UWP
+			if (context == rsx::texture_upload_context::framebuffer_storage)
+				uwp_rsx::inputs.complete(range.start, range.length(), rsx_pitch);
+#endif
 		}
 
 		void* map_synchronized(u32, u32)
@@ -452,6 +474,10 @@ namespace vk
 		vk::memory_type_mapping m_memory_types;
 		vk::gpu_formats_support m_formats_support;
 		VkQueue m_submit_queue;
+#ifdef RPCS3_UWP
+		// A timed-out submit can still own its fence until device teardown.
+		std::unique_ptr<vk::fence> m_failed_dma_fence;
+#endif
 		vk::data_heap* m_texture_upload_heap;
 
 		// Stuff that has been dereferenced by the GPU goes into these

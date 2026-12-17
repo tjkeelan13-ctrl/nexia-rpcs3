@@ -5,6 +5,9 @@
 #include "sync.h"
 
 #include <span>
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_descriptor_reuse.h"
+#endif
 
 namespace vk
 {
@@ -72,7 +75,11 @@ namespace vk
 		VkCommandBuffer commands = nullptr;
 
 		// State cache
+#ifdef RPCS3_UWP
+		mutable std::array<uwp_descriptors::bound_sets<VkPipelineLayout, VkDescriptorSet>, 2> m_bound_descriptor_sets{};
+#else
 		mutable std::array<VkDescriptorSet, 2> m_bound_descriptor_sets {{ VK_NULL_HANDLE }};
+#endif
 		mutable std::array<VkPipeline, 2> m_bound_pipelines{{ VK_NULL_HANDLE }};
 
 		void clear_state_cache();
@@ -96,6 +103,10 @@ namespace vk
 			cb_reload_dynamic_state   = 0x40
 		};
 		u32 flags = 0;
+#ifdef RPCS3_UWP
+		// A VkCommandBuffer handle is recycled between submissions.
+		u64 uwp_recording_id = 0;
+#endif
 
 	public:
 		command_buffer() = default;

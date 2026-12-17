@@ -33,6 +33,22 @@ namespace vk
 		change_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 	}
 
+#ifdef RPCS3_UWP
+	void swapchain_image_RPCS3::read_surface(command_buffer& cmd, image& source)
+	{
+		// Same buffer, row layout, submit and completion fence as do_dma_transfer.
+		// The unused swapchain image remains in its original layout.
+		VkBufferImageCopy region{};
+		region.bufferRowLength = m_width;
+		region.bufferImageHeight = m_height;
+		region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+		region.imageExtent = { m_width, m_height, 1 };
+		source.push_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		vkCmdCopyImageToBuffer(cmd, source.value, source.current_layout, m_dma_buffer->value, 1, &region);
+		source.pop_layout(cmd);
+	}
+#endif
+
 	u32 swapchain_image_RPCS3::get_required_memory_size() const
 	{
 		return m_width * m_height * 4;

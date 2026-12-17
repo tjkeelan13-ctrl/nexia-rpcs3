@@ -1,0 +1,203 @@
+#pragma once
+
+#include <atomic>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+// Hot paths only publish counters. A terminal callback can additionally
+// append one fixed classification to a handle prepared at launch.
+namespace uwp_diagnostics
+{
+	using counter = std::atomic<std::uint32_t>;
+	inline counter frames{}, main_loop{}, ui{}, presents{}, linked{}, compiled{}, waiting{}, compiling{}, rsx_pending{};
+	inline counter flags{}, gpu_error{};
+	inline counter fence_waits{}, flush_waits{}, native_failure{};
+
+	// Record progress on the thread doing the work. Reading a counter
+	// only after a late watchdog wake loses when the last change happened.
+	// All stamps are local monotonic milliseconds. Only relative ages leave
+	// the process. Each shell phase shares one atomic with its entry time.
+	using instant = std::uint64_t;
+	static_assert(std::atomic<instant>::is_always_lock_free);
+	using steady = std::chrono::steady_clock;
+	inline instant millis(steady::time_point time = steady::now())
+	{
+		return static_cast<instant>(std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count());
+	}
+
+	enum class shell_phase : unsigned { none, controller, frame_lock, acquire, waiting_frame, copy, present, idle };
+	struct heartbeat
+	{
+		std::atomic<instant> stamp{};
+		void beat(instant now = millis()) { stamp.store(now, std::memory_order_relaxed); }
+		instant read() const { return stamp.load(std::memory_order_relaxed); }
+	};
+	inline heartbeat frame_beat, main_beat, overlay_beat, present_beat, shell_beat;
+	// Last observed command milestone, independent of completed flips.
+	enum class render_phase : unsigned { none, geometry, upload, flip, pipelines, submit, flush, present, returned,
+		advance, trim, next_buffer, recording, sync, cache_end, cleanup };
+	inline heartbeat render_beat, burst_beat;
+	inline counter live_draws{}, live_upload{}, save_delays{}, vk_failure{};
+	inline void render(render_phase phase, unsigned draws, unsigned bytes, instant now = millis())
+	{
+		live_draws.store(draws, std::memory_order_relaxed);
+		live_upload.store(bytes, std::memory_order_relaxed);
+		render_beat.stamp.store((now << 4) | static_cast<unsigned>(phase), std::memory_order_release);
+	}
+
+	inline bool allow_snapshot(unsigned count, unsigned& deferrals, instant now, instant frame, instant burst)
+	{
+		// No live snapshot if frame delivery stopped. Bound the extra
+		// deferrals during continuous progress. Final save is independent.
+		if (!count || !frame || now < frame || now - frame > 400) return false;
+		if (deferrals < 2 && (count < 120 || (burst && (burst > now || now - burst < 2000))))
+		{
+			++deferrals;
+			return false;
+		}
+		deferrals = 0;
+		return true;
+	}
+
+	inline void enter_shell(shell_phase phase, instant now = millis())
+	{
+		shell_beat.beat((now << 3) | static_cast<unsigned>(phase));
+	}
+
+	// A complete suspend and resume can fall between polls. The serial
+	// records repeated transitions, even after both flags have latched.
+	inline counter lifecycle{};
+	inline void lifecycle_edge(bool entering)
+	{
+		auto value = lifecycle.load(std::memory_order_relaxed);
+		while (!lifecycle.compare_exchange_weak(value, (value + 4u) | (entering ? 1u : 2u),
+			std::memory_order_release, std::memory_order_relaxed)) {}
+	}
+	// Low nibble is the current phase (0 idle). Generation bits above
+	// the phase are local only and must never be included in a report.
+	inline std::atomic<unsigned> saver_phase{};
+	// Independent of the Vulkan saver. Both phases fit in one byte
+	// in the numeric gap report. No thread names or addresses.
+	enum class exit_step : unsigned { running, confirmed, queued, dispatched, stopping, joining, joined,
+		final_queue, cleanup, objects, memory, jit, reset, callback, reports };
+	inline std::atomic<exit_step> shutdown_step{exit_step::running};
+	inline unsigned exit_status(unsigned saver)
+	{
+		return (saver & 15u) | (static_cast<unsigned>(shutdown_step.load(std::memory_order_relaxed)) << 4);
+	}
+	// Source checkpoints. Fixed file/operation enums and build-relative
+	// line numbers only. Each subsystem updates a separate cache line.
+	enum class lane : unsigned { draw, submit, main, display, audio, quit, cache, transfer };
+	enum class unit : unsigned { draw = 1, render, present, main, audio, system, pipeline, frontend, xaml, swapchain, texture };
+	struct alignas(64) marker { counter value{}; };
+	inline std::array<marker, 8> locations{};
+	inline counter join_index{}, rsx_phase{};
+	inline void at(lane where, unit file, unsigned op, unsigned line) noexcept
+	{
+		locations[static_cast<unsigned>(where)].value.store((static_cast<unsigned>(file) << 24) |
+			((op & 255u) << 16) | (line & 65535u), std::memory_order_relaxed);
+	}
+	inline void clear_sites() noexcept
+	{
+		for (auto& slot : locations) slot.value.store(0, std::memory_order_relaxed);
+		join_index = rsx_phase = 0;
+	}
+	using site_sample = std::array<std::uint32_t, 20>;
+	inline site_sample last_sites(const site_sample& previous) noexcept
+	{
+		site_sample now{};
+		for (unsigned i = 0; i < 8; ++i)
+		{
+			now[i] = locations[i].value.load(std::memory_order_relaxed);
+			now[i + 8] = previous[i];
+		}
+		now[16] = exit_status(saver_phase.load(std::memory_order_relaxed));
+		now[17] = join_index.load(std::memory_order_relaxed);
+		now[18] = rsx_phase.load(std::memory_order_relaxed);
+		now[19] = live_draws.load(std::memory_order_relaxed);
+		return now;
+	}
+
+	inline bool hold_monitor(bool pause, bool suspend, exit_step step)
+	{
+		return suspend || (pause && step == exit_step::running);
+	}
+
+	// The per-session rsx_queue_busy flag can outlast the actual retry.
+	inline counter event_retries{};
+	struct event_retry
+	{
+		event_retry() { event_retries.fetch_add(1, std::memory_order_relaxed); }
+		event_retry(const event_retry&) = delete;
+		~event_retry() { event_retries.fetch_sub(1, std::memory_order_relaxed); }
+	};
+	// For a local repair check only. Never included in a diagnostic report.
+	inline std::atomic<std::uint64_t> missing_roots{};
+	inline counter spu_cached{}, spu_built{}, spu_queued{}, spu_optimized{};
+	inline counter video_packets{}, video_decoded{}, video_output{}, video_errors{};
+	inline std::atomic<bool> paused{}, suspended{};
+
+	enum fault : std::uint32_t
+	{
+		fatal = 1, device_lost = 2, memory_error = 4, ppu = 8, graphics = 16,
+		stop_timeout = 32, frame_gap = 64, resumed = 128, heap_error = 256, spu = 512, link_error = 1024,
+		rsx_queue_busy = 2048, certificate_abort = 4096, guest_access = 8192
+	};
+
+	// Stable VkResult classes for wait/present, including positive
+	// timeouts. A timeout alone does not prove a device loss or fatal.
+	inline void present_error(int result)
+	{
+		const unsigned code = result == 2 ? 1 : result == -1 ? 2 : result == -2 ? 3 : result == -4 ? 4 : 5;
+		if (code == 4) flags.fetch_or(device_lost | graphics, std::memory_order_relaxed);
+		else if (code == 2 || code == 3) flags.fetch_or(memory_error | graphics, std::memory_order_relaxed);
+		unsigned prior = vk_failure.load(std::memory_order_relaxed);
+		while (prior != 4 && (!prior || prior == 1 || prior == 5 || code == 4))
+			if (vk_failure.compare_exchange_weak(prior, code, std::memory_order_relaxed)) break;
+	}
+
+	// Non-fatal context, accumulated for the current boot. No certificate
+	// names, contents, addresses, error strings or game IDs are recorded.
+	enum certificate_context : std::uint32_t
+	{
+		cert_sized = 1u << 14, cert_copied = 1u << 15, cert_empty = 1u << 16, cert_missing = 1u << 17,
+		cert_io = 1u << 18, cert_no_buffer = 1u << 19, cert_short = 1u << 20, cert_address = 1u << 21
+	};
+	constexpr std::uint32_t certificate_mask = 0xffu << 14;
+	constexpr std::uint32_t report_mask = 0x7fff'ffffu;
+
+	// The server treats repeated incident IDs as one event. The two send
+	// paths must still never race one another to read or delete a slot.
+	inline constexpr bool priority_report(std::string_view body) noexcept
+	{
+		return body.starts_with("3|") || body.starts_with("4|");
+	}
+
+	// The exception filter stores a fixed category and its recovery marker
+	// before notifying the existing monitor. No wait or allocation here.
+	void wake_fatal_monitor() noexcept;
+
+	struct progress
+	{
+		std::uint32_t pdone{}, ptotal{}, fdone{}, ftotal{}, used_mib{}, limit_mib{};
+	};
+
+	struct rotated_logs { bool core{}, mesa{}, heap{}; };
+	void initialize(std::string local, std::string config, rotated_logs rotated, progress (*probe)());
+	void begin();
+	void running();
+	void stop();
+	void signal_fatal(std::string_view channel, std::string_view message, std::string_view prefix = {});
+	bool paired();
+	// Call only after a completed test, outside the render/audio locks.
+	bool queue_guest_trace(const std::string& csv);
+	// The core log has just been flushed and the game has stopped.
+	void queue_exit_log();
+	std::string pair(std::string code);
+	void disconnect();
+	void retry();
+	std::string status();
+}
