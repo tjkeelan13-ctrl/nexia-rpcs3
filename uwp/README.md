@@ -1183,3 +1183,11 @@ For a console comparison, revisit the pod after the first load, then quit the ga
 - Dense scenes reuse recently matched descriptor sets and spread the existing two early submissions over more of the frame. Background pipeline saves defer during recent upload bursts or stalled frame delivery. Final saves are unchanged.
 - When every polled audio writer is missing and a graphics signal is pending, the first hold is limited to 24 ms. Existing shorter limits still win. Partial refills retain their usual protection.
 - Retest speech and level entrances in LittleBigPlanet, the scoreboard video and post-tutorial cutscene in LittleBigPlanet 2, and the intro through the first playable streets in inFamous. The GPU overlay estimates RSX thread activity. Physical GPU headroom and console frame rates still require measurement.
+
+## Xbox beta 1.4.0.2
+
+- Paired incident reports include the last instrumented operation and its source line across eight parts of the emulator, alongside the previous poll. Use the matching release tag to interpret line numbers. These are observations before calls, not stack traces. An interrupted session alone cannot prove a fatal error.
+- Quit now wakes the watchdog and retains recovery data when leaving the pause menu. Checkpoints distinguish shutdown stages and the current worker join number. A normal pause or suspension still suppresses freeze detection. Background pipeline snapshots stop starting once Quit is confirmed.
+- An initial mixed scene can submit 8 MiB of fresh uploads after 256 draws at an eligible boundary. Small useful batches can start earlier while the guest waits for a signal. The signal is still required.
+- Large, already late scenes can submit a third geometry batch under the existing safety checks. The inbox counts these submissions and samples graphics binding and program setup costs. No title checks, resolution changes or frame cap changes.
+- Test level entrances and speech in LittleBigPlanet, the post-tutorial transition in LittleBigPlanet 2, and the first streets and Quit in inFamous. If Xbox returns to the dashboard, relaunch once to recover any pending reports.

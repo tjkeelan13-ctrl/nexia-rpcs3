@@ -1148,6 +1148,9 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	}
 
 	// Programs data is dependent on vertex state
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 6, __LINE__ + 2);
+#endif
 	auto upload_info = upload_vertex_data();
 	if (!upload_info.vertex_draw_count)
 	{
@@ -1211,6 +1214,9 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	}
 
 	// Update vertex fetch parameters
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 7, __LINE__ + 2);
+#endif
 	update_vertex_env(sub_index, upload_info);
 
 	if (update_descriptors)
@@ -1268,9 +1274,23 @@ void VKGSRender::emit_geometry(u32 sub_index)
 
 	// Bind both pipe and descriptors in one go
 	// FIXME: We only need to rebind the pipeline when reload state is set. Flags?
+#ifdef RPCS3_UWP
+	// Sample a small fraction of the draw stream for binding cost.
+	const bool sample_binding = (m_uwp_graphics.current.geometry_draws & 127u) == 0;
+	const auto bind_begin = sample_binding ? get_system_time() : 0;
+	uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 8, __LINE__ + 2);
+#endif
 	m_program->bind(*m_current_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
 
 #ifdef RPCS3_UWP
+	if (sample_binding)
+	{
+		auto& stats = m_uwp_graphics.current;
+		const auto elapsed = get_system_time() - bind_begin;
+		++stats.bind_samples;
+		stats.bind_total += elapsed;
+		if (elapsed > stats.bind_peak) stats.bind_peak = elapsed;
+	}
 	// A pool recovery can replace the recording even on the same handle.
 	if (recording != m_current_command_buffer->uwp_recording_id)
 	{
@@ -1285,6 +1305,9 @@ void VKGSRender::emit_geometry(u32 sub_index)
 #endif
 	if (first_draw || pass_changed)
 	{
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 9, __LINE__ + 2);
+#endif
 		update_draw_state();
 #ifdef RPCS3_UWP
 		// Avoid a second renderpass map lookup when the first one already
@@ -1318,6 +1341,9 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	// One guest clause can expand into several ranges and instances.
 	// Measure emitted ranges, including those grouped by VK_EXT_multi_draw.
 	uwp_draw::geometry_work emitted;
+#endif
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 10, __LINE__ + 2);
 #endif
 	if (!upload_info.index_info)
 	{
@@ -1479,6 +1505,11 @@ bool VKGSRender::end_draw()
 	// Groups changed since the last executed draw. Loading an interpreter program adds both programs.
 	m_interpreter_state = m_ctx->draw_state.dirty;
 
+#ifdef RPCS3_UWP
+	const bool sample_program = (m_uwp_graphics.current.draws & 127u) == 0;
+	const auto program_begin = sample_program ? get_system_time() : 0;
+	uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 1, __LINE__ + 2);
+#endif
 	if (!load_program())
 	{
 		// Program is not ready, skip drawing this
@@ -1491,8 +1522,17 @@ bool VKGSRender::end_draw()
 	}
 
 	// Load program execution environment
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 2, __LINE__ + 2);
+#endif
 	load_program_env();
-#ifndef RPCS3_UWP
+#ifdef RPCS3_UWP
+	if (sample_program)
+	{
+		const auto elapsed = get_system_time() - program_begin;
+		if (elapsed > m_uwp_graphics.current.program_peak) m_uwp_graphics.current.program_peak = elapsed;
+	}
+#else
 	// Xbox accounts for this and the following barriers together.
 	m_ctx->stats.setup_time += m_profiler.duration();
 #endif
@@ -1500,6 +1540,9 @@ bool VKGSRender::end_draw()
 	// Apply write memory barriers
 	if (auto ds = std::get<1>(res()->surface_cache.m_bound_depth_stencil))
 	{
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 3, __LINE__ + 2);
+#endif
 		ds->write_barrier(*m_current_command_buffer);
 
 		if (m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::depth_cyclic_barrier) &&
@@ -1519,6 +1562,9 @@ bool VKGSRender::end_draw()
 	{
 		if (auto surface = std::get<1>(rtt))
 		{
+#ifdef RPCS3_UWP
+			uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 4, __LINE__ + 2);
+#endif
 			surface->write_barrier(*m_current_command_buffer);
 		}
 	}
@@ -1537,6 +1583,9 @@ bool VKGSRender::end_draw()
 			RSX(m_ctx)->core().refresh_program_state();
 		}
 
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 5, __LINE__ + 2);
+#endif
 		const bool out_of_memory = m_shader_interpreter.is_interpreter(m_program)
 			? bind_interpreter_texture_env()
 			: bind_texture_env();
@@ -1595,8 +1644,12 @@ bool VKGSRender::end_draw()
 		m_current_command_buffer->flags &= ~(vk::command_buffer::cb_has_conditional_render);
 	}
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 11, __LINE__ + 2);
+#endif
 	res()->surface_cache.on_write(m_ctx->fb.layout.color_write_enabled, m_ctx->fb.layout.zeta_write_enabled);
 #ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 12, __LINE__ + 1);
 	m_uwp_graphics.drew([] { return get_system_time(); });
 #endif
 

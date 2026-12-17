@@ -100,7 +100,7 @@ namespace uwp_draw
 		}
 
 		// A sustained high-geometry pass can end before draw 2048.
-		// Start its first chunk earlier, never add a third split. Units
+		// Start its first chunk earlier. Units
 		// and draws must both come from this command recording.
 		template<typename Frame>
 		bool front_loaded(const Frame& frame, unsigned dense_frames, unsigned late) const
@@ -110,19 +110,27 @@ namespace uwp_draw
 		}
 
 		// The usual target-change budget cannot start GPU work during
-		// a long pass. Allow at most two additional submissions in dense
-		// scenes that were already late, or an exceptional single batch.
+		// a long pass. Keep the normal two-split policy and reserve a
+		// third opportunity for sustained, late, very large recordings.
 		// Always recheck the actual recording after texture/DMA flushes.
 		template<typename Frame>
 		bool ready(const Frame& frame, unsigned dense_frames, unsigned late, unsigned prior = 0) const
 		{
 			constexpr std::uint64_t large = 4u << 20;
+			if (feedback || frame.dense_splits >= 3) return false;
+			if (frame.dense_splits == 2)
+			{
+				// Avoid leaving 6k–14k draws until the flip. Require both
+				// a large frame AND fresh work since the last submission.
+				return dense_frames >= 2 && late && prior >= 10'240 &&
+					frame.geometry_draws >= 8'192 && draws >= 3'072 && units >= (512u << 10);
+			}
 			if (front_loaded(frame, dense_frames, late)) return true;
 			// Space the second submission out on sustained very dense
 			// frames. Preserve the early kick and absolute work limit.
 			const auto target = frame.dense_splits && dense_frames >= 2 && prior >= 8192
 				? (prior >= 12288 ? 4096u : prior / 3) : 2048u;
-			if ((draws < target && units < large) || feedback || frame.dense_splits >= 2) return false;
+			if (draws < target && units < large) return false;
 			if (draws >= 8192 || units >= 4 * large) return true;
 			return late && (dense_frames >= 2 || units >= large);
 		}

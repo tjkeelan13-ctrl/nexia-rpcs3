@@ -735,6 +735,7 @@ namespace uwp_diagnostics
 			number seen = 0, base = 0, built = 0, loaded = 0, last_write = 0, last_gameplay = 0;
 			bool tracking = false, held = false;
 			poll_activity baseline{};
+			site_sample sites{};
 			auto start = clock_type::now();
 			detector d;
 			poll_timer timer;
@@ -773,8 +774,14 @@ namespace uwp_diagnostics
 					d = crash ? detector{} : detector(observe(base, built, loaded));
 				}
 				if (!tracking || d.failed) continue;
-				const bool hold = paused || suspended;
+				const auto step = shutdown_step.load(std::memory_order_relaxed);
+				const bool quitting = step != exit_step::running;
+				const bool hold = hold_monitor(paused, suspended, step);
+				const auto previous_exit = sites[16] >> 4;
 				auto current = observe(base, built, loaded, crash ? &d.last.work : nullptr);
+				sites = last_sites(first ? site_sample{} : sites);
+				const bool exit_changed = quitting && previous_exit != (sites[16] >> 4);
+				const auto trace = enabled ? &sites : nullptr;
 				timer.mark(poll_stage::probe);
 				current.finish_poll(timer, first || hold || held);
 				const auto elapsed = static_cast<number>(std::chrono::duration_cast<std::chrono::seconds>(timer.cursor - start).count());
@@ -783,6 +790,12 @@ namespace uwp_diagnostics
 				const bool video_started = !d.last.packets && current.packets;
 				const bool error_seen = d.last.errors != current.errors;
 				const auto kind = d.tick(elapsed, current, hold || held, crash);
+				// Quit may hang before the periodic uploader gets another turn.
+				if (exit_changed && !hold && !crash && enabled)
+				{
+					const auto body = encode(event::interrupted, active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d, trace);
+					if (valid(body) && save(marker, body)) last_write = elapsed;
+				}
 				const bool late = current.poll_seconds >= 2 && !transition && !first && !hold && !held;
 				if (enabled && !hold)
 				{
@@ -793,7 +806,7 @@ namespace uwp_diagnostics
 						// may get just this one poll after a long scheduling gap.
 						if (!crash)
 						{
-							const auto body = encode(event::interrupted, active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d);
+							const auto body = encode(event::interrupted, active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d, trace);
 							if (valid(body) && save(marker, body)) last_write = elapsed;
 						}
 						uwp_gameplay::reports.monitor_gap(sampled.difference(baseline, current.stamps));
@@ -807,7 +820,6 @@ namespace uwp_diagnostics
 					startup_snapshot();
 					// A confirmed Quit can itself stall while the emulator is
 					// paused. Continue sampling that transition, never suspension.
-					const bool quitting = shutdown_step.load(std::memory_order_relaxed) != exit_step::running;
 					const auto row = reports.tick(current, base + current.frame - reports.frame_base,
 						suspended || ((hold || held) && !quitting), flags.load());
 					if (!row.empty()) save_automatic(uwp_trace_upload::format::gap_v1, row);
@@ -820,9 +832,9 @@ namespace uwp_diagnostics
 					// The terminal report, boot counters and bounded log use the
 					// same launch ID. Nonterminal events keep independent IDs.
 					const auto id = active_id.empty() ? random_id() : active_id;
-					failure_saved = enqueue(encode(kind, id, RPCS3_XBOX_VERSION, flags, gpu_error, d));
+					failure_saved = enqueue(encode(kind, id, RPCS3_XBOX_VERSION, flags, gpu_error, d, trace));
 					if (!failure_saved)
-						save(marker, encode(event::interrupted, id, RPCS3_XBOX_VERSION, flags, gpu_error, d));
+						save(marker, encode(event::interrupted, id, RPCS3_XBOX_VERSION, flags, gpu_error, d, trace));
 					// Only after committing the urgent incident touch other
 					// queues. No HTTP or file activity on the failing thread.
 					if (enabled) queue_gameplay(current.work);
@@ -839,7 +851,7 @@ namespace uwp_diagnostics
 					continue;
 				}
 				if (kind != event::none)
-					enqueue(encode(kind, random_id(), RPCS3_XBOX_VERSION, flags, gpu_error, d));
+					enqueue(encode(kind, random_id(), RPCS3_XBOX_VERSION, flags, gpu_error, d, trace));
 				// A hard kill following a reported stall is a separate incident.
 				if (hold)
 				{
@@ -851,10 +863,10 @@ namespace uwp_diagnostics
 				const bool busy = current.busy || current.gated || current.pending || d.current[2] >= 2;
 				// Continue fast samples during loading and high memory use.
 				timer.mark(poll_stage::other);
-				if (first || changed || transition || (current.poll_seconds && last_write != elapsed) || video_started || error_seen || kind == event::recovery ||
-					elapsed - last_write >= (elapsed <= 180 || pressure || busy ? 1u : 5u))
+				if (first || (changed && !exit_changed) || (quitting && elapsed != last_write) || transition || (current.poll_seconds && last_write != elapsed) || video_started || error_seen || kind == event::recovery ||
+					elapsed - last_write >= (elapsed <= 180 || pressure || busy ? 1u : 2u))
 				{
-					const auto body = encode(event::interrupted, active_id.empty() ? random_id() : active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d);
+					const auto body = encode(event::interrupted, active_id.empty() ? random_id() : active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d, trace);
 					if (valid(body) && save(marker, body)) last_write = elapsed;
 				}
 				timer.mark(poll_stage::marker);
@@ -937,6 +949,7 @@ namespace uwp_diagnostics
 		}
 		uwp_spu::reset_startup_report();
 		shutdown_step = exit_step::running;
+		clear_sites();
 		reports.begin(active_id, millis(), frames.load());
 		uwp_work::scene_ready_us.store(0, std::memory_order_relaxed);
 		uwp_gameplay::reports.begin(reports.session, reports.boot);

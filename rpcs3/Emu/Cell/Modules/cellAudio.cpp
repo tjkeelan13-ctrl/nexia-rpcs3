@@ -1240,6 +1240,9 @@ void cell_audio_thread::operator()()
 	{
 		loop_count++;
 
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::audio, uwp_diagnostics::unit::audio, 34, __LINE__ + 2);
+#endif
 		const audio_backend_update update_req = m_update_configuration.observe();
 		if (update_req != audio_backend_update::NONE)
 		{
@@ -1885,13 +1888,22 @@ void cell_audio_thread::operator()()
 		}
 #endif
 		// Enqueue
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::audio, uwp_diagnostics::unit::audio, 35, __LINE__ + 2);
+#endif
 		ringbuffer->enqueue();
 
 		// Advance time
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::audio, uwp_diagnostics::unit::audio, 36, __LINE__ + 2);
+#endif
 		advance(timestamp, consumed);
 	}
 
 	// Destroy ringbuffer
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::audio, uwp_diagnostics::unit::audio, 37, __LINE__ + 2);
+#endif
 	ringbuffer.reset();
 
 	// Destroy the audio backend on this thread (the one that created it in cfg.reset()).

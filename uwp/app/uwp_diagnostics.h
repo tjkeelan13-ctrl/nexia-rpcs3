@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -87,6 +88,44 @@ namespace uwp_diagnostics
 	{
 		return (saver & 15u) | (static_cast<unsigned>(shutdown_step.load(std::memory_order_relaxed)) << 4);
 	}
+	// Source checkpoints. Fixed file/operation enums and build-relative
+	// line numbers only. Each subsystem updates a separate cache line.
+	enum class lane : unsigned { draw, submit, main, display, audio, quit, cache, transfer };
+	enum class unit : unsigned { draw = 1, render, present, main, audio, system, pipeline, frontend, xaml, swapchain, texture };
+	struct alignas(64) marker { counter value{}; };
+	inline std::array<marker, 8> locations{};
+	inline counter join_index{}, rsx_phase{};
+	inline void at(lane where, unit file, unsigned op, unsigned line) noexcept
+	{
+		locations[static_cast<unsigned>(where)].value.store((static_cast<unsigned>(file) << 24) |
+			((op & 255u) << 16) | (line & 65535u), std::memory_order_relaxed);
+	}
+	inline void clear_sites() noexcept
+	{
+		for (auto& slot : locations) slot.value.store(0, std::memory_order_relaxed);
+		join_index = rsx_phase = 0;
+	}
+	using site_sample = std::array<std::uint32_t, 20>;
+	inline site_sample last_sites(const site_sample& previous) noexcept
+	{
+		site_sample now{};
+		for (unsigned i = 0; i < 8; ++i)
+		{
+			now[i] = locations[i].value.load(std::memory_order_relaxed);
+			now[i + 8] = previous[i];
+		}
+		now[16] = exit_status(saver_phase.load(std::memory_order_relaxed));
+		now[17] = join_index.load(std::memory_order_relaxed);
+		now[18] = rsx_phase.load(std::memory_order_relaxed);
+		now[19] = live_draws.load(std::memory_order_relaxed);
+		return now;
+	}
+
+	inline bool hold_monitor(bool pause, bool suspend, exit_step step)
+	{
+		return suspend || (pause && step == exit_step::running);
+	}
+
 	// The per-session rsx_queue_busy flag can outlast the actual retry.
 	inline counter event_retries{};
 	struct event_retry

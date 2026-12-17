@@ -53,6 +53,7 @@ namespace vk
 				{
 					++waits;
 					uwp_rsx::activity waiting(uwp_rsx::readback_waits);
+					uwp_diagnostics::at(uwp_diagnostics::lane::transfer, uwp_diagnostics::unit::swapchain, 59, __LINE__ + 1);
 					return uwp_vk::recheck_timeout(vkWaitForFences(dev, 1, &m_fences[job.image], VK_TRUE, 1'000'000'000ull),
 						VK_NOT_READY, VK_TIMEOUT, [&] { return vkGetFenceStatus(dev, m_fences[job.image]); });
 				}, VK_TIMEOUT);
@@ -62,7 +63,9 @@ namespace vk
 				if (ready - start > 30'000)
 					uwp_graphics::slow_readback.store(true, std::memory_order_relaxed);
 				auto& buffer = swapchain_images[job.image].second;
+				uwp_diagnostics::at(uwp_diagnostics::lane::transfer, uwp_diagnostics::unit::swapchain, 60, __LINE__ + 1);
 				uwp_present_frame(buffer->get_pixels(), job.width, job.height, ready - start, job.source);
+				uwp_diagnostics::at(uwp_diagnostics::lane::transfer, uwp_diagnostics::unit::swapchain, 61, __LINE__ + 1);
 				buffer->free_pixels();
 				const u64 end = get_system_time();
 				g_uwp_present_wait_us += ready - start;
@@ -73,6 +76,7 @@ namespace vk
 			{
 				// A failed readback can outlive the final call to present.
 				// Publish the fault here but leave recovery on the RSX thread.
+				uwp_diagnostics::present_error(static_cast<int>(status));
 				u32 bits = uwp_diagnostics::graphics;
 				if (status == VK_ERROR_DEVICE_LOST) bits |= uwp_diagnostics::device_lost;
 				if (status == VK_ERROR_OUT_OF_HOST_MEMORY || status == VK_ERROR_OUT_OF_DEVICE_MEMORY)
@@ -119,6 +123,7 @@ namespace vk
 		{
 			// Both resize and shutdown wait for device idle before destroy.
 			// Join before touching the fence list, buffers or device.
+			uwp_diagnostics::at(uwp_diagnostics::lane::transfer, uwp_diagnostics::unit::swapchain, 65, __LINE__ + 1);
 			m_copier.reset();
 			m_pending = -1;
 			for (VkFence f : m_fences)
@@ -184,9 +189,11 @@ namespace vk
 			VkResult submitted{};
 			{
 				uwp_rsx::activity submitting(uwp_rsx::queue_submits);
+				uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::swapchain, 62, __LINE__ + 1);
 				acquire_global_submit_lock();
 				submitted = dev.uwp_submits.issue([&]
 				{
+					uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::swapchain, 63, __LINE__ + 1);
 					return vkQueueSubmit(dev.get_graphics_queue(), 0, nullptr, m_fences[image]);
 				});
 				release_global_submit_lock();
@@ -197,6 +204,7 @@ namespace vk
 				return submitted;
 			}
 
+			uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::swapchain, 64, __LINE__ + 1);
 			if (const auto result = hand_over(image); result != VK_SUCCESS)
 			{
 				// A timeout still quarantines all pending images until the

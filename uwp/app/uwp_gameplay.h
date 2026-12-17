@@ -19,8 +19,8 @@ namespace uwp_gameplay
 	inline constexpr unsigned series = 156 + uwp_continuity::size;
 	inline constexpr unsigned scheduling = series + 6 * 4;
 	inline constexpr unsigned scene = scheduling + uwp_pacing::measure_count;
-	using row = std::array<word, scene + 209>;
-	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 465);
+	using row = std::array<word, scene + 217>;
+	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 473);
 	inline constexpr unsigned compatible_width = 365;
 	static_assert(11 * compatible_width + 80 <= 4096); // Guaranteed fallback even with all uint32 at maximum width.
 
@@ -309,6 +309,14 @@ namespace uwp_gameplay
 				data[414] = narrow(delta(b.submit, a.submit));
 				data[415] = narrow(time / 1000);
 			}
+			data[465] += g.dense_splits == 3;
+			data[466] += g.burst_splits;
+			data[467] += g.early_labels;
+			data[468] = narrow(wide{data[468]} + g.bind_samples);
+			data[469] = narrow(wide{data[469]} + g.bind_total);
+			data[470] = std::max(data[470], narrow(g.bind_peak));
+			data[471] = std::max(data[471], narrow(g.program_peak));
+			data[472] += g.geometry_draws >= 8192 && us > 34'000;
 			data[416] += g.stream_splits;
 			data[417] += g.early_dense;
 			if (us > 50'000)

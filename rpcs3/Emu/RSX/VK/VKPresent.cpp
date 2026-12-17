@@ -169,6 +169,9 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 	uwp_diagnostics::render(uwp_diagnostics::render_phase::flush, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
 #endif
 	// Partial CS flush
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 17, __LINE__ + 2);
+#endif
 	ctx->swap_command_buffer->flush();
 
 	if (!swapchain_unavailable)
@@ -201,6 +204,9 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 			m_uwp_graphics.current};
 		uwp_diagnostics::render(uwp_diagnostics::render_phase::present, m_uwp_graphics.current.geometry_draws,
 			m_uwp_graphics.current.host_upload_bytes);
+#endif
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 18, __LINE__ + 2);
 #endif
 		switch (VkResult error = m_swapchain->present(ctx->present_wait_semaphore, ctx->present_image))
 		{
@@ -239,6 +245,9 @@ void VKGSRender::advance_queued_frames()
 	uwp_diagnostics::render(uwp_diagnostics::render_phase::advance, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
 #endif
 	// Check all other frames for completion and clear resources
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 19, __LINE__ + 2);
+#endif
 	check_present_status();
 
 #ifdef RPCS3_UWP
@@ -256,6 +265,9 @@ void VKGSRender::advance_queued_frames()
 		// Texture cache is also double buffered to prevent use-after-free
 #ifdef RPCS3_UWP
 		uwp_diagnostics::render(uwp_diagnostics::render_phase::cache_end, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 20, __LINE__ + 2);
 #endif
 		resources->texture_cache.on_frame_end();
 	}
@@ -345,6 +357,9 @@ void VKGSRender::frame_context_cleanup(vk::frame_context_t *ctx)
 	uwp_diagnostics::render(uwp_diagnostics::render_phase::cleanup, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
 #endif
 	// Perform hard swap here
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 21, __LINE__ + 2);
+#endif
 	if (const auto result = ctx->swap_command_buffer->wait(FRAME_PRESENT_TIMEOUT); result != VK_SUCCESS)
 	{
 #ifdef RPCS3_UWP
@@ -614,6 +629,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		// keeps the original immediate reclamation behavior. Victim order
 		// can still protect imminent draws without reducing the trim.
 		const u32 batch = target ? 48 : (adjustable && normal > 512 ? 24 : 0);
+		uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 22, __LINE__ + 1);
 		const auto retired = m_prog_buffer->evict_idle_pipelines(target ? target : normal,
 			target ? 30'000'000 : 10'000'000, m_program, m_prev_program,
 			[](std::unique_ptr<vk::glsl::program>& prog) { vk::get_gc()->dispose(prog); }, batch,
@@ -1282,6 +1298,9 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	times.submits = static_cast<u32>(info.stats.submit_count);
 	times.vertex_requests = static_cast<u32>(info.stats.vertex_cache_request_count);
 	times.vertex_misses = static_cast<u32>(info.stats.vertex_cache_miss_count);
+#endif
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 23, __LINE__ + 2);
 #endif
 	queue_swap_request();
 

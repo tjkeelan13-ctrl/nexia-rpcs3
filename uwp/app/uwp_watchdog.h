@@ -458,7 +458,7 @@ namespace uwp_diagnostics
 		return s.size() == n && s.find_first_not_of("0123456789abcdef") == s.npos;
 	}
 
-	inline std::string encode(event kind, std::string_view id, std::string_view version, number bits, number gpu, const detector& d)
+	inline std::string encode(event kind, std::string_view id, std::string_view version, number bits, number gpu, const detector& d, const site_sample* sites = nullptr)
 	{
 		std::string result = std::to_string(number(kind)) + "|" + std::string(id) + "|" + std::string(version)
 			+ "|" + std::to_string(bits) + "|" + std::to_string(gpu) + "|";
@@ -493,6 +493,23 @@ namespace uwp_diagnostics
 		if (pending) append(peak);
 		append(d.checkpoint());
 		result.pop_back();
+		// Only extend the final sample. Even a maximum-width history
+		// fits after dropping the oldest row, without losing the fault.
+		if (sites)
+		{
+			const auto from = result.rfind('|') + 1;
+			for (const auto v : *sites)
+			{
+				result += ',';
+				result += std::to_string(v);
+			}
+			while (result.size() > 4096)
+			{
+				const auto sep = result.find(';', from);
+				if (sep == result.npos) break;
+				result.erase(from, sep - from + 1);
+			}
+		}
 		return result;
 	}
 
@@ -545,7 +562,7 @@ namespace uwp_diagnostics
 			uwp_gameplay::row counts{};
 			const auto width = std::count(s.begin(), s.end(), ',') + 1;
 			if (width != 30 && width != 42 && width != 60 && width != 78 && width != 92 &&
-				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != 256 && width != 288 && width != 320 && width != 360 && width != 365 && width != 402 && width != 433 && width != static_cast<int>(counts.size())) return false;
+				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != 256 && width != 288 && width != 320 && width != 360 && width != 365 && width != 402 && width != 433 && width != 465 && width != static_cast<int>(counts.size())) return false;
 			for (number j = 0; j < static_cast<number>(width); ++j)
 			{
 				const number max = j == 4 || j == 5 ? 1000 : j == 24 ? 250 : j == 25 || j == 30 || j == 55 ? 1 :
@@ -588,9 +605,9 @@ namespace uwp_diagnostics
 				counts[319] > counts[278] - counts[2])) return false;
 			if (width >= 360 && (counts[320] > counts[0] || counts[321] > counts[6] ||
 				counts[326] > counts[325] || counts[328] > counts[324] || counts[329] > 2 ||
-				counts[330] > 2 || counts[332] > 3 || counts[333] > counts[340] ||
+				counts[330] > (counts[465] ? 3u : 2u) || counts[332] > 3 || counts[333] > counts[340] ||
 				counts[334] > counts[342] || counts[335] > counts[258] || counts[336] > counts[93] ||
-				counts[341] > 4 || counts[343] > 4 || counts[344] > 2ull * counts[1] ||
+				counts[341] > 4 || counts[343] > 4 || counts[344] > 2ull * counts[1] + counts[465] ||
 				counts[345] > counts[72] || counts[346] > counts[1] || counts[347] < counts[331] ||
 				counts[348] < counts[325] || counts[349] < counts[326] || counts[349] > counts[348] ||
 				counts[356] > counts[357])) return false;
@@ -603,7 +620,10 @@ namespace uwp_diagnostics
 			if (width >= 433)
 				for (unsigned i = 424; i < 432; ++i)
 					if (counts[i] > counts[2]) return false;
-			if (width == 465 && (counts[433] > counts[1] || counts[434] > counts[433] || counts[435] > counts[434] ||
+			if (width == 473 && (counts[465] > counts[1] || counts[465] * 3ull > counts[344] ||
+				counts[466] > counts[377] || counts[467] > counts[1] || counts[470] > counts[469] ||
+				counts[472] > counts[1])) return false;
+			if (width >= 465 && (counts[433] > counts[1] || counts[434] > counts[433] || counts[435] > counts[434] ||
 				counts[436] > counts[1] || counts[437] > counts[1] || counts[440] > 5 || counts[441] > 16 ||
 				counts[441] > counts[1] || counts[443] > counts[442] || counts[453] > counts[443] ||
 				counts[454] > counts[444] || counts[455] > 15 || counts[459] > 255 || counts[460] > 15 ||
@@ -614,17 +634,21 @@ namespace uwp_diagnostics
 				counts[27] <= counts[2] && counts[28] <= counts[2] && counts[29] != 0 &&
 				(counts[29] != 5 || counts[0] >= 30'000);
 		}
-		// Preserve queued reports from earlier builds, with one consistent width per report.
 		const auto first = s.substr(0, s.find(';'));
-		const auto width = std::count(first.begin(), first.end(), ',') + 1;
-		if (width != 19 && width != 27) return false;
+		const auto base = std::count(first.begin(), first.end(), ',') + 1;
 		for (int i = 0; i < 13; ++i)
 		{
 			const bool last_row = s.find(';') == s.npos;
+			const auto width = last_row ? std::count(s.begin(), s.end(), ',') + 1 : base;
+			if (width != 19 && width != 27 && !(last_row && width == 47)) return false;
+			if (width != base && !(base == 27 && width == 47)) return false;
 			for (int j = 0; j < width; ++j)
 			{
 				const char sep = j + 1 < width ? ',' : last_row ? '\0' : ';';
-				if (!take(sep, j == 18 ? 1u : j == 17 ? 2u : UINT32_MAX)) return false;
+				number value{};
+				if (!take(sep, j == 18 ? 1u : j == 17 ? 2u : j == 43 ? 239u : j == 45 ? 255u : UINT32_MAX, &value)) return false;
+				if (j >= 27 && j < 43 && value && (!(value >> 24) || (value >> 24) > 11 ||
+					!(value & 0xffffu) || !(value & 0xff0000u))) return false;
 			}
 			if (last_row) return true;
 		}
@@ -699,7 +723,7 @@ namespace uwp_diagnostics
 			if (detail) extra |= spu;
 			const auto row = checkpoint.find_last_of("|;") + 1;
 			const auto last = std::string_view(checkpoint).substr(row);
-			if (std::count(last.begin(), last.end(), ',') == 26)
+			if (std::count(last.begin(), last.end(), ',') >= 26)
 			{
 				auto first = row;
 				for (int i = 0; i < 11; ++i) first = checkpoint.find(',', first) + 1;

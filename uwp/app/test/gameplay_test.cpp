@@ -640,7 +640,7 @@ int main()
 		assert(saved[397] == 15 && saved[398] == 4 && saved[399] == 14);
 		auto encode_short = [&](row r) { return encode_gameplay(id, "0.1.35.99", r); };
 		assert(valid(encode_short(saved)));
-		for (const auto& [key,value] : {std::pair{29, 2}, {378, 1}, {379, 32}, {381, 3}, {382, 2}, {385, 2}, {386, 2}, {395, 8}, {396, 32}, {401, 376}, {416, 1}, {417, 1}, {420, 751}, {421, 2}, {423, 1}, {426, 2}, {433, 3}, {440, 6}, {441, 17}, {455, 16}, {463, 8}, {464, 4}})
+		for (const auto& [key,value] : {std::pair{29, 2}, {378, 1}, {379, 32}, {381, 3}, {382, 2}, {385, 2}, {386, 2}, {395, 8}, {396, 32}, {401, 376}, {416, 1}, {417, 1}, {420, 751}, {421, 2}, {423, 1}, {426, 2}, {433, 3}, {440, 6}, {441, 17}, {455, 16}, {463, 8}, {464, 4}, {465, 1}, {466, 1}, {467, 3}, {470, 1}, {472, 3}})
 		{
 			auto invalid = saved;
 			invalid[key] = value;
@@ -660,7 +660,7 @@ int main()
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
 	assert(sync[317] == 2 && !sync[319]);
-	for (unsigned trailing : {32, 31, 37, 5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	for (unsigned trailing : {8, 32, 31, 37, 5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
 	{
 		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));

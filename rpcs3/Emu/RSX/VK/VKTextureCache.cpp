@@ -10,6 +10,7 @@
 #include "Emu/Cell/timers.hpp"
 #include "uwp/app/uwp_rsx_protection.h"
 #include "uwp/app/uwp_rsx_transfer.h"
+#include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_rsx_inputs.h"
 #include "uwp/app/uwp_scanout.h"
 #endif
@@ -487,6 +488,7 @@ namespace vk
 		const auto status = uwp_rsx::timed_dma(VK_TIMEOUT, [&]
 		{
 			uwp_rsx::activity waiting(uwp_rsx::dma_waits);
+			uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::texture, 66, __LINE__ + 1);
 			return vk::wait_for_event(dma_fence.get(), GENERAL_WAIT_TIMEOUT);
 		}, [&](unsigned n, VkResult result)
 		{
@@ -1588,6 +1590,7 @@ namespace vk
 			const auto status = uwp_rsx::timed_dma(VK_TIMEOUT, [&]
 			{
 				uwp_rsx::activity waiting(uwp_rsx::dma_waits);
+				uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::texture, 67, __LINE__ + 1);
 				return vk::wait_for_fence(submit_fence.get(), GENERAL_WAIT_TIMEOUT);
 			}, [](unsigned n, VkResult result)
 			{

@@ -1896,7 +1896,9 @@ namespace uwp_xaml
 			// The user confirmed "Stop game": drop the pause menu, stop the emulation.
 			void after_stop_chosen()
 			{
+				uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::xaml, 38, __LINE__ + 1);
 				uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::confirmed;
+				uwp_diagnostics::wake_fatal_monitor();
 				pause_open = false;
 				set_visible(pause_layer, false);
 				uwp_frontend::screen_close(); // a trophies / friends / save state list over it

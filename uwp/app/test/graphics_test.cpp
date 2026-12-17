@@ -1133,6 +1133,23 @@ static void test_upload_boundaries()
 	using point = scheduler::upload_point;
 	using type = scheduler::upload_type;
 	constexpr word limit = scheduler::large_upload;
+	{
+		scheduler first;
+		first.uploaded(3, limit / 2, type::plain);
+		first.pending = 255;
+		assert(!first.burst_ready());
+		first.pending = 256;
+		assert(first.burst_ready() && first.upload_ready());
+		assert(!first.at_closed_upload(3, point::after_clause, false, true));
+		assert(first.at_closed_upload(3, point::after_clause, false, false));
+		assert(first.current.burst_splits == 1 && first.current.large_splits == 1);
+		assert(!first.at_closed_upload(3, point::after_clause, false, false));
+		first.pending = 8;
+		assert(!first.at_label_wait(5332) && first.at_label_wait(5333));
+		assert(first.current.early_labels == 1 && first.current.batches == 2);
+		first.pending = 40;
+		assert(!first.at_label_wait(19000));
+	}
 	scheduler s;
 	const auto draw = [&](word count, us start)
 	{
@@ -1732,7 +1749,9 @@ int main()
 		record(383);
 		assert(!burst.at_mixed_boundary(1, 383));
 		record(1);
-		assert(!burst.active() && !burst.upload_ready(true) && burst.mixed_candidate());
+		assert(!burst.active() && burst.upload_ready(true) && burst.mixed_candidate());
+		assert(burst.burst_ready() && !burst.stream_ready());
+		assert(!burst.at_closed_upload(1, scheduler::upload_point::after_clause, false, true));
 		assert(!burst.at_mixed_boundary(0, 384) && !burst.at_mixed_boundary(2, 384));
 		assert(!burst.at_mixed_boundary(1, 95));
 		assert(burst.at_mixed_boundary(1, 96));

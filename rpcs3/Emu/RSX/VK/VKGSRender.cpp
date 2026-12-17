@@ -1997,6 +1997,9 @@ void VKGSRender::flush_command_queue(bool hard_sync, bool do_not_switch)
 	if (hard_sync)
 	{
 		// wait for the latest instruction to execute
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::render, 15, __LINE__ + 2);
+#endif
 		m_current_command_buffer->reset();
 
 		// Clear all command buffer statuses
@@ -2110,6 +2113,7 @@ void VKGSRender::uwp_note_upload(const vk::command_buffer& cmd, u32 bytes, uwp_g
 	if (const auto renderer = rsx::get_current_renderer();
 		renderer && renderer->is_current_thread() && m_current_command_buffer == &cmd)
 	{
+		uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::render, 16, __LINE__ + 1);
 		m_uwp_graphics.uploaded(cmd.uwp_recording_id, bytes, type);
 		if (bytes >= (512u << 10))
 			uwp_diagnostics::render(uwp_diagnostics::render_phase::upload,
@@ -3067,6 +3071,9 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore 
 		m_host_dma_ctrl->host_ctx()->on_label_release();
 	}
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::render, 13, __LINE__ + 2);
+#endif
 	m_current_command_buffer->end();
 	m_current_command_buffer->tag();
 
@@ -3101,6 +3108,9 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore 
 		primary_submit_info.queue_signal(signal_semaphore);
 	}
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::render, 14, __LINE__ + 2);
+#endif
 	m_current_command_buffer->submit(primary_submit_info, force_flush);
 #ifdef RPCS3_UWP
 	m_uwp_graphics.submitted();

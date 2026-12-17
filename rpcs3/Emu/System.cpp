@@ -3430,6 +3430,9 @@ void Emulator::GracefulShutdown(bool allow_autoexit, bool async_op, bool savesta
 		sys_log.notice("Requesting game to exit...");
 	}
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 41, __LINE__ + 2);
+#endif
 	if (force_termination || !sysutil_send_system_cmd(0x0101 /* CELL_SYSUTIL_REQUEST_EXITGAME */, 0))
 	{
 		if (!force_termination)
@@ -3758,6 +3761,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 	rpcs3::utils::configure_logs(true);
 
 #ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 43, __LINE__ + 1);
 	uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::stopping;
 #endif
 	sys_log.notice("Stopping emulator...");
@@ -3879,18 +3883,25 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 
 #ifdef RPCS3_UWP
 		uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::joining;
+		uwp_diagnostics::join_index = 0;
 #endif
 		// Join threads
 		for (const auto& [type, data] : *g_fxo)
 		{
 			if (type.thread_op)
 			{
+#ifdef RPCS3_UWP
+				uwp_diagnostics::join_index.fetch_add(1, std::memory_order_relaxed);
+				uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 42, __LINE__ + 2);
+#endif
 				type.thread_op(data, thread_state::finished);
 			}
 		}
 
 #ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 44, __LINE__ + 1);
 		uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::joined;
+		uwp_diagnostics::join_index = 0;
 #endif
 		for (const auto& spu : save_stage.paused_spus)
 		{
@@ -4329,12 +4340,14 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 		set_progress_message("Resetting Objects");
 
 #ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 45, __LINE__ + 1);
 		uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::final_queue;
 #endif
 		// Final termination from main thread (move the last ownership of join thread in order to destroy it)
 		CallFromMainThread([join_thread = std::move(join_thread), reset_emu_state, verbose_message, stop_watchdog, init_mtx, allow_autoexit, return_to_big_picture_mode, this]()
 		{
 #ifdef RPCS3_UWP
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 46, __LINE__ + 1);
 			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::cleanup;
 #endif
 			cpu_thread::cleanup();
@@ -4342,6 +4355,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			lv2_obj::cleanup();
 
 #ifdef RPCS3_UWP
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 47, __LINE__ + 1);
 			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::objects;
 #endif
 			g_fxo->reset();
@@ -4349,6 +4363,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			sys_log.notice("Objects cleared...");
 
 #ifdef RPCS3_UWP
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 48, __LINE__ + 1);
 			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::memory;
 #endif
 			vm::close();
@@ -4357,6 +4372,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			static_cast<void>(init_mtx->reset());
 
 #ifdef RPCS3_UWP
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 49, __LINE__ + 1);
 			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::jit;
 #endif
 			jit_runtime::finalize();
@@ -4390,6 +4406,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			m_stop_ctr.notify_all();
 
 #ifdef RPCS3_UWP
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 50, __LINE__ + 1);
 			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::reset;
 #endif
 			// Boot arg cleanup (preserved in the case restarting)
@@ -4417,6 +4434,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			}
 
 #ifdef RPCS3_UWP
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 51, __LINE__ + 1);
 			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::callback;
 #endif
 			g_emu_callbacks.on_stop();

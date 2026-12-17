@@ -979,6 +979,7 @@ namespace
 				sys_log.notice("UWP RSX: immediate read-only protections=%u overlapping flushes=%u masks=%u other rewrites=%u",
 					watches.immediate.load(), watches.conflicts.load(), watches.masks.load(), watches.rewrites.load());
 			}
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::main, 52, __LINE__ + 1);
 			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::reports;
 			// Finish telemetry before retiring the last frame and its trace.
 			uwp_pacing::end_session();
@@ -1207,6 +1208,7 @@ namespace
 			logs::listener::add(&s_fatal_listener);
 			uwp_diagnostics::initialize(g_local_dir, g_android_config_dir, rotated, []() -> uwp_diagnostics::progress
 			{
+				uwp_diagnostics::rsx_phase = (rsx::g_uwp_rsx_where.observe() >> 16) & 255u;
 				UINT64 limit = 0;
 				const UINT64 usage = get_app_memory_usage(&limit);
 				return {static_cast<u32>(g_progr_pdone), static_cast<u32>(g_progr_ptotal),
@@ -1525,15 +1527,20 @@ namespace
 			{
 				uwp_diagnostics::main_beat.beat();
 				++uwp_diagnostics::main_loop;
+				uwp_diagnostics::at(uwp_diagnostics::lane::main, uwp_diagnostics::unit::main, 24, __LINE__ + 1);
 				run_main_thread_queue();
+				uwp_diagnostics::at(uwp_diagnostics::lane::main, uwp_diagnostics::unit::main, 25, __LINE__ + 1);
 				Sleep(10);
 				run_autotest();
+				uwp_diagnostics::at(uwp_diagnostics::lane::main, uwp_diagnostics::unit::main, 26, __LINE__ + 1);
 				start_background_precompile(ticks);
 				if (ticks % 20 == 0) flush_completed_trace();
 
 				if (g_state == shell_state::booting || g_state == shell_state::running)
 				{
+					uwp_diagnostics::at(uwp_diagnostics::lane::main, uwp_diagnostics::unit::main, 27, __LINE__ + 1);
 					watch_app_memory(ticks);
+					uwp_diagnostics::at(uwp_diagnostics::lane::main, uwp_diagnostics::unit::main, 28, __LINE__ + 1);
 					report_stall();
 				}
 			}
@@ -2057,8 +2064,10 @@ namespace
 		bool have_frame = false, upload = false, trim = false;
 		u64 serial = 0;
 		{
+			uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 30, __LINE__ + 1);
 			uwp_diagnostics::enter_shell(uwp_diagnostics::shell_phase::frame_lock);
 			std::lock_guard lock(g_frame_mutex);
+			uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 31, __LINE__ + 1);
 			uwp_diagnostics::enter_shell(uwp_diagnostics::shell_phase::acquire);
 			if (generation != g_display_generation)
 			{
@@ -2543,6 +2552,7 @@ namespace
 		for (;;)
 		{
 			// Holding View + Menu opens the pause menu (checked here, between frames).
+			uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 29, __LINE__ + 1);
 			enter_shell(shell_phase::controller);
 			if (uwp_frontend::poll_pause_combo())
 				uwp_xaml::request_pause_menu();
@@ -2613,9 +2623,11 @@ namespace
 			{
 				enter_shell(shell_phase::present);
 				uwp_rsx::activity presenting(uwp_rsx::shell_presents);
+				uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 32, __LINE__ + 1);
 				hr_present = g.sc->Present(1, 0);
 			}
 			enter_shell(shell_phase::idle);
+			uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 33, __LINE__ + 1);
 			if (hr_present == S_OK)
 			{
 				uwp_diagnostics::present_beat.beat();

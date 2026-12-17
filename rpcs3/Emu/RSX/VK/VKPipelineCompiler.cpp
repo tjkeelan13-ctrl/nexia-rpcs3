@@ -176,6 +176,7 @@ namespace vk
 		fs::file file{tmp, fs::rewrite + fs::lock};
 		if (!file) return false;
 		session.set_phase(uwp_saver_writing);
+		uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 54, __LINE__ + 1);
 		const bool written = driver_cache::write_snapshot(data.size(), [&](usz offset, usz size) -> usz
 		{
 			DWORD bytes = 0;
@@ -186,6 +187,7 @@ namespace vk
 		session.set_phase(uwp_saver_closing);
 		file.close();
 		wrote = get_system_time();
+		uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 55, __LINE__ + 1);
 		session.set_phase(uwp_saver_renaming);
 		if (written && !session.superseded.load() && fs::rename(tmp, path, true)) return true;
 		fs::remove_file(tmp);
@@ -285,6 +287,7 @@ namespace vk
 		std::vector<u8> data;
 		session.set_phase(uwp_saver_getting);
 
+		uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 53, __LINE__ + 1);
 		uwp_snapshot(data, background ? driver_cache::legacy_limit : driver_cache::max_file);
 
 		if (data.empty())
@@ -988,7 +991,8 @@ namespace vk
 						const auto frames = uwp_diagnostics::frames.load(std::memory_order_relaxed);
 						const auto delivered = frames - last_frame;
 						last_frame = frames;
-						if (delivered && !uwp_work::busy.load() &&
+						if (delivered && uwp_diagnostics::shutdown_step.load(std::memory_order_relaxed) == uwp_diagnostics::exit_step::running &&
+							!uwp_work::busy.load() &&
 							uwp_work::save_due(now_count != saved, quiet, false, get_system_time() - last_save))
 						{
 							if (!uwp_diagnostics::allow_snapshot(delivered, deferrals, uwp_diagnostics::millis(),
@@ -1058,6 +1062,9 @@ namespace vk
 			}
 		}
 
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 56, __LINE__ + 2);
+#endif
 		g_pipe_compilers.reset();
 #ifdef RPCS3_UWP
 		// All workers have joined. Discard unclaimed jobs before the next pool.
@@ -1071,6 +1078,7 @@ namespace vk
 			*g_uwp_cache_saver = thread_state::aborting;
 			const u64 stop_start = get_system_time();
 			{
+				uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 57, __LINE__ + 1);
 				std::lock_guard lock(session.capture);
 				session.stopping = true;
 			}
@@ -1105,6 +1113,7 @@ namespace vk
 			{
 				if (!left_running)
 				{
+					uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 58, __LINE__ + 1);
 					uwp_save_pipeline_cache(session);
 				}
 				else if (!session.local.empty() && g_pending_writes.size() < 4)

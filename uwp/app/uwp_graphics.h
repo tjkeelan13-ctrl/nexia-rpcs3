@@ -117,6 +117,8 @@ namespace uwp_graphics
 		word geometry_draws{}, geometry_passes{}, geometry_run{}, dense_splits{};
 		std::uint64_t geometry_units{}, geometry_peak{};
 		word host_upload_bytes{}, transfer_only_splits{};
+		word burst_splits{}, early_labels{}, bind_samples{};
+		us bind_total{}, bind_peak{}, program_peak{};
 		word dma_event_us{}, dma_submit_us{}, dma_event_attempts{}, dma_submit_attempts{}, display_source{};
 		// These three causes plus overlapped (a label) account for batches.
 		// Clause and transfer-only submissions are disjoint subsets of large.
@@ -323,9 +325,18 @@ namespace uwp_graphics
 				upload_bytes < large_upload && !current.batches;
 		}
 
+		// A first scene can have no useful prior-frame hint. A mixed
+		// recording with substantial fresh work can start at a legal
+		// boundary before reaching the 16 MiB transfer-only threshold.
+		bool burst_ready() const
+		{
+			return upload_bytes >= large_upload / 2 && upload_bytes < large_upload &&
+				pending >= 256 && !current.batches && !stream_ready();
+		}
+
 		bool upload_ready(bool allow_transfer_only = false) const
 		{
-			return (upload_bytes == large_upload || stream_ready()) && current.batches < 2 &&
+			return (upload_bytes == large_upload || stream_ready() || burst_ready()) && current.batches < 2 &&
 				(pending || (allow_transfer_only && !current.transfer_only_splits));
 		}
 
@@ -351,6 +362,7 @@ namespace uwp_graphics
 		bool at_upload_boundary(bool allow_transfer_only = false)
 		{
 			if (!upload_ready(allow_transfer_only)) return false;
+			if (burst_ready()) ++current.burst_splits;
 			if (stream_ready()) ++current.stream_splits;
 			++current.large_splits;
 			return submit_upload();
@@ -403,8 +415,15 @@ namespace uwp_graphics
 			// A short wait still needs a useful batch to amortize submission.
 			// On a prolonged dependency, even a small completed batch may
 			// contain work that the guest needs before writing its label.
-			if (current.overlapped || current.batches >= 2 || !pending ||
-				age < 1'000 || (pending < 32 && age < 15'000)) return false;
+			if (current.overlapped || current.batches >= 2 || !pending || age < 1'000) return false;
+			if (pending < 32 && age < 15'000)
+			{
+				// Send meaningful recorded work while waiting. Keep the
+				// guest signal mandatory and the one-shot limit intact.
+				const bool enough = pending >= 8 || upload_bytes >= (256u << 10);
+				if (!enough || age < 5'333) return false;
+				++current.early_labels;
+			}
 			current.overlapped = true;
 			++current.batches;
 			submitted();

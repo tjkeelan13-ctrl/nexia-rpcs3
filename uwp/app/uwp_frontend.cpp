@@ -6052,12 +6052,14 @@ namespace uwp_frontend
 
 	void stop_game()
 	{
+		uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::frontend, 39, __LINE__ + 1);
 		uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::queued;
 		g_host.run_on_main([]()
 		{
 			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::dispatched;
 			g_paused_by_menu = false;
 			ui_log.notice("UI: stopping the game from the pause menu");
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::frontend, 40, __LINE__ + 1);
 			Emu.GracefulShutdown(false, true);
 		});
 	}

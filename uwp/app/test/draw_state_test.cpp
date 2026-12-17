@@ -355,6 +355,22 @@ static void test_geometry()
 		second.draws = 4096;
 		assert(second.ready(prior, 2, 1, 19000));
 		assert(!second.ready(frame, 2, 1, 19000));
+		prior.dense_splits = 2;
+		prior.geometry_draws = 8192;
+		second.units = 524288;
+		second.draws = 3072;
+		assert(second.ready(prior, 2, 1, 11275));
+		assert(!second.ready(prior, 1, 1, 11275));
+		assert(!second.ready(prior, 2, 0, 11275));
+		assert(!second.ready(prior, 2, 1, 10239));
+		second.feedback = true;
+		assert(!second.ready(prior, 2, 1, 11275));
+		second.feedback = false;
+		second.draws--;
+		assert(!second.ready(prior, 2, 1, 11275));
+		second.draws++;
+		prior.dense_splits++;
+		assert(!second.ready(prior, 2, 1, 11275));
 	}
 
 	frame = {};

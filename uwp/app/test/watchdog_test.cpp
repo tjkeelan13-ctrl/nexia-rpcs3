@@ -21,6 +21,9 @@ int main()
 	present_error(2);
 	assert(vk_failure == 4 && (flags & device_lost) && !(flags & fatal));
 	vk_failure = flags = 0;
+	assert(hold_monitor(true, false, exit_step::running));
+	assert(!hold_monitor(true, false, exit_step::queued));
+	assert(hold_monitor(false, true, exit_step::joining));
 	observation o;
 	detector d;
 	// Five minutes with no frames but real compilation/link progress.
@@ -323,6 +326,23 @@ int main()
 		current.clear();
 		recover_signal(current, interrupted, native_fault::terminate);
 		assert(current == interrupted);
+	}
+	{
+		clear_sites();
+		at(lane::draw, unit::draw, 2, 1480);
+		auto before = last_sites({});
+		at(lane::draw, unit::draw, 3, 1490);
+		auto after = last_sites(before);
+		assert((after[0] & 65535) == 1490 && (after[8] & 65535) == 1480);
+		const auto evidence = encode(event::interrupted, id, "1.4.0.2", 0, 0, timeline, &after);
+		assert(valid(evidence) && !valid(evidence + ",0"));
+		std::cout << evidence << '\n';
+		auto annotated = with_faults(evidence, fatal, native_fault::terminate);
+		assert(valid(annotated) && annotated != evidence && annotated.ends_with(evidence.substr(evidence.rfind(',') - 8)));
+		after[0] = 0xff001234;
+		assert(!valid(encode(event::failure, id, "1.4.0.2", fatal, 0, timeline, &after)));
+		clear_sites();
+		assert(!last_sites({})[0]);
 	}
 	auto tagged = with_faults(interrupted, fatal, native_fault::execution);
 	timeline.current[11] |= 2u << 28;
