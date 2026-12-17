@@ -61,6 +61,29 @@ namespace uwp_diagnostics
 		constinit std::atomic<HANDLE> fatal_signal{};
 		static_assert(std::atomic<HANDLE>::is_always_lock_free);
 		HANDLE urgent_signal{};
+		// The first fatal listener can claim this pre-opened handle once.
+		// Never reopen a file, format text or take a queue lock there.
+		constinit std::atomic<HANDLE> fatal_file{};
+		void disarm_fatal()
+		{
+			if (const auto handle = fatal_file.exchange(nullptr)) CloseHandle(handle);
+			fs::remove_file(folder + "first-fatal.bin");
+		}
+
+		void arm_fatal(const std::string& initial)
+		{
+			disarm_fatal();
+			if (!enabled) return;
+			const auto file = folder + "first-fatal.bin";
+			std::wstring path(file.size() + 1, L'\0');
+			if (!MultiByteToWideChar(CP_UTF8, 0, file.c_str(), -1, path.data(), static_cast<int>(path.size()))) return;
+			const auto handle = CreateFile2(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, nullptr);
+			if (handle == INVALID_HANDLE_VALUE) return;
+			DWORD written{};
+			if (WriteFile(handle, initial.data(), static_cast<DWORD>(initial.size()), &written, nullptr) && written == initial.size())
+				fatal_file.store(handle);
+			else CloseHandle(handle);
+		}
 		number newest_terminal{}; // queue_mutex
 
 		void wait_or_poll(HANDLE signal, DWORD timeout)
@@ -362,10 +385,10 @@ namespace uwp_diagnostics
 			if (guard) queue_gameplay_locked(memory);
 		}
 
-		bool checkpoint_gameplay(progress memory, bool failure)
+		bool checkpoint_gameplay(progress memory, bool failure, bool urgent = false)
 		{
 			std::unique_lock guard(queue_mutex, std::defer_lock);
-			if (failure) guard.lock();
+			if (failure || urgent) guard.lock();
 			else if (!guard.try_lock()) return false;
 			if (!enabled) return false;
 			const auto path = folder + "active-gameplay.txt";
@@ -445,13 +468,15 @@ namespace uwp_diagnostics
 		void recover(const std::string& local, const std::string& config, rotated_logs rotated)
 		{
 			const auto marker = folder + "active.txt";
-			const auto checkpoint = tail(marker, 4096);
+			auto checkpoint = tail(marker, 4096);
+			const auto guard = rotated.heap ? tail(local + "heap_guard.prev.log", 4096, true) : std::string{};
+			const auto signal = enabled ? recover_signal(checkpoint, tail(folder + "first-fatal.bin", 4106),
+				read_native_fault(guard)) : terminal_evidence{};
 			terminal_evidence evidence{};
 			recover_counters(config, rotated.core, checkpoint, evidence);
 			if (valid(checkpoint) && checkpoint.front() == '4')
 			{
 				// Preserve the last live sample even if the console terminated us without a callback.
-				const auto guard = rotated.heap ? tail(local + "heap_guard.prev.log", 4096, true) : std::string{};
 				const number extra = recovered_faults(
 					rotated.core ? tail(config + "RPCS3.prev.log", 256 * 1024, true) : std::string{},
 					rotated.mesa ? tail(local + "mesa.prev.log", 64 * 1024, true) : std::string{},
@@ -461,8 +486,10 @@ namespace uwp_diagnostics
 				// interruption claim the same ID before the actual fatal.
 				const bool committed = valid(latest_incident) && latest_incident.front() == '3' &&
 					latest_incident.compare(2, 32, checkpoint, 2, 32) == 0;
-				const bool incident_saved = committed || enqueue(with_faults(checkpoint, extra | evidence.bits,
-					read_native_fault(guard), evidence.spu_bits));
+				const auto bits = signal.bits | (evidence.bits & ((signal.bits & signature_mask) ? ~signature_mask : ~0u));
+				const bool incident_saved = committed || enqueue(with_faults(checkpoint, extra | bits,
+					read_native_fault(guard), evidence.spu_bits | signal.spu_bits));
+				if (incident_saved) disarm_fatal();
 				bool gameplay_saved = true;
 				{
 					std::lock_guard lock(queue_mutex);
@@ -770,7 +797,7 @@ namespace uwp_diagnostics
 							if (valid(body) && save(marker, body)) last_write = elapsed;
 						}
 						uwp_gameplay::reports.monitor_gap(sampled.difference(baseline, current.stamps));
-						if (!crash && checkpoint_gameplay(current.work, false)) last_gameplay = elapsed;
+						if (!crash && checkpoint_gameplay(current.work, false, true)) last_gameplay = elapsed;
 					}
 					baseline = sampled;
 				}
@@ -833,7 +860,8 @@ namespace uwp_diagnostics
 				timer.mark(poll_stage::marker);
 				// Preserve very short windows following the first 30 s report or
 				// a periodic boundary, as well as the normal five-second cadence.
-				if (enabled && ((late && last_gameplay != elapsed) || elapsed - last_gameplay >= 5 ||
+				if (enabled && ((late && last_gameplay != elapsed) || elapsed - last_gameplay >= (busy || (current.work.limit_mib &&
+					std::uint64_t{current.work.used_mib} * 10 >= std::uint64_t{current.work.limit_mib} * 7) ? 2u : 5u) ||
 					(elapsed != last_gameplay && d.current[2] == 2) || video_started || error_seen) &&
 					checkpoint_gameplay(current.work, false))
 					last_gameplay = elapsed;
@@ -919,6 +947,9 @@ namespace uwp_diagnostics
 		missing_roots = 0;
 		gpu_error = 0;
 		native_failure = 0;
+		render_beat.beat(0);
+		burst_beat.beat(0);
+		live_draws = live_upload = save_delays = vk_failure = 0;
 		lifecycle = 0;
 		rsx_pending = 0;
 		spu_cached = 0;
@@ -937,7 +968,11 @@ namespace uwp_diagnostics
 			detector initial;
 			initial.tick(0, observe(frames, compiled, linked), false, false);
 			const auto body = encode(event::interrupted, active_id.empty() ? random_id() : active_id, RPCS3_XBOX_VERSION, 0, 0, initial);
-			if (valid(body)) save(folder + "active.txt", body);
+			if (valid(body))
+			{
+				arm_fatal(body);
+				save(folder + "active.txt", body);
+			}
 		}
 	}
 
@@ -966,6 +1001,7 @@ namespace uwp_diagnostics
 		if (native_failure.load()) flags.fetch_or(fatal);
 		if (started && !(flags.load() & fatal))
 		{
+			disarm_fatal();
 			fs::remove_file(folder + "active.txt");
 			std::lock_guard lock(queue_mutex);
 			clear_bookmark();
@@ -984,7 +1020,15 @@ namespace uwp_diagnostics
 		const auto detail = spu_failure_context(message, prefix);
 		if (detail) fatal_detail.fetch_or(detail);
 		record_fatal(channel, message, prefix, detail);
+		const auto handle = fatal_file.exchange(nullptr);
 		wake_fatal_monitor();
+		if (handle)
+		{
+			const auto bytes = fatal_suffix(flags.load(), fatal_detail.load());
+			DWORD written{};
+			WriteFile(handle, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+			CloseHandle(handle);
+		}
 	}
 
 	bool paired() { return enabled; }

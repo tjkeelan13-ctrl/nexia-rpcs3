@@ -353,6 +353,14 @@ namespace uwp_continuity
 			// Once armed, a graphics/MIX dependency can only shorten this
 			// deadline. Clearing the label or changing queue depth cannot
 			// reopen a spent hold.
+			// A polling group with all writers silent may itself be
+			// holding up the guest's next graphics signal. Bound even
+			// the first such hold. Never shorten a partial refill here.
+			if (pending && whole_poll && holes == active && until > opened + 24'000)
+			{
+				until = opened + 24'000;
+				shortened = true;
+			}
 			if (dependency_deadline && until) until = std::min(until, dependency_deadline);
 			if (active != first_active || pressure_now || queued <= floor || now >= until)
 			{

@@ -622,7 +622,9 @@ int main()
 		now.rsx.graphics.batches = now.rsx.graphics.mixed_splits = 1;
 		now.loading.now = 1120;
 		tail.frame(80'000, 1000, 0, now, 720);
+		uwp_diagnostics::render(uwp_diagnostics::render_phase::upload, 512, 13000);
 		tail.monitor_gap({20'000,19'995,0,0,0,0,0,0,4,31});
+		uwp_diagnostics::render(uwp_diagnostics::render_phase::returned, 4, 0);
 		tail.monitor_gap({2'000,0,0,0,0,0,0,0,1,0});
 		assert(!tail.checkpoint());
 		const auto saved = tail.checkpoint(nullptr, true).value();
@@ -630,13 +632,15 @@ int main()
 		assert(saved[365] == 2 && saved[366] == 1 && saved[367] == 68'968 && saved[368] == 3 && saved[369] == 3);
 		assert(saved[376] == 1 && saved[379] == 2 && saved[380] == 6000 && saved[381] == 1 && saved[382] == 1);
 		assert(saved[383] == 9 && saved[384] == 7100 && saved[385] == 1 && saved[386] == 1);
+		assert(saved[455] == 2 && saved[457] == 512 && saved[458] == 13000);
+		assert(saved[441] == 2 && saved[442] == 120000 && saved[443] == 80000 && saved[454] == 1000);
 		assert(saved[387] == 20000 && saved[395] == 4 && saved[396] == 31);
 		assert(saved[418] == 3 && saved[419] == 2 && saved[420] == 501 && saved[421] == 1 && saved[422] == 91234);
 		assert(saved[400] == 8 && saved[401] == 187);
 		assert(saved[397] == 15 && saved[398] == 4 && saved[399] == 14);
 		auto encode_short = [&](row r) { return encode_gameplay(id, "0.1.35.99", r); };
 		assert(valid(encode_short(saved)));
-		for (const auto& [key,value] : {std::pair{29, 2}, {378, 1}, {379, 32}, {381, 3}, {382, 2}, {385, 2}, {386, 2}, {395, 8}, {396, 32}, {401, 376}, {416, 1}, {417, 1}, {420, 751}, {421, 2}, {423, 1}, {426, 2}})
+		for (const auto& [key,value] : {std::pair{29, 2}, {378, 1}, {379, 32}, {381, 3}, {382, 2}, {385, 2}, {386, 2}, {395, 8}, {396, 32}, {401, 376}, {416, 1}, {417, 1}, {420, 751}, {421, 2}, {423, 1}, {426, 2}, {433, 3}, {440, 6}, {441, 17}, {455, 16}, {463, 8}, {464, 4}})
 		{
 			auto invalid = saved;
 			invalid[key] = value;
@@ -656,7 +660,7 @@ int main()
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
 	assert(sync[317] == 2 && !sync[319]);
-	for (unsigned trailing : {31, 37, 5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	for (unsigned trailing : {32, 31, 37, 5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
 	{
 		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));

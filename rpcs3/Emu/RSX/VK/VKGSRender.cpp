@@ -20,6 +20,7 @@
 #include "Emu/RSX/uwp_rsx_wake.h"
 #include "Emu/CPU/CPUThread.h"
 #include "uwp/app/uwp_pacing.h"
+#include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_gpu_submit.h"
 #include "uwp/app/uwp_ready_draw.h"
 #include "uwp/app/uwp_rsx_inputs.h"
@@ -1987,6 +1988,9 @@ void VKGSRender::flush_command_queue(bool hard_sync, bool do_not_switch)
 {
 #ifdef RPCS3_UWP
 	rsx::uwp_rsx_scope uwp_scope(rsx::uwp_phase_submit);
+	if (hard_sync)
+		uwp_diagnostics::render(uwp_diagnostics::render_phase::sync, m_uwp_graphics.current.geometry_draws,
+			m_uwp_graphics.current.host_upload_bytes);
 #endif
 	close_and_submit_command_buffer();
 
@@ -2107,6 +2111,9 @@ void VKGSRender::uwp_note_upload(const vk::command_buffer& cmd, u32 bytes, uwp_g
 		renderer && renderer->is_current_thread() && m_current_command_buffer == &cmd)
 	{
 		m_uwp_graphics.uploaded(cmd.uwp_recording_id, bytes, type);
+		if (bytes >= (512u << 10))
+			uwp_diagnostics::render(uwp_diagnostics::render_phase::upload,
+				m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
 	}
 }
 
@@ -2276,7 +2283,7 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 					m_uwp_geometry.same_recording(m_current_command_buffer->uwp_recording_id))
 					uwp_try_submit_uploads(upload_point::after_clause);
 			}
-			else if (m_uwp_geometry.ready(m_uwp_graphics.current, m_uwp_graphics.dense_frames, m_uwp_graphics.remaining) &&
+			else if (m_uwp_geometry.ready(m_uwp_graphics.current, m_uwp_graphics.dense_frames, m_uwp_graphics.remaining, m_uwp_graphics.previous_draws) &&
 				state == rsx::FIFO::state::running && m_current_command_buffer && m_current_frame &&
 				m_uwp_geometry.same_recording(m_current_command_buffer->uwp_recording_id) &&
 				m_current_command_buffer->is_recording() && m_uwp_graphics.pending &&

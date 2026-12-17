@@ -344,6 +344,18 @@ static void test_geometry()
 	assert(frame.geometry_draws == 10'175 && frame.geometry_units == 10'175 * 8);
 	assert(frame.geometry_run == 4'031 && frame.geometry_passes == 4);
 	assert(frame.dense_splits == 2 && !frame.batches);
+	{
+		auto second = batch;
+		auto prior = frame;
+		prior.dense_splits = 1;
+		second.units = 0;
+		second.draws = 2048;
+		assert(second.ready(prior, 2, 1, 4096));
+		assert(!second.ready(prior, 2, 1, 19000));
+		second.draws = 4096;
+		assert(second.ready(prior, 2, 1, 19000));
+		assert(!second.ready(frame, 2, 1, 19000));
+	}
 
 	frame = {};
 	for (unsigned i = 1; i <= 8192; ++i)

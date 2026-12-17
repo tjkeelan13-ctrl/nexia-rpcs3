@@ -69,7 +69,7 @@ namespace uwp_diagnostics
 		}
 	};
 
-	enum class native_fault : number { none, access, execution, stack, other };
+	enum class native_fault : number { none, access, execution, stack, other, terminate, allocation, guard };
 
 	// Xbox .81+ sample[11]. Preserve the separate live RSX/wait/saver
 	// observations in [12], GPU HRESULT, pause bit and PUT/GET semantics.
@@ -416,6 +416,9 @@ namespace uwp_diagnostics
 		if (log == "native fault: execution\n") return native_fault::execution;
 		if (log == "native fault: stack\n") return native_fault::stack;
 		if (log == "native fault: other\n") return native_fault::other;
+		if (log == "native fault: terminate\n") return native_fault::terminate;
+		if (log.starts_with("heap guard: out of memory: new of ")) return native_fault::allocation;
+		if (log.starts_with("heap guard: ") && log.find(": block ") != log.npos) return native_fault::guard;
 		return native_fault::none;
 	}
 
@@ -542,7 +545,7 @@ namespace uwp_diagnostics
 			uwp_gameplay::row counts{};
 			const auto width = std::count(s.begin(), s.end(), ',') + 1;
 			if (width != 30 && width != 42 && width != 60 && width != 78 && width != 92 &&
-				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != 256 && width != 288 && width != 320 && width != 360 && width != 365 && width != 402 && width != static_cast<int>(counts.size())) return false;
+				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != 256 && width != 288 && width != 320 && width != 360 && width != 365 && width != 402 && width != 433 && width != static_cast<int>(counts.size())) return false;
 			for (number j = 0; j < static_cast<number>(width); ++j)
 			{
 				const number max = j == 4 || j == 5 ? 1000 : j == 24 ? 250 : j == 25 || j == 30 || j == 55 ? 1 :
@@ -595,11 +598,16 @@ namespace uwp_diagnostics
 				counts[378] > counts[377] || counts[379] > 31 || counts[381] > counts[1] || counts[382] > counts[381] ||
 				counts[382] > counts[2] || counts[385] > counts[2] || counts[386] > counts[2] ||
 				counts[395] > 7 || counts[396] > 31 || counts[401] > 375)) return false;
-			if (width == 433 && (counts[416] > counts[377] || counts[417] > counts[344] ||
+			if (width >= 433 && (counts[416] > counts[377] || counts[417] > counts[344] ||
 				counts[420] > 750 || counts[421] > counts[2] || counts[423] > counts[3])) return false;
-			if (width == 433)
+			if (width >= 433)
 				for (unsigned i = 424; i < 432; ++i)
 					if (counts[i] > counts[2]) return false;
+			if (width == 465 && (counts[433] > counts[1] || counts[434] > counts[433] || counts[435] > counts[434] ||
+				counts[436] > counts[1] || counts[437] > counts[1] || counts[440] > 5 || counts[441] > 16 ||
+				counts[441] > counts[1] || counts[443] > counts[442] || counts[453] > counts[443] ||
+				counts[454] > counts[444] || counts[455] > 15 || counts[459] > 255 || counts[460] > 15 ||
+				counts[463] > 7 || counts[464] > 3)) return false;
 			const bool tail = width >= 402 && counts[29] == 4;
 			return counts[0] >= (tail ? 1u : 5000u) && counts[1] >= (tail ? 1u : 2u) && counts[3] <= counts[2] && counts[2] <= counts[1] &&
 				counts[4] <= counts[5] && (counts[26] == 720 || counts[26] == 1080) &&
@@ -645,6 +653,39 @@ namespace uwp_diagnostics
 		const auto parsed = std::from_chars(bookmark.data(), end, offset);
 		if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
 		return offset;
+	}
+
+	// An independent copy of the initial checkpoint has no evidentiary
+	// value on its own. Require the complete terminal suffix from this
+	// boot or an exact last-chance marker. Never join different launches.
+	inline std::array<char, 10> fatal_suffix(number bits, number detail) noexcept
+	{
+		std::array<char, 10> bytes{};
+		bytes[0] = '!';
+		for (unsigned i = 0; i < 8; ++i)
+			bytes[1 + i] = "0123456789abcdef"[(bits >> ((7 - i) * 4)) & 15];
+		bytes[9] = static_cast<char>('0' + (detail & 3));
+		return bytes;
+	}
+
+	inline terminal_evidence recover_signal(std::string& checkpoint, std::string_view saved, native_fault native)
+	{
+		terminal_evidence out{};
+		const auto at = saved.find('!');
+		const auto header = saved.substr(0, at);
+		if (header.empty() || header.front() != '4' || !valid(header)) return {};
+		if (at != saved.npos)
+		{
+			if (saved.size() != at + 10 || saved.back() < '0' || saved.back() > '3' || !hex_string(saved.substr(at + 1, 8), 8)) return {};
+			std::from_chars(saved.data() + at + 1, saved.data() + at + 9, out.bits, 16);
+			out.spu_bits = saved.back() - '0';
+			if (!(out.bits & fatal) || (out.bits & ~report_mask) ||
+				((out.bits & signature_mask) && (!(out.bits >> 27) || !((out.bits >> 22) & 31u)))) return {};
+		}
+		else if (native == native_fault::none) return {};
+		if (checkpoint.empty()) checkpoint.assign(header);
+		if (!valid(checkpoint) || checkpoint.front() != '4' || checkpoint.compare(2, 32, header, 2, 32)) return {};
+		return out;
 	}
 
 	// Preserve the interrupted event, original ID, build and all observations.

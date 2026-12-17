@@ -7,6 +7,7 @@
 #include "VKGSRender.h"
 #ifdef RPCS3_UWP
 #include "Emu/Cell/timers.hpp"
+#include "uwp/app/uwp_diagnostics.h"
 #endif
 #include "vkutils/buffer_object.h"
 #include "vkutils/chip_class.h"
@@ -1428,6 +1429,10 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	if (!emitted.draws && (draw_call.is_trivial_instanced_draw || draw_call.is_single_draw()))
 		emitted.add(upload_info.vertex_draw_count, draw_call.is_trivial_instanced_draw ? draw_call.pass_count() : 1u);
 	m_uwp_geometry.record(m_uwp_graphics.current, m_current_command_buffer->uwp_recording_id, pass_changed, emitted);
+	const auto& progress = m_uwp_graphics.current;
+	if (emitted.draws && (progress.geometry_draws == emitted.draws ||
+		(progress.geometry_draws >> 8) != ((progress.geometry_draws - emitted.draws) >> 8)))
+		uwp_diagnostics::render(uwp_diagnostics::render_phase::geometry, progress.geometry_draws, progress.host_upload_bytes);
 #endif
 
 	m_ctx->stats.draw_exec_time += m_profiler.duration();

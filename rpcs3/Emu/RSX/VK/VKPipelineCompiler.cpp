@@ -962,6 +962,7 @@ namespace vk
 					u64 saved = session.saved.load(), seen = saved, last_save = get_system_time();
 					u64 last_check = get_system_time();
 					auto last_frame = uwp_diagnostics::frames.load(std::memory_order_relaxed);
+					unsigned deferrals = 0;
 
 					while (thread_ctrl::state() != thread_state::aborting)
 					{
@@ -985,11 +986,17 @@ namespace vk
 						// second snapshot during a live compilation burst or a
 						// video stall just because a timer expired.
 						const auto frames = uwp_diagnostics::frames.load(std::memory_order_relaxed);
-						const bool progressing = frames != last_frame;
+						const auto delivered = frames - last_frame;
 						last_frame = frames;
-						if (progressing && !uwp_work::busy.load() &&
+						if (delivered && !uwp_work::busy.load() &&
 							uwp_work::save_due(now_count != saved, quiet, false, get_system_time() - last_save))
 						{
+							if (!uwp_diagnostics::allow_snapshot(delivered, deferrals, uwp_diagnostics::millis(),
+								uwp_diagnostics::frame_beat.read(), uwp_diagnostics::burst_beat.read()))
+							{
+								uwp_diagnostics::save_delays.fetch_add(1, std::memory_order_relaxed);
+								continue;
+							}
 							uwp_save_pipeline_cache(session, true);
 							session.set_phase(uwp_saver_waiting);
 							// A busy driver can decline the snapshot. Keep dirty data eligible.

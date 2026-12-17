@@ -118,7 +118,16 @@ namespace uwp_descriptors
 		{
 			std::array<Handle, ways> handles{};
 			std::array<std::uint64_t, ways> tags{};
-			unsigned count{}, cursor{};
+			unsigned count{};
+			std::array<unsigned, ways> order{0, 1, 2, 3};
+
+			// Only move indices. Keep the descriptor snapshots in place.
+			unsigned promote(unsigned at)
+			{
+				const auto i = order[at];
+				for (; at; --at) order[at] = order[at - 1];
+				return order[0] = i;
+			}
 		};
 		std::array<group, groups> buckets{};
 		std::vector<binding> snapshots;
@@ -130,19 +139,19 @@ namespace uwp_descriptors
 		}
 
 	public:
-		Handle find(std::uint64_t recording, std::uint64_t pool, std::span<const binding> key, std::uint64_t tag = 0) const
+		Handle find(std::uint64_t recording, std::uint64_t pool, std::span<const binding> key, std::uint64_t tag = 0)
 		{
 			if (!recording || command != recording || generation != pool ||
 				key.empty() || snapshots.size() != groups * ways * key.size()) return {};
 
 			const auto index = bucket(tag);
-			const auto& row = buckets[index];
-			for (unsigned n = 1; n <= row.count; ++n)
+			auto& row = buckets[index];
+			for (unsigned n = 0; n < row.count; ++n)
 			{
-				const auto i = (row.cursor - n) % ways;
+				const auto i = row.order[n];
 				if (row.tags[i] == tag &&
 					!std::memcmp(snapshots.data() + (index * ways + i) * key.size(), key.data(), key.size_bytes()))
-					return row.handles[i];
+					return row.handles[n ? row.promote(n) : i];
 			}
 			return {};
 		}
@@ -154,17 +163,16 @@ namespace uwp_descriptors
 			{
 				command = recording;
 				generation = pool;
-				for (auto& row : buckets) row.cursor = row.count = 0;
+				for (auto& row : buckets) row.count = 0;
 				snapshots.resize(groups * ways * key.size());
 			}
 
 			const auto index = bucket(tag);
 			auto& row = buckets[index];
-			std::memcpy(snapshots.data() + (index * ways + row.cursor) * key.size(), key.data(), key.size_bytes());
-			row.tags[row.cursor] = tag;
-			row.handles[row.cursor] = set;
-			if (row.count < ways) ++row.count;
-			row.cursor = (row.cursor + 1) % ways;
+			const unsigned i = row.promote(row.count < ways ? row.count++ : ways - 1);
+			std::memcpy(snapshots.data() + (index * ways + i) * key.size(), key.data(), key.size_bytes());
+			row.tags[i] = tag;
+			row.handles[i] = set;
 		}
 	};
 }

@@ -19,8 +19,8 @@ namespace uwp_gameplay
 	inline constexpr unsigned series = 156 + uwp_continuity::size;
 	inline constexpr unsigned scheduling = series + 6 * 4;
 	inline constexpr unsigned scene = scheduling + uwp_pacing::measure_count;
-	using row = std::array<word, scene + 177>;
-	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 433);
+	using row = std::array<word, scene + 209>;
+	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 465);
 	inline constexpr unsigned compatible_width = 365;
 	static_assert(11 * compatible_width + 80 <= 4096); // Guaranteed fallback even with all uint32 at maximum width.
 
@@ -141,6 +141,35 @@ namespace uwp_gameplay
 		wide incomplete_us{};
 		bool supplied_quiet{};
 
+		// Fixed-cost tail on the frame thread. Reduce only on checkpoints.
+		struct sample
+		{
+			word us, fence, draws, bytes, skipped, mixed, missing, texture, setup, signal;
+		};
+		std::array<sample, 16> recent{};
+		wide last_requested{};
+		word last_mixed{};
+
+		void capture(row& dst) const
+		{
+			using namespace uwp_diagnostics;
+			dst[439] = save_delays.load(std::memory_order_relaxed);
+			dst[440] = vk_failure.load(std::memory_order_relaxed);
+			const auto stamp = render_beat.stamp.load(std::memory_order_acquire);
+			const auto now = millis();
+			dst[455] = stamp & 15;
+			dst[456] = stamp && now >= (stamp >> 4) ? narrow(now - (stamp >> 4)) : 0;
+			dst[457] = live_draws.load(std::memory_order_relaxed);
+			dst[458] = live_upload.load(std::memory_order_relaxed);
+			dst[459] = exit_status(saver_phase.load(std::memory_order_relaxed));
+			dst[460] = (fence_waits.load() ? 1u : 0u) | (flush_waits.load() ? 2u : 0u) |
+				(event_retries.load() ? 4u : 0u) | (rsx_pending.load() ? 8u : 0u);
+			dst[461] = narrow(delta(uwp_audio::totals.requested_us.load(), last_requested));
+			dst[462] = narrow(delta(uwp_audio::totals.mixed_blocks.load(), last_mixed));
+			dst[463] = native_failure.load(std::memory_order_relaxed);
+			dst[464] = lifecycle.load(std::memory_order_relaxed) & 3u;
+		}
+
 		// Timings are aggregate correlations, never a claim about which sound played.
 		void sample_audio(wide us, const counters& prev, const counters& now)
 		{
@@ -244,6 +273,25 @@ namespace uwp_gameplay
 			const auto& a = prev.rsx;
 			const auto& b = now.rsx;
 			const auto interval = a.time && b.time > a.time ? b.time - a.time : 0;
+			// Host RSX active-time estimate only. Exclude observed idle
+			// counter resets, stalls longer than half a second and duplicates.
+			if (interval && interval <= 500'000 && b.idle >= a.idle && b.idle - a.idle <= interval)
+			{
+				const auto idle = b.idle - a.idle;
+				++data[433];
+				data[434] += idle * 5 <= interval;
+				data[435] += idle * 20 <= interval;
+			}
+			data[436] += fence >= 26'667;
+			data[437] += us > 34'000 && g.skipped_draws;
+			if (g.free_mib && (!data[438] || g.free_mib < data[438])) data[438] = g.free_mib;
+			recent[data[1] % recent.size()] = {narrow(us), narrow(fence), g.geometry_draws, g.host_upload_bytes,
+				g.skipped_draws, narrow(delta(now.mixed, prev.mixed)), narrow(delta(now.missing, prev.missing)),
+				narrow(g.texture_us), narrow(g.setup_us), narrow(delta(b.detail.semaphore, a.detail.semaphore))};
+			last_requested = now.requested;
+			last_mixed = now.mixed;
+			data[453] = narrow(us);
+			data[454] = narrow(fence);
 			if (interval > data[402])
 			{
 				data[402] = narrow(interval);
@@ -563,6 +611,28 @@ namespace uwp_gameplay
 		row summarize(word reason) const
 		{
 			row result = data;
+			if (!result[387]) capture(result);
+			// A later error can still add evidence to an older gap.
+			if (const auto fault = uwp_diagnostics::native_failure.load()) result[463] = fault;
+			if (const auto vk = uwp_diagnostics::vk_failure.load()) result[440] = vk;
+			result[441] = std::min<word>(data[1], 16);
+			for (word i = 0; i < result[441]; ++i)
+			{
+				const auto& s = recent[i];
+				const auto add = [&](word j, word n) { result[j] = narrow(wide{result[j]} + n); };
+				const auto peak = [&](word j, word n) { result[j] = std::max(result[j], n); };
+				add(442, s.us);
+				peak(443, s.us);
+				peak(444, s.fence);
+				peak(445, s.draws);
+				add(446, s.bytes);
+				add(447, s.skipped);
+				add(448, s.mixed);
+				add(449, s.missing);
+				peak(450, s.texture);
+				peak(451, s.setup);
+				peak(452, s.signal);
+			}
 			result[0] = narrow(time / 1000);
 			result[4] = percentile(95);
 			result[5] = percentile(99);
@@ -667,7 +737,10 @@ namespace uwp_gameplay
 			if (!gap[0]) return;
 			std::lock_guard guard(lock);
 			if (started && gap[0] > current.data[387])
+			{
 				std::copy(gap.begin(), gap.end(), current.data.begin() + 387);
+				current.capture(current.data);
+			}
 		}
 
 		// Non-consuming crash checkpoint using the existing session-end

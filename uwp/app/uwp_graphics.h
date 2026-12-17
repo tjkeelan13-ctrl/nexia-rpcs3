@@ -108,7 +108,7 @@ namespace uwp_graphics
 		bool direct{}, trimmed{};
 		bool overlapped{}, padded{};
 		word fallback{};
-		word skipped_draws{}, pipeline_requests{}, spare_jobs{};
+		word skipped_draws{}, pipeline_requests{}, spare_jobs{}, free_mib{};
 		bool queued{}, rgba{}, idle_overlay{};
 		us handoff_us{};
 		// Same flip as this recording. Timings cover host work, not GPU execution.
@@ -190,7 +190,7 @@ namespace uwp_graphics
 		pipeline_budget pipelines{};
 		word remaining{}, pending{};
 		us previous_submit{}, previous_idle{};
-		word busy_frames{}, dense_frames{}, stream_frames{};
+		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
 		// with otherwise fast frames. Only arm on a late, busy stream. A
 		// sign-in pause, a FIFO stall or a reset idle counter cannot arm it.
@@ -270,6 +270,7 @@ namespace uwp_graphics
 			dense_frames = enabled && current.draws >= 4096 ? (dense_frames ? 2u : 1u) : 0;
 			// Only use the prior frame as a hint. All byte and draw credit
 			// for a submission must belong to the new command recording.
+			previous_draws = enabled ? current.geometry_draws : 0;
 			previous_stream = enabled && current.draws >= 384 && current.host_upload_bytes >= mixed_upload;
 			current = {};
 			submitted();

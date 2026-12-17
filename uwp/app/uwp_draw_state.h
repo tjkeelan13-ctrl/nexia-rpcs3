@@ -114,11 +114,15 @@ namespace uwp_draw
 		// scenes that were already late, or an exceptional single batch.
 		// Always recheck the actual recording after texture/DMA flushes.
 		template<typename Frame>
-		bool ready(const Frame& frame, unsigned dense_frames, unsigned late) const
+		bool ready(const Frame& frame, unsigned dense_frames, unsigned late, unsigned prior = 0) const
 		{
 			constexpr std::uint64_t large = 4u << 20;
 			if (front_loaded(frame, dense_frames, late)) return true;
-			if ((draws < 2048 && units < large) || feedback || frame.dense_splits >= 2) return false;
+			// Space the second submission out on sustained very dense
+			// frames. Preserve the early kick and absolute work limit.
+			const auto target = frame.dense_splits && dense_frames >= 2 && prior >= 8192
+				? (prior >= 12288 ? 4096u : prior / 3) : 2048u;
+			if ((draws < target && units < large) || feedback || frame.dense_splits >= 2) return false;
 			if (draws >= 8192 || units >= 4 * large) return true;
 			return late && (dense_frames >= 2 || units >= large);
 		}

@@ -153,6 +153,14 @@ int main()
 	assert(!cache.find(9, 1, desired, 0));
 	desired[3][0] = 1;
 	assert(cache.find(9, 1, desired, 1) == 1001);
+	for (unsigned cold = 17; cold <= 40; ++cold)
+	{
+		auto other = desired;
+		other[3][0] = cold;
+		cache.remember(9, 1, other, 1000 + cold, 1);
+		assert(cache.find(9, 1, desired, 1) == 1001);
+		assert(!cache.find(9, 2, desired, 1));
+	}
 
 	// Replay an alternating material/vertex workload with changing offsets.
 	// Check the incremental key against a complete rebuild and replay each

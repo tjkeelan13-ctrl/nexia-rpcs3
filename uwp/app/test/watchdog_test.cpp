@@ -6,6 +6,21 @@
 int main()
 {
 	using namespace uwp_diagnostics;
+	unsigned delays = 0;
+	assert(!allow_snapshot(0, delays, 9000, 8900, 0));
+	assert(!allow_snapshot(200, delays, 9000, 8000, 0));
+	assert(!allow_snapshot(110, delays, 9000, 8900, 0));
+	assert(!allow_snapshot(300, delays, 19000, 18900, 18000));
+	assert(allow_snapshot(110, delays, 29000, 28900, 0) && !delays);
+	assert(allow_snapshot(250, delays, 39000, 38900, 32000));
+	present_error(2);
+	assert(vk_failure == 1 && !flags);
+	present_error(-2);
+	assert(vk_failure == 3 && flags == (graphics | memory_error));
+	present_error(-4);
+	present_error(2);
+	assert(vk_failure == 4 && (flags & device_lost) && !(flags & fatal));
+	vk_failure = flags = 0;
 	observation o;
 	detector d;
 	// Five minutes with no frames but real compilation/link progress.
@@ -285,12 +300,30 @@ int main()
 	assert(read_native_fault("native fault: execution\n") == native_fault::execution);
 	assert(read_native_fault("native fault: stack\n") == native_fault::stack);
 	assert(read_native_fault("native fault: other\n") == native_fault::other);
+	assert(read_native_fault("native fault: terminate\n") == native_fault::terminate);
+	assert(read_native_fault("native fault: terminate\nextra") == native_fault::none);
+	assert(read_native_fault("heap guard: canary: block 0") == native_fault::guard);
+	assert(recovered_faults("", "", "heap guard: out of memory: new of 4096 bytes") == (fatal | memory_error | heap_error));
 	assert(read_native_fault("native fault: stack") == native_fault::none);
 	assert(!recovered_faults("", "", "native fault: stack\nextra"));
 	assert(recovered_faults("", "", "native fault: execution\n") == fatal);
 	assert(recovered_faults("·E RSX: Vulkan device lost, the renderer will be replaced: Timeout event (VK_TIMEOUT)\n", "", "") == (graphics | device_lost));
 	assert(!recovered_faults("·E RSX: VK_TIMEOUT\n", "", ""));
 	const auto interrupted = encode(event::interrupted, id, "0.1.35.81", rsx_queue_busy, 987, timeline);
+	{
+		const auto suffix = fatal_suffix(fatal | spu, spurs_seen | zero_stop_seen);
+		const auto saved = interrupted + std::string(suffix.begin(), suffix.end());
+		std::string current;
+		assert(!recover_signal(current, interrupted, native_fault::none).bits && current.empty());
+		assert(!recover_signal(current, saved.substr(0, saved.size() - 1), native_fault::none).bits && current.empty());
+		const auto signal = recover_signal(current, saved, native_fault::none);
+		assert(current == interrupted && signal.bits == (fatal | spu) && signal.spu_bits == 3);
+		current[2] = current[2] == 'a' ? 'b' : 'a';
+		assert(!recover_signal(current, saved, native_fault::none).bits);
+		current.clear();
+		recover_signal(current, interrupted, native_fault::terminate);
+		assert(current == interrupted);
+	}
 	auto tagged = with_faults(interrupted, fatal, native_fault::execution);
 	timeline.current[11] |= 2u << 28;
 	assert(tagged == encode(event::interrupted, id, "0.1.35.81", rsx_queue_busy | fatal, 987, timeline));

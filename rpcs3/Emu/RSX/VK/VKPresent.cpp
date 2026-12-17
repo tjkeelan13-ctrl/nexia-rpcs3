@@ -165,6 +165,9 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 {
 	ensure(ctx->present_image != umax);
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::flush, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	// Partial CS flush
 	ctx->swap_command_buffer->flush();
 
@@ -176,6 +179,9 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 		if (const auto resources = res())
 			resources->texture_cache.uwp_dma.collect(m_uwp_graphics.current);
 		const u64 idle = RSX(m_ctx)->performance_counters.idle_time.load();
+		if (m_uwp_graphics.current.host_upload_bytes >= (16u << 20) ||
+			(m_uwp_graphics.previous_submit && submit_time > m_uwp_graphics.previous_submit + 100'000))
+			uwp_diagnostics::burst_beat.beat();
 		m_uwp_graphics.observe_submission(submit_time, idle);
 		// Snapshot on the producer. The presentation worker must never
 		// inspect the live prediction tables, even on a game switch.
@@ -193,6 +199,8 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 		uwp_gameplay::current_submit = {submit_time, idle,
 			vk::g_uwp_fence_wait_us.load(), vk::g_uwp_submit_us.load(), uwp_pacing::snapshot(submit_time),
 			m_uwp_graphics.current};
+		uwp_diagnostics::render(uwp_diagnostics::render_phase::present, m_uwp_graphics.current.geometry_draws,
+			m_uwp_graphics.current.host_upload_bytes);
 #endif
 		switch (VkResult error = m_swapchain->present(ctx->present_wait_semaphore, ctx->present_image))
 		{
@@ -207,6 +215,9 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 			swapchain_unavailable = true;
 			break;
 		default:
+#ifdef RPCS3_UWP
+			uwp_diagnostics::present_error(static_cast<int>(error));
+#endif
 			// Other errors not part of rpcs3. This can be caused by 3rd party injectors with bad code, of which we have no control over.
 			// Let the application attempt to recover instead of crashing outright.
 			rsx_log.error("VkPresent returned unexpected error code %lld. Will attempt to recreate the swapchain. Please disable 3rd party injector tools.", static_cast<s64>(error));
@@ -215,15 +226,24 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 		}
 	}
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::returned, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	// Presentation image released; reset value
 	ctx->present_image = -1;
 }
 
 void VKGSRender::advance_queued_frames()
 {
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::advance, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	// Check all other frames for completion and clear resources
 	check_present_status();
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::trim, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	// Run video memory balancer
 	m_device->rebalance_memory_type_usage();
 	vk::vmm_check_memory_usage();
@@ -234,6 +254,9 @@ void VKGSRender::advance_queued_frames()
 		resources->surface_cache.trim(*m_current_command_buffer, vk::vmm_determine_memory_load_severity());
 
 		// Texture cache is also double buffered to prevent use-after-free
+#ifdef RPCS3_UWP
+		uwp_diagnostics::render(uwp_diagnostics::render_phase::cache_end, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 		resources->texture_cache.on_frame_end();
 	}
 	m_samplers_dirty.store(true);
@@ -258,6 +281,9 @@ void VKGSRender::advance_queued_frames()
 
 void VKGSRender::queue_swap_request()
 {
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::submit, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	ensure(!m_current_frame->swap_command_buffer);
 	m_current_frame->swap_command_buffer = m_current_command_buffer;
 
@@ -289,6 +315,9 @@ void VKGSRender::queue_swap_request()
 		uwp_graphics::slow_readback.exchange(false, std::memory_order_relaxed));
 #endif
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::next_buffer, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	// Grab next cb in line and make it usable
 #ifdef RPCS3_UWP
 	m_current_command_buffer = m_primary_cb_list.next_primary();
@@ -303,15 +332,24 @@ void VKGSRender::queue_swap_request()
 
 	// Set up new pointers for the next frame
 	advance_queued_frames();
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::recording, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 }
 
 void VKGSRender::frame_context_cleanup(vk::frame_context_t *ctx)
 {
 	ensure(ctx->swap_command_buffer);
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::cleanup, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+#endif
 	// Perform hard swap here
-	if (ctx->swap_command_buffer->wait(FRAME_PRESENT_TIMEOUT) != VK_SUCCESS)
+	if (const auto result = ctx->swap_command_buffer->wait(FRAME_PRESENT_TIMEOUT); result != VK_SUCCESS)
 	{
+#ifdef RPCS3_UWP
+		uwp_diagnostics::present_error(static_cast<int>(result));
+#endif
 		// Lost surface/device, release swapchain
 		swapchain_unavailable = true;
 	}
@@ -522,9 +560,13 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 {
 #ifdef RPCS3_UWP
 	rsx::uwp_rsx_scope uwp_scope(rsx::uwp_phase_flip);
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::flip, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
 #endif
 	if (m_device->is_lost())
 	{
+#ifdef RPCS3_UWP
+		uwp_diagnostics::present_error(static_cast<int>(VK_ERROR_DEVICE_LOST));
+#endif
 		// A lost device presents nothing. The core replaces the renderer.
 		return false;
 	}
@@ -536,6 +578,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	}
 
 #ifdef RPCS3_UWP
+	uwp_diagnostics::render(uwp_diagnostics::render_phase::pipelines, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
 	// Keep cache accounting local to this renderer when switching games.
 	auto& budget = m_uwp_graphics.pipelines;
 	if (m_prog_buffer)
@@ -562,6 +605,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		{
 			resources->texture_cache.uwp_reflections.pipelines.free_mib = adjustable ? budget.free_mib : 0;
 		}
+		m_uwp_graphics.current.free_mib = adjustable ? budget.free_mib : 0;
 		const u32 target = m_uwp_graphics.relief.target(waiting && gate::idle(), normal,
 			adaptive ? uwp_diagnostics::spu_optimized.load(std::memory_order_relaxed) : 0, now);
 		// Preserve active, previous and pending pipelines. Limit the two extra

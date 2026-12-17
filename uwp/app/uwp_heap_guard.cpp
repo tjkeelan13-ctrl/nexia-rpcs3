@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <new>
+#include <exception>
 #include "uwp_diagnostics.h"
 #include "uwp_heap_guard.h"
 
@@ -127,16 +128,13 @@ extern "C" void uwp_heap_guard_summary(char* buf, std::size_t size, unsigned top
 			static_cast<long long>(best[i].bytes >> 20), static_cast<long long>(best[i].count));
 }
 
-extern "C" void uwp_heap_guard_open_log(const wchar_t* path)
+namespace
 {
-	s_log = CreateFile2(path, GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, nullptr);
-}
-
-// Best effort on the faulting thread. One fixed write to the already-open
-// file, with no allocation, exception parameters, addresses or stack data.
-extern "C" void uwp_record_native_fault(const EXCEPTION_RECORD* record) noexcept
-{
-	const auto mark = [](std::uint32_t category, const auto& line)
+	// Preserve any runtime handler. No formatting, allocation or stack
+	// walking between a termination request and its recovery marker.
+	std::terminate_handler previous_terminate{};
+	template <std::size_t N>
+	void mark(std::uint32_t category, const char (&line)[N]) noexcept
 	{
 		std::uint32_t unset = 0;
 		if (!uwp_diagnostics::native_failure.compare_exchange_strong(unset, category)) return;
@@ -144,10 +142,30 @@ extern "C" void uwp_record_native_fault(const EXCEPTION_RECORD* record) noexcept
 		if (log && log != INVALID_HANDLE_VALUE)
 		{
 			DWORD written;
-			WriteFile(log, line, static_cast<DWORD>(sizeof(line) - 1), &written, nullptr);
+			WriteFile(log, line, static_cast<DWORD>(N - 1), &written, nullptr);
 		}
 		uwp_diagnostics::wake_fatal_monitor();
-	};
+	}
+
+	[[noreturn]] void record_terminate() noexcept
+	{
+		mark(5, "native fault: terminate\n");
+		if (previous_terminate && previous_terminate != record_terminate) previous_terminate();
+		std::abort();
+	}
+}
+
+extern "C" void uwp_heap_guard_open_log(const wchar_t* path)
+{
+	s_log = CreateFile2(path, GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, nullptr);
+	previous_terminate = std::get_terminate();
+	std::set_terminate(record_terminate);
+}
+
+// Best effort on the faulting thread. One fixed write to the already-open
+// file, with no allocation, exception parameters, addresses or stack data.
+extern "C" void uwp_record_native_fault(const EXCEPTION_RECORD* record) noexcept
+{
 	switch (record->ExceptionCode)
 	{
 	case EXCEPTION_ACCESS_VIOLATION:

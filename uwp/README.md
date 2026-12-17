@@ -1174,3 +1174,12 @@ For a console comparison, revisit the pod after the first load, then quit the ga
 - On Quit, the renderer still captures the final pipeline cache while the device is alive. A bounded worker can now finish local file checks and replacement after the renderer returns. An immediate restart can use the last complete cache while a write is pending.
 - Paired reports separate the longest gap between graphics submissions from the longest display wait. They include render-stage timings, repeated audio on individual ports, and the last shutdown step during a long gap. No audio samples, signatures or filenames are sent. A match can be an intentional loop.
 - Console timing and stability still need a retest. Check speech during a LittleBigPlanet level, the scoreboard video and cutscene in LittleBigPlanet 2, and the opening sequence in inFamous. If a game stops responding, reopening Nexia lets it send any queued reports.
+
+## Xbox beta 1.4.0.1
+
+- Update over 1.4.0.0. Graphics quality, game timing, save data, profiles, pairing and controls keep their previous defaults.
+- On paired consoles a separate local record preserves the first fatal classification and SPU context if the reporting worker loses its chance to run. Recovery checks the launch ID. It distinguishes C++ termination, allocation failure, heap guard faults and native exceptions. An interruption without positive evidence remains unconfirmed.
+- Gameplay reports now summarize the last 16 frames, the last renderer milestone, Vulkan presentation errors, memory headroom and audio progress. During a long watchdog gap the milestone is sampled when the monitor wakes. Busy or memory-heavy sessions checkpoint more often. No game assets, addresses, sound or raw logs are sent.
+- Dense scenes reuse recently matched descriptor sets and spread the existing two early submissions over more of the frame. Background pipeline saves defer during recent upload bursts or stalled frame delivery. Final saves are unchanged.
+- When every polled audio writer is missing and a graphics signal is pending, the first hold is limited to 24 ms. Existing shorter limits still win. Partial refills retain their usual protection.
+- Retest speech and level entrances in LittleBigPlanet, the scoreboard video and post-tutorial cutscene in LittleBigPlanet 2, and the intro through the first playable streets in inFamous. The GPU overlay estimates RSX thread activity. Physical GPU headroom and console frame rates still require measurement.

@@ -71,18 +71,23 @@ int main()
 		{
 			const us t = i * 9'000'000ull;
 			prime(t);
-			assert(guard.check(t, 81000, 3, 3, 0, false, true, stats, true));
+			assert(guard.check(t, 81000, 3, 3, 0, false, false, stats, true));
 			assert(guard.until - t == (i < 3 ? 61000u : 12000u));
 			guard.finish(guard.until, 3, 3, 0, stats);
 		}
 		assert(stats.shortened == 1);
 		prime(35'000'000);
-		assert(guard.check(35'000'000, 81000, 3, 3, 0, false, true, stats, true));
+		assert(guard.check(35'000'000, 81000, 3, 3, 0, false, false, stats, true));
 		guard.finish(35'008'000, 3, 0, 1, stats);
 		assert(!guard.failures && stats.shortened == 2);
 		prime(40'000'000);
-		assert(guard.check(40'000'000, 81000, 3, 3, 0, false, true, stats, true));
+		assert(guard.check(40'000'000, 81000, 3, 3, 0, false, false, stats, true));
 		assert(guard.until == 40'061'000);
+		// An RSX dependency can appear after the first probe. Its
+		// budget starts at the original probe and cannot reopen.
+		assert(guard.check(40'010'000, 81000, 3, 3, 0, false, true, stats, true));
+		assert(guard.until == 40'024'000);
+		assert(!guard.check(40'024'000, 81000, 3, 3, 0, false, false, stats, true));
 		guard.restart_ports(1);
 		assert(!guard.failed_mask);
 	}
@@ -401,7 +406,7 @@ int main()
 		assert(stats.read()[returned_sound] == 1);
 		auto different = pair;
 		assert(different.check(1210000, 180000, 7, 7, 0, false, true, stats, true));
-		assert(different.until == 1330000); // different set of missing writers
+		assert(different.until == 1234000); // all writers silent with a pending signal
 		pair.finish(1210000, 7, 0, 5, stats);
 		assert(pair.check(1215500, 100000, 7, 1, 0, false, true, stats, true));
 		assert(!pair.short_probe && pair.until == 1295500);

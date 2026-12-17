@@ -6,7 +6,8 @@
 #include <string>
 #include <string_view>
 
-// These hooks never take a lock or write to disk on a compiler, renderer or fatal-log thread.
+// Hot paths only publish counters. A terminal callback can additionally
+// append one fixed classification to a handle prepared at launch.
 namespace uwp_diagnostics
 {
 	using counter = std::atomic<std::uint32_t>;
@@ -34,6 +35,32 @@ namespace uwp_diagnostics
 		instant read() const { return stamp.load(std::memory_order_relaxed); }
 	};
 	inline heartbeat frame_beat, main_beat, overlay_beat, present_beat, shell_beat;
+	// Last observed command milestone, independent of completed flips.
+	enum class render_phase : unsigned { none, geometry, upload, flip, pipelines, submit, flush, present, returned,
+		advance, trim, next_buffer, recording, sync, cache_end, cleanup };
+	inline heartbeat render_beat, burst_beat;
+	inline counter live_draws{}, live_upload{}, save_delays{}, vk_failure{};
+	inline void render(render_phase phase, unsigned draws, unsigned bytes, instant now = millis())
+	{
+		live_draws.store(draws, std::memory_order_relaxed);
+		live_upload.store(bytes, std::memory_order_relaxed);
+		render_beat.stamp.store((now << 4) | static_cast<unsigned>(phase), std::memory_order_release);
+	}
+
+	inline bool allow_snapshot(unsigned count, unsigned& deferrals, instant now, instant frame, instant burst)
+	{
+		// No live snapshot if frame delivery stopped. Bound the extra
+		// deferrals during continuous progress. Final save is independent.
+		if (!count || !frame || now < frame || now - frame > 400) return false;
+		if (deferrals < 2 && (count < 120 || (burst && (burst > now || now - burst < 2000))))
+		{
+			++deferrals;
+			return false;
+		}
+		deferrals = 0;
+		return true;
+	}
+
 	inline void enter_shell(shell_phase phase, instant now = millis())
 	{
 		shell_beat.beat((now << 3) | static_cast<unsigned>(phase));
@@ -80,6 +107,18 @@ namespace uwp_diagnostics
 		stop_timeout = 32, frame_gap = 64, resumed = 128, heap_error = 256, spu = 512, link_error = 1024,
 		rsx_queue_busy = 2048, certificate_abort = 4096, guest_access = 8192
 	};
+
+	// Stable VkResult classes for wait/present, including positive
+	// timeouts. A timeout alone does not prove a device loss or fatal.
+	inline void present_error(int result)
+	{
+		const unsigned code = result == 2 ? 1 : result == -1 ? 2 : result == -2 ? 3 : result == -4 ? 4 : 5;
+		if (code == 4) flags.fetch_or(device_lost | graphics, std::memory_order_relaxed);
+		else if (code == 2 || code == 3) flags.fetch_or(memory_error | graphics, std::memory_order_relaxed);
+		unsigned prior = vk_failure.load(std::memory_order_relaxed);
+		while (prior != 4 && (!prior || prior == 1 || prior == 5 || code == 4))
+			if (vk_failure.compare_exchange_weak(prior, code, std::memory_order_relaxed)) break;
+	}
 
 	// Non-fatal context, accumulated for the current boot. No certificate
 	// names, contents, addresses, error strings or game IDs are recorded.
