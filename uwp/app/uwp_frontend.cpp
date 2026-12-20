@@ -2276,8 +2276,8 @@ namespace uwp_frontend
 			{
 				return uwp_diagnostics::status() + "\n\n"
 					"Pairing automatically sends crash, frame, audio, SPU startup and stall counters to the project owner’s private inbox. "
-					"Tests include a frame trace. Tests and exits send log counters for ChatGPT review. "
-					"No game files, URLs, keys or raw logs.";
+					"Reports identify LittleBigPlanet 1, 2, 3 and inFamous. Tests add frame traces. "
+					"Tests and exits send log counters. No serials, game files, URLs, keys or raw logs.";
 			};
 			menu->build = []()
 			{
@@ -4624,7 +4624,19 @@ namespace uwp_frontend
 
 		ui_log.notice("UWP: booting '%s'", path);
 		const bool is_dir = fs::is_dir(path);
-		uwp_diagnostics::begin();
+		// Label even a failure inside BootGame. Autoboot may have no
+		// library scan, so on_run also checks the loaded PS3 metadata.
+		unsigned diagnostic_game = 0;
+		{
+			std::lock_guard lock(g_data_mutex);
+			for (const auto& entry : g_games)
+			{
+				if (entry.path != path) continue;
+				diagnostic_game = uwp_diagnostics::identify_game(entry.title_id, entry.title);
+				break;
+			}
+		}
+		uwp_diagnostics::begin(diagnostic_game);
 		const game_boot_result result = Emu.BootGame(path, "", !is_dir);
 		if (result != game_boot_result::no_errors)
 		{

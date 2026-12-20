@@ -1,5 +1,6 @@
 #pragma once
 
+#include "uwp_spu_defaults.h"
 #include <atomic>
 #include <array>
 #include <chrono>
@@ -14,6 +15,52 @@ namespace uwp_diagnostics
 	using counter = std::atomic<std::uint32_t>;
 	inline counter frames{}, main_loop{}, ui{}, presents{}, linked{}, compiled{}, waiting{}, compiling{}, rsx_pending{};
 	inline counter flags{}, gpu_error{}, completed_geometry{};
+	// Fixed categories in the private numeric inbox. Never transmit a
+	// guest string, path or serial. Zero is deliberately unclassified.
+	inline counter game_code{};
+	inline constexpr unsigned identify_game(std::string_view serial, std::string_view title)
+	{
+		if (uwp_spu::is_infamous(serial)) return 4;
+		constexpr std::string_view first[] = {"BCUS98148", "BCUS98199", "BCUS98208", "NPUA80472",
+			"BCES00141", "BCES00611", "NPEA00241", "BCJS30018", "NPJA00052"};
+		constexpr std::string_view second[] = {"BCUS98245", "BCUS98372", "NPUA80662", "BCES00850",
+			"BCES01086", "BCES01345", "BCES01346", "NPEA00324", "BCJS30058"};
+		constexpr std::string_view third[] = {"BCUS98362", "NPUA81116", "BCES02068", "NPEA00515",
+			"BCJS30095", "NPJA00123"};
+		for (auto id : first) if (serial == id) return 1;
+		for (auto id : second) if (serial == id) return 2;
+		for (auto id : third) if (serial == id) return 3;
+
+		// Unlisted editions must match the full name and a known suffix.
+		// Exclude Karting, demos, inFamous 2 and Festival of Blood.
+		if (title.size() > 160) return 0;
+		char text[64]{};
+		unsigned n = 0;
+		for (unsigned char c : title)
+		{
+			if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+			if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+			{
+				if (n == sizeof(text)) return 0;
+				text[n++] = static_cast<char>(c);
+			}
+		}
+		std::string_view name(text, n);
+		if (name == "infamous") return 4;
+		constexpr std::string_view prefix = "littlebigplanet";
+		if (!name.starts_with(prefix)) return 0;
+		name.remove_prefix(prefix.size());
+		unsigned game = 1;
+		if (!name.empty() && name.front() >= '1' && name.front() <= '3')
+		{
+			game = name.front() - '0';
+			name.remove_prefix(1);
+		}
+		if (name.empty() || name == "gameoftheyearedition" || name == "goty" || name == "specialedition" ||
+			name == "extrasedition" || name == "extras" || name == "marveledition" || name == "playstation3")
+			return game;
+		return 0;
+	}
 	inline counter fence_waits{}, flush_waits{}, native_failure{};
 
 	// Record progress on the thread doing the work. Reading a counter
@@ -141,7 +188,7 @@ namespace uwp_diagnostics
 		live_call.serial = 0;
 		live_call.returned = 0;
 	}
-	struct site_sample : std::array<std::uint32_t, 32>
+	struct site_sample : std::array<std::uint32_t, 33>
 	{
 		unsigned completed{}; // local only, excluded from the array on the wire
 	};
@@ -163,6 +210,7 @@ namespace uwp_diagnostics
 		now.completed = live_call.returned.load(std::memory_order_acquire);
 		now[25] = (now.completed - previous.completed) & 0x7fffffffu;
 		now[27] = previous[26];
+		now[32] = game_code.load(order);
 		const unsigned op = (now[0] >> 16) & 255u;
 		if (!(sequence & 1u) && sequence && sequence / 2u != now.completed && op >= 66 && op <= 73)
 		{
@@ -269,8 +317,8 @@ namespace uwp_diagnostics
 
 	struct rotated_logs { bool core{}, mesa{}, heap{}; };
 	void initialize(std::string local, std::string config, rotated_logs rotated, progress (*probe)());
-	void begin();
-	void running();
+	void begin(unsigned game = 0);
+	void running(unsigned game = 0);
 	void stop();
 	void signal_fatal(std::string_view channel, std::string_view message, std::string_view prefix = {});
 	bool paired();

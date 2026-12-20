@@ -19,8 +19,8 @@ namespace uwp_gameplay
 	inline constexpr unsigned series = 156 + uwp_continuity::size;
 	inline constexpr unsigned scheduling = series + 6 * 4;
 	inline constexpr unsigned scene = scheduling + uwp_pacing::measure_count;
-	using row = std::array<word, scene + 267>;
-	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 523);
+	using row = std::array<word, scene + 268>;
+	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 524);
 	inline constexpr unsigned compatible_width = 365;
 	static_assert(11 * compatible_width + 80 <= 4096); // Guaranteed fallback even with all uint32 at maximum width.
 
@@ -430,6 +430,8 @@ namespace uwp_gameplay
 
 		void add(wide us, wide fence, wide copy, const counters& prev, const counters& now)
 		{
+			// The monitor may serialize this window after the next boot.
+			data[523] = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
 			time += us;
 			sample_scene(us, prev, now);
 			sample_audio(us, prev, now);

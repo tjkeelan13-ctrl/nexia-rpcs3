@@ -493,6 +493,14 @@ namespace uwp_diagnostics
 		if (pending) append(peak);
 		append(d.checkpoint());
 		result.pop_back();
+		// A crash can precede the first source checkpoint. Carry only
+		// the bounded game code in that case, never a title or path.
+		site_sample fallback{};
+		if (!sites && kind >= event::stall && kind <= event::interrupted)
+		{
+			fallback[32] = game_code.load(std::memory_order_relaxed);
+			if (fallback[32]) sites = &fallback;
+		}
 		// Only extend the final sample. Even a maximum-width history
 		// fits after dropping the oldest row, without losing the fault.
 		if (sites)
@@ -562,11 +570,11 @@ namespace uwp_diagnostics
 			uwp_gameplay::row counts{};
 			const auto width = std::count(s.begin(), s.end(), ',') + 1;
 			if (width != 30 && width != 42 && width != 60 && width != 78 && width != 92 &&
-				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != 256 && width != 288 && width != 320 && width != 360 && width != 365 && width != 402 && width != 433 && width != 465 && width != 473 && width != 503 && width != static_cast<int>(counts.size())) return false;
+				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != 256 && width != 288 && width != 320 && width != 360 && width != 365 && width != 402 && width != 433 && width != 465 && width != 473 && width != 503 && width != 523 && width != static_cast<int>(counts.size())) return false;
 			for (number j = 0; j < static_cast<number>(width); ++j)
 			{
 				const number max = j == 4 || j == 5 ? 1000 : j == 24 ? 250 : j == 25 || j == 30 || j == 55 ? 1 :
-					j == 26 ? 1080 : j == 29 ? 5 : UINT32_MAX;
+					j == 26 ? 1080 : j == 29 ? 5 : j == 523 ? 4 : UINT32_MAX;
 				if (!take(j + 1 == width ? '\0' : ',', max, &counts[j])) return false;
 			}
 			if (counts[36] > counts[35]) return false;
@@ -620,7 +628,7 @@ namespace uwp_diagnostics
 			if (width >= 433)
 				for (unsigned i = 424; i < 432; ++i)
 					if (counts[i] > counts[2]) return false;
-			if (width == 523 && (counts[510] > counts[1] || counts[511] > counts[41] ||
+			if (width >= 523 && (counts[510] > counts[1] || counts[511] > counts[41] ||
 				counts[512] > counts[510] || counts[512] > counts[28])) return false;
 			if (width >= 503)
 			{
@@ -649,14 +657,14 @@ namespace uwp_diagnostics
 		{
 			const bool last_row = s.find(';') == s.npos;
 			const auto width = last_row ? std::count(s.begin(), s.end(), ',') + 1 : base;
-			const bool extended = last_row && (width == 47 || width == 59);
+			const bool extended = last_row && (width == 47 || width == 59 || width == 60);
 			if (width != 19 && width != 27 && !extended) return false;
 			if (width != base && !(base == 27 && extended)) return false;
 			for (int j = 0; j < width; ++j)
 			{
 				const char sep = j + 1 < width ? ',' : last_row ? '\0' : ';';
 				number value{};
-				if (!take(sep, j == 18 ? 1u : j == 17 ? 2u : j == 43 ? 239u : (j == 45 || j == 49) ? 255u : (j == 47 || j == 48) ? 10u : UINT32_MAX, &value)) return false;
+				if (!take(sep, j == 18 ? 1u : j == 17 ? 2u : j == 43 ? 239u : (j == 45 || j == 49) ? 255u : (j == 47 || j == 48) ? 10u : j == 59 ? 4u : UINT32_MAX, &value)) return false;
 				if (j >= 27 && j < 43 && value && (!(value >> 24) || (value >> 24) > 11 ||
 					!(value & 0xffffu) || !(value & 0xff0000u))) return false;
 			}

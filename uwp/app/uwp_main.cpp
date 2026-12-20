@@ -923,7 +923,7 @@ namespace
 				++g_trace_generation;
 			}
 			g_state = shell_state::running;
-			uwp_diagnostics::running();
+			uwp_diagnostics::running(uwp_diagnostics::identify_game(Emu.GetTitleID(), Emu.GetTitle()));
 			uwp_frontend::on_emulation_started();
 		};
 		g_emu_callbacks.on_pause = []()

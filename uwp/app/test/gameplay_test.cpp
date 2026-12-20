@@ -66,7 +66,7 @@ int main()
 		assert(d[510] == 4 && d[511] == 30'001 && d[512] == 1 && d[28] == 2);
 		probe.data[26] = 720;
 		const auto body = uwp_diagnostics::encode_gameplay(std::string(32, 'a'), "1.4.0.4", probe.summarize(4));
-		assert(uwp_diagnostics::valid(body) && std::count(body.begin(), body.end(), ',') == 522);
+		assert(uwp_diagnostics::valid(body) && std::count(body.begin(), body.end(), ',') == 523);
 		g.indexed_single = g.primitives.back() = UINT32_MAX;
 		probe.add(10'000, 0, 0, values, values);
 		assert(d[503] == UINT32_MAX && d[522] == UINT32_MAX);
@@ -299,9 +299,11 @@ int main()
 		x.loading.gfx_queue = 0;
 		c.frame(40'000, 0, 0, x, 720);
 		x.loading.now = 16'085;
+		uwp_diagnostics::game_code = 4;
 		for (int i = 0; i < 150; ++i) c.frame(33'333, 0, 0, x, 720);
+		uwp_diagnostics::game_code = 0;
 		auto snap = c.checkpoint();
-		assert(snap);
+		assert(snap && (*snap)[523] == 4);
 		auto r = *snap;
 		assert(r[256] == 42 && r[257] == 6085 && r[258] == 40 && r[259] == 2 && r[260] == 2);
 		assert(r[261] == 85'000 && r[262] == 1 && r[263] == 3 && r[264] == 130'000 && r[265] == 2);
@@ -320,7 +322,7 @@ int main()
 		x.loading.now = 26'085;
 		for (int i = 0; i < 160; ++i) c.frame(33'333, 0, 0, x, 720);
 		auto next = c.checkpoint();
-		assert(next && (*next)[256] == 54 && !(*next)[259] && !(*next)[265] && !(*next)[283]);
+		assert(next && (*next)[256] == 54 && !(*next)[259] && !(*next)[265] && !(*next)[283] && !(*next)[523]);
 	}
 	static_assert(uwp_output::choose(true, false).height == 720);
 	static_assert(!uwp_output::choose(true, true).direct && !uwp_output::choose(false, false).direct);
@@ -735,7 +737,11 @@ int main()
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
 	assert(sync[317] == 2 && !sync[319]);
-	assert(std::count(body.begin(), body.end(), ',') == 522);
+	assert(std::count(body.begin(), body.end(), ',') == 523);
+	legacy.resize(legacy.rfind(','));
+	assert(valid(legacy) && !valid(legacy.substr(0, legacy.rfind(','))));
+	for (unsigned code = 0; code <= 4; ++code) assert(valid(legacy + "," + std::to_string(code)));
+	assert(!valid(legacy + ",5") && !valid(legacy + ",-1") && !valid(legacy + ",LBP"));
 	for (unsigned trailing : {20, 30, 8, 32, 31, 37, 5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
 	{
 		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));

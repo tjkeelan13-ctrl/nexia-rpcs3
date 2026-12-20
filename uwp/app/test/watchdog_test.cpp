@@ -6,6 +6,18 @@
 int main()
 {
 	using namespace uwp_diagnostics;
+	static_assert(identify_game("BCUS98148", "") == 1);
+	static_assert(identify_game("BCUS98208", "") == 1);
+	static_assert(identify_game("BCUS98372", "") == 2);
+	static_assert(identify_game("BCUS98362", "") == 3);
+	static_assert(identify_game("BCUS98119", "") == 4);
+	static_assert(identify_game("", "LittleBigPlanet 2 Special Edition") == 2);
+	static_assert(identify_game("", "LittleBigPlanet 3") == 3);
+	static_assert(identify_game("", "inFamous") == 4);
+	static_assert(!identify_game("", "inFamous 2"));
+	static_assert(!identify_game("", "LittleBigPlanet Karting"));
+	static_assert(!identify_game("BCUS98362X", "unknown"));
+	static_assert(!identify_game("", ""));
 	unsigned delays = 0;
 	assert(!allow_snapshot(0, delays, 9000, 8900, 0));
 	assert(!allow_snapshot(200, delays, 9000, 8000, 0));
@@ -145,6 +157,36 @@ int main()
 	assert(incident_version(v25) == "0.1.35.25");
 	assert(incident_version("bad").empty());
 	assert(incident_version(encode(event::test, id, "0.1.35.62", 0, 0, detector{})).empty());
+	{
+		const auto make = [&](event kind, const site_sample* sites = nullptr)
+		{
+			return encode(kind, id, "1.4.0.4", 0, 0, startup, sites);
+		};
+		const auto plain = make(event::interrupted);
+		const auto previous = make(event::previous);
+		const auto test = make(event::test);
+		for (unsigned code = 1; code <= 4; ++code)
+		{
+			game_code = code;
+			site_sample expected{};
+			expected[32] = code;
+			for (auto kind : {event::stall, event::recovery, event::failure, event::interrupted})
+			{
+				const auto wire = make(kind);
+				assert(valid(wire) && wire == make(kind, &expected));
+				assert(wire.ends_with("," + std::to_string(code)));
+			}
+			assert(make(event::previous) == previous && make(event::test) == test);
+		}
+		auto captured = last_sites({});
+		game_code = 0;
+		assert(make(event::interrupted) == plain && captured[32] == 4);
+		const auto labeled = make(event::interrupted, &captured);
+		assert(valid(labeled) && labeled.ends_with(",4"));
+		assert(with_faults(labeled, fatal, native_fault::execution).ends_with(",4"));
+		captured[32] = 5;
+		assert(!valid(make(event::interrupted, &captured)));
+	}
 
 	const auto bookmark = id + "|4200";
 	assert(recovery_offset(v25, bookmark) == 4200);
@@ -399,7 +441,8 @@ int main()
 		}
 		const auto evidence = encode(event::interrupted, id, "1.4.0.2", 0, 0, timeline, &after);
 		assert(valid(evidence) && !valid(evidence + ",0"));
-		auto legacy = evidence;
+		auto legacy = evidence.substr(0, evidence.rfind(','));
+		assert(valid(legacy) && !valid(legacy + ",5") && !valid(legacy + ",-1") && !valid(legacy + ",LBP"));
 		for (int i = 0; i < 12; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy));
 		const unsigned shape = 7u | (3u << 8) | (15u << 16);

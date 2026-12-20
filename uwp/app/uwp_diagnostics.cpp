@@ -912,7 +912,7 @@ namespace uwp_diagnostics
 		std::thread(uploader).detach();
 	}
 
-	void begin()
+	void begin(unsigned game)
 	{
 		std::lock_guard session_guard(session_mutex);
 		if (started)
@@ -953,6 +953,9 @@ namespace uwp_diagnostics
 				if (save(folder + "active-log.txt", bookmark)) incident_log.always()("Session %s", active_id);
 			}
 		}
+		// Drain any pending failure using its original label before
+		// publishing the selected title for the new launch.
+		game_code.store(game <= 4 ? game : 0, std::memory_order_relaxed);
 		uwp_spu::reset_startup_report();
 		shutdown_step = exit_step::running;
 		clear_sites();
@@ -995,9 +998,11 @@ namespace uwp_diagnostics
 		}
 	}
 
-	void running()
+	void running(unsigned game)
 	{
-		if (!active) begin();
+		if (!active) begin(game);
+		else if (game && game <= 4)
+			game_code.store(game, std::memory_order_relaxed);
 	}
 
 	void stop()
