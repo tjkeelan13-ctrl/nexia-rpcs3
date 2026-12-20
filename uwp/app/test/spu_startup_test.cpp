@@ -84,6 +84,8 @@ namespace
 		assert(replay_threshold(programs) == object_pack::min_words);
 		programs.resize(3708);
 		assert(replay_threshold(programs) == 1);
+		programs.resize(4870);
+		assert(replay_threshold(programs) == 1);
 		programs.resize(object_pack::max_records);
 		assert(replay_threshold(programs) == 1);
 		object_pack pack;

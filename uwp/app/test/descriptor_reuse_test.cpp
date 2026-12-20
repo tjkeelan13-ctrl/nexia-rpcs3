@@ -7,6 +7,11 @@
 int main()
 {
 	using namespace uwp_descriptors;
+	static_assert(!immediate(0, 0));
+	static_assert(immediate(1, 0));
+	static_assert(immediate(0b1100, 0b1000));
+	static_assert(!immediate(0b1100, 0b1100));
+	static_assert(!immediate(0b1100, 0b1111));
 	static_assert(!eligible(false, 4, 4));
 	static_assert(!eligible(true, 0, 0));
 	static_assert(!eligible(true, 8, 9));

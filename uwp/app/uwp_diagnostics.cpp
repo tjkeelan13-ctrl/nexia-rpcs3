@@ -244,12 +244,12 @@ namespace uwp_diagnostics
 			return 0;
 		}
 
-		std::string driver_tail(const log_request& job, const std::string& path)
+		std::string driver_tail(const log_request& job, const std::string& path, u64 limit = 64 * 1024)
 		{
 			if (!job.mesa_start || job.mesa_end <= *job.mesa_start || path.empty()) return {};
 			fs::file file{path};
 			if (!file || file.size() < job.mesa_end) return {};
-			const auto count = std::min<u64>(job.mesa_end - *job.mesa_start, 64 * 1024);
+			const auto count = std::min<u64>(job.mesa_end - *job.mesa_start, limit);
 			const auto from = job.mesa_end - count;
 			std::string text(static_cast<std::size_t>(count), '\0');
 			if (file.seek(from) != from || file.read(text.data(), count) != count) return {};
@@ -260,6 +260,21 @@ namespace uwp_diagnostics
 				text.erase(0, end + 1);
 			}
 			return text;
+		}
+
+		// Monitor thread only, with session_mutex held. Do this once
+		// after the first failed Vulkan call, with a last chance at a
+		// fatal report. Never scan before this game's pairing bookmark.
+		number driver_error(number& evidence)
+		{
+			log_request job{};
+			{
+				std::lock_guard lock(queue_mutex);
+				if (!enabled || !paired_at_boot || !driver_begin) return 0;
+				job.mesa_start = driver_begin;
+			}
+			job.mesa_end = driver_position(live_mesa);
+			return uwp_log_upload::first_driver_error(driver_tail(job, live_mesa, 256 * 1024), &evidence);
 		}
 
 		// Extract counters from at most the final 4 MiB of this session's log.
@@ -787,6 +802,8 @@ namespace uwp_diagnostics
 			site_sample sites{};
 			auto start = clock_type::now();
 			detector d;
+			bool checked_driver = false;
+			number driver_result = 0, driver_evidence = 0;
 			poll_timer timer;
 			while (true)
 			{
@@ -813,6 +830,8 @@ namespace uwp_diagnostics
 				if (first)
 				{
 					seen = session;
+					checked_driver = false;
+					driver_result = driver_evidence = 0;
 					tracking = true;
 					start = clock_type::now();
 					base = frames;
@@ -829,6 +848,17 @@ namespace uwp_diagnostics
 				sites = last_sites(first ? site_sample{} : sites, rsx::g_uwp_rsx_where.observe());
 				const auto [quitting, hold, exit_changed] = monitor_snapshot(sites, previous_exit, paused, suspended);
 				const auto trace = enabled ? &sites : nullptr;
+				// Keep a real device-removal reason authoritative. A prior
+				// PSO rejection need not explain an unrelated later fatal.
+				if (trace && !gpu_error && !driver_result &&
+					((!checked_driver && first_vk_site.load()) || (crash && (flags.load() & graphics))))
+				{
+					checked_driver = true;
+					driver_result = driver_error(driver_evidence);
+				}
+				if (trace && driver_evidence && !sites[13]) sites[13] = driver_evidence;
+				const number device_result = gpu_error.load();
+				const number incident_gpu = device_result ? device_result : driver_result;
 				timer.mark(poll_stage::probe);
 				current.finish_poll(timer, first || hold || held);
 				const auto elapsed = static_cast<number>(std::chrono::duration_cast<std::chrono::seconds>(timer.cursor - start).count());
@@ -840,7 +870,7 @@ namespace uwp_diagnostics
 				// Quit may hang before the periodic uploader gets another turn.
 				if (exit_changed && !hold && !crash && enabled)
 				{
-					const auto body = encode(event::interrupted, active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d, trace);
+					const auto body = encode(event::interrupted, active_id, RPCS3_XBOX_VERSION, flags, incident_gpu, d, trace);
 					if (valid(body) && save(marker, body)) last_write = elapsed;
 				}
 				const bool late = current.poll_seconds >= 2 && !transition && !first && !hold && !held;
@@ -853,7 +883,7 @@ namespace uwp_diagnostics
 						// may get just this one poll after a long scheduling gap.
 						if (!crash)
 						{
-							const auto body = encode(event::interrupted, active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d, trace);
+							const auto body = encode(event::interrupted, active_id, RPCS3_XBOX_VERSION, flags, incident_gpu, d, trace);
 							if (valid(body) && save(marker, body)) last_write = elapsed;
 						}
 						uwp_gameplay::reports.monitor_gap(sampled.difference(baseline, current.stamps));
@@ -879,9 +909,9 @@ namespace uwp_diagnostics
 					// The terminal report, boot counters and bounded log use the
 					// same launch ID. Nonterminal events keep independent IDs.
 					const auto id = active_id.empty() ? random_id() : active_id;
-					failure_saved = enqueue(encode(kind, id, RPCS3_XBOX_VERSION, flags, gpu_error, d, trace));
+					failure_saved = enqueue(encode(kind, id, RPCS3_XBOX_VERSION, flags, incident_gpu, d, trace));
 					if (!failure_saved)
-						save(marker, encode(event::interrupted, id, RPCS3_XBOX_VERSION, flags, gpu_error, d, trace));
+						save(marker, encode(event::interrupted, id, RPCS3_XBOX_VERSION, flags, incident_gpu, d, trace));
 					// Only after committing the urgent incident touch other
 					// queues. No HTTP or file activity on the failing thread.
 					if (enabled) queue_gameplay(current.work);
@@ -898,7 +928,7 @@ namespace uwp_diagnostics
 					continue;
 				}
 				if (kind != event::none)
-					enqueue(encode(kind, random_id(), RPCS3_XBOX_VERSION, flags, gpu_error, d, trace));
+					enqueue(encode(kind, random_id(), RPCS3_XBOX_VERSION, flags, incident_gpu, d, trace));
 				// A hard kill following a reported stall is a separate incident.
 				if (hold)
 				{
@@ -913,7 +943,7 @@ namespace uwp_diagnostics
 				if (first || (changed && !exit_changed) || (quitting && elapsed != last_write) || transition || (current.poll_seconds && last_write != elapsed) || video_started || error_seen || kind == event::recovery ||
 					elapsed - last_write >= (elapsed <= 180 || pressure || busy ? 1u : 2u))
 				{
-					const auto body = encode(event::interrupted, active_id.empty() ? random_id() : active_id, RPCS3_XBOX_VERSION, flags, gpu_error, d, trace);
+					const auto body = encode(event::interrupted, active_id.empty() ? random_id() : active_id, RPCS3_XBOX_VERSION, flags, incident_gpu, d, trace);
 					if (valid(body) && save(marker, body)) last_write = elapsed;
 				}
 				timer.mark(poll_stage::marker);

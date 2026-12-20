@@ -1,4 +1,5 @@
 #include "uwp_compile_work.h"
+#include "uwp_pipeline_store.h"
 #include "uwp_spu_startup_report.h"
 #include "uwp_diagnostics.h"
 
@@ -467,8 +468,128 @@ static void test_independent_pairs()
 	assert(pair_conflicts == 3 && pair_duplicates == 1);
 }
 
+static void test_preload_variants()
+{
+	enum shape { point, line, loop, list, strip, fan };
+	struct assembly
+	{
+		shape topology;
+		unsigned primitiveRestartEnable;
+		unsigned flags;
+	};
+	for (const auto type : {point, line, loop, list, strip, fan})
+		for (const unsigned restart : {0u, 1u})
+		{
+			const assembly disk{type, restart, 11};
+			auto warm = disk;
+			uwp_shader::prepare_assembly(warm, strip, fan, list);
+			assert(warm.topology == (type == fan ? list : type));
+			assert(warm.primitiveRestartEnable == (type == strip || type == fan ? 0 : restart));
+			assert(warm.flags == disk.flags && disk.primitiveRestartEnable == restart);
+		}
+}
+
+static void test_sustained_burst()
+{
+	using namespace uwp_work;
+	// One stale request and a persistent single draw precede 77 heavily
+	// repeated materials. Verify both deadlines and no discarded jobs.
+	scene_frame = 100;
+	draw_queue<unsigned> q;
+	q.submit(0, 1, std::make_shared<draw_demand>(), 0);
+	scene_frame = 104;
+	std::array<demand, 79> visible;
+	for (unsigned i = 1; i < visible.size(); ++i)
+	{
+		visible[i] = std::make_shared<draw_demand>();
+		q.submit(0, i + 1, visible[i], i);
+	}
+	++scene_frame;
+	for (unsigned i = 1; i < visible.size(); ++i) visible[i]->observe(i != 1);
+	std::array<bool, 79> seen{};
+	for (unsigned i = 1; i <= seen.size(); ++i)
+	{
+		draw_flight flight;
+		auto job = q.take(0, 600'000, nullptr, &flight, true);
+		assert(job && !seen.at(*job));
+		if (i <= 3) assert(*job > 1);
+		if (i == 4) assert(*job == 1);
+		if (i == 8) assert(*job == 0);
+		seen[*job] = true;
+	}
+	assert(!q.pending() && !q.running());
+	draw_priority primary;
+	primary.finished(1'000'000);
+	primary.select(0, 16, 1, 500'000, 1'099'999, true);
+	assert(!primary.normal);
+	primary.select(0, 15, 1, 500'000, 1'100'000, true);
+	assert(!primary.normal);
+	primary.select(0, 16, 1, 499'999, 1'100'000, true);
+	assert(!primary.normal);
+	primary.select(0, 16, 1, 500'000, 1'100'000, true);
+	assert(primary.normal);
+	primary.select(0, 16, 1, 500'000, 1'500'000, true);
+	assert(!primary.normal);
+
+	constexpr auto start = 120'000'000ull;
+	static_assert(!capture_allowed(start - 1, 0, 0, {}));
+	static_assert(!capture_allowed(start, 1, 0, {}));
+	static_assert(!capture_allowed(start, 0, 1, {}));
+	static_assert(capture_allowed(start, 0, 0, {}));
+	pipeline_sample jobs{};
+	jobs.active = 1;
+	assert(!capture_allowed(start, 0, 0, jobs));
+	jobs.active = 0;
+	jobs.queued = 1;
+	assert(!capture_allowed(start, 0, 0, jobs));
+	constexpr auto available = 1312ull << 20;
+	static_assert(capture_fits(32u << 20, available, 1280));
+	static_assert(!capture_fits((32u << 20) + 1, available, 0));
+	static_assert(!capture_fits(32u << 20, available, 1281));
+	static_assert(!capture_fits(1, 0, 0));
+}
+
+static void test_attachment_state()
+{
+	struct depth
+	{
+		unsigned depthTestEnable = 1, depthWriteEnable = 1, depthBoundsTestEnable = 1;
+		unsigned depthCompareOp = 5, minDepthBounds = 1, maxDepthBounds = 2;
+		unsigned stencilTestEnable = 1, front = 11, back = 12;
+	};
+	struct target { unsigned colorWriteMask{}, blendEnable{}, src{}, dst{}; };
+	struct graphics
+	{
+		depth ds;
+		struct { unsigned attachmentCount = 3; } cs;
+		target att_state[4]{{15,1,3,4}, {0,1,1,7}, {8,1,5,6}, {0,1,5,9}};
+	};
+	for (unsigned format : {0u, 124u, 126u, 129u, 130u, 255u})
+	{
+		graphics state{};
+		const auto key = (3ull << 31) | (4ull << 16) | (format << 8) | 44;
+		for (unsigned iteration = 0; iteration < 2; ++iteration)
+		{
+			uwp_shader::match_attachments(state, key, 124, 126);
+			const auto& d = state.ds;
+			assert(d.depthTestEnable == !!format && d.depthWriteEnable == !!format && d.depthBoundsTestEnable == !!format);
+			assert(d.depthCompareOp == (format ? 5u : 0u));
+			const bool stencil = format && format != 124 && format != 126;
+			assert(d.stencilTestEnable == stencil && d.front == (stencil ? 11u : 0u) && d.back == (stencil ? 12u : 0u));
+			assert(state.cs.attachmentCount == 3);
+			assert(state.att_state[0].blendEnable && state.att_state[0].src == 3);
+			assert(!state.att_state[1].blendEnable && !state.att_state[1].colorWriteMask && !state.att_state[1].dst);
+			assert(state.att_state[2].colorWriteMask == 8 && state.att_state[2].dst == 6);
+			assert(state.att_state[3].blendEnable && state.att_state[3].dst == 9);
+		}
+	}
+}
+
 int main()
 {
+	test_attachment_state();
+	test_preload_variants();
+	test_sustained_burst();
 	test_live_ages();
 	test_live_pressure();
 	test_visible_queue();

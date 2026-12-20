@@ -338,6 +338,24 @@ int main()
 		return k;
 	};
 	{
+		// Upgrade a 4,088-entry archive in place. The newly eligible
+		// short programs should become hits on the next launch.
+		object_pack legacy, first, repeat;
+		for (unsigned i = 0; i < 4088; ++i)
+			legacy.insert(numbered(i), "existing", 32);
+		assert(first.load(legacy.save(hash), hash));
+		for (unsigned i = 0; i < 4088; ++i)
+			assert(first.lookup(numbered(i), 32) == "existing");
+		for (unsigned i = 4088; i < 4870; ++i)
+			first.insert(numbered(i), "small", 1);
+		assert(first.added == 782 && !first.skipped);
+		const auto upgraded = first.save(hash);
+		assert(upgraded.size() <= object_pack::max_file && repeat.load(upgraded, hash));
+		for (unsigned i = 0; i < 4870; ++i)
+			assert(repeat.lookup(numbered(i), i < 4088 ? 32 : 1) == (i < 4088 ? "existing" : "small"));
+		assert(repeat.hits == 4870 && !repeat.misses && repeat.save(hash).empty());
+	}
+	{
 		object_pack staged, loaded;
 		assert(staged.load(saved, hash));
 		for (unsigned i = 0; i < object_pack::max_records; ++i)
@@ -373,6 +391,35 @@ int main()
 		assert(loaded.lookup(b, 31).empty() && loaded.lookup(extra, 1).empty());
 	}
 
+	// Exhaust the possible writer sets for three blocks and four
+	// registers. A lone writer can still sink from a branching block.
+	{
+		struct flow { std::vector<unsigned> targets; };
+		struct stores { std::array<bool, 4> store{}; const flow* bb{}; };
+		const flow linear{{1}}, branch{{1, 2}};
+		std::array<std::pair<unsigned, stores>, 3> blocks{};
+		for (unsigned mask = 0; mask < 4096; ++mask)
+		{
+			for (unsigned branches = 0; branches < 8; ++branches)
+			{
+				bool candidate = false;
+				for (unsigned b = 0; b < 3; ++b)
+				{
+					auto& node = blocks[b].second;
+					node.bb = branches & (1u << b) ? &branch : &linear;
+					for (unsigned reg = 0; reg < 4; ++reg)
+					{
+						node.store[reg] = (mask & (1u << (4 * b + reg))) != 0;
+						if (!node.store[reg]) continue;
+						candidate |= node.bb == &branch;
+						for (unsigned prior = 0; prior < b; ++prior)
+							candidate |= blocks[prior].second.store[reg];
+					}
+				}
+				assert(may_move_stores<4>(blocks) == candidate);
+			}
+		}
+	}
 	// An earlier register pass can erase a store and restart the scan.
 	// Check order, duplicate visits and empty registers against a full scan.
 	struct block { std::array<bool, 128> store{}; };

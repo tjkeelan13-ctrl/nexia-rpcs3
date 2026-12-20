@@ -43,6 +43,25 @@ namespace
 int main(int argc, char** argv)
 {
 	using uwp_log_upload::csv;
+	using uwp_log_upload::first_driver_error;
+	constexpr auto first = "MESA: error: dzn: CreatePipelineState for a pipeline variant failed: 0x80070057 (strip cut 2)\r\n"
+		"dzn: CreatePipelineState for a graphics pipeline failed: 0x8007000e\n";
+	assert(first_driver_error(first) == 0x80070057u);
+	assert(first_driver_error("dzn: CreatePipelineState for a graphics pipeline failed: 0x8007000e\n") == 0x8007000eu);
+	assert(!first_driver_error("dzn: CreatePipelineState for a graphics pipeline failed: 0xdeadbeef\n"
+		"dzn: CreatePipelineState for a graphics pipeline failed: 0x8007000e extra\n"
+		"dzn: CreatePipelineState for a pipeline variant failed: 0x80070057 (strip cut 3)\n"
+		"dzn: ID3D12GraphicsCommandList::Close failed: 0x887a0005"));
+
+	std::uint32_t hints{};
+	const std::string first_pso = "MESA: error: dzn: CreatePipelineState for a graphics pipeline failed: 0x80070057\n";
+	const std::string blend_ok = "MESA: error: dzn:   retry with no blend: 0x00000000\n";
+	assert(first_driver_error(first_pso + blend_ok + first_pso +
+		"MESA: error: dzn:   retry with no pixel shader: 0x00000000\n", &hints) == 0x80070057u);
+	assert(hints == ((7u << 24) | (220u << 16) | 8u));
+	assert(first_driver_error(first_pso + "dzn:   retry with no flags: 0x80070057\n", &hints));
+	assert(hints == ((7u << 24) | (221u << 16) | 1u));
+	assert(!first_driver_error(blend_ok, &hints) && !hints);
 	static_assert(uwp_log_upload::columns == 8);
 	assert(csv({}, false) == std::string(uwp_log_upload::header) + "0,0,0,0,0,0,0,0\n");
 	std::string text = line("0:00:02.123000","SYS: private heading password=98413283", 'E');

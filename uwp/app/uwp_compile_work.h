@@ -256,7 +256,12 @@ namespace uwp_work
 		{
 			// Even the last item can still be missing on screen. Require
 			// consecutive frame demand for the small-queue exception.
-			normal = !normal && lane == 0 && now >= eligible &&
+			// Under prolonged visible demand, let the primary recover after
+			// 100 ms instead of 350 ms. It still alternates with low priority,
+			// and the caller disallows promotion under guest or mixer pressure.
+			const bool overdue = persistent && depth >= 16 && age >= 500'000;
+			const bool cooled = now >= eligible || (overdue && eligible - now <= 250'000);
+			normal = !normal && lane == 0 && cooled &&
 				(opening || (age >= 33'333 && ((depth >= 3 && recent >= 2) || persistent)));
 		}
 
@@ -401,7 +406,7 @@ namespace uwp_work
 					}
 					// Let other workers see a batch of simultaneous misses for
 					// one round. Once expired, it gets no persistence boost.
-					const auto count = turn - it->observed < 4 ? it->active : 0u;
+					const auto count = turn - it->observed < (scene ? draw_lanes : 4u) ? it->active : 0u;
 					auto score = std::pair{recent ? 2u : count ? 1u : 0u, count};
 					if (score > strongest || (score == strongest && it->ticket < by_hits->ticket))
 					{
@@ -417,6 +422,12 @@ namespace uwp_work
 							// hit bands. A persistent draw always outranks a
 							// one-frame variant, even if its pair is already busy.
 							score.first = 4u + visible * 64u + std::bit_width(count);
+							// Halfway between forced FIFO claims, serve the oldest
+							// persistent material waiting over half a second. A single
+							// draw per frame can otherwise lose to every later batch.
+							if ((turn & 7u) == 4 && waiting_count >= 16 && visible == 2 &&
+								now >= it->queued && now - it->queued >= 500'000)
+								score = {192u, 0u};
 							if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
 							{
 								if (score.first >= top.first && it->job->uwp_inflight_shader())
@@ -599,6 +610,21 @@ namespace uwp_work
 			running& operator=(const running&) = delete;
 		};
 	};
+
+	// Shader preload links can enter Vulkan without an async worker.
+	// Keep the first two minutes and any live draw backlog clear of
+	// background snapshots. Quit uses a separate, unconditional path.
+	inline constexpr bool capture_allowed(std::uint64_t age_us, unsigned workers, unsigned waiters,
+		const pipeline_sample& jobs)
+	{
+		return age_us >= 120'000'000 && !workers && !waiters && !jobs.active && !jobs.queued;
+	}
+
+	inline constexpr bool capture_fits(std::uint64_t bytes, std::uint64_t free_bytes, unsigned reserve_mib)
+	{
+		const auto reserve = std::uint64_t{reserve_mib < 1280 ? 1280u : reserve_mib} << 20;
+		return bytes && free_bytes >= reserve && bytes <= free_bytes - reserve;
+	}
 
 	// Avoid asking the driver to serialize the entire cache during a burst.
 	// Bound the delay for games that keep generating pipelines indefinitely.

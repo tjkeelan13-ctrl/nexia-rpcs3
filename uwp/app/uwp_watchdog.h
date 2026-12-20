@@ -293,10 +293,25 @@ namespace uwp_diagnostics
 		}
 	};
 
+	// Use the same recognition for the live listener and a verified
+	// previous-launch log. The renderer can split the name and prose
+	// across lines. Do not infer an allocation failure from "memory" alone.
+	inline number vulkan_reason(std::string_view s) noexcept
+	{
+		const auto has = [s](std::string_view term) { return s.find(term) != s.npos; };
+		if (has("VK_ERROR_OUT_OF_DEVICE_MEMORY") || has("Out of video memory (VRAM)") ||
+			has("Out of device memory") || has("out of device memory")) return 6;
+		if (has("VK_ERROR_OUT_OF_HOST_MEMORY") || has("Out of host memory (system RAM)") ||
+			has("Out of host memory") || has("out of host memory")) return 7;
+		if (has("VK_ERROR_DEVICE_LOST")) return 8;
+		return 0;
+	}
+
 	inline number classify(std::string_view s)
 	{
 		const auto has = [s](std::string_view term) { return s.find(term) != s.npos; };
 		number bits = 0;
+		if (const auto reason = vulkan_reason(s)) bits |= graphics | (reason == 8 ? device_lost : memory_error);
 		if (has("GPU device was lost") || has("DEVICE_LOST") || has("DEVICE_REMOVED")) bits |= device_lost;
 		if (has("Vulkan device lost, the renderer will be replaced: Timeout event (VK_TIMEOUT)")) bits |= graphics | device_lost;
 		if (has("OUT_OF_HOST_MEMORY") || has("OUT_OF_DEVICE_MEMORY") || has("E_OUTOFMEMORY") || has("out of memory") || has("Out of memory") || has("out of video") ||
@@ -333,9 +348,7 @@ namespace uwp_diagnostics
 			if (has("Access violation reading location")) return 3;
 			if (has("Access violation writing location")) return 4;
 			if (has("Access violation executing location")) return 5;
-			if (has("VK_ERROR_OUT_OF_DEVICE_MEMORY")) return 6;
-			if (has("VK_ERROR_OUT_OF_HOST_MEMORY")) return 7;
-			if (has("VK_ERROR_DEVICE_LOST")) return 8;
+			if (const auto vk = vulkan_reason(message)) return vk;
 			if (has("DXGI_ERROR_DEVICE_REMOVED")) return 9;
 			if (has("DXGI_ERROR_DEVICE_RESET")) return 10;
 			if (has("DXGI_ERROR_DEVICE_HUNG")) return 11;
@@ -397,10 +410,14 @@ namespace uwp_diagnostics
 			const auto line = lines.substr(0, nl);
 			if (line.starts_with("·F ") && line.find("PAT:") == line.npos)
 			{
+				// A multi-line exception may put the Vulkan name below
+				// the fatal header. Never join two logger records.
+				const auto end_record = lines.find("\n·");
+				const auto message = lines.substr(0, (std::min)(end_record, std::size_t{4096}));
 				const number detail = spu_failure_context(line);
 				const auto end = line.find("} ");
 				const auto context = line.substr(0, end == line.npos ? 96 : end + 1);
-				return {fatal | classify(line) | fatal_signature({}, line, context) | (detail ? spu : 0u), detail};
+				return {fatal | classify(message) | fatal_signature({}, message, context) | (detail ? spu : 0u), detail};
 			}
 			if (nl == lines.npos) break;
 			lines.remove_prefix(nl + 1);

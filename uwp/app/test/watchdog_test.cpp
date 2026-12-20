@@ -35,6 +35,36 @@ int main()
 	vk_failure = flags = 0;
 	assert(hold_monitor(true, false, exit_step::running));
 	assert(!hold_monitor(true, false, exit_step::queued));
+	{
+		pipeline_failure(0, 499);
+		assert(!first_vk_site && !flags);
+		constexpr auto state = pipeline_state(4, true, 2, 4, 3, false, true, false, true);
+		static_assert(state == ((7u << 24) | (244u << 16) | 0xa34au));
+		pipeline_failure(-2, 501, state);
+		const auto saved_site = (7u << 24) | (203u << 16) | 501u;
+		assert(static_cast<unsigned>(first_vk_site.load()) == saved_site && vk_failure == 3 && flags == (graphics | memory_error));
+		renderer_failure(-1, 603, false);
+		present_error(-4);
+		assert(vk_failure == 4 && !(flags & fatal));
+		const auto probe = last_sites({});
+		assert(probe[14] == saved_site && !probe[6] && probe[15] == state);
+		assert(valid(encode(event::failure, "0123456789abcdef0123456789abcdef",
+			"1.4.0.6", flags | fatal, 0x80070057u, detector{}, &probe)));
+		clear_sites();
+		assert(!last_sites({})[14]);
+		renderer_failure(-1, 602, false);
+		assert(last_sites({})[14] == ((7u << 24) | (210u << 16) | 602u));
+		clear_sites();
+		vk_failure = flags = 0;
+	}
+	assert(vulkan_reason("Out of video memory (VRAM)") == 6);
+	assert(vulkan_reason("Vulkan: out of device memory") == 6);
+	assert(vulkan_reason("Out of host memory (system RAM)") == 7);
+	assert(!vulkan_reason("memory budget, 5120 MiB"));
+	const auto multiline = recover_first_fatal("·F {RSX} Vulkan failure\n\nOut of video memory (VRAM)\n·E VK_ERROR_DEVICE_LOST");
+	assert(((multiline.bits >> 22) & 31) == 6 && (multiline.bits & memory_error) && !(multiline.bits & device_lost));
+	const auto separate = recover_first_fatal("·F {RSX} unknown\n·E VK_ERROR_OUT_OF_HOST_MEMORY");
+	assert(((separate.bits >> 22) & 31) == 31 && !(separate.bits & memory_error));
 	assert(hold_monitor(false, true, exit_step::joining));
 	{
 		// Quit entered while the monitor was inside the memory probe.

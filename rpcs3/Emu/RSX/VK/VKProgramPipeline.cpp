@@ -488,19 +488,46 @@ namespace vk
 				for (auto& table : m_sets)
 				{
 					u32 descriptors = 0;
+					u64 types = 0;
 					for (const auto& size : table.m_descriptor_pool_sizes)
+					{
 						descriptors += size.descriptorCount;
+						types |= 1ull << size.type;
+					}
 
 					if (uwp_descriptors::eligible(true, ::size32(table.m_descriptor_slots), descriptors))
-						table.m_descriptor_set.use_small_table();
+						table.m_descriptor_set.use_small_table(uwp_descriptors::immediate(types,
+							vk::g_render_device->get_descriptor_update_after_bind_support()));
 				}
 #endif
 				VkGraphicsPipelineCreateInfo create_info = *p_graphics_info;
 				create_info.layout = m_pipeline_layout;
 #ifdef RPCS3_UWP
 				uwp_work::graphics_call driver_call;
-#endif
+				constexpr unsigned call_line = __LINE__ + 1;
+				const auto result = vkCreateGraphicsPipelines(m_device, pipeline_cache, 1, &create_info, nullptr, &m_pipeline);
+				if (result != VK_SUCCESS || !m_pipeline)
+				{
+					const auto* ia = create_info.pInputAssemblyState;
+					const auto* cs = create_info.pColorBlendState;
+					const auto* ms = create_info.pMultisampleState;
+					const auto* ds = create_info.pDepthStencilState;
+					unsigned blends = 0;
+					if (cs && cs->pAttachments)
+						for (unsigned i = 0; i < cs->attachmentCount && i < 4; ++i)
+							if (cs->pAttachments[i].blendEnable) blends |= 1u << i;
+					const auto state = uwp_diagnostics::pipeline_state(ia ? static_cast<unsigned>(ia->topology) : 15u,
+						ia && ia->primitiveRestartEnable, cs ? cs->attachmentCount : 0u,
+						ms ? static_cast<unsigned>(ms->rasterizationSamples) : 0u, blends,
+						cs && cs->logicOpEnable, ds && ds->depthTestEnable, ds && ds->stencilTestEnable, ms && ms->alphaToCoverageEnable);
+					const auto failure = result == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : result;
+					uwp_diagnostics::pipeline_failure(static_cast<int>(failure), call_line, state);
+					vk::die_with_error(failure, "vkCreateGraphicsPipelines");
+					return *this;
+				}
+#else
 				CHECK_RESULT(vkCreateGraphicsPipelines(m_device, pipeline_cache, 1, &create_info, nullptr, &m_pipeline));
+#endif
 			}
 			else
 			{
@@ -888,14 +915,48 @@ namespace vk
 				{
 					// Rebind the immutable set. Do not clear per-slot dirtiness here:
 					// the next miss must refresh the last written descriptor template.
-					m_descriptor_set = hit;
+					m_descriptor_set.adopt_draw_set(hit);
 					m_any_descriptors_dirty = false;
 					uwp_descriptors::reused.fetch_add(1, std::memory_order_relaxed);
 					return hit;
 				}
 			}
 
-			const auto set = commit();
+			VkDescriptorSet set;
+			if (m_descriptor_set.writes_immediately())
+			{
+				// Key refresh above excludes arrays. This is a fresh set,
+				// never an update to a set referenced by a previous draw.
+				// The slots live through the synchronous Vulkan call. No
+				// pointer to them may enter a deferred writer.
+				set = allocate_descriptor_set();
+				VkWriteDescriptorSet writes[uwp_descriptors::max_bindings];
+				for (u32 i = 0; i < slots; ++i)
+				{
+					auto& write = writes[i];
+					write = {
+						.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+						.dstSet = set,
+						.dstBinding = i,
+						.descriptorCount = 1,
+						.descriptorType = m_descriptor_types[i],
+					};
+					const auto& slot = m_descriptor_slots[i];
+					if (const auto image = std::get_if<VkDescriptorImageInfoEx>(&slot))
+						write.pImageInfo = image;
+					else if (const auto buffer = std::get_if<VkDescriptorBufferInfoEx>(&slot))
+						write.pBufferInfo = buffer;
+					else
+						write.pTexelBufferView = &std::get<VkDescriptorBufferViewEx>(slot).view;
+				}
+				vkUpdateDescriptorSets(m_device, slots, writes, 0, nullptr);
+				m_descriptor_set.adopt_draw_set(set);
+				m_any_descriptors_dirty = false;
+			}
+			else
+			{
+				set = commit();
+			}
 			// Allocation can switch the active pool or flush the command buffer.
 			m_uwp_recent.remember(cmd.uwp_recording_id, m_descriptor_pool->uwp_generation, key, set, tag);
 			return set;

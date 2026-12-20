@@ -527,6 +527,7 @@ namespace llvm
 	class MemoryBuffer;
 	class Module;
 	class StringRef;
+	namespace object { class ObjectFile; }
 }
 
 enum class thread_state : u32;
@@ -582,13 +583,17 @@ public:
 
 	// Add object (path to obj file)
 	bool add(const std::string& path);
-	bool add(std::unique_ptr<llvm::MemoryBuffer> object, const std::string& path);
+	bool add(std::unique_ptr<llvm::MemoryBuffer> object, const std::string& path,
+		std::unique_ptr<llvm::object::ObjectFile>* parsed = nullptr);
 
 	// Update global mapping for a single value
 	void update_global_mapping(const std::string& name, u64 addr);
 
 	// Load object file
-	static std::unique_ptr<llvm::MemoryBuffer> load_object(const std::string& path);
+	// A caller linking the exact same buffer can retain the validated
+	// object view. It borrows the buffer until both move into MCJIT.
+	static std::unique_ptr<llvm::MemoryBuffer> load_object(const std::string& path,
+		std::unique_ptr<llvm::object::ObjectFile>* parsed = nullptr);
 
 	// Finalize
 	void fin();

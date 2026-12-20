@@ -23,6 +23,14 @@ namespace uwp_descriptors
 		return graphics && slots && slots <= max_bindings && slots == descriptors;
 	}
 
+	// If even one binding cannot be updated after bind, the old path
+	// stages and flushes every write before the draw. Such fixed tables
+	// can instead borrow their slot data just for vkUpdateDescriptorSets.
+	constexpr bool immediate(std::uint64_t required, std::uint64_t deferred)
+	{
+		return (required & ~deferred) != 0;
+	}
+
 	// Layout and slot type are fixed by the owning table. Include resource IDs
 	// as Vulkan handles can be recycled, and compare the entire key on a hit.
 	using binding = std::array<std::uint64_t, 4>;

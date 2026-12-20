@@ -125,10 +125,10 @@ namespace uwp_log_upload
 		using bucket = std::array<sample, event_count>;
 		// Only match whole messages emitted by the bundled Xbox Dozen
 		// patches. Mesa stderr carries no timestamp, so keep these in a
-		// single session aggregate with zero time fields. Neither HRESULTs
-		// nor any text are copied. The driver limits draw timings to the
+		// single session aggregate with zero time fields. LOG_V1 stores
+		// counts only for failures. The driver limits draw timings to the
 		// first 200 logged variants across the lifetime of the process.
-		inline void measure_driver(view s, bucket& b)
+		inline void measure_driver(view s, bucket& b, std::uint32_t* first = nullptr)
 		{
 			take(s, "MESA: ");
 			if (!take(s, "warning: ")) take(s, "error: ");
@@ -151,22 +151,37 @@ namespace uwp_log_upload
 			s.remove_prefix(pos + failure.size());
 			if (s.size() < 8 || s.front() < '8' ||
 				s.substr(0, 8).find_first_not_of("0123456789abcdef") != view::npos) return;
+			const auto hex = s.substr(0, 8);
 			s.remove_prefix(8);
+			const auto failed = [&](event kind)
+			{
+				b[kind].add(0);
+				// The incident's existing GPU code can hold a well-known
+				// HRESULT. Never accept arbitrary bytes or change LOG_V1.
+				if (!first || *first) return;
+				if (hex == "80070057") *first = 0x80070057u; // invalid argument
+				else if (hex == "8007000e") *first = 0x8007000eu; // allocation
+				else if (hex == "887a0005") *first = 0x887a0005u; // removed
+				else if (hex == "887a0006") *first = 0x887a0006u; // hung
+				else if (hex == "887a0007") *first = 0x887a0007u; // reset
+				else if (hex == "887a0001") *first = 0x887a0001u; // invalid call
+				else if (hex == "80004005") *first = 0x80004005u; // unspecified
+			};
 			if (operation == "CreatePipelineState for a pipeline variant")
 			{
-				if (s == " (strip cut 0)") b[variant_failed_disabled].add(0);
-				if (s == " (strip cut 1)") b[variant_failed_u16].add(0);
-				if (s == " (strip cut 2)") b[variant_failed_u32].add(0);
+				if (s == " (strip cut 0)") failed(variant_failed_disabled);
+				if (s == " (strip cut 1)") failed(variant_failed_u16);
+				if (s == " (strip cut 2)") failed(variant_failed_u32);
 			}
 			else if (operation == "CreatePipelineState for a graphics pipeline" && s.empty())
-				b[graphics_pso_failed].add(0);
+				failed(graphics_pso_failed);
 			else if (operation == "ID3D12GraphicsCommandList::Close" && s.empty())
-				b[list_close_failed].add(0);
+				failed(list_close_failed);
 			else if (operation == "ID3D12GraphicsCommandList::Reset" &&
 				(s == " (list type 0)" || s == " (list type 1)" || s == " (list type 2)" || s == " (list type 3)"))
-				b[list_reset_failed].add(0);
+				failed(list_reset_failed);
 			else if (operation == "ID3D12CommandAllocator::Reset" && s.empty())
-				b[allocator_reset_failed].add(0);
+				failed(allocator_reset_failed);
 		}
 
 		inline void measure(const record& r, bucket& b)
@@ -371,6 +386,65 @@ namespace uwp_log_upload
 				if (parse(line, r)) fn(r, tail);
 			}
 		}
+	}
+
+	// Only a verified launch slice of the driver log is eligible.
+	// Some Dozen builds already report which state changes passed
+	// their internal diagnostics. Read those results only. Never submit
+	// an alternate pipeline, or join different failures into one mask.
+	inline std::uint32_t first_driver_error(std::string_view driver, std::uint32_t* evidence = nullptr)
+	{
+		detail::bucket counts{};
+		std::uint32_t result{}, accepted{};
+		bool tested = false;
+		if (evidence) *evidence = 0;
+		while (!driver.empty())
+		{
+			const auto end = driver.find('\n');
+			if (end == driver.npos) break;
+			auto line = driver.substr(0, end);
+			driver.remove_prefix(end + 1);
+			if (line.ends_with('\r')) line.remove_suffix(1);
+			if (line.size() > 192) continue;
+			std::uint32_t current{};
+			detail::measure_driver(line, counts, &current);
+			if (current)
+			{
+				if (result) break;
+				result = current;
+				if (!evidence || line.find("dzn: CreatePipelineState for a ") == line.npos) break;
+				continue;
+			}
+			if (!result) continue;
+			detail::take(line, "MESA: ");
+			detail::take(line, "error: ");
+			if (line.starts_with("dzn: CreatePipelineState ")) break;
+			if (!detail::take(line, "dzn:   retry with ")) continue;
+			constexpr std::string_view checks[] = {
+				"depth-stencil1 as plain depth-stencil", "no flags", "no sample desc",
+				"no blend", "no rasterizer", "no depth-stencil state or format",
+				"plain ds, no flags/sample/blend", "only root signature, VS, topology",
+				"only root signature, VS, PS, topology, RT formats", "strip cut disabled",
+				"rasterizer bias/conservative/forced samples/line AA cleared",
+				"rasterizer solid/no cull/depth clip", "depth bounds test off",
+				"depth and stencil off", "no pixel shader", "no geometry shader"
+			};
+			for (unsigned i = 0; i < 16; ++i)
+			{
+				auto suffix = line;
+				if (!detail::take(suffix, checks[i]) || !detail::take(suffix, ": 0x") || suffix.size() != 8 ||
+					suffix.find_first_not_of("0123456789abcdef") != suffix.npos) continue;
+				tested = true;
+				if (suffix == "00000000") accepted |= 1u << i;
+			}
+		}
+		if (tested && evidence)
+		{
+			// Source checkpoint 7, operation 220 or 221. The low 16
+			// bits of a valid marker must be nonzero.
+			*evidence = (7u << 24) | (accepted ? (220u << 16) | accepted : (221u << 16) | 1u);
+		}
+		return result;
 	}
 
 	// Parse a bounded, current-session tail on the upload worker only. Older

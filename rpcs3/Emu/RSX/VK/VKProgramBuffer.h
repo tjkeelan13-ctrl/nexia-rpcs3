@@ -56,6 +56,9 @@ namespace vk
 			properties.state.att_state[1].colorWriteMask &= fp.output_color_masks[1];
 			properties.state.att_state[2].colorWriteMask &= fp.output_color_masks[2];
 			properties.state.att_state[3].colorWriteMask &= fp.output_color_masks[3];
+#ifdef RPCS3_UWP
+			uwp_shader::match_attachments(properties.state, properties.renderpass_key, VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT);
+#endif
 		}
 
 		static
@@ -161,6 +164,15 @@ namespace vk
 			search_vertex_program(cache_hint, vp);
 			search_fragment_program(cache_hint, fp);
 		}
+
+#ifdef RPCS3_UWP
+		static void prepare_preload(pipeline_props& props)
+		{
+			uwp_shader::match_attachments(props.state, props.renderpass_key, VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT);
+			uwp_shader::prepare_assembly(props.state.ia, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+				VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+		}
+#endif
 
 		bool check_cache_missed() const
 		{

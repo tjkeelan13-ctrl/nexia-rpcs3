@@ -7,6 +7,45 @@
 
 namespace uwp_shader
 {
+	// Old descriptors may carry triangle fans or the restart variant of
+	// a triangle strip. The Xbox uploader now expands fans and joins strips.
+	// Only choose a preload candidate here. A quad strip can still require
+	// restart and will look up its own exact key through the normal path.
+	template <typename Assembly, typename Topology>
+	constexpr void prepare_assembly(Assembly& input, Topology strip, Topology fan, Topology list)
+	{
+		if (input.topology == fan) input.topology = list;
+		else if (input.topology != strip) return;
+		input.primitiveRestartEnable = 0;
+	}
+
+	// RPCS3 stores the VkFormat of the depth/stencil attachment in bits
+	// 8..15. Dozen builds its D3D12 depth state before decoding a legacy
+	// render pass. Do not submit tests for absent aspects. Unknown formats
+	// keep their state. Only the pipeline key copy is changed.
+	template <typename State>
+	constexpr void match_attachments(State& state, std::uint64_t pass, unsigned d16, unsigned d32)
+	{
+		const unsigned format = (pass >> 8) & 255u;
+		auto& ds = state.ds;
+		if (!format)
+		{
+			ds.depthTestEnable = ds.depthWriteEnable = ds.depthBoundsTestEnable = 0;
+			ds.depthCompareOp = {};
+			ds.minDepthBounds = ds.maxDepthBounds = 0;
+		}
+		if (!format || format == d16 || format == d32)
+		{
+			ds.stencilTestEnable = 0;
+			ds.front = {};
+			ds.back = {};
+		}
+		// A masked target still occupies its attachment index, but its
+		// blend factors must not create an extra or incompatible PSO.
+		for (unsigned i = 0; i < state.cs.attachmentCount && i < 4; ++i)
+			if (!state.att_state[i].colorWriteMask) state.att_state[i] = {};
+	}
+
 	// Render pass compatibility permits changing image layouts. Build a PSO
 	// against an equivalent pass, leaving the actual pass, image transitions
 	// and all pipeline state intact. VKRenderPass.cpp encodes five 3-bit

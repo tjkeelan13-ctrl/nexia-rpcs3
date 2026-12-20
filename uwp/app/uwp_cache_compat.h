@@ -15,6 +15,10 @@ namespace uwp_cache
 	// .94 changes background dispatch and cold speculation eligibility.
 	// No analysis, generated code, object key or archive changes.
 	inline constexpr std::string_view spu_94_dispatch = "c58800ad8b274e0b034a5ae8e669a441c2854af14d360f1388b91270f8587d12";
+	// 1.4.0.6 retains parsed PPU objects, admits more short SPU objects
+	// and skips store analysis only when neither pass can modify IR.
+	// Same LLVM, relocatable object format and full verified IR key.
+	inline constexpr std::string_view spu_1406_startup = "e174551e8cdb8018d2df9d260286157c8c9a4e6cc2f27123c768b519a9d05a31";
 	inline constexpr std::string_view glsl_90 = "0e456f0b1202b4784848b8ecd24d68043c6852533f406719f0f80b79a256ddc3";
 	inline constexpr std::string_view legacy_90 =
 		"0.1.35.90/0.0.43-1-2c688b73 Alpha | xbox/first-run-and-cache | local_build";
@@ -23,7 +27,8 @@ namespace uwp_cache
 	{
 		if (inputs.size() != 64 || inputs.find_first_not_of("0123456789abcdef") != inputs.npos)
 			return "isolated/" + isolated;
-		if (inputs == baseline || (baseline == spu_90 && (inputs == spu_92_admission || inputs == spu_94_dispatch)))
+		if (inputs == baseline || (baseline == spu_90 && (inputs == spu_92_admission ||
+			inputs == spu_94_dispatch || inputs == spu_1406_startup)))
 			return std::string(legacy_90);
 		return "xbox-codegen-v1/" + std::string(inputs);
 	}

@@ -142,6 +142,9 @@ namespace uwp_diagnostics
 	struct alignas(64) marker { counter value{}; };
 	inline std::array<marker, 8> locations{};
 	inline counter join_index{};
+	// Independent of the last fatal message. The renderer may have been
+	// rebuilt (and the failing worker gone) by the time it is reported.
+	inline std::atomic<instant> first_vk_site{};
 	inline void at(lane where, unit file, unsigned op, unsigned line) noexcept
 	{
 		locations[static_cast<unsigned>(where)].value.store((static_cast<unsigned>(file) << 24) |
@@ -194,6 +197,7 @@ namespace uwp_diagnostics
 	{
 		for (auto& slot : locations) slot.value.store(0, std::memory_order_relaxed);
 		join_index = 0;
+		first_vk_site = 0;
 		live_call.serial = 0;
 		live_call.returned = 0;
 	}
@@ -210,6 +214,13 @@ namespace uwp_diagnostics
 		{
 			now[i] = locations[i].value.load(std::memory_order_relaxed);
 			now[i + 8] = previous[i];
+		}
+		// If a Vulkan call failed, preserve its first site instead of the
+		// previous cache poll. The current eight checkpoints stay live.
+		if (const auto site = first_vk_site.load(std::memory_order_acquire))
+		{
+			now[8 + static_cast<unsigned>(lane::cache)] = static_cast<unsigned>(site);
+			if (site >> 32) now[8 + static_cast<unsigned>(lane::transfer)] = static_cast<unsigned>(site >> 32);
 		}
 		now[16] = exit_status(saver_phase.load(std::memory_order_relaxed));
 		now[17] = join_index.load(std::memory_order_relaxed);
@@ -296,14 +307,50 @@ namespace uwp_diagnostics
 
 	// Stable VkResult classes for wait/present, including positive
 	// timeouts. A timeout alone does not prove a device loss or fatal.
-	inline void present_error(int result)
+	inline constexpr unsigned vk_class(int result) noexcept
 	{
-		const unsigned code = result == 2 ? 1 : result == -1 ? 2 : result == -2 ? 3 : result == -4 ? 4 : 5;
+		return result == 2 ? 1 : result == -1 ? 2 : result == -2 ? 3 : result == -4 ? 4 : 5;
+	}
+	inline void present_error(int result) noexcept
+	{
+		const unsigned code = vk_class(result);
 		if (code == 4) flags.fetch_or(device_lost | graphics, std::memory_order_relaxed);
 		else if (code == 2 || code == 3) flags.fetch_or(memory_error | graphics, std::memory_order_relaxed);
 		unsigned prior = vk_failure.load(std::memory_order_relaxed);
 		while (prior != 4 && (!prior || prior == 1 || prior == 5 || code == 4))
 			if (vk_failure.compare_exchange_weak(prior, code, std::memory_order_relaxed)) break;
+	}
+
+	// A retryable failure is evidence, never a fatal event by itself.
+	// Unit 7 ops 201..205 identify graphics pipeline creation, 209..213
+	// other escalated Vulkan calls. Reuse the wait/present result classes.
+	inline void renderer_failure(int result, unsigned line, bool pipeline, unsigned state = 0) noexcept
+	{
+		if (!result) return;
+		const unsigned code = vk_class(result);
+		const unsigned site = (static_cast<unsigned>(unit::pipeline) << 24) |
+			(((pipeline ? 200u : 208u) + code) << 16) | ((line & 65535u) ? (line & 65535u) : 1u);
+		instant empty = 0;
+		first_vk_site.compare_exchange_strong(empty, (instant{state} << 32) | site, std::memory_order_release, std::memory_order_relaxed);
+		flags.fetch_or(graphics, std::memory_order_relaxed);
+		present_error(result);
+	}
+
+	// No shader identifiers, descriptor addresses, or raw logs. Keep
+	// state and site in the same atomic even with multiple compilers.
+	inline constexpr unsigned pipeline_state(unsigned primitive, bool restart, unsigned colors,
+		unsigned samples, unsigned blend_mask, bool logic, bool depth, bool stencil, bool coverage) noexcept
+	{
+		const unsigned packed = 0x8000u | (colors & 7u) | (unsigned(restart) << 3) |
+			((samples & 15u) << 4) | ((blend_mask & 15u) << 8) | (unsigned(logic) << 12) |
+			(unsigned(depth) << 13) | (unsigned(stencil) << 14);
+		const unsigned op = 224u + (primitive & 15u) + (coverage ? 16u : 0u);
+		return (static_cast<unsigned>(unit::pipeline) << 24) | (op << 16) | packed;
+	}
+
+	inline void pipeline_failure(int result, unsigned line, unsigned state = 0) noexcept
+	{
+		renderer_failure(result, line, true, state);
 	}
 
 	// Non-fatal context, accumulated for the current boot. No certificate

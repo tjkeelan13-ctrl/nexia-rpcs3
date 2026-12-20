@@ -111,6 +111,7 @@ namespace vk
 		void init(VkDescriptorSet new_set);
 #ifdef RPCS3_UWP
 		bool m_uwp_small_table = false;
+		bool m_uwp_immediate = false;
 #endif
 
 	public:
@@ -158,7 +159,19 @@ namespace vk
 
 		VkDescriptorSet value() const { return m_handle; }
 #ifdef RPCS3_UWP
-		void use_small_table() { m_uwp_small_table = true; }
+		void use_small_table(bool immediate)
+		{
+			m_uwp_small_table = true;
+			m_uwp_immediate = immediate;
+		}
+		// Once a generic commit has used staging (e.g. an array), stay
+		// on that path. Never replace a handle with outstanding writes.
+		bool writes_immediately() const { return m_uwp_immediate && !m_in_use; }
+		void adopt_draw_set(VkDescriptorSet set)
+		{
+			if (writes_immediately()) m_handle = set;
+			else init(set);
+		}
 		bool is_small_table() const { return m_uwp_small_table; }
 #endif
 		operator bool() const { return m_handle != VK_NULL_HANDLE; }

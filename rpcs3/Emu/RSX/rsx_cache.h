@@ -203,6 +203,10 @@ namespace rsx
 					if constexpr (requires { pdata.pipeline_properties.state.cs.pAttachments = nullptr; })
 						pdata.pipeline_properties.state.cs.pAttachments = nullptr;
 					descriptor_files.remember(pdata);
+					// Select the startup variant on the decoded copy only. Compute
+					// the order hint and link from the same input assembly.
+					if constexpr (requires { m_storage.prepare_preload(std::get<0>(entry)); })
+						m_storage.prepare_preload(std::get<0>(entry));
 					if constexpr (requires { m_storage.scene_hint(std::get<1>(entry), std::get<2>(entry), std::get<0>(entry)); })
 					{
 						if (pos < hints.size() && tmp.mtime > 0)

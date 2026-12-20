@@ -972,12 +972,24 @@ bool jit_compiler::add(const std::string& path)
 	return add(std::move(cache), path);
 }
 
-bool jit_compiler::add(std::unique_ptr<llvm::MemoryBuffer> object, const std::string& path)
+bool jit_compiler::add(std::unique_ptr<llvm::MemoryBuffer> object, const std::string& path,
+	std::unique_ptr<llvm::object::ObjectFile>* parsed)
 {
 	if (!object)
 	{
 		jit_log.error("ObjectCache: Failed to add nullptr object for file. (path='%s')", path);
 		return false;
+	}
+
+	// A worker has already checked this image. Reuse its parse only if
+	// the complete backing storage is identical. Fresh and disk fallback
+	// objects continue through the ordinary parser below.
+	if (parsed && *parsed && (*parsed)->getData().data() == object->getBufferStart() &&
+		(*parsed)->getData().size() == object->getBufferSize())
+	{
+		m_engine->addObjectFile(llvm::object::OwningBinary<llvm::object::ObjectFile>(std::move(*parsed), std::move(object)));
+		jit_log.trace("ObjectCache: Successfully added %s", path);
+		return true;
 	}
 
 	if (auto object_file = llvm::object::ObjectFile::createObjectFile(*object))
@@ -993,12 +1005,15 @@ bool jit_compiler::add(std::unique_ptr<llvm::MemoryBuffer> object, const std::st
 	}
 }
 
-std::unique_ptr<llvm::MemoryBuffer> jit_compiler::load_object(const std::string& path)
+std::unique_ptr<llvm::MemoryBuffer> jit_compiler::load_object(const std::string& path,
+	std::unique_ptr<llvm::object::ObjectFile>* parsed)
 {
+	if (parsed) parsed->reset();
 	if (auto cache = ObjectCache::load(path))
 	{
 		if (auto object_file = llvm::object::ObjectFile::createObjectFile(*cache))
 		{
+			if (parsed) *parsed = std::move(*object_file);
 			return cache;
 		}
 		else

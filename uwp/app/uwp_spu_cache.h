@@ -264,6 +264,28 @@ namespace uwp_spu
 		}
 	};
 
+	// The two store passes can only erase a store in the presence of
+	// another writer to that register, or sink a store from a block with
+	// several targets. Avoid building both dominator trees when neither
+	// is possible. Leave all barrier and reachability decisions to LLVM.
+	template <std::size_t RegisterCount, typename Blocks>
+	bool may_move_stores(const Blocks& blocks)
+	{
+		if (blocks.size() < 2) return false;
+		std::array<bool, RegisterCount> seen{};
+		for (const auto& entry : blocks)
+		{
+			const auto& block = entry.second;
+			for (std::size_t reg = 0; reg < RegisterCount; ++reg)
+			{
+				if (!block.store[reg]) continue;
+				if (seen[reg] || !block.bb || block.bb->targets.size() > 1) return true;
+				seen[reg] = true;
+			}
+		}
+		return false;
+	}
+
 	// The first LLVM store pass can erase stores but never adds any. Cache
 	// candidate blocks in the same order as the original scan. Always test
 	// the live store pointer because an earlier iteration may have erased it.

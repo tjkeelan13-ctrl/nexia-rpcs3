@@ -38,7 +38,10 @@ namespace uwp_spu
 		static constexpr std::size_t max_file = 24u << 20;
 		static constexpr std::size_t max_total = 256u << 20;
 		static constexpr std::size_t max_object = 2u << 20;
-		static constexpr std::size_t max_records = 4096;
+		// A 4,870-program cache previously had to compile hundreds of short
+		// blocks on every replay. Allow more entries within the same byte
+		// limits. Priority objects still displace short ones under pressure.
+		static constexpr std::size_t max_records = 6144;
 		static constexpr std::size_t min_words = 128;
 		static constexpr std::size_t priority_words = 32; // .91 replay floor
 		using encoder = std::string (*)(std::string_view);

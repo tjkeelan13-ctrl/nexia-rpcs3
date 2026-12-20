@@ -220,7 +220,14 @@ namespace vk
 
 	// Copy before relinquishing Vulkan ownership. A detached file writer
 	// can only see a byte vector and a session-local cache path.
-	static void uwp_snapshot(std::vector<u8>& data, u64 limit)
+	static bool uwp_capture_allowed(u64 age_us)
+	{
+		return uwp_work::capture_allowed(age_us, uwp_work::busy.load(std::memory_order_relaxed),
+			uwp_work::memory_waiters.load(std::memory_order_relaxed),
+			uwp_work::graphics.snapshot(uwp_diagnostics::millis()));
+	}
+
+	static void uwp_snapshot(std::vector<u8>& data, u64 limit, bool background = false)
 	{
 		for (int attempt = 0; attempt < 3; attempt++)
 		{
@@ -235,7 +242,23 @@ namespace vk
 			}
 
 			// Room for pipelines that finish between the two calls
-			data.resize(size + (size >> 4));
+			const auto capacity = size + (size >> 4);
+			if (background)
+			{
+				// The size query itself may have overlapped fresh work. Release
+				// a failed attempt before allocating a larger replacement.
+				if (data.capacity() < capacity) std::vector<u8>{}.swap(data);
+				const auto probe = rpcs3::utils::g_uwp_app_memory;
+				u64 cap = 0;
+				const u64 used = probe ? probe(&cap) : 0;
+				if (!uwp_capture_allowed(UINT64_MAX) || !used || used >= cap ||
+					!uwp_work::capture_fits(capacity, cap - used, rpcs3::utils::uwp_compile_gate::headroom_mb))
+				{
+					uwp_diagnostics::save_delays.fetch_add(1, std::memory_order_relaxed);
+					return;
+				}
+			}
+			data.resize(capacity);
 			size = data.size();
 
 			if (const VkResult r = vkGetPipelineCacheData(*g_render_device, g_pipeline_cache, &size, data.data()); r == VK_SUCCESS)
@@ -313,7 +336,7 @@ namespace vk
 		session.set_phase(uwp_saver_getting);
 
 		uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 53, __LINE__ + 1);
-		uwp_snapshot(data, background ? driver_cache::legacy_limit : driver_cache::max_file);
+		uwp_snapshot(data, background ? driver_cache::legacy_limit : driver_cache::max_file, background);
 
 		if (data.empty())
 			return;
@@ -988,6 +1011,7 @@ namespace vk
 				{
 					auto& session = *owner;
 					u64 saved = session.saved.load(), seen = saved, last_save = get_system_time();
+					const u64 started = last_save;
 					u64 last_check = get_system_time();
 					auto last_frame = uwp_diagnostics::frames.load(std::memory_order_relaxed);
 					unsigned deferrals = 0;
@@ -1017,10 +1041,10 @@ namespace vk
 						const auto delivered = frames - last_frame;
 						last_frame = frames;
 						if (delivered && uwp_diagnostics::shutdown_step.load(std::memory_order_relaxed) == uwp_diagnostics::exit_step::running &&
-							!uwp_work::busy.load() &&
 							uwp_work::save_due(now_count != saved, quiet, false, get_system_time() - last_save))
 						{
-							if (!uwp_diagnostics::allow_snapshot(delivered, deferrals, uwp_diagnostics::millis(),
+							if (!uwp_capture_allowed(last_check - started) ||
+								!uwp_diagnostics::allow_snapshot(delivered, deferrals, uwp_diagnostics::millis(),
 								uwp_diagnostics::frame_beat.read(), uwp_diagnostics::burst_beat.read()))
 							{
 								uwp_diagnostics::save_delays.fetch_add(1, std::memory_order_relaxed);

@@ -52,6 +52,9 @@
 #endif
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/MemoryBuffer.h>
+#ifdef RPCS3_UWP
+#include <llvm/Object/ObjectFile.h>
+#endif
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
@@ -5333,6 +5336,8 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		std::unique_ptr<llvm::MemoryBuffer> object;
 		ppu_module<lv2_obj> part;
 #ifdef RPCS3_UWP
+		// Declared after object so an unlinked view is destroyed first.
+		std::unique_ptr<llvm::object::ObjectFile> parsed{};
 		bool game_link = false;
 		bool game_startup = false;
 		u64 compile_cost = 0;
@@ -5942,7 +5947,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			// Check object file
 #ifdef RPCS3_UWP
 			if (auto object = uwp_xmb::load_object(entry.obj_name, quick_home, [&](const std::string& name)
-				{ return jit_compiler::load_object(cache_path + name); }))
+				{ return jit_compiler::load_object(cache_path + name, game_startup ? &entry.parsed : nullptr); }))
 #else
 			if (auto object = jit_compiler::load_object(cache_path + entry.obj_name))
 #endif
@@ -6308,7 +6313,11 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 					++uwp_ppu::current.direct;
 #endif
 				const bool ok = entry.object
+#ifdef RPCS3_UWP
+					? jit->add(std::move(entry.object), cache_path + entry.obj_name, &entry.parsed)
+#else
 					? jit->add(std::move(entry.object), cache_path + entry.obj_name)
+#endif
 					: jit->add(cache_path + entry.obj_name); // freshly compiled modules
 
 				if (!ok)

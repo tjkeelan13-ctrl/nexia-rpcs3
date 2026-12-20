@@ -136,6 +136,10 @@ namespace vk
 	bool die_with_error(VkResult error_code, std::string message, std::source_location src_loc)
 	{
 #ifdef RPCS3_UWP
+		// Record the original result before any recovery, diagnostics or
+		// replacement renderer can change the visible failure message.
+		if (error_code < 0 || error_code == VK_TIMEOUT)
+			uwp_diagnostics::renderer_failure(static_cast<int>(error_code), src_loc.line(), false);
 		// Only escalated timeouts reach renderer recovery. A transient
 		// wait slice, busy query or ordinary frame retry is not a loss.
 		if (error_code == VK_TIMEOUT)

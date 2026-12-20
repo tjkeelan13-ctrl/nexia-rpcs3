@@ -3850,7 +3850,9 @@ public:
 			// 1. Remove stores which are overwritten later.
 			// 2. Sink stores to post-dominating blocks.
 			// Neither optimization can use the source block itself.
-			if (replay && m_blocks.size() < 2) continue;
+#ifdef RPCS3_UWP
+			if (replay && !uwp_spu::may_move_stores<s_reg_127 + 1>(m_blocks)) continue;
+#endif
 
 			llvm::PostDominatorTree pdt(*m_function);
 			llvm::DominatorTree dt(*m_function);
