@@ -834,6 +834,54 @@ static void test_target_after_dense_split()
 	assert(s.current.batches == 2 && s.current.dense_splits == 1 && !s.current.target_splits);
 }
 
+static void test_sustained_geometry()
+{
+	using namespace uwp_graphics;
+	scheduler s;
+	for (unsigned i = 0; i < 2; ++i)
+	{
+		s.current.draws = s.current.geometry_draws = 19'192;
+		s.current.host_upload_bytes = 111'952;
+		s.next_frame(true, true);
+		assert(s.sustained_geometry == (i != 0));
+	}
+	s.uploaded(1, 111'952, scheduler::upload_type::plain);
+	auto draw = [&](word n, us start)
+	{
+		s.current.geometry_draws += n;
+		while (n--) s.drew([&] { return start; });
+	};
+	draw(200, 1);
+	assert(s.at_target_change(4'001));
+	draw(600, 5'000);
+	assert(!s.at_target_change(17'000) && s.current.dense_deferrals == 1);
+	auto timed = s;
+	assert(!timed.at_target_change(104'999));
+	assert(timed.at_target_change(105'000));
+	auto dependency = s;
+	assert(dependency.at_label_wait(1'000));
+	auto upload = s;
+	upload.uploaded(2, 256u << 10, scheduler::upload_type::plain);
+	assert(upload.at_target_change(17'000));
+	auto full = s;
+	full.pending = 4096;
+	assert(full.at_target_change(17'000));
+	// Independent geometry submissions clear pending work, while
+	// progress towards the next useful target is frame-wide.
+	for (word count : {424u, 4096u, 3072u})
+	{
+		draw(count, 5'000);
+		++s.current.dense_splits;
+		s.submitted();
+	}
+	draw(9'595 - s.current.geometry_draws, 180'000);
+	assert(!s.at_target_change(192'000));
+	draw(1, 192'000);
+	assert(s.at_target_change(192'000) && s.current.batches == 2 && s.current.target_splits == 2);
+	s.next_frame(true, true);
+	assert(!s.sustained_geometry);
+}
+
 static void test_pipeline_burst()
 {
 	uwp_rsx::reflection_sampling r{};
@@ -1184,6 +1232,30 @@ static void test_upload_boundaries()
 	using type = scheduler::upload_type;
 	constexpr word limit = scheduler::large_upload;
 	{
+		scheduler transition;
+		transition.current.draws = transition.current.geometry_draws = 2;
+		transition.next_frame(true, false);
+		transition.uploaded(1, limit / 2 - 1, type::plain);
+		transition.pending = 96;
+		assert(!transition.burst_ready());
+		transition.uploaded(1, 1, type::plain);
+		transition.pending = 95;
+		assert(!transition.burst_ready());
+		transition.pending = 96;
+		auto ordinary = transition;
+		ordinary.previous_draws = 33;
+		assert(!ordinary.burst_ready());
+		auto reset = transition;
+		assert(!reset.at_closed_upload(2, point::after_clause, false, false) && !reset.pending);
+		assert(!transition.at_closed_upload(1, point::after_clause, false, true));
+		assert(transition.at_closed_upload(1, point::after_clause, false, false));
+		assert(transition.current.burst_splits == 1 && transition.current.batches == 1);
+		transition.uploaded(2, limit / 2, type::plain);
+		transition.pending = 96;
+		assert(!transition.burst_ready());
+		assert(transition.at_label_wait(1'000));
+	}
+	{
 		scheduler first;
 		first.uploaded(3, limit / 2, type::plain);
 		first.pending = 255;
@@ -1342,6 +1414,7 @@ int main()
 	test_persistent_scene();
 	test_busy_scenes();
 	test_target_after_dense_split();
+	test_sustained_geometry();
 	test_sample_pairs();
 	test_color_rebind();
 	using namespace uwp_graphics;

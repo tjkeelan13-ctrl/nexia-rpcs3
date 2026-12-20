@@ -106,6 +106,8 @@ namespace vk
 #ifdef RPCS3_UWP
 		// A VkCommandBuffer handle is recycled between submissions.
 		u64 uwp_recording_id = 0;
+		mutable bool uwp_pipeline_reused{};
+		mutable u32 uwp_changed_sets{};
 #endif
 
 	public:

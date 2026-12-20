@@ -1200,3 +1200,11 @@ For a console comparison, revisit the pod after the first load, then quit the ga
 - In dense scenes, allow a safe geometry submission while a pending upload waits for the render pass to close. Space out small follow-up submissions when there is no fresh upload.
 - Paired reports now split the time above 50 ms per frame by the dominant wait, record the workload on the longest frame and check whether file reads overlap cache writes. Source checkpoints distinguish index binding, individual draw paths and the display copy. Restore delayed Quit reports and separate recovered errors by launch.
 - Test decorations and a longer level in LittleBigPlanet, the wooden ride through the tutorial transition in LittleBigPlanet 2, then the first streets and Quit in inFamous. If the Xbox returns to the dashboard, reopen Nexia once to send the recovered report.
+
+## Xbox beta 1.4.0.4
+
+- Count only complete quads, keep restart boundaries separate and expand triangle fans into triangle lists before submission. This limits the rewrite to the indices used by the draw. Preserve winding, flat shading and line loop separators.
+- Reuse a working set of 64 primary command buffers once their work retires. All 512 remain available during bursts. Space out early submissions in very dense scenes and start large uploads sooner when leaving a light scene.
+- For large, fully indexed shader caches, prioritize previously used combinations, the opening sequence and each shader stage. Keep remaining recipes available for prediction and first use. Existing disk caches and rendering settings are preserved.
+- Paired reports can now distinguish a single unreturned draw from repeated calls at the same source line. They include its age, primitive, topology, index format, ranges, descriptor changes and upload volume. Frame summaries also separate slow intervals without game geometry and report pipeline binding reuse. These counters identify where to investigate. They cannot establish a crash cause on their own.
+- With defaults, try the LittleBigPlanet intro and the same 3D decoration, the LittleBigPlanet 2 tutorial transition, a repeatable area in LittleBigPlanet 3, then street gameplay and Quit in inFamous. Reopen Nexia after a dashboard exit so it can deliver the recovery report.

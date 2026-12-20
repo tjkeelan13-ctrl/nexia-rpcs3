@@ -70,23 +70,29 @@ namespace uwp_draw
 		std::uint32_t minimum{UINT32_MAX}, maximum{}, written{};
 	};
 
+	enum class expansion { line_loop, quads, fan_first, fan_last };
+
 	// Restart markers can change the size of each generated range. Keep
 	// boundaries in the output stream, where the draw commands consume them.
 	template <typename T, typename Read, typename Ranges>
 	expanded_indices expand_index_ranges(std::span<T> dst, std::size_t size, Read read, const Ranges& ranges,
-		bool loop, bool restart, std::uint32_t marker, std::vector<std::uint32_t>& counts)
+		expansion mode, bool restart, std::uint32_t marker, std::vector<std::uint32_t>* counts = nullptr)
 	{
 		expanded_indices result;
-		// Incomplete polygons generate no indices and must not widen
-		// the vertex upload span of the next independent polygon.
+		// Incomplete primitives generate no indices and must not widen
+		// the vertex upload span of the next independent primitive.
 		const auto emit = [&](T index)
 		{
 			if (index < result.minimum) result.minimum = index;
 			if (index > result.maximum) result.maximum = index;
 			dst[result.written++] = index;
 		};
-		counts.clear();
-		counts.reserve(ranges.size());
+		if (counts)
+		{
+			counts->clear();
+			counts->reserve(ranges.size());
+		}
+		const bool loop = mode == expansion::line_loop;
 		for (const auto& range : ranges)
 		{
 			if (range.first > size || range.count > size - range.first)
@@ -94,7 +100,7 @@ namespace uwp_draw
 
 			const auto start = result.written;
 			std::uint32_t run = 0;
-			T anchor{}, previous{};
+			T anchor{}, previous{}, third{};
 			for (std::uint32_t i = 0; i < range.count; ++i)
 			{
 				const T index = read(range.first + i);
@@ -116,12 +122,40 @@ namespace uwp_draw
 					if (result.written == dst.size()) return {};
 					emit(index);
 				}
+				else if (mode == expansion::quads)
+				{
+					if (run == 1) previous = index;
+					if (run == 2) third = index;
+					if (run == 3)
+					{
+						if (dst.size() - result.written < 6) return {};
+						emit(anchor);
+						emit(previous);
+						emit(third);
+						dst[result.written++] = third;
+						emit(index);
+						dst[result.written++] = anchor;
+					}
+					run = (run + 1) & 3;
+					continue;
+				}
 				else if (run >= 2)
 				{
 					if (dst.size() - result.written < 3) return {};
-					emit(anchor);
-					emit(previous);
-					emit(index);
+					// Cyclic rotations preserve winding. Vulkan fans use
+					// the previous rim vertex first or the new one last.
+					if (mode == expansion::fan_first)
+					{
+						emit(previous);
+						emit(index);
+						emit(anchor);
+					}
+					else
+					{
+						emit(anchor);
+						emit(previous);
+						emit(index);
+					}
 				}
 				previous = index;
 				++run;
@@ -131,7 +165,7 @@ namespace uwp_draw
 				if (result.written == dst.size()) return {};
 				dst[result.written++] = anchor;
 			}
-			counts.push_back(result.written - start);
+			if (counts) counts->push_back(result.written - start);
 		}
 		return result;
 	}

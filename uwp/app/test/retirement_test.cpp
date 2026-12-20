@@ -5,13 +5,78 @@
 #include "uwp_scene_prediction.h"
 #include <memory>
 #include "uwp_compile_work.h"
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
+
+static void test_primary_window()
+{
+	constexpr std::size_t count = 512;
+	uwp_vk::retirement<count> work;
+	std::size_t current = 0;
+	for (unsigned round = 0; round < 4; ++round)
+	{
+		// A slow swap at 0 pins the whole younger prefix even if all the
+		// other fences complete. A short burst must not wait or march
+		// through a different part of the spare pool every time.
+		for (std::size_t i = 1; i <= 75; ++i)
+		{
+			current = work.next_primary(current);
+			assert(current == i);
+			work.visit([&](std::size_t slot) { return slot != 0 || i == 75; });
+		}
+		for (std::size_t i = 0; i <= 1024; ++i)
+		{
+			current = work.next_primary(current);
+			assert(current == i % 64);
+			work.visit([](std::size_t) { return true; });
+		}
+	}
+
+	// Model swap references in submission order independently of slot
+	// numbers. Exercise long GPU backlogs, hard syncs and out-of-order
+	// completions, including saturation when the oldest slot is a spare.
+	std::array<unsigned, count> ready{};
+	std::deque<std::size_t> queued;
+	unsigned waits = 0, spare_waits = 0;
+	for (unsigned step = 1; step <= 12'000; ++step)
+	{
+		while (!queued.empty() && !ready[queued.front()])
+			queued.pop_front();
+		queued.push_back(current);
+		const auto previous = current;
+		current = work.next_primary(previous);
+		assert(current < count && current != previous);
+		if (queued.size() == count)
+		{
+			assert(current == queued.front() && ready[current]);
+			++waits;
+			spare_waits += current >= 64;
+			ready[current] = 0; // caller's normal wait and reset
+			queued.pop_front();
+		}
+		assert(!ready[current]);
+		assert(std::find(queued.begin(), queued.end(), current) == queued.end());
+		const auto phase = step % 2400;
+		ready[previous] = step + (phase < 120 ? 80 : phase < 1500 ? 600 : step % 11);
+		if (phase > 1600 && step % 31 == 0) ready[previous] = step;
+		work.visit([&](std::size_t slot)
+		{
+			assert(slot != current && ready[slot]);
+			if (ready[slot] > step) return false;
+			ready[slot] = 0;
+			return true;
+		});
+	}
+	assert(waits && spare_waits);
+}
 
 int main()
 {
+	test_primary_window();
 	using cache = uwp_shader::driver_cache;
 	const auto hash = [](std::string_view path, auto& digest)
 	{

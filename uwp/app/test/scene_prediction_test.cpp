@@ -46,6 +46,67 @@ static void test_preload()
 	assert(!bounded.inferred());
 }
 
+static void test_large_preload()
+{
+	// Synthetic state sharing at the observed size. The date order has
+	// no influence on the order in which workers acquire the recipe lock.
+	std::vector<plan::stamp> files;
+	for (unsigned i = 1; i <= 1697; ++i) files.emplace_back(i, i);
+	plan startup;
+	startup.enabled = true;
+	startup.seed(files);
+	for (unsigned i = 1; i <= 1697; ++i)
+		assert(startup.postpone_preload(i, i % 97, i % 233) == (i > 1024));
+	assert(!startup.postpone_preload(2048, 1, 1));
+	startup.finish_preload();
+	assert(startup.postponed == 673 && !startup.postpone_preload(1697, 1, 1));
+	assert(startup.save().empty());
+
+	// Deferred recipes stay in the predicted sequence and normal gameplay
+	// can promote them into the next launch's guaranteed set.
+	startup.observe(1023);
+	startup.observe(1024);
+	assert(startup.next([](auto) { return true; }) == 1025);
+	startup.observe(1697);
+	plan replay;
+	replay.enabled = true;
+	assert(replay.restore(startup.save()));
+	replay.seed(files);
+	assert(!replay.postpone_preload(1696, 1, 1));
+	assert(!replay.postpone_preload(1695, 2, 1));
+	assert(!replay.postpone_preload(1694, 1, 2));
+	assert(replay.postpone_preload(1693, 2, 2));
+	assert(!replay.postpone_preload(1697, 2, 2));
+	assert(!replay.postpone_preload(1, 1, 1));
+
+	// A smaller cache, duplicate files, inactive historical keys, an
+	// incomplete survey or unusable dates must retain full preloading.
+	plan old;
+	for (unsigned i = 2000; i <= 3600; ++i) old.observe(i);
+	auto check_all = [&](std::vector<plan::stamp> entries, bool enabled, bool complete)
+	{
+		plan run;
+		run.enabled = enabled;
+		assert(run.restore(old.save()));
+		run.seed(entries, complete);
+		for (const auto& file : entries)
+			assert(!run.postpone_preload(file.second, 1, 1));
+		run.finish_preload();
+		assert(!run.postponed);
+	};
+	check_all(files, false, true);
+	check_all(files, true, false);
+	auto copied = files;
+	for (auto& file : copied) file.first = 42;
+	check_all(copied, true, true);
+	copied.front().first = 41;
+	check_all(copied, true, true);
+	files.resize(1152);
+	check_all(files, true, true);
+	files.resize(1697, {1, 1});
+	check_all(files, true, true);
+}
+
 static void test_revisit()
 {
 	// A route can be replayed in one launch, with no timestamp hints.
@@ -230,6 +291,7 @@ static void test_pressure_trim()
 int main()
 {
 	test_preload();
+	test_large_preload();
 	test_revisit();
 	test_route_jump();
 	test_return_during_trim();

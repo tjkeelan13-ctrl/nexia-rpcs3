@@ -220,7 +220,7 @@ namespace rsx
 			await_workers(nb_workers, 0, shader_load_worker, processed, entry_count, dlg);
 #ifdef RPCS3_UWP
 			if constexpr (requires { m_storage.predictions(); })
-				m_storage.predictions().seed(hints);
+				m_storage.predictions().seed(hints, hints.size() == entry_count);
 #endif
 		}
 
@@ -422,6 +422,15 @@ namespace rsx
 			entry_count = unpacked.size();
 
 			compile_shaders(nb_workers, unpacked, entry_count, dlg, skip_after, std::forward<Args>(args)...);
+#ifdef RPCS3_UWP
+			if constexpr (requires { m_storage.predictions(); })
+			{
+				auto& plan = m_storage.predictions();
+				plan.finish_preload();
+				if (plan.postponed)
+					rsx_log.notice("UWP: deferred %u cold pipeline links for scene prediction", plan.postponed);
+			}
+#endif
 
 			dlg->refresh();
 			dlg->close();

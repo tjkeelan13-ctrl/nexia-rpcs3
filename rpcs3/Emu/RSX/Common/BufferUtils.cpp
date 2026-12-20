@@ -623,7 +623,10 @@ namespace
 		T min_index = index_limit<T>();
 		T max_index = 0;
 
-		ensure((4 * dst.size_bytes() >= 6 * src.size_bytes()));
+		// Only complete sets of four can produce triangles. A ninth
+		// source element (e.g. a restart) still needs at most 12 slots.
+		if (dst.size() / 6 < src.size() / 4)
+			return {min_index, max_index, 0};
 
 		u32 dst_idx = 0;
 		u8 set_size = 0;
@@ -638,17 +641,16 @@ namespace
 				continue;
 			}
 
-			tmp_indices[set_size++] = min_max(min_index, max_index, index);
+			tmp_indices[set_size++] = index;
 
 			if (set_size == 4)
 			{
-				// First triangle
-				dst[dst_idx++] = tmp_indices[0];
-				dst[dst_idx++] = tmp_indices[1];
+				// Discarded tails must not widen the vertex upload.
+				dst[dst_idx++] = min_max(min_index, max_index, tmp_indices[0]);
+				dst[dst_idx++] = min_max(min_index, max_index, tmp_indices[1]);
+				dst[dst_idx++] = min_max(min_index, max_index, tmp_indices[2]);
 				dst[dst_idx++] = tmp_indices[2];
-				// Second triangle
-				dst[dst_idx++] = tmp_indices[2];
-				dst[dst_idx++] = tmp_indices[3];
+				dst[dst_idx++] = min_max(min_index, max_index, tmp_indices[3]);
 				dst[dst_idx++] = tmp_indices[0];
 
 				set_size = 0;
@@ -845,6 +847,11 @@ bool is_primitive_disjointed(rsx::primitive_type draw_mode)
 	case rsx::primitive_type::polygon:
 	case rsx::primitive_type::quad_strip:
 	case rsx::primitive_type::triangle_fan:
+#ifdef RPCS3_UWP
+	// Preserve explicit boundaries so partial quads in adjacent
+	// ranges cannot be combined into a new primitive.
+	case rsx::primitive_type::quads:
+#endif
 	case rsx::primitive_type::triangle_strip:
 		return false;
 	default:
@@ -866,7 +873,7 @@ u32 get_index_count(rsx::primitive_type draw_mode, u32 initial_index_count)
 	case rsx::primitive_type::triangle_fan:
 		return initial_index_count >= 3 ? (initial_index_count - 2) * 3 : 0;
 	case rsx::primitive_type::quads:
-		return (6 * initial_index_count) / 4;
+		return (initial_index_count / 4) * 6;
 	default:
 		return 0;
 	}

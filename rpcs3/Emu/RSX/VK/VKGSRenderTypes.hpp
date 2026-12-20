@@ -459,9 +459,13 @@ namespace vk
 		// Secondary buffers can be used from other threads and still use next().
 		command_buffer_chunk* next_primary()
 		{
-			const u32 old = m_current_index % Count;
-			auto* result = next();
-			m_retirement.advance(old, m_current_index % Count);
+			const auto slot = m_retirement.next_primary(m_current_index % Count);
+			m_current_index = static_cast<u32>(slot);
+			auto* result = &m_cb_list[slot];
+			if (!result->poke())
+			{
+				rsx_log.error("CB chain has run out of free entries!");
+			}
 			return result;
 		}
 

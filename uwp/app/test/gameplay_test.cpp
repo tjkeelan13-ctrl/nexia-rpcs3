@@ -31,6 +31,47 @@ int main()
 		assert(r[423] == 1 && r[426] == 1 && r[430] == 1 && r[431] == 1);
 	}
 	{
+		using namespace uwp_gameplay;
+		window probe{};
+		counters values{};
+		auto& g = values.rsx.graphics;
+		g.geometry_draws = 128;
+		g.fan_ranges = 9;
+		g.indexed_single = 13;
+		g.expanded_fans = 2;
+		g.quad_draws = 7;
+		g.reused_index = 5;
+		g.pipeline_skips = 11;
+		g.pipeline_binds = 17;
+		g.ranges_peak = 117;
+		for (unsigned i = 0; i < g.primitives.size(); ++i) g.primitives[i] = i + 1;
+		values.pipelines = 3;
+		probe.add(85'000, 0, 0, {}, values);
+		g.ranges_peak = 37;
+		probe.add(20'000, 0, 0, values, values);
+		const auto& d = probe.data;
+		assert(d[500] == 18 && d[503] == 26 && d[504] == 4 && d[505] == 14 && d[506] == 10);
+		assert(d[507] == 22 && d[508] == 34 && d[509] == 117);
+		for (unsigned i = 0; i < g.primitives.size(); ++i) assert(d[513 + i] == 2 * (i + 1));
+		assert(!d[510] && !d[511] && !d[512]);
+		// No guest geometry, including a skipped draw. Include the
+		// 50 ms boundary in the frame count only. A reset of the
+		// completion counter cannot masquerade as a new completion.
+		g = {};
+		g.skipped_draws = 1;
+		probe.add(50'000, 0, 0, {}, values);
+		probe.add(50'001, 0, 0, {}, values);
+		probe.add(60'000, 0, 0, values, values);
+		probe.add(70'000, 0, 0, values, {});
+		assert(d[510] == 4 && d[511] == 30'001 && d[512] == 1 && d[28] == 2);
+		probe.data[26] = 720;
+		const auto body = uwp_diagnostics::encode_gameplay(std::string(32, 'a'), "1.4.0.4", probe.summarize(4));
+		assert(uwp_diagnostics::valid(body) && std::count(body.begin(), body.end(), ',') == 522);
+		g.indexed_single = g.primitives.back() = UINT32_MAX;
+		probe.add(10'000, 0, 0, values, values);
+		assert(d[503] == UINT32_MAX && d[522] == UINT32_MAX);
+	}
+	{
 		using namespace uwp_guest_trace;
 		recorder trace;
 		trace.begin();
@@ -667,6 +708,13 @@ int main()
 		assert(saved[397] == 15 && saved[398] == 4 && saved[399] == 14);
 		auto encode_short = [&](row r) { return encode_gameplay(id, "0.1.35.99", r); };
 		assert(valid(encode_short(saved)));
+		assert(saved[510] == 2 && saved[511] == 30'000 && !saved[512]);
+		for (const auto& [key, value] : {std::pair{510, 3}, {511, 30'001}, {512, 1}})
+		{
+			auto invalid = saved;
+			invalid[key] = value;
+			assert(!valid(encode_short(invalid)));
+		}
 		for (const auto& [key,value] : {std::pair{29, 2}, {378, 1}, {379, 32}, {381, 3}, {382, 2}, {385, 2}, {386, 2}, {395, 8}, {396, 32}, {401, 376}, {416, 1}, {417, 1}, {420, 751}, {421, 2}, {423, 1}, {426, 2}, {433, 3}, {440, 6}, {441, 17}, {455, 16}, {463, 8}, {464, 4}, {465, 1}, {466, 1}, {467, 3}, {470, 1}, {472, 3}, {481, 1}, {502, 1}})
 		{
 			auto invalid = saved;
@@ -687,7 +735,8 @@ int main()
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
 	assert(sync[317] == 2 && !sync[319]);
-	for (unsigned trailing : {30, 8, 32, 31, 37, 5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	assert(std::count(body.begin(), body.end(), ',') == 522);
+	for (unsigned trailing : {20, 30, 8, 32, 31, 37, 5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
 	{
 		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));

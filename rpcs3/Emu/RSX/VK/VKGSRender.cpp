@@ -276,7 +276,13 @@ namespace vk
 		if (ctx->draw_state.input_assembly.restart_index_enabled &&
 			!current_draw.is_disjoint_primitive &&
 			current_draw.command == rsx::draw_command::indexed &&
+#ifdef RPCS3_UWP
+			// A closed loop is emitted as a line strip with restart
+			// separators. Expanded triangle lists contain no separators.
+			(!emulated_primitive || current_draw.primitive == rsx::primitive_type::line_loop) &&
+#else
 			!emulated_primitive &&
+#endif
 			!vk::emulate_primitive_restart(current_draw.primitive))
 		{
 			state.restart_index_enabled = VK_TRUE;

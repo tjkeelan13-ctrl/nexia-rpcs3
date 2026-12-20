@@ -161,6 +161,13 @@ namespace vk
 	{
 		ensure(is_open && bind_point <= VK_PIPELINE_BIND_POINT_COMPUTE);
 		auto& cached = m_bound_pipelines[static_cast<int>(bind_point)];
+#ifdef RPCS3_UWP
+		if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
+		{
+			uwp_pipeline_reused = cached == pipeline;
+			uwp_changed_sets = 0;
+		}
+#endif
 		if (cached == pipeline)
 		{
 			return;
@@ -189,6 +196,7 @@ namespace vk
 		// A different dynamic offset can change the meaning of the same set.
 		ensure(is_open && bind_point <= VK_PIPELINE_BIND_POINT_COMPUTE);
 		m_bound_descriptor_sets[static_cast<unsigned>(bind_point)] = {};
+		if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) uwp_changed_sets = num_sets;
 #else
 		if (dynamic_offsets.empty() &&
 			!memcmp(sets.data(), m_bound_descriptor_sets.data(), sets.size_bytes()))
@@ -213,6 +221,7 @@ namespace vk
 		ensure(bind_point <= VK_PIPELINE_BIND_POINT_COMPUTE);
 		auto& bound = m_bound_descriptor_sets[static_cast<unsigned>(bind_point)];
 		const auto change = bound.update(pipe_layout, sets);
+		if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) uwp_changed_sets = change.count;
 		if (change.count)
 			vkCmdBindDescriptorSets(commands, bind_point, pipe_layout, change.first, change.count, sets.data() + change.first, 0, nullptr);
 #else

@@ -19,8 +19,8 @@ namespace uwp_gameplay
 	inline constexpr unsigned series = 156 + uwp_continuity::size;
 	inline constexpr unsigned scheduling = series + 6 * 4;
 	inline constexpr unsigned scene = scheduling + uwp_pacing::measure_count;
-	using row = std::array<word, scene + 247>;
-	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 503);
+	using row = std::array<word, scene + 267>;
+	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 523);
 	inline constexpr unsigned compatible_width = 365;
 	static_assert(11 * compatible_width + 80 <= 4096); // Guaranteed fallback even with all uint32 at maximum width.
 
@@ -325,9 +325,33 @@ namespace uwp_gameplay
 				auto& field = data[489 + i];
 				field = (i == 2 || i == 4) ? std::max(field, now.io[i]) : narrow(wide{field} + now.io[i]);
 			}
-			data[500] = narrow(wide{data[500]} + g.fan_ranges);
-			data[501] = narrow(wide{data[501]} + g.dense_deferrals);
-			data[502] += g.mixed_dense;
+			const auto add_count = [&](unsigned col, wide amount) { data[col] = narrow(data[col] + amount); };
+			// In the 523-column format count guest fan ranges expanded on
+			// the CPU separately from the uploads carrying their indices.
+			add_count(500, g.fan_ranges);
+			add_count(501, g.dense_deferrals);
+			add_count(502, g.mixed_dense);
+			add_count(503, g.indexed_single);
+			add_count(504, g.expanded_fans);
+			add_count(505, g.quad_draws);
+			add_count(506, g.reused_index);
+			add_count(507, g.pipeline_skips);
+			add_count(508, g.pipeline_binds);
+			data[509] = std::max(data[509], g.ranges_peak);
+			// A frame can deliver a flip with no guest geometry. Measure
+			// overlap with pipeline completions without assuming causality.
+			if (!g.geometry_draws)
+			{
+				++data[510];
+				if (us > 50'000)
+				{
+					add_count(511, us - 50'000);
+					data[512] += now.pipelines > prev.pipelines;
+				}
+			}
+			// Guest primitive IDs 1..10, before host topology conversion.
+			for (unsigned i = 0; i < g.primitives.size(); ++i)
+				add_count(513 + i, g.primitives[i]);
 			data[416] += g.stream_splits;
 			data[417] += g.early_dense;
 			if (us > 50'000)

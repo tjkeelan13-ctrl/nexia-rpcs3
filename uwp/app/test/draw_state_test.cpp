@@ -101,18 +101,19 @@ static void test_index_ranges()
 template <typename T>
 static void test_expansion()
 {
+	using enum uwp_draw::expansion;
 	struct range { unsigned first, count; };
 	constexpr T guard = static_cast<T>(-19);
 	constexpr T cut = static_cast<T>(-1);
 	const auto check = [&](const std::vector<T>& source, const std::vector<range>& ranges,
-		bool loop, bool restart, const std::vector<T>& expected, const std::vector<unsigned>& lengths)
+		uwp_draw::expansion mode, bool restart, const std::vector<T>& expected, const std::vector<unsigned>& lengths)
 	{
 		std::vector<T> output(expected.size() + 2, guard);
 		std::vector<unsigned> counts;
 		const auto expand = [&](unsigned size)
 		{
 			return uwp_draw::expand_index_ranges(std::span(output).subspan(1, size), source.size(),
-				[&](unsigned i) { assert(i < source.size()); return source[i]; }, ranges, loop, restart, 99, counts);
+				[&](unsigned i) { assert(i < source.size()); return source[i]; }, ranges, mode, restart, 99, &counts);
 		};
 		const auto result = expand(expected.size());
 		assert(result.written == expected.size() && counts == lengths);
@@ -127,23 +128,56 @@ static void test_expansion()
 		}
 		return result;
 	};
-	const auto short_first = check({cut, 0, 1, 2}, {{0, 1}, {1, 3}}, false, false, {0, 1, 2}, {0, 3});
+	// A restart is not a vertex. The two quads need 12 slots even
+	// with nine input elements, and only emitted vertices affect bounds.
+	const auto split_quads = check({0, 1, 2, 3, 99, 4, 5, 6, 7}, {{0, 9}}, quads, true,
+		{0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4}, {12});
+	assert(split_quads.minimum == 0 && split_quads.maximum == 7);
+	const auto partial_quads = check({cut, 99, 1, 2, 3, 4, 8, cut, 9, 5, 6, 7, 8}, {{0, 8}, {8, 1}, {9, 4}}, quads, true,
+		{1, 2, 3, 3, 4, 1, 5, 6, 7, 7, 8, 5}, {6, 0, 6});
+	assert(partial_quads.minimum == 1 && partial_quads.maximum == 8);
+	check({1, 2, 3, 4, 5, 6}, {{0, 3}, {3, 3}}, quads, false, {}, {0, 0});
+	check({99, 4, 6, 7, 8, 9}, {{0, 6}}, quads, false, {99, 4, 6, 6, 7, 99}, {6});
+
+	// Vulkan uses the first rim vertex for default fan provoking and
+	// the second rim vertex for last-provoking flat shading.
+	const std::vector<T> fan{99, 99, cut, 99, 4, 5, 6, 7, 99, 1, 2, 3};
+	const auto rims = check(fan, {{0, 12}}, fan_first, true,
+		{5, 6, 4, 6, 7, 4, 2, 3, 1}, {9});
+	assert(rims.minimum == 1 && rims.maximum == 7);
+	check(fan, {{0, 12}}, fan_last, true, {4, 5, 6, 4, 6, 7, 1, 2, 3}, {9});
+	check(fan, {{0, 4}, {4, 4}, {8, 4}}, fan_first, true,
+		{5, 6, 4, 6, 7, 4, 2, 3, 1}, {0, 6, 3});
+	check({1, cut, 3, 4}, {{0, 4}}, fan_first, false, {cut, 3, 1, 3, 4, 1}, {6});
+
+	// Generated array draws have no embedded markers or counts vector.
+	const std::array<range, 2> parts{{{0, 5}, {5, 4}}};
+	std::array<T, 15> output{};
+	const auto generated = [&](uwp_draw::expansion mode)
+	{
+		return uwp_draw::expand_index_ranges(std::span<T>(output), 9, [](unsigned i) { return T(i); }, parts, mode, false, 0);
+	};
+	assert(generated(quads).written == 12);
+	assert((output == std::array<T, 15>{0, 1, 2, 2, 3, 0, 5, 6, 7, 7, 8, 5}));
+	assert(generated(fan_first).written == 15);
+	assert((output == std::array<T, 15>{1, 2, 0, 2, 3, 0, 3, 4, 0, 6, 7, 5, 7, 8, 5}));
+	const auto short_first = check({cut, 0, 1, 2}, {{0, 1}, {1, 3}}, fan_last, false, {0, 1, 2}, {0, 3});
 	assert(short_first.minimum == 0 && short_first.maximum == 2);
-	const auto empty = check({4, 6, 8}, {{0, 2}, {2, 1}}, false, false, {}, {0, 0});
+	const auto empty = check({4, 6, 8}, {{0, 2}, {2, 1}}, fan_last, false, {}, {0, 0});
 	assert(empty.minimum > empty.maximum);
-	const auto pair = check({4, 6, 8, 2, 9, 3}, {{0, 3}, {3, 3}}, true, false,
+	const auto pair = check({4, 6, 8, 2, 9, 3}, {{0, 3}, {3, 3}}, line_loop, false,
 		{4, 6, 8, 4, 2, 9, 3, 2}, {4, 4});
 	assert(pair.minimum == 2 && pair.maximum == 9);
-	const auto restarted = check({99, 1, 2, 99, 3, 4, 5, 6}, {{0, 6}, {6, 2}}, true, true,
+	const auto restarted = check({99, 1, 2, 99, 3, 4, 5, 6}, {{0, 6}, {6, 2}}, line_loop, true,
 		{1, 2, 1, cut, 3, 4, 3, 5, 6, 5}, {7, 3});
 	assert(restarted.minimum == 1 && restarted.maximum == 6);
-	check({0, 1, 2, 3, 4, 5, 6, 7}, {{0, 4}, {4, 4}}, false, false,
+	check({0, 1, 2, 3, 4, 5, 6, 7}, {{0, 4}, {4, 4}}, fan_last, false,
 		{0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7}, {6, 6});
-	check({8, 7, 6, 1, 2, 3, 99, 4, 5, 6}, {{0, 1}, {1, 2}, {3, 7}}, false, true,
+	check({8, 7, 6, 1, 2, 3, 99, 4, 5, 6}, {{0, 1}, {1, 2}, {3, 7}}, fan_last, true,
 		{1, 2, 3, 4, 5, 6}, {0, 0, 6});
-	check({1, cut, 3, 99}, {{0, 4}}, false, false, {1, cut, 3, 1, 3, 99}, {6});
-	check({1, 2}, {{0, 0}, {0, 1}, {1, 1}}, false, false, {}, {0, 0, 0});
-	check({1, 2}, {{1, UINT32_MAX}}, true, false, {}, {});
+	check({1, cut, 3, 99}, {{0, 4}}, fan_last, false, {1, cut, 3, 1, 3, 99}, {6});
+	check({1, 2}, {{0, 0}, {0, 1}, {1, 1}}, fan_last, false, {}, {0, 0, 0});
+	check({1, 2}, {{1, UINT32_MAX}}, line_loop, false, {}, {});
 }
 
 static void test_boundaries()

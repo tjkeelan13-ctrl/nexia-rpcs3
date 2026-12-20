@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -125,6 +126,8 @@ namespace uwp_graphics
 		word target_splits{}, mixed_splits{}, large_splits{}, clause_upload_splits{};
 		word preload_reclaims{}, reclaims{}, unseen_retired{}, new_states{}, new_stages{}, predicted_ready{};
 		word fan_ranges{}, dense_deferrals{}, mixed_dense{};
+		word indexed_single{}, expanded_fans{}, quad_draws{}, reused_index{}, pipeline_skips{}, pipeline_binds{}, ranges_peak{}, descriptor_changes{};
+		std::array<word, 10> primitives{};
 	};
 
 	// Do not throw away a game's warm shaders while the intro is still
@@ -222,6 +225,7 @@ namespace uwp_graphics
 		static constexpr word large_upload = 16u << 20;
 		static constexpr word mixed_upload = large_upload / 4;
 		bool previous_stream{};
+		bool sustained_geometry{};
 		word large_uploads{}, upload_splits{}, combined_splits{}, mixed_splits{};
 		word upload_bytes{};
 		bool single_large_upload{};
@@ -273,6 +277,8 @@ namespace uwp_graphics
 			dense_frames = enabled && current.draws >= 4096 ? (dense_frames ? 2u : 1u) : 0;
 			// Only use the prior frame as a hint. All byte and draw credit
 			// for a submission must belong to the new command recording.
+			sustained_geometry = dense_frames >= 2 && previous_draws >= 16'384 &&
+				current.geometry_draws >= 16'384 && current.host_upload_bytes < (256u << 10);
 			previous_draws = enabled ? current.geometry_draws : 0;
 			previous_stream = enabled && current.draws >= 384 && current.host_upload_bytes >= mixed_upload;
 			current = {};
@@ -331,8 +337,12 @@ namespace uwp_graphics
 		// boundary before reaching the 16 MiB transfer-only threshold.
 		bool burst_ready() const
 		{
+			// A near-empty frame followed by a large scene upload may
+			// have only a few hundred draws in total. Allow the first
+			// closed pass with a mixed-sized batch to start that copy.
+			const bool transition = previous_draws && previous_draws <= 32;
 			return upload_bytes >= large_upload / 2 && upload_bytes < large_upload &&
-				pending >= 256 && !current.batches && !stream_ready();
+				pending >= (transition ? 96u : 256u) && !current.batches && !stream_ready();
 		}
 
 		bool upload_ready(bool allow_transfer_only = false) const
@@ -455,6 +465,17 @@ namespace uwp_graphics
 			// for later work even after the first upload cleared its byte
 			// count. Only defer generic hints, never labels or transfers.
 			const bool reserve = previous_stream || current.mixed_splits || current.large_splits || upload_bytes >= mixed_upload;
+			// At ~19k draws, two early framebuffer changes can spend both
+			// hints before the first long pass. Keep the second for a later
+			// pass while geometry submissions can cover the first half.
+			// Release it on a long recording or a change in workload.
+			if (sustained_geometry && current.target_splits == 1 && !reserve && !stream_frames &&
+				current.host_upload_bytes < (256u << 10) && current.geometry_draws < (std::min)(previous_draws / 2, 10'240u) &&
+				pending < 4096 && now - first_draw < 100'000)
+			{
+				++current.dense_deferrals;
+				return false;
+			}
 			const word threshold = reserve ? 2048u : 1024u;
 			// A dense split already started work on this frame. Use the
 			// usual spacing for the next generic kick, unless a stream or

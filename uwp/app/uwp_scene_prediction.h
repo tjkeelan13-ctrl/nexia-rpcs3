@@ -28,6 +28,11 @@ namespace uwp_shader
 		std::vector<id> route, used;
 		std::unordered_map<id, unsigned> index;
 		std::unordered_set<id> seen;
+		// Scratch for the startup link pass only. Stage IDs are renderer
+		// handles, so never persist them or reuse them in a later session.
+		std::vector<bool> cold;
+		std::unordered_set<unsigned> vertices, fragments;
+		unsigned deferred_count{};
 		unsigned restored{}, seeded{};
 		unsigned cursor{}, seek{}, alternate{}, gaps{};
 		bool matched = false, locked = false;
@@ -52,6 +57,7 @@ namespace uwp_shader
 		bool enabled{};
 		unsigned scheduled{}, ready_hits{}, reclaims{};
 		unsigned from_preload{}, new_states{}, new_stages{}, unseen_retired{};
+		unsigned postponed{}, late_links{};
 		bool restore(std::span<const id> data)
 		{
 			if (data.size() < 4 || data.size() > capacity + 2 || data.front() != signature ||
@@ -69,7 +75,7 @@ namespace uwp_shader
 		// Last writes of cached descriptors often follow the original level
 		// order. A copied cache can have identical or missing dates. Use
 		// distinct dates only, after loading finishes, never worker order.
-		void seed(std::span<stamp> files)
+		void seed(std::span<stamp> files, bool complete = true)
 		{
 			if (files.empty() || files.size() > capacity || !used.empty() || seeded || restored == capacity) return;
 			std::sort(files.begin(), files.end());
@@ -80,6 +86,65 @@ namespace uwp_shader
 			for (const auto& file : files)
 				if (valid(file)) append(file.second);
 			seeded = static_cast<unsigned>(route.size()) - restored;
+
+			// Automatic Xbox retention tops out at 1152 live pipelines.
+			// Count only distinct keys present on this launch. An old route
+			// can contain stale keys, and a partial listing has no safe tail.
+			constexpr unsigned ceiling = 1152;
+			if (!enabled || !complete || files.size() <= ceiling || route.size() <= ceiling) return;
+			std::vector<std::int64_t> dates(route.size());
+			unsigned present = 0;
+			for (const auto& file : files)
+			{
+				if (!valid(file)) continue;
+				const auto it = index.find(file.second);
+				if (it == index.end() || dates[it->second]) continue;
+				dates[it->second] = file.first;
+				++present;
+			}
+			if (present <= ceiling) return;
+
+			// Keep the opening scene, leaving some room for additional
+			// stage combinations and idle prediction. Prefer real draw order
+			// to file dates, even when the cache was copied in reverse.
+			// Never split a group with the same timestamp at the cutoff.
+			unsigned keep = 1024;
+			std::int64_t cutoff = 0;
+			cold.resize(route.size());
+			for (unsigned i = 0; i < dates.size(); ++i)
+			{
+				if (!dates[i]) continue;
+				if (keep)
+				{
+					--keep;
+					if (i >= restored) cutoff = dates[i];
+				}
+				else if (i >= restored && dates[i] > cutoff) cold[i] = true;
+			}
+		}
+
+		// Serialized with recipe insertion. Keep a link for every distinct
+		// vertex and fragment stage regardless of worker arrival order.
+		// Only secondary states from the unobserved tail can be deferred.
+		bool postpone_preload(id token, unsigned vertex, unsigned fragment)
+		{
+			if (cold.empty()) return false;
+			const auto it = index.find(token);
+			if (it == index.end() || it->second >= cold.size()) return false;
+			const bool new_vertex = vertices.insert(vertex).second;
+			const bool new_fragment = fragments.insert(fragment).second;
+			if (new_vertex || new_fragment || !cold[it->second]) return false;
+			++deferred_count;
+			return true;
+		}
+
+		void finish_preload()
+		{
+			// Publish on the renderer only after all preload workers joined.
+			postponed = deferred_count;
+			decltype(cold){}.swap(cold);
+			decltype(vertices){}.swap(vertices);
+			decltype(fragments){}.swap(fragments);
 		}
 
 		std::vector<id> save() const

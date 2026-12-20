@@ -32,8 +32,12 @@ namespace vk
 		case rsx::primitive_type::quad_strip:
 			return { VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, false };
 		case rsx::primitive_type::triangle_fan:
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(RPCS3_UWP)
 			return { VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, false };
+#else
+			// Expand the actual fan on the CPU. Dozen can otherwise
+			// reserve a rewrite of the entire bound index view.
+			return { VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true };
 #endif
 		case rsx::primitive_type::quads:
 		case rsx::primitive_type::polygon:
@@ -63,19 +67,41 @@ namespace vk
 
 namespace
 {
-	std::tuple<u32, std::tuple<VkDeviceSize, VkIndexType>> generate_emulating_index_buffer(
-		const rsx::draw_clause& clause, u32 vertex_count,
-		vk::data_heap& m_index_buffer_ring_info)
+#ifdef RPCS3_UWP
+	uwp_draw::expansion expansion_for(rsx::context* ctx, rsx::primitive_type primitive)
 	{
+		using enum uwp_draw::expansion;
+		if (primitive == rsx::primitive_type::line_loop) return line_loop;
+		if (primitive == rsx::primitive_type::quads) return quads;
+		if (primitive == rsx::primitive_type::triangle_fan &&
+			!(ctx->program.vertex_program.ctrl & RSX_SHADER_CONTROL_FLAT_SHADING))
+			return fan_first;
+		return fan_last;
+	}
+#endif
+
+	std::tuple<u32, std::tuple<VkDeviceSize, VkIndexType>> generate_emulating_index_buffer(
+		rsx::context* ctx, u32 vertex_count, vk::data_heap& m_index_buffer_ring_info)
+	{
+		const auto& clause = REGS(ctx)->current_draw_clause;
 		u32 index_count = get_index_count(clause.primitive, vertex_count);
 #ifdef RPCS3_UWP
-		if (!index_count)
+		const bool separate = !clause.is_trivial_instanced_draw && !clause.is_single_draw();
+		const rsx::draw_range_t single{0, 0, vertex_count};
+		std::span<const rsx::draw_range_t> ranges;
+		if (separate)
+		{
+			const auto& parts = clause.get_subranges();
+			ranges = {parts.data(), parts.size()};
+			if (clause.primitive == rsx::primitive_type::line_loop)
+				index_count = vertex_count + ::size32(parts);
+		}
+		else if (clause.primitive == rsx::primitive_type::triangle_fan)
+		{
+			ranges = {&single, 1};
+		}
+		if (!index_count || index_count > UINT32_MAX / sizeof(u32))
 			return {};
-		const bool loop = clause.primitive == rsx::primitive_type::line_loop;
-		const bool separate = (loop || clause.primitive == rsx::primitive_type::polygon) &&
-			!clause.is_trivial_instanced_draw && !clause.is_single_draw();
-		if (separate && loop)
-			index_count = vertex_count + ::size32(clause.get_subranges());
 #endif
 		u32 upload_size = index_count * sizeof(u32);
 
@@ -83,12 +109,12 @@ namespace
 		void* buf = m_index_buffer_ring_info.map(offset_in_index_buffer, upload_size);
 
 #ifdef RPCS3_UWP
-		if (separate)
+		if (!ranges.empty())
 		{
-			// Array draws also become indexed for these two topologies.
-			std::vector<u32> counts;
+			// No embedded markers in array draws. For each independent
+			// range get_index_count already gives the exact output length.
 			index_count = uwp_draw::expand_index_ranges(std::span(static_cast<u32*>(buf), index_count),
-				vertex_count, [](u32 i) { return i; }, clause.get_subranges(), loop, false, 0, counts).written;
+				vertex_count, [](u32 i) { return i; }, ranges, expansion_for(ctx, clause.primitive), false, 0).written;
 		}
 		else
 #endif
@@ -134,8 +160,7 @@ namespace
 				std::optional<std::tuple<VkDeviceSize, VkIndexType>> index_info;
 
 				std::tie(index_count, index_info) =
-					generate_emulating_index_buffer(REGS(m_ctx)->current_draw_clause,
-						vertex_count, m_index_buffer_ring_info);
+					generate_emulating_index_buffer(m_ctx, vertex_count, m_index_buffer_ring_info);
 
 				return{ prims, false, min_index, max_index, index_count, 0, index_info };
 			}
@@ -162,14 +187,15 @@ namespace
 			const bool loop = primitive == rsx::primitive_type::line_loop;
 			const rsx::draw_range_t single{0, 0, index_count};
 			std::span<const rsx::draw_range_t> ranges;
-			if (loop || primitive == rsx::primitive_type::polygon)
+			if (primitives_emulated)
 			{
 				if (!clause.is_trivial_instanced_draw && !clause.is_single_draw())
 				{
 					const auto& parts = clause.get_subranges();
 					ranges = {parts.data(), parts.size()};
 				}
-				else if (loop && input_assembly.restart_index_enabled)
+				else if (primitive == rsx::primitive_type::triangle_fan || primitive == rsx::primitive_type::polygon ||
+					input_assembly.restart_index_enabled)
 				{
 					ranges = {&single, 1};
 				}
@@ -183,7 +209,7 @@ namespace
 			if (primitives_emulated)
 				index_count = get_index_count(primitive, index_count);
 #ifdef RPCS3_UWP
-			if (!index_count)
+			if (!index_count || index_count > UINT32_MAX / type_size)
 				return {prims, false, 0, 0, 0, 0, {}};
 #endif
 			u32 upload_size = index_count * type_size;
@@ -223,7 +249,8 @@ namespace
 						return input;
 					};
 					return uwp_draw::expand_index_ranges(out, src.size_bytes() / sizeof(T), read,
-						ranges, loop, input_assembly.restart_index_enabled, input_assembly.restart_index, uwp_index_counts);
+						ranges, expansion_for(m_ctx, primitive), input_assembly.restart_index_enabled,
+						input_assembly.restart_index, ranges.size() > 1 ? &uwp_index_counts : nullptr);
 				};
 				const auto result = index_type == rsx::index_array_type::u16 ? expand.operator()<u16>() : expand.operator()<u32>();
 				min_index = result.minimum;
@@ -286,7 +313,7 @@ namespace
 
 			u32 index_count;
 			std::optional<std::tuple<VkDeviceSize, VkIndexType>> index_info;
-			std::tie(index_count, index_info) = generate_emulating_index_buffer(draw_clause, vertex_count, m_index_buffer_ring_info);
+			std::tie(index_count, index_info) = generate_emulating_index_buffer(m_ctx, vertex_count, m_index_buffer_ring_info);
 			return{ prims, false, 0, vertex_count - 1, index_count, 0, index_info };
 		}
 
@@ -305,6 +332,11 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 	draw_command_visitor visitor(m_ctx, m_index_buffer_ring_info, m_vertex_layout);
 	auto result = std::visit(visitor, RSX(m_ctx)->draw_processor()->get_draw_command(*REGS(m_ctx)));
 
+#ifdef RPCS3_UWP
+	// Invalid or entirely incomplete ranges need no attribute upload.
+	if (!result.vertex_draw_count || result.max_index < result.min_index || result.max_index - result.min_index == UINT32_MAX)
+		return {};
+#endif
 	const u32 vertex_count = (result.max_index - result.min_index) + 1;
 	u32 vertex_base = result.min_index;
 	u32 index_base = 0;

@@ -399,6 +399,33 @@ int main()
 		}
 		const auto evidence = encode(event::interrupted, id, "1.4.0.2", 0, 0, timeline, &after);
 		assert(valid(evidence) && !valid(evidence + ",0"));
+		auto legacy = evidence;
+		for (int i = 0; i < 12; ++i) legacy.resize(legacy.rfind(','));
+		assert(valid(legacy));
+		const unsigned shape = 7u | (3u << 8) | (15u << 16);
+		const auto one = live_call.enter(71, 1456, shape, 42, 120, 80, 65536, 300, 400);
+		const auto entered = last_sites(after, 0, 410);
+		assert(entered[26] == one && entered[28] == 10);
+		const auto blocked = last_sites(entered, 0, 3400);
+		assert(blocked[20] == 7 && blocked[21] == 3 && blocked[22] == 15 && blocked[23] == 42 && blocked[24] == 120);
+		assert(!blocked[25] && blocked[26] == one && blocked[27] == one && blocked[28] == 3000);
+		assert(blocked[29] == 80 && blocked[30] == 65536 && blocked[31] == 300);
+		const auto stalled = encode(event::interrupted, id, "1.4.0.4", 0, 0, timeline, &blocked);
+		assert(valid(stalled));
+		std::cout << stalled << '\n';
+		for (unsigned i = 20; i <= 22; ++i)
+		{
+			auto bad = blocked;
+			bad[i] = i == 22 ? 256u : 11u;
+			assert(!valid(encode(event::interrupted, id, "1.4.0.4", 0, 0, timeline, &bad)));
+		}
+		live_call.leave(one);
+		assert(!last_sites(blocked)[26]);
+		const auto two = live_call.enter(71, 1456, shape, 6, 121, 81, 65536, 301, 3500);
+		const auto changed = last_sites(blocked, 0, 3499);
+		assert(changed[25] == 1 && changed[26] == two && two != one && changed[27] == one && !changed[28]);
+		++live_call.serial;
+		assert(!last_sites(changed)[26]);
 		std::cout << evidence << '\n';
 		auto annotated = with_faults(evidence, fatal, native_fault::terminate);
 		assert(valid(annotated) && annotated != evidence && annotated.ends_with(evidence.substr(evidence.rfind(',') - 8)));

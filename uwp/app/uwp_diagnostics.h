@@ -100,15 +100,56 @@ namespace uwp_diagnostics
 		locations[static_cast<unsigned>(where)].value.store((static_cast<unsigned>(file) << 24) |
 			((op & 255u) << 16) | (line & 65535u), std::memory_order_relaxed);
 	}
+	// A single RSX writer publishes the identity of each Vulkan draw.
+	// No strings, resources, pointers or guest data enter this snapshot.
+	// The reader discards a sample if the writer crosses it. Odd serials
+	// denote a partial update. All payload accesses are atomic as well.
+	struct alignas(64) draw_probe
+	{
+		counter serial{}, kind{}, count{}, ranges{}, sets{}, upload{}, total{}, returned{};
+		std::atomic<instant> started{};
+
+		unsigned enter(unsigned op, unsigned line, unsigned shape, unsigned elements, unsigned recorded,
+			unsigned changes, unsigned bytes, unsigned draws, instant start = millis()) noexcept
+		{
+			constexpr auto order = std::memory_order_relaxed;
+			const unsigned old = serial.load(order);
+			const unsigned next = old + 2u ? old + 2u : 2u;
+			serial.store(old + 1u, order);
+			std::atomic_thread_fence(std::memory_order_release);
+			kind.store(shape, order);
+			count.store(elements, order);
+			ranges.store(recorded, order);
+			sets.store(changes, order);
+			upload.store(bytes, order);
+			total.store(draws, order);
+			started.store(start, order);
+			at(lane::draw, unit::draw, op, line);
+			serial.store(next, std::memory_order_release);
+			return next / 2u;
+		}
+		void leave(unsigned sequence) noexcept
+		{
+			returned.store(sequence, std::memory_order_release);
+		}
+	};
+	inline draw_probe live_call;
 	inline void clear_sites() noexcept
 	{
 		for (auto& slot : locations) slot.value.store(0, std::memory_order_relaxed);
 		join_index = 0;
+		live_call.serial = 0;
+		live_call.returned = 0;
 	}
-	using site_sample = std::array<std::uint32_t, 20>;
-	inline site_sample last_sites(const site_sample& previous, std::uint32_t rsx_where = 0) noexcept
+	struct site_sample : std::array<std::uint32_t, 32>
+	{
+		unsigned completed{}; // local only, excluded from the array on the wire
+	};
+	inline site_sample last_sites(const site_sample& previous, std::uint32_t rsx_where = 0, instant stamp = millis()) noexcept
 	{
 		site_sample now{};
+		constexpr auto order = std::memory_order_relaxed;
+		const unsigned sequence = live_call.serial.load(std::memory_order_acquire);
 		for (unsigned i = 0; i < 8; ++i)
 		{
 			now[i] = locations[i].value.load(std::memory_order_relaxed);
@@ -118,7 +159,33 @@ namespace uwp_diagnostics
 		now[17] = join_index.load(std::memory_order_relaxed);
 		// Only the phase. Never upload the method in the low 16 bits.
 		now[18] = (rsx_where >> 16) & 255u;
-		now[19] = live_draws.load(std::memory_order_relaxed);
+		now[19] = live_draws.load(order);
+		now.completed = live_call.returned.load(std::memory_order_acquire);
+		now[25] = (now.completed - previous.completed) & 0x7fffffffu;
+		now[27] = previous[26];
+		const unsigned op = (now[0] >> 16) & 255u;
+		if (!(sequence & 1u) && sequence && sequence / 2u != now.completed && op >= 66 && op <= 73)
+		{
+			const auto shape = live_call.kind.load(order);
+			const auto start = live_call.started.load(order);
+			const auto count = live_call.count.load(order), recorded = live_call.ranges.load(order);
+			const auto sets = live_call.sets.load(order), bytes = live_call.upload.load(order), draws = live_call.total.load(order);
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (sequence == live_call.serial.load(order))
+			{
+				now[20] = shape & 255u;
+				now[21] = (shape >> 8) & 255u;
+				now[22] = (shape >> 16) & 255u;
+				now[23] = count;
+				now[24] = recorded;
+				now[26] = sequence / 2u;
+				const auto age = stamp > start ? stamp - start : 0;
+				now[28] = age > UINT32_MAX ? UINT32_MAX : static_cast<unsigned>(age);
+				now[29] = sets;
+				now[30] = bytes;
+				now[31] = draws;
+			}
+		}
 		return now;
 	}
 

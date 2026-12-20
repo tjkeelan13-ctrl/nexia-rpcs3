@@ -229,13 +229,14 @@ protected:
 #ifdef RPCS3_UWP
 	uwp_shader::pipeline_expiry m_expiry;
 	// Stages are owned by node-based maps until the compiler pool is
-	// joined. Retain only exact validated keys already linked this session.
+	// joined. Retain only exact keys validated in this session.
 	struct warm_recipe
 	{
 		pipeline_key key;
 		const vertex_program_type* vp;
 		const fragment_program_type* fp;
 		bool preloaded;
+		bool deferred;
 	};
 	uwp_shader::scene_plan m_plan;
 	std::unordered_map<u64, warm_recipe> m_recipes;
@@ -469,9 +470,6 @@ public:
 				return { I->second.get(), &vertex_program, &fragment_program };
 			}
 
-			// Insert a placeholder if the key still doesn't exist to avoid re-linking of the same pipeline
-			auto& slot = m_storage[key];
-			slot = std::move(__null_pipeline_handle);
 #ifdef RPCS3_UWP
 			if (m_plan.enabled)
 			{
@@ -479,25 +477,38 @@ public:
 				// collision can change ordering, never the key used for a draw.
 				hint = scene_hint(vertex_shader, fragment_shader, key.properties);
 				// Keep first-session preloads too, even without a saved route.
-				// Missing from the live map but present in the recipe index
-				// means this exact state was evicted earlier in the session.
 				auto it = m_recipes.find(hint);
 				if (hint && it == m_recipes.end() && m_recipes.size() < uwp_shader::scene_plan::capacity)
 				{
-					m_recipes.emplace(hint, warm_recipe{key, &vertex_program, &fragment_program, !allow_notification});
+					// Only the synchronous disk preload may leave a recipe
+					// unlinked. Keep both stages and the normal demand path.
+					const bool postpone = !allow_notification && !compile_async &&
+						m_plan.postpone_preload(hint, key.vertex_program_id, key.fragment_program_id);
+					m_recipes.emplace(hint, warm_recipe{key, &vertex_program, &fragment_program, !allow_notification, postpone});
+					if (postpone) return { nullptr, &vertex_program, &fragment_program };
 					if (allow_notification)
 					{
 						if (already_existing_vertex_program && already_existing_fragment_program) ++m_plan.new_states;
 						else ++m_plan.new_stages;
 					}
 				}
-				else if (allow_notification && it != m_recipes.end() && pipeline_key_compare{}(it->second.key, key))
+				else if (it != m_recipes.end() && pipeline_key_compare{}(it->second.key, key))
 				{
-					++m_plan.reclaims;
-					m_plan.from_preload += it->second.preloaded;
+					if (!allow_notification && !compile_async && it->second.deferred)
+						return { nullptr, &vertex_program, &fragment_program };
+					if (allow_notification)
+					{
+						if (it->second.deferred) ++m_plan.late_links;
+						else
+						{
+							++m_plan.reclaims;
+							m_plan.from_preload += it->second.preloaded;
+						}
+					}
+					it->second.deferred = false;
 					// Only the exact recipe above may supersede a prediction.
 					// The demand always gets its own normal publication path.
-					if (hint == m_prediction_hint)
+					if (allow_notification && hint == m_prediction_hint)
 					{
 						if (auto prediction = m_prediction.lock())
 							prediction->superseded.store(true, std::memory_order_release);
@@ -505,6 +516,12 @@ public:
 				}
 				if (allow_notification) m_plan.observe(hint, true);
 			}
+#endif
+			// Only a real build owns a placeholder. A deferred recipe must
+			// remain absent so either prediction or a draw can submit it.
+			auto& slot = m_storage[key];
+			slot = std::move(__null_pipeline_handle);
+#ifdef RPCS3_UWP
 			if (allow_notification && compile_async)
 			{
 				// Give a new menu draw its weight before a worker scans the
@@ -674,6 +691,7 @@ public:
 			if (!result || !job->speculative) return nullptr;
 			std::lock_guard lock(m_pipeline_mutex);
 			if (m_storage.size() >= limit || m_storage.contains(key)) return nullptr;
+			if (auto it = m_recipes.find(token); it != m_recipes.end()) it->second.deferred = false;
 			result->uwp_hint = token;
 			result->uwp_predicted = true;
 			result->uwp_last_use.store(get_system_time(), std::memory_order_relaxed);
@@ -732,6 +750,8 @@ public:
 		m_recipes.clear();
 		m_prediction.reset();
 		m_prediction_hint = 0;
+		if (m_plan.postponed)
+			rsx_log.notice("UWP: %u of %u deferred pipeline links requested by a draw before prediction was ready", m_plan.late_links, m_plan.postponed);
 		m_plan = {};
 		m_cooldown = 0;
 #endif
