@@ -163,6 +163,10 @@ CellError lv2_event_queue::send(lv2_event event, bool* notified_thread, lv2_even
 			return {};
 		}
 
+#ifdef RPCS3_UWP
+		if (type == SYS_PPU_QUEUE)
+			uwp_full.full([] { return get_system_time(); });
+#endif
 		return CELL_EBUSY;
 	}
 
@@ -469,6 +473,10 @@ error_code sys_event_queue_tryreceive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sy
 		queue->events.pop_front();
 	}
 
+#ifdef RPCS3_UWP
+	if (count)
+		queue->uwp_full.removed([] { return get_system_time(); });
+#endif
 	lock.unlock();
 	ppu.check_state();
 
@@ -517,6 +525,9 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 
 		std::tie(ppu.gpr[4], ppu.gpr[5], ppu.gpr[6], ppu.gpr[7]) = queue.events.front();
 		queue.events.pop_front();
+#ifdef RPCS3_UWP
+		queue.uwp_full.removed([] { return get_system_time(); });
+#endif
 		return {};
 	});
 
@@ -636,6 +647,9 @@ error_code sys_event_queue_drain(ppu_thread& ppu, u32 equeue_id)
 		std::lock_guard lock(queue.mutex);
 
 		queue.events.clear();
+#ifdef RPCS3_UWP
+		queue.uwp_full = {};
+#endif
 	});
 
 	if (!queue)

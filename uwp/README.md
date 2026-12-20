@@ -1234,3 +1234,18 @@ Paired gameplay and incident reports identify LittleBigPlanet (1), LittleBigPlan
 - Nexia keeps both shaders from old restart strips and waits for an actual draw to select the right geometry. For triangle strips, both shader identities now participate in driver cache lookup. The first launch may take longer while the driver prepares these pairs. Existing save data, settings and caches stay in place.
 - If the driver still rejects a strip and its current diagnostics confirm an invalid pixel stage combination, Nexia isolates that exact pipeline for the renderer session. The affected effect may be missing. The app makes no second pipeline attempt. Other Vulkan failures keep their usual handling.
 - Update in place in Game mode. Check that both games reach their intro, then try a decoration in LittleBigPlanet and the tutorial transition in LittleBigPlanet 2.
+
+## Xbox beta 1.4.0.8
+
+- The audio mixer uses short hardware waits when the device queue is low or Windows recently woke it late. A single polling stream keeps the last ready block at normal cadence when the device has enough sound. An unfinished write gets a bounded check. Event-driven audio sheds catch-up debt after queue pressure while the host has sufficient reserve. Output sample rate and playback speed stay unchanged.
+- Background Vulkan cache saves wait for a quiet window. Renewed game reads or audio pressure can postpone a write between chunks. If the pause budget runs out, Nexia discards the unfinished snapshot and preserves the previous cache. A busy title may save less frequently.
+- Repeated stalls with heavy texture work can start the next upload earlier at a closed render pass. This uses the existing submission budget. The 1.4.0.7 shader pairing and pipeline failure handling are unchanged.
+- Compare the LBP1 startup, decorations and tutorial, LBP2 dialogue into the pod, an LBP3 level and cutscene, and inFamous street audio. The new scheduling needs console testing.
+
+### Paired gameplay measurements in 1.4.0.8
+
+The 568-column row keeps its zero-based game code at 523. The following additions use inactive trace fields only. Check the client version and column 288 before decoding them. No sample data, event payloads, guest identifiers or sound signatures are included.
+
+- When bit 0 of 288 is clear, 289–291 describe VBlank and 292–294 describe audio MIX. Each triple counts full-queue episodes, first PPU removals after a full queue, and peak elapsed microseconds to that removal. Episodes can span windows. Discarding a queue does not count as delivery. Columns 295–297 count startup observations, those with file or save waits and those with network waits. The startup probe samples once a second while frames move for the first five minutes. A wait can be unrelated to the visible scene. Column 298 counts matching audio blocks in repeated eight-block phrases across an input gap.
+- When both low bits are clear, 300–305 give separate peak per-frame microseconds for sampled sampler work, framebuffer setup, query handling, swap waits, cleanup and blits. These intervals can overlap the older stage timers. Columns 307–314 give mixer waits late by at least 2 ms, those late by at least 10 ms, total microseconds late for the first group, protected waits, blocks under MIX pressure, blocks with catch-up limited by consumer pacing, partial write checks and supplied blocks without a ready successor on any written port.
+- With bit 1 set and bit 0 clear, 300–305 carry the first six audio measures instead. With bit 0 set and bit 1 clear, 307–309 carry the VBlank triple, 310–312 carry startup observations, and 313–315 carry phrase matches across gaps and both late wake counts. When both bits are set the original graphics fields are retained.

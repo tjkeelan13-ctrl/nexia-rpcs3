@@ -253,6 +253,8 @@ void VKGSRender::advance_queued_frames()
 	check_present_status();
 
 #ifdef RPCS3_UWP
+	uwp_graphics::stage_timer frame_end_time(m_uwp_graphics.current,
+		&uwp_graphics::frame::cleanup_us, [] { return get_system_time(); });
 	uwp_diagnostics::render(uwp_diagnostics::render_phase::trim, m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
 #endif
 	// Run video memory balancer
@@ -363,6 +365,7 @@ void VKGSRender::frame_context_cleanup(vk::frame_context_t *ctx)
 #endif
 	// Perform hard swap here
 #ifdef RPCS3_UWP
+	const auto wait_start = get_system_time();
 	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 21, __LINE__ + 2);
 #endif
 	if (const auto result = ctx->swap_command_buffer->wait(FRAME_PRESENT_TIMEOUT); result != VK_SUCCESS)
@@ -376,6 +379,12 @@ void VKGSRender::frame_context_cleanup(vk::frame_context_t *ctx)
 
 	// Resource cleanup.
 	{
+#ifdef RPCS3_UWP
+		const auto wait_end = get_system_time();
+		if (wait_end > wait_start) m_uwp_graphics.current.swap_wait_us += wait_end - wait_start;
+		uwp_graphics::stage_timer cleanup_time(m_uwp_graphics.current,
+			&uwp_graphics::frame::cleanup_us, [] { return get_system_time(); });
+#endif
 		const auto overlay_manager = RSX(m_ctx)->overlay_manager();
 		if (overlay_manager && overlay_manager->has_dirty())
 		{

@@ -23,6 +23,7 @@
 #include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_guest_trace.h"
 #include "uwp/app/uwp_recovery.h"
+#include "uwp/app/uwp_queue_trace.h"
 #endif
 #include "util/video_provider.h"
 
@@ -1005,6 +1006,9 @@ void cell_audio_thread::advance(u64 timestamp, bool consumed)
 	for (u32 i = 0; i < queue_count; i++)
 	{
 		lv2_obj::notify_all_t notify;
+#ifdef RPCS3_UWP
+		const uwp_queue_trace::source_scope trace_mix{uwp_queue_trace::source::mix};
+#endif
 		[[maybe_unused]] const auto sent = queues[i]->send(event_sources[i], CELL_AUDIO_EVENT_MIX, 0, event_data3[i]);
 #ifdef RPCS3_UWP
 		if (sent == CELL_EBUSY && cfg.uwp_recovery_enabled)
@@ -1140,7 +1144,7 @@ void cell_audio_thread::operator()()
 	uwp_audio::partial_write_guard partial_write;
 	uwp_audio::output_admission output_gate;
 	uwp_audio::mix_comparison repeats;
-	bool limited = false;
+	bool limited = false, paced = false;
 	u32 previous_missing = 0;
 	u32 restarted = 0;
 	const auto finish_media = [&](u32 sound, const float* audible_mix = nullptr)
@@ -1168,6 +1172,22 @@ void cell_audio_thread::operator()()
 	};
 	atomic_t<u32, 128> idle_line{0};
 	const bool timed_idle = utils::has_um_wait();
+	uwp_recovery::mixer_wake wake;
+	const auto mixer_wait = [&](u64 deadline, u64 margin, bool urgent)
+	{
+		if (urgent && timed_idle) ++uwp_audio::totals.protected_waits;
+		const auto slip = wake.wait(deadline, margin, timed_idle, urgent,
+			[] { return get_system_time(); }, [](u64 delay) { thread_ctrl::wait_for(delay); },
+			[&](u64 delay) { utils::spin_on_cacheline_once(idle_line, 0u, delay); });
+		if (slip >= 2'000)
+		{
+			wake.observe(get_system_time(), slip);
+			++uwp_audio::totals.late_wakes;
+			if (slip >= 10'000) ++uwp_audio::totals.very_late_wakes;
+			uwp_audio::totals.wake_loss.fetch_add(static_cast<u32>(std::min<u64>(slip, 60'000'000)), std::memory_order_relaxed);
+		}
+		uwp_audio::record_delay(uwp_audio::totals.oversleep_peak, slip, &uwp_audio::totals.long_sleeps);
+	};
 	uwp_audio::run_length empty_run, quiet_run, partial_run;
 	const auto finish_grace = [&](u32 written, u64 now)
 	{
@@ -1179,8 +1199,11 @@ void cell_audio_thread::operator()()
 			uwp_audio::totals.queue_us.fetch_add(depth, std::memory_order_relaxed);
 			uwp_audio::record_delay(uwp_audio::totals.queue_peak, depth);
 			uwp_audio::totals.queue_samples.fetch_add(1, std::memory_order_relaxed);
+			if (m_uwp_queue_pressure) ++uwp_audio::totals.pressure_ticks;
+			if (written && !(m_uwp_ahead & written)) ++uwp_audio::totals.no_successor;
 			if (media.active)
 			{
+				if (paced) ++uwp_audio::totals.paced_ticks;
 				media.finish(m_uwp_missing_mask, written != 0);
 				++uwp_audio::totals.media_ticks;
 				if (limited) ++uwp_audio::totals.media_limited;
@@ -1317,6 +1340,7 @@ void cell_audio_thread::operator()()
 				{
 					grace = {};
 					blanks = {};
+					wake = {};
 					mixer_clock = {};
 					media = {};
 					writers = {};
@@ -1477,18 +1501,25 @@ void cell_audio_thread::operator()()
 				{
 					// Do not abandon a missing writer after its first block.
 					// Workers share the same bounded handoff budget with RSX.
-					uwp_pacing::update_audio(get_system_time(), uwp_pacing::audio_needed(
-						uwp_pacing::session_assist.load(std::memory_order_relaxed), at_risk, m_uwp_missing_mask, in_progress != 0));
+					// Do not divert a graphics wake for a fully supplied
+					// block just because its successor is not present yet.
+					const bool help = in_progress || (at_risk & m_uwp_missing_mask);
+					uwp_pacing::update_audio(help ? get_system_time() : 0, help);
 					const bool complete = m_uwp_started_mask && (!untouched || dormant) && !in_progress &&
 						!incomplete && !m_uwp_queue_pressure && !m_uwp_near_wrap;
 					const bool ahead = (m_uwp_ahead & m_uwp_started_mask) == m_uwp_started_mask;
+					paced = uwp_recovery::pace_consumer(m_uwp_polling, m_uwp_queue_pressure != 0,
+						media.missing != 0, ahead, enqueued_playtime);
 					const auto period = media.period(m_last_period_end, AUDIO_BUFFER_SAMPLES, cfg.audio_sampling_rate,
-						enqueued_playtime, uwp_recovery::emergency_capacity(cfg.desired_buffer_duration), complete, ahead);
+						enqueued_playtime, uwp_recovery::emergency_capacity(cfg.desired_buffer_duration), complete, ahead, paced);
 					limited = m_dynamic_period < period;
 					m_dynamic_period = period;
 				}
 				else if (cfg.uwp_lbp_media)
 				{
+					if (m_uwp_polling && active_ports == 1)
+						m_dynamic_period = uwp_recovery::polling_period(m_dynamic_period, cfg.audio_block_period,
+							enqueued_playtime, (m_uwp_ahead & m_uwp_started_mask) != 0);
 					// A single polling port can also have a late producer.
 					// Use the existing bounded worker hint only for an
 					// actual hole with a recently audible writer.
@@ -1554,11 +1585,8 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 				if (cfg.uwp_recovery_enabled)
 				{
-					const auto slip = uwp_recovery::wait_until(timestamp + time_left, cfg.period_comparison_margin,
-						timed_idle, [] { return get_system_time(); },
-						[](u64 delay) { thread_ctrl::wait_for(delay); },
-						[&](u64 delay) { utils::spin_on_cacheline_once(idle_line, 0u, delay); });
-					uwp_audio::record_delay(uwp_audio::totals.oversleep_peak, slip, &uwp_audio::totals.long_sleeps);
+					mixer_wait(timestamp + time_left, cfg.period_comparison_margin,
+						active_ports && wake.urgent(timestamp, enqueued_playtime));
 					continue;
 				}
 #endif
@@ -1616,7 +1644,7 @@ void cell_audio_thread::operator()()
 			{
 				// Re-check the guest data and queue reserve on each poll. Keep
 				// this entirely on the mixer thread, away from XAudio callbacks.
-				thread_ctrl::wait_for(500);
+				mixer_wait(get_system_time() + 500, 0, true);
 				continue;
 			}
 			// A left-only stream can miss every marker. At the ordinary
@@ -1650,27 +1678,30 @@ void cell_audio_thread::operator()()
 					uwp_pacing::signal_pending(), uwp_continuity::totals))
 			{
 				uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_writer, [] { return get_system_time(); });
-				thread_ctrl::wait_for(500);
+				mixer_wait(get_system_time() + 500, 0, true);
 				continue;
 			}
 			// A write can resume just after a long scheduling interruption.
 			// The elapsed time since the last MIX is not the time this
 			// writer has had to finish. Re-read the clock and device depth
 			// after scanning the tags; both may have changed during a stall.
-			const bool bounded_partial = media.active && !g_cfg.audio.disable_sampling_skip;
+			const bool bounded_partial = (media.active || (cfg.uwp_lbp_media && m_uwp_polling && active_ports == 1)) &&
+				!g_cfg.audio.disable_sampling_skip;
 			if (bounded_partial && in_progress &&
 				partial_write.wait(get_system_time(), m_last_period_end, cfg.audio_block_period,
-					ringbuffer->get_enqueued_playtime(), m_uwp_queue_pressure || m_uwp_near_wrap))
+					ringbuffer->get_enqueued_playtime(), m_uwp_queue_pressure || m_uwp_near_wrap, !media.active))
 			{
 				uwp_pacing::update_audio(get_system_time(), true);
+				++uwp_audio::totals.writing_checks;
 				uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_partial, [] { return get_system_time(); });
-				thread_ctrl::wait_for(500);
+				mixer_wait(get_system_time() + 500, 0, true);
 				continue;
 			}
+			// Single-port polling uses check_single above exclusively.
 			// Decide only after the tag and unmarked-sample checks. Keep
 			// the same guest slot and index during retries, with no port
 			// lock held and no duplicate notification to the writer.
-			if (bounded_partial && !in_progress &&
+			if (media.active && bounded_partial && !in_progress &&
 				writers.check(get_system_time(), ringbuffer->get_enqueued_playtime(), m_uwp_open_mask, m_uwp_missing_mask,
 					m_uwp_ahead, m_uwp_queue_pressure || m_uwp_near_wrap,
 					uwp_pacing::signal_pending(), uwp_continuity::totals, m_uwp_polling))
@@ -1680,15 +1711,17 @@ void cell_audio_thread::operator()()
 				if (uwp_pacing::demand_driven(uwp_pacing::session_assist.load(std::memory_order_relaxed)))
 					uwp_pacing::update_audio(get_system_time(), true);
 				uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_writer, [] { return get_system_time(); });
-				thread_ctrl::wait_for(500);
+				mixer_wait(get_system_time() + 500, 0, true);
 				continue;
 			}
 			if (cfg.uwp_recovery_enabled && untouched == active_ports && !g_cfg.audio.disable_sampling_skip)
 			{
 				if (cfg.uwp_lbp_media && !consume_empty_ports(timestamp)) continue;
-				// A whole missing block never enters mix(). Break any
-				// per-port sequence before consuming the next real audio.
-				for (auto& history : m_uwp_history) history.reset();
+				// Keep the hole in the detection timeline, never in PCM.
+				// A match across it is counted separately from a loop.
+				for (u32 i = 0; i < m_uwp_history.size(); ++i)
+					if (m_uwp_started_mask & (1u << i))
+						m_uwp_history[i].observe(0, false, false, false, uwp_audio::totals);
 				finish_media(0);
 				finish_grace(0, timestamp);
 				++uwp_audio::totals.empty_blocks;
@@ -1772,7 +1805,7 @@ void cell_audio_thread::operator()()
 
 			// Wait for buffer(s) to be completely filled
 #ifdef RPCS3_UWP
-			// Media writes already had their bounded, queue-aware opportunity
+			// Protected writes already had their bounded, queue-aware opportunity
 			// above. Do not restart that wait via the older fallback.
 			if (!bounded_partial && in_progress > 0 && (!waited_long_enough || time_since_last_period <= cfg.partially_untouched_timeout))
 #else

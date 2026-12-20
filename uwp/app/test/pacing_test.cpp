@@ -863,48 +863,79 @@ static void check_foreground_reads()
 {
 	using namespace uwp_pacing;
 	using cache = uwp_shader::driver_cache;
-	cache_write_budget budget;
+	using writer = cache_write_budget;
+	const auto live = [] { return true; };
+	const auto quiet = [] { return false; };
 	unsigned waited = 0;
-	auto live = [] { return true; };
-	auto wait = [&](word us) { waited += us; };
+	auto wait = [&](word delay) { waited += delay; };
+	cache_read_window window;
+	constexpr us t = cache_read_window::interval_us;
+	window.poll(t);
+	assert(!window.ready(t, 1));
+	window.poll(t + 2'000'000);
+	assert(window.ready(t + 2'000'000, 1));
+	assert(!window.ready(t + 2'000'000, t));
+	// A read that finished between saver polls still defers capture.
+	read_activity{}.complete(1);
+	assert(!window.ready(t + 2'000'000, 1));
+	window.poll(t + 2'000'000);
+	assert(!window.ready(t + 3'999'999, 1));
+	assert(window.ready(t + 4'000'000, 1));
+
+	writer budget;
 	read_activity write(false);
-	budget.yield_to_reads(live, wait);
+	assert(budget.yield_to_reads(live, quiet, wait));
 	assert(!waited && !foreground_reads);
 	{
 		read_activity first;
 		{ read_activity second; assert(foreground_reads == 2); }
 		assert(foreground_reads == 1);
-		budget.yield_to_reads(live, [&](word delay) { wait(delay); first.finish(); });
-		assert(waited == cache_write_budget::quantum_us && !foreground_reads);
+		assert(!window.ready(t + 4'000'000, 1));
+		window.poll(t + 4'000'000);
+		assert(budget.yield_to_reads(live, quiet, [&](word delay) { wait(delay); first.finish(); }));
+		assert(waited == writer::quiet_ticks * writer::quantum_us && !foreground_reads);
 	}
-	assert(!foreground_reads);
+	assert(!window.ready(t + 5'000'000, 1));
 
-	// Continuous reads across three chunks and a fallback must not
-	// renew the budget, truncate a chunk or reorder the saved bytes.
-	read_activity busy;
+	// A read and renewed audio pressure between chunks must both pass
+	// before continuing at the same offset. No scratch data is rewritten.
 	const auto size = 2 * cache::chunk + 17;
 	std::size_t total = 0;
 	unsigned chunks = 0;
 	assert(cache::write_snapshot(size, [&](std::size_t offset, std::size_t count)
 	{
-		budget.yield_to_reads(live, wait);
+		const auto before = waited;
+		if (chunks == 1) read_activity{}.complete(1);
+		const auto urgent = [&] { return chunks == 1 && waited == before + writer::quantum_us; };
+		assert(budget.yield_to_reads(live, urgent, wait));
+		assert(waited - before == (chunks == 1 ? (writer::quiet_ticks + 1) * writer::quantum_us : 0));
 		assert(offset == total && count == (chunks < 2 ? cache::chunk : 17));
 		total += count;
 		++chunks;
 		return count;
 	}, [] { return false; }));
-	budget.yield_to_reads(live, wait);
-	assert(total == size && chunks == 3 && !budget.remaining && waited == 1'000'000);
+	assert(total == size && chunks == 3 && !budget.deferred);
+
+	// A burst outlasting the remaining allowance interrupts this file.
+	// A fallback to another drive must not renew that allowance.
+	read_activity busy;
+	assert(!cache::write_snapshot(size, [&](std::size_t, std::size_t count)
+	{
+		return budget.yield_to_reads(live, quiet, wait) ? count : 0;
+	}, [] { return false; }));
+	assert(!budget.remaining && budget.deferred && waited == writer::max_ticks * writer::quantum_us);
+	busy.finish();
+	assert(!budget.yield_to_reads(live, quiet, wait));
 
 	// A stop can occur inside a wait. The next check must end it.
-	cache_write_budget ending;
+	writer ending;
 	bool running = true;
 	waited = 0;
-	ending.yield_to_reads([&] { return running; }, [&](word delay) { wait(delay); running = false; });
-	ending.yield_to_reads([&] { return running; }, wait);
-	assert(waited == cache_write_budget::quantum_us);
+	assert(!ending.yield_to_reads([&] { return running; }, live, [&](word delay) { wait(delay); running = false; }));
+	assert(ending.deferred && !ending.yield_to_reads(live, quiet, wait));
+	assert(waited == writer::quantum_us);
 	const auto sample = take_io_sample();
-	assert(sample[5] == 251 && !sample[0] && !sample[3]);
+	assert(sample[5] == writer::max_ticks + 1 && !sample[0] && !sample[3]);
 }
 
 static void check_io_overlap()

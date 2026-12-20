@@ -3,6 +3,7 @@
 #include "sys_rsx_event_wait.hpp"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_queue_trace.h"
 #include "uwp/app/uwp_rsx_progress.h"
 #include <optional>
 #endif
@@ -228,7 +229,15 @@ static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1
 	}
 
 	constexpr u64 vblank_event_flags = (SYS_RSX_EVENT_VBLANK | SYS_RSX_EVENT_SECOND_VBLANK_BASE | SYS_RSX_EVENT_SECOND_VBLANK_BASE * 2);
-	auto error = sys_event_port_send(ctx->fw.rsx_event_port, data1, event_flags, data3);
+	const auto send = [&]()
+	{
+#ifdef RPCS3_UWP
+		const uwp_queue_trace::source_scope trace_blank{
+			(event_flags & vblank_event_flags) ? uwp_queue_trace::source::vblank : uwp_queue_trace::source::none};
+#endif
+		return sys_event_port_send(ctx->fw.rsx_event_port, data1, event_flags, data3);
+	};
+	auto error = send();
 #ifdef RPCS3_UWP
 	if (!error)
 		uwp_rsx_progress::delivered();
@@ -301,7 +310,7 @@ static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1
 #ifdef RPCS3_UWP
 		progress->mark(uwp_rsx_progress::stage::port_send);
 #endif
-		error = sys_event_port_send(ctx->fw.rsx_event_port, data1, event_flags, data3);
+		error = send();
 #ifdef RPCS3_UWP
 		if (!error)
 			uwp_rsx_progress::delivered();

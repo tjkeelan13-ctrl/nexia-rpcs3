@@ -131,8 +131,16 @@ namespace uwp_audio
 		bool checked{};
 		u64_t until{};
 
-		bool wait(u64_t now, u64_t last, u64_t period, u64_t queued, bool pressure)
+		bool wait(u64_t now, u64_t last, u64_t period, u64_t queued, bool pressure, bool polling_single = false)
 		{
+			// A first changed tag can still be in the middle of a write.
+			// Preserve one recheck even with a shallow single-port ring.
+			if (polling_single && !checked && (pressure || queued <= floor + 500))
+			{
+				checked = true;
+				until = 0;
+				return true;
+			}
 			if (pressure || queued <= floor + 500)
 			{
 				checked = true;
@@ -273,6 +281,8 @@ namespace uwp_audio
 		std::atomic<u32_t> tag_correction_peak{}, repeat_peak{};
 		std::atomic<u32_t> phrase_repeats{}, phrase_lag{};
 		std::atomic<u32_t> first_loops{}, other_loops{}, port_lag{}, queue_peak{};
+		std::atomic<u32_t> gap_loops{}, late_wakes{}, very_late_wakes{}, wake_loss{}, protected_waits{};
+		std::atomic<u32_t> pressure_ticks{}, paced_ticks{}, writing_checks{}, no_successor{};
 		std::atomic<u32_t> pcm_ready{}, pcm_taken{}, pcm_errors{}, pcm_empty{};
 		std::atomic<bool> stretching{}, recovery{};
 		void output(u32_t requested, u32_t supplied, u32_t rate)
@@ -398,18 +408,26 @@ namespace uwp_audio
 		std::array<u32_t, capacity> keys{};
 		// Direct lookup gives a fixed cost even at maximum port count.
 		std::array<u32_t, 512> last{};
-		u32_t cursor{}, active{};
+		u32_t cursor{}, active{}, last_gap{};
 
 		void reset()
 		{
 			if (cursor) last.fill(0);
-			cursor = active = 0;
+			cursor = active = last_gap = 0;
 		}
 
 		void observe(u32_t key, bool supplied, bool sound, bool other, stats& out)
 		{
-			if (!supplied || cursor == UINT32_MAX) reset();
-			if (!supplied) return;
+			if (cursor == UINT32_MAX) reset();
+			if (!supplied)
+			{
+				// Preserve the bounded, local signature history across a
+				// hole, but break the phrase. A restarted port still resets.
+				keys[cursor % capacity] = 0;
+				last_gap = ++cursor;
+				active = 0;
+				return;
+			}
 			keys[cursor % capacity] = sound ? key : 0;
 			++cursor;
 			if (!sound) { active = 0; return; }
@@ -425,6 +443,11 @@ namespace uwp_audio
 				if (!value || value != keys[(prior - i) % capacity]) return;
 				for (u32_t j = 1; j < i; ++j)
 					if (value == keys[(cursor - j) % capacity]) return;
+			}
+			if (prior < last_gap)
+			{
+				out.gap_loops.fetch_add(1, std::memory_order_relaxed);
+				return;
 			}
 			(other ? out.other_loops : out.first_loops).fetch_add(1, std::memory_order_relaxed);
 			record_peak(out.port_lag, lag);

@@ -3,6 +3,38 @@
 int main()
 {
 	{
+		using namespace uwp_recovery;
+		assert(polling_period(4445, 5333, 65'000, false) == 5333);
+		assert(polling_period(4445, 5333, 12'000, false) == 4445);
+		assert(polling_period(2666, 5333, 85'000, true) == 2666);
+		assert(polling_period(6000, 5333, 95'000, false) == 6000);
+		mixer_wake wake;
+		assert(!wake.urgent(0, 90'000) && wake.urgent(0, 11'140));
+		wake.observe(1'000, 2'100);
+		assert(wake.urgent(250'999, 90'000) && !wake.urgent(251'000, 90'000));
+		us now = 0, parks = 0, monitors = 0;
+		const auto clock = [&]{ return now; };
+		const auto park = [&](us n){ now += n + 14'000; ++parks; };
+		const auto monitor = [&](us n){ now += n; ++monitors; };
+		assert(wake.wait(5'333, 250, true, true, clock, park, monitor) == 0);
+		assert(now == 5'083 && !parks && monitors == 11);
+		now = 0;
+		assert(wake.wait(5'333, 250, false, true, clock, park, monitor) == 13'750);
+		assert(parks == 1 && monitors == 11);
+		now = parks = monitors = 0;
+		wake.wait(5'333, 250, true, true, clock, park, [&](us){ ++monitors; });
+		assert(parks == 1 && monitors == 1);
+		assert(!pace_consumer(true, true, true, false, 80'000));
+		assert(!pace_consumer(false, true, true, false, 20'000));
+		assert(!pace_consumer(false, false, true, true, 80'000));
+		assert(pace_consumer(false, true, false, true, 80'000));
+		assert(pace_consumer(false, false, true, false, 80'000));
+		media_clock m;
+		m.period(100'000, 256, 48000, 90'000, 180'000, true, true);
+		assert(m.period(130'000, 256, 48000, 90'000, 180'000, true, true, true) == 5'333);
+		assert(m.period(135'333, 256, 48000, 90'000, 180'000, true, true) == 5'334);
+	}
+	{
 		uwp_recovery::media_clock clock;
 		assert(!clock.select(1, 1, 0, 0));
 		assert(clock.select(2, 1, 1, 0));

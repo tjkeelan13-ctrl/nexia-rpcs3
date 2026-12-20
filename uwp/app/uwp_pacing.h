@@ -135,23 +135,61 @@ namespace uwp_pacing
 		~read_activity() { finish(); }
 	};
 
-	// Only the background writer waits. Share one second of requested
-	// delays across every chunk and both possible destinations. A stream
-	// of reads cannot indefinitely starve an already captured snapshot.
+	// Poll from the existing saver wakeup. The read counter catches even a
+	// completed burst between polls, without adding clocks to guest reads.
+	struct cache_read_window
+	{
+		static constexpr us quiet_us = 2'000'000, interval_us = 60'000'000;
+		word reads = completed_reads.load(std::memory_order_relaxed);
+		us since{};
+
+		void poll(us now)
+		{
+			const word count = completed_reads.load(std::memory_order_relaxed);
+			if (!since || now < since || count != reads || foreground_reads.load(std::memory_order_relaxed))
+				since = now;
+			reads = count;
+		}
+
+		bool ready(us now, us last_attempt) const
+		{
+			return since && now >= since && now - since >= quiet_us &&
+				now >= last_attempt && now - last_attempt >= interval_us &&
+				!foreground_reads.load(std::memory_order_relaxed) &&
+				reads == completed_reads.load(std::memory_order_relaxed);
+		}
+	};
+
+	// Only the background writer waits, always outside the Vulkan lock.
+	// After a burst, require a quiet tail before issuing another chunk.
+	// Expiry abandons the scratch file and preserves the old snapshot.
 	struct cache_write_budget
 	{
-		static constexpr word quantum_us = 4'000;
-		word remaining = 1'000'000 / quantum_us;
+		static constexpr word quantum_us = 4'000, quiet_ticks = 100'000 / quantum_us;
+		static constexpr word max_ticks = 2'000'000 / quantum_us;
+		word remaining = max_ticks;
+		word reads = completed_reads.load(std::memory_order_relaxed);
+		bool deferred{};
 
-		template <typename Running, typename Sleep>
-		void yield_to_reads(Running running, Sleep sleep)
+		template <typename Running, typename Urgent, typename Sleep>
+		bool yield_to_reads(Running running, Urgent urgent, Sleep sleep)
 		{
-			while (remaining && foreground_reads.load(std::memory_order_relaxed) && running())
+			word tail = 0;
+			while (!deferred && running())
 			{
+				const word count = completed_reads.load(std::memory_order_relaxed);
+				if (count != reads || foreground_reads.load(std::memory_order_relaxed) || urgent())
+					tail = quiet_ticks;
+				reads = count;
+				if (!tail) return true;
+				if (!remaining) break;
+				--tail;
 				--remaining;
 				cache_yields.fetch_add(1, std::memory_order_relaxed);
 				sleep(quantum_us);
 			}
+			deferred = true;
+			return false;
 		}
 	};
 

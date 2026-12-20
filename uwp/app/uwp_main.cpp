@@ -10,6 +10,7 @@
 
 #include "stdafx.h"
 #include <algorithm>
+#include <shared_mutex>
 #include <winsock2.h>
 #include "winrt_min.h"
 #include "uwp_frontend.h"
@@ -34,6 +35,7 @@
 #include "uwp_frame_timing.h"
 #include "uwp_present.h"
 #include "uwp_guest_progress.h"
+#include "uwp_loading_probe.h"
 #include "uwp_guest_trace.h"
 #include "Emu/RSX/uwp_rsx_sampler.h"
 #include "uwp_output.h"
@@ -912,6 +914,7 @@ namespace
 		g_emu_callbacks.on_run = [](bool)
 		{
 			uwp_guest_progress::reset();
+			uwp_loading_probe::begin(uwp_diagnostics::millis());
 			uwp_pacing::begin(Emu.GetTitleID(), Emu.GetTitle());
 			{
 				std::lock_guard lock(g_frame_mutex);
@@ -1954,6 +1957,27 @@ namespace
 		}
 	}
 
+	// Animated loads can continually reset the stall logger. Sample only
+	// on the shell's emulator loop and skip a busy ID table without waiting.
+	void sample_loading_waits(u64 now, u32 epoch)
+	{
+		static uwp_loading_probe::instant next{};
+		if (!uwp_diagnostics::paired() || !uwp_loading_probe::due(now, next)) return;
+		uwp_guest_progress::sample blocked{};
+		{
+			std::shared_lock lock(id_manager::g_mutex, std::try_to_lock);
+			if (!lock) return;
+			idm::select<named_thread<ppu_thread>>([&](u32, ppu_thread& ppu)
+			{
+				const auto flags = +ppu.state;
+				if (is_stopped(flags) || !(flags & cpu_flag::wait) || (flags & (cpu_flag::pause + cpu_flag::suspend))) return;
+				if (const char* f = atomic_storage<const char*>::load(ppu.current_function))
+					uwp_loading_probe::observe(blocked, f);
+			}, std::false_type{});
+		}
+		if (epoch == uwp_guest_progress::generation.load()) uwp_loading_probe::publish(blocked);
+	}
+
 	// Keep the first 20 detailed samples local. Continue the numeric observations
 	// through the monitor's 30 s capture. Measure actual elapsed time because
 	// one main-loop iteration can take considerably longer than Sleep(10).
@@ -1980,6 +2004,8 @@ namespace
 		}
 
 		const u64 now = uwp_diagnostics::millis();
+		if (serial && serial != last_serial && last_change && now - last_change < 1000 && epoch == last_epoch)
+			sample_loading_waits(now, epoch);
 		if (serial != last_serial || !last_change || epoch != last_epoch)
 		{
 			if (reports && epoch == last_epoch)

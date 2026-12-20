@@ -1225,6 +1225,106 @@ static void test_sampler_checks()
 	reject([](auto&) {}, false);
 }
 
+static void test_stage_timing()
+{
+	using namespace uwp_graphics;
+	frame f;
+	us now = 100;
+	unsigned reads = 0;
+	const auto clock = [&] { ++reads; return now; };
+	{
+		stage_timer skipped(f, &frame::sampler_us, clock, false);
+	}
+	assert(!reads && !f.timed_us());
+	{
+		stage_timer surface(f, &frame::framebuffer_us, clock);
+		now = 120;
+		{
+			stage_timer blit(f, &frame::blit_us, clock);
+			now = 130;
+			f.swap_wait_us += 10;
+			{
+				stage_timer cleanup(f, &frame::cleanup_us, clock);
+				now = 145;
+			}
+			now = 160;
+		}
+		now = 190;
+	}
+	assert(f.timed_us() == 90 && f.framebuffer_us == 50 && f.blit_us == 15);
+	assert(f.cleanup_us == 15 && f.swap_wait_us == 10 && reads == 6);
+	{
+		stage_timer reset(f, &frame::query_us, clock);
+		now = 0;
+	}
+	assert(!f.query_us);
+}
+
+static void test_costly_stream()
+{
+	using namespace uwp_graphics;
+	using point = scheduler::upload_point;
+	constexpr auto copy = scheduler::upload_type::plain;
+	constexpr word image = 1280 * 720 * 4;
+	auto complete = [](scheduler& s, word draws, us elapsed, us idle, us texture, word bytes)
+	{
+		s.current.draws = draws;
+		s.current.host_upload_bytes = bytes;
+		s.current.texture_us = texture;
+		s.observe_submission(s.previous_submit + elapsed, idle);
+		s.next_frame(true, false);
+	};
+	// A cold transfer, even a very slow one, cannot open a stream.
+	scheduler s;
+	s.observe_submission(1, 0);
+	complete(s, 368, 1'101'965, 20'892, 56'447, 3 * image);
+	s.uploaded(1, image, copy);
+	assert(!s.upload_ready(true) && !s.stream_frames && !s.active());
+	complete(s, 377, 388'000, 25'000, 42'000, 3 * image);
+	assert(!s.active() && !s.previous_stream && s.costly_frames == 2);
+	s.uploaded(2, scheduler::stream_bytes - 1, copy);
+	assert(!s.upload_ready(true));
+	s.uploaded(2, 1, copy);
+	assert(!s.upload_ready() && s.upload_ready(true));
+	assert(!s.at_closed_upload(2, point::before_draw, true, true));
+	assert(!s.at_closed_upload(2, point::blit_or_wait, true, false));
+	auto changed = s;
+	assert(!changed.at_closed_upload(3, point::before_draw, true, false));
+	assert(!changed.upload_bytes && !changed.upload_ready(true));
+	auto mixed = s;
+	mixed.drew([] { return 0; });
+	assert(!mixed.at_upload_boundary() && !mixed.mixed_candidate());
+	assert(!mixed.at_closed_upload(2, point::before_draw, true, false));
+	assert(mixed.at_closed_upload(2, point::after_clause, false, false));
+	assert(mixed.current.stream_splits == 1 && mixed.current.clause_upload_splits == 1);
+	assert(s.at_closed_upload(2, point::before_draw, true, false));
+	assert(s.current.stream_splits == 1 && s.current.transfer_only_splits == 1);
+	s.uploaded(3, image, copy);
+	assert(!s.at_closed_upload(3, point::blit_or_wait, false, false));
+	s.pending = 32;
+	assert(s.at_label_wait(1'000) && s.current.batches == 2);
+	// Cross the normal 384-draw and 500 ms gates without arming
+	// generic target splits or requiring a third qualifying frame.
+	complete(s, 400, 700'000, 26'000, 33'000, 3 * image);
+	assert(s.costly_frames == 2 && !s.active() && !s.stream_frames);
+	const auto reject = [&](word draws, us elapsed, us idle, us texture, word bytes)
+	{
+		auto other = s;
+		complete(other, draws, elapsed, idle, texture, bytes);
+		other.uploaded(5, image, copy);
+		assert(!other.costly_frames && !other.upload_ready(true));
+	};
+	reject(377, 40'000, 27'000, 2'000, 3 * image);
+	reject(377, 42'999, 27'000, 20'000, 3 * image);
+	reject(377, 120'000, 27'000, 19'999, 3 * image);
+	reject(377, 120'000, 66'000, 20'000, 3 * image);
+	reject(377, 120'000, 25'999, 20'000, 3 * image);
+	reject(31, 120'000, 27'000, 20'000, 3 * image);
+	reject(377, 120'000, 27'000, 20'000, scheduler::mixed_upload - 1);
+	s.next_frame(false, true);
+	assert(!s.costly_frames);
+}
+
 static void test_upload_boundaries()
 {
 	using namespace uwp_graphics;
@@ -1444,6 +1544,8 @@ int main()
 		s.next_frame(false, true);
 		assert(!s.active() && !s.stream_ready());
 	}
+	test_stage_timing();
+	test_costly_stream();
 	test_upload_boundaries();
 	test_sampler_checks();
 	test_spu_images();

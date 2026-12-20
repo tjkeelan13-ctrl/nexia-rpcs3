@@ -10,6 +10,43 @@ int main()
 {
 	{
 		using namespace uwp_gameplay;
+		uwp_queue_trace::pending q{};
+		{
+			const uwp_queue_trace::source_scope source{uwp_queue_trace::source::mix};
+			q.full([]{ return 3u; });
+			q.full([]{ return 7u; });
+		}
+		q.removed([]{ return 17u; });
+		uwp_guest_progress::sample waits{};
+		uwp_loading_probe::observe(waits, "sceNpTrophyRegisterContext");
+		uwp_loading_probe::observe(waits, "sys_fs_read");
+		uwp_loading_probe::publish(waits);
+		counters a{}, b{};
+		b.events = uwp_queue_trace::take();
+		b.loading_waits = uwp_loading_probe::take();
+		assert((b.events == uwp_queue_trace::sample{0,0,0,1,1,14}));
+		assert((b.loading_waits == uwp_loading_probe::sample{1,1,0}));
+		b.rsx.graphics.blit_us = 42;
+		b.audio_health = {4,5,6,7,8,9,10,11,12};
+		window w{};
+		w.measure_progress(a, b);
+		row r{};
+		r[288] = 17; r[300] = 200;
+		w.report_progress(r);
+		assert(r[300] == 200 && r[310] == 1 && r[313] == 4 && r[315] == 6);
+		r = {}; r[288] = 6; r[307] = 500;
+		w.report_progress(r);
+		assert(r[307] == 500 && r[294] == 14 && r[296] == 1 && r[300] == 5 && r[305] == 10);
+		r = {};
+		w.report_progress(r);
+		assert(r[305] == 42 && r[298] == 4 && r[307] == 5 && r[314] == 12);
+		r = {}; r[288] = 3;
+		const auto prior = r;
+		w.report_progress(r);
+		assert(r == prior);
+	}
+	{
+		using namespace uwp_gameplay;
 		window probe{};
 		counters start{}, mid{}, end{};
 		start.rsx.time = 1000;

@@ -1622,6 +1622,14 @@ bool VKGSRender::resolve_sampler_state(rsx::flags32_t& invalidated_programs)
 		m_current_frame->flags &= ~frame_context_state::dirty;
 	}
 
+#ifdef RPCS3_UWP
+	// Sample the resolver separately from binding. Include invalidations
+	// and a sparse baseline, without reading a clock on every draw.
+	auto& sampler_frame = m_uwp_graphics.current;
+	uwp_graphics::stage_timer sampler_time(sampler_frame,
+		&uwp_graphics::frame::sampler_us, [] { return get_system_time(); },
+		!!m_samplers_dirty || ((sampler_frame.draws + sampler_frame.skipped_draws) & 127u) == 0);
+#endif
 	invalidated_programs = load_texture_env();
 	return true;
 }

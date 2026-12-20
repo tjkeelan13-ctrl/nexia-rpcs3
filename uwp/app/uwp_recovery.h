@@ -77,6 +77,53 @@ namespace uwp_recovery
 		return current > deadline ? current - deadline : 0;
 	}
 
+
+	// A late OS wake can drain a short output queue faster than the game
+	// can refill it. Use timed CPU waits for a short recovery window only.
+	// Never poll the device callback, spin indefinitely, or move a deadline
+	// after a spurious wake. The normal park remains the fallback.
+	struct mixer_wake
+	{
+		us protect_until{};
+		bool urgent(us now, us queued) const
+		{
+			return queued < 35'000 || (now < protect_until && protect_until - now <= 250'000);
+		}
+		void observe(us now, us slip)
+		{
+			if (slip >= 2'000) protect_until = now + 250'000;
+		}
+
+		template<typename Clock, typename Park, typename Monitor>
+		static us wait(us deadline, us margin, bool hardware, bool protect, Clock now, Park park, Monitor monitor)
+		{
+			if (hardware && protect)
+			{
+				us current = now();
+				for (unsigned i = 0; i < 12 && current < deadline && deadline - current > margin; ++i)
+				{
+					const us part = std::min<us>(500, deadline - current - margin);
+					monitor(part);
+					const us next = now();
+					// Disabled or ineffective hardware monitor. Fall back
+					// rather than scheduling repeated zero-duration waits.
+					if (next <= current || next - current < part / 8) break;
+					current = next;
+				}
+			}
+			return wait_until(deadline, margin, hardware, now, park, monitor);
+		}
+	};
+
+	// A consumed, unfilled slot or rejected notification cannot be
+	// recovered by issuing the following MIX notifications in a burst.
+	// Forgive that debt only while there is enough audio to coast. Keep
+	// the fractional clock and retain normal recovery on a shallow ring.
+	inline bool pace_consumer(bool polling, bool full, bool missing, bool ahead, us queued)
+	{
+		return !polling && (full || (missing && !ahead)) && queued >= 65'000;
+	}
+
 	// Measure the actual drained queue, including successive stalls that
 	// arrive before it refills. Timely audio on a quiet port still counts.
 	struct reserve
@@ -195,7 +242,7 @@ namespace uwp_recovery
 				repeats >= ((ahead & supplied) == supplied ? 8u : 16u);
 		}
 
-		us period(us last, us samples, us rate, us queued, us ceiling, bool complete, bool ahead)
+		us period(us last, us samples, us rate, us queued, us ceiling, bool complete, bool ahead, bool backpressured = false)
 		{
 			const us numerator = samples * 1'000'000;
 			const us tick = numerator / rate;
@@ -208,6 +255,7 @@ namespace uwp_recovery
 					due = last;
 					fraction = 0;
 				}
+				if (backpressured && last > due) due = last;
 				previous = last;
 				fraction += numerator;
 				due += fraction / rate;
@@ -216,12 +264,20 @@ namespace uwp_recovery
 			const us left = due > last ? due - last : 0;
 			// Catch up genuine lateness using only completed slots. A
 			// partial mix still gets a full period for its other writer.
-			const us minimum = !complete ? tick : ahead ? tick / 2 : tick - tick / 6;
+			const us minimum = !complete || backpressured ? tick : ahead ? tick / 2 : tick - tick / 6;
 			if (queued > ceiling + 10'000)
 				return std::max(left, tick + std::min(tick / 5, (queued - ceiling) / 10));
 			return std::max(left, minimum);
 		}
 	};
+
+	// A polling writer can deliver several slots at once and then run
+	// dry. Once the callback reserve is safe, consume its last available
+	// slot at the normal rate. A real successor can still fill the ring.
+	inline us polling_period(us proposed, us tick, us queued, bool ahead)
+	{
+		return !ahead && queued >= 65'000 ? std::max(tick, proposed) : proposed;
+	}
 
 	// Recover missed mixer time gradually, only as long as real blocks
 	// arrive and the output queue has space. Each advance still corresponds

@@ -163,20 +163,22 @@ namespace vk
 		// the scratch file. Recheck between chunks for new arrivals.
 		const auto yield_to_reads = [&]
 		{
-			if (!pacing) return;
-			pacing->yield_to_reads([&]
+			if (!pacing) return !session.superseded.load();
+			return pacing->yield_to_reads([&]
 			{
 				return !session.superseded.load(std::memory_order_relaxed) &&
 					thread_ctrl::state() != thread_state::aborting &&
 					uwp_diagnostics::shutdown_step.load(std::memory_order_relaxed) == uwp_diagnostics::exit_step::running;
+			}, []
+			{
+				return uwp_pacing::audio_pending(get_system_time());
 			}, [](u32 delay)
 			{
 				uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 84, __LINE__ + 1);
 				thread_ctrl::wait_for(delay);
 			});
 		};
-		yield_to_reads();
-		if (session.superseded.load(std::memory_order_relaxed)) return false;
+		if (!yield_to_reads()) return false;
 		std::unique_lock budget(g_local_cache_write, std::defer_lock);
 		if (local)
 		{
@@ -198,8 +200,7 @@ namespace vk
 		session.set_phase(uwp_saver_writing);
 		const bool written = driver_cache::write_snapshot(data.size(), [&](usz offset, usz size) -> usz
 		{
-			yield_to_reads();
-			if (session.superseded.load(std::memory_order_relaxed)) return 0;
+			if (!yield_to_reads()) return 0;
 			DWORD bytes = 0;
 			const bool complete = uwp_pacing::write_cache_chunk([&]
 			{
@@ -300,7 +301,9 @@ namespace vk
 		const bool local = uwp_commit_pipeline_cache(session, data, true, wrote, background ? &pacing : nullptr);
 		// Retain the old destination for low space or unusually large caches.
 		// Only the detachable worker may write to it, never a synchronous stop.
-		if (local || (background && uwp_commit_pipeline_cache(session, data, false, wrote, &pacing)))
+		// A busy game is not a local storage failure. Never restart an
+		// interrupted snapshot on the game drive. Keep its dirty count.
+		if (local || (background && !pacing.deferred && uwp_commit_pipeline_cache(session, data, false, wrote, &pacing)))
 		{
 			const auto& path = local ? session.local : session.path;
 			session.set_phase(uwp_saver_stat);
@@ -320,6 +323,8 @@ namespace vk
 			(*log)("UWP: saved the pipeline cache (%u KB, %u pipelines made this session) in %.0f ms (%.0f ms getting it, %.0f ms checking it, %.0f ms writing it, %.0f ms committing it) on %s",
 				committed_kb, count, (end - start) / 1000., (got - start) / 1000., (checked - got) / 1000., (wrote - checked) / 1000., (end - wrote) / 1000., local ? "LocalState" : "cache drive");
 		}
+		else if (pacing.deferred)
+			uwp_diagnostics::save_delays.fetch_add(1, std::memory_order_relaxed);
 		else
 			rsx_log.warning("UWP: pipeline cache update skipped, previous snapshot retained (%.0f ms)", (get_system_time() - got) / 1000.);
 	}
@@ -1033,6 +1038,7 @@ namespace vk
 					u64 last_check = get_system_time();
 					auto last_frame = uwp_diagnostics::frames.load(std::memory_order_relaxed);
 					unsigned deferrals = 0;
+					uwp_pacing::cache_read_window reads;
 
 					while (thread_ctrl::state() != thread_state::aborting)
 					{
@@ -1043,10 +1049,12 @@ namespace vk
 						if (thread_ctrl::state() == thread_state::aborting)
 							break;
 
-						if (get_system_time() - last_check < 10'000'000)
+						const auto tick = get_system_time();
+						reads.poll(tick);
+						if (tick - last_check < 10'000'000)
 							continue;
 
-						last_check = get_system_time();
+						last_check = tick;
 
 						const u64 now_count = g_uwp_pipelines_created;
 						const bool quiet = now_count == seen;
@@ -1061,7 +1069,8 @@ namespace vk
 						if (delivered && uwp_diagnostics::shutdown_step.load(std::memory_order_relaxed) == uwp_diagnostics::exit_step::running &&
 							uwp_work::save_due(now_count != saved, quiet, false, get_system_time() - last_save))
 						{
-							if (!uwp_capture_allowed(last_check - started) ||
+							if (!reads.ready(last_check, last_save) || uwp_pacing::audio_pending(last_check) ||
+								!uwp_capture_allowed(last_check - started) ||
 								!uwp_diagnostics::allow_snapshot(delivered, deferrals, uwp_diagnostics::millis(),
 								uwp_diagnostics::frame_beat.read(), uwp_diagnostics::burst_beat.read()))
 							{

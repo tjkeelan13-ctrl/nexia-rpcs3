@@ -100,7 +100,7 @@ int main()
 		assert(counts.first_loops == 1 && counts.port_lag == 508 && !counts.other_loops);
 		history.observe(0, false, false, true, counts);
 		for (unsigned i = 1; i <= 8; ++i) history.observe(i, true, true, true, counts);
-		assert(!counts.other_loops);
+		assert(!counts.other_loops && counts.gap_loops == 1);
 		for (unsigned i = 1; i <= 8; ++i) history.observe(i, true, true, true, counts);
 		assert(counts.other_loops == 1);
 		for (unsigned i = 0; i < 900; ++i) history.observe(42, true, true, true, counts);
@@ -320,6 +320,10 @@ int main()
 		assert(!mid.check(205'333, 175'000, 3, 2, 0, false, false, stats));
 	}
 	{
+		uwp_audio::partial_write_guard single;
+		assert(single.wait(1'000, 0, 5333, 11'140, false, true));
+		assert(!single.wait(1'500, 0, 5333, 11'140, false, true));
+		assert(!single.wait(2'000, 0, 5333, 85'000, false, true));
 		using uwp_audio::partial_write_guard;
 		constexpr std::uint64_t period = 5333;
 		partial_write_guard normal;

@@ -130,6 +130,40 @@ namespace uwp_graphics
 		std::array<word, 10> primitives{};
 		word joined_strips{}, strip_cuts{}, cut_strips{}, host_restart_draws{};
 		word postponed{}, late_links{};
+		// Producer-only, disjoint within this group. The legacy profiler
+		// has separate boundaries and may overlap these measurements.
+		us sampler_us{}, framebuffer_us{}, query_us{}, swap_wait_us{}, cleanup_us{}, blit_us{};
+
+		us timed_us() const
+		{
+			return sampler_us + framebuffer_us + query_us + swap_wait_us + cleanup_us + blit_us;
+		}
+	};
+
+	// A framebuffer change, query or blit can drain older swaps. Remove
+	// nested work from the caller instead of charging the same wait twice.
+	template<typename Clock>
+	class stage_timer
+	{
+		frame& stats;
+		us& field;
+		Clock clock;
+		bool active;
+		us start, prior;
+
+	public:
+		stage_timer(frame& f, us frame::* member, Clock now, bool measure = true)
+			: stats(f), field(f.*member), clock(now), active(measure),
+			  start(active ? clock() : 0), prior(active ? f.timed_us() : 0) {}
+		stage_timer(const stage_timer&) = delete;
+		stage_timer& operator=(const stage_timer&) = delete;
+		~stage_timer()
+		{
+			if (!active) return;
+			const auto end = clock();
+			const auto nested = stats.timed_us() - prior;
+			if (end > start && nested < end - start) field += end - start - nested;
+		}
 	};
 
 	// Do not throw away a game's warm shaders while the intro is still
@@ -199,6 +233,7 @@ namespace uwp_graphics
 		word remaining{}, pending{};
 		us previous_submit{}, previous_idle{};
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
+		word costly_frames{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
 		// with otherwise fast frames. Only arm on a late, busy stream. A
 		// sign-in pause, a FIFO stall or a reset idle counter cannot arm it.
@@ -218,6 +253,14 @@ namespace uwp_graphics
 			if (streaming) stream_frames = 6;
 			else if (!elapsed || elapsed > 500'000 || idle < previous_idle) stream_frames = 0;
 			else if (stream_frames) --stream_frames;
+			// Short scenes can upload several full-size images before
+			// drawing. Require consecutive late, busy submissions with
+			// measured texture cost. This hint only permits an upload at
+			// an already closed pass, never general target-change kicks.
+			const bool costly = previous_submit && elapsed >= 43'000 && idle >= previous_idle &&
+				idle - previous_idle < elapsed / 3 && current.draws >= 32 &&
+				current.texture_us >= 20'000 && current.host_upload_bytes >= mixed_upload;
+			costly_frames = costly ? (costly_frames ? 2u : 1u) : 0;
 			previous_submit = now;
 			previous_idle = idle;
 			busy_frames = busy ? (busy_frames ? 2u : 1u) : 0;
@@ -290,7 +333,7 @@ namespace uwp_graphics
 				current.texture_us >= 20'000 && current.host_upload_bytes >= mixed_upload;
 			current = {};
 			submitted();
-			if (!enabled) remaining = stream_frames = 0;
+			if (!enabled) remaining = stream_frames = costly_frames = 0;
 			else if (late) remaining = 8;
 			else if ((busy_frames >= 2 || stream_frames) && remaining < 3) remaining = 3;
 			else if (remaining) --remaining;
@@ -333,9 +376,9 @@ namespace uwp_graphics
 		// Spend at most one existing upload slot on a completed stream
 		// copy. Require fresh bytes on this recording, even after a DMA
 		// reset. Do not split a small upload on a cold or light frame.
-		bool stream_ready() const
+		bool stream_ready(bool closed = false) const
 		{
-			return stream_frames && previous_stream && upload_bytes >= stream_bytes &&
+			return ((stream_frames && previous_stream) || (closed && costly_frames >= 2)) && upload_bytes >= stream_bytes &&
 				upload_bytes < large_upload && !current.batches;
 		}
 
@@ -354,7 +397,7 @@ namespace uwp_graphics
 
 		bool upload_ready(bool allow_transfer_only = false) const
 		{
-			return (upload_bytes == large_upload || stream_ready() || burst_ready()) && current.batches < 2 &&
+			return (upload_bytes == large_upload || stream_ready(allow_transfer_only) || burst_ready()) && current.batches < 2 &&
 				(pending || (allow_transfer_only && !current.transfer_only_splits));
 		}
 
@@ -365,7 +408,7 @@ namespace uwp_graphics
 		clause_action after_clause(const Geometry& batch, std::uint64_t recording, PassOpen pass_open) const
 		{
 			if (!pending || batch.feedback || !batch.same_recording(recording)) return clause_action::none;
-			const bool upload = upload_ready();
+			const bool upload = upload_ready(true);
 			const bool dense = batch.ready(current, dense_frames, remaining, previous_draws);
 			if (!upload && !dense) return clause_action::none;
 			if (pass_open()) return dense ? clause_action::dense : clause_action::none;
@@ -400,7 +443,7 @@ namespace uwp_graphics
 		{
 			if (!upload_ready(allow_transfer_only)) return false;
 			if (burst_ready()) ++current.burst_splits;
-			if (stream_ready()) ++current.stream_splits;
+			else if (stream_ready(allow_transfer_only)) ++current.stream_splits;
 			++current.large_splits;
 			return submit_upload();
 		}

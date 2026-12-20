@@ -6,6 +6,8 @@
 #include "uwp_graphics_report.h"
 #include "uwp_guest_trace.h"
 #include "uwp_pacing.h"
+#include "uwp_queue_trace.h"
+#include "uwp_loading_probe.h"
 #include <array>
 #include <algorithm>
 #include <cstdint>
@@ -74,6 +76,9 @@ namespace uwp_gameplay
 		word front_active{}, center_active{}, stereo_difference{}, phrase_repeats{}, phrase_lag{};
 		word first_loops{}, other_loops{}, port_lag{}, queue_peak{}, shortened{};
 		std::array<word, 6> io{};
+		uwp_queue_trace::sample events{};
+		uwp_loading_probe::sample loading_waits{};
+		std::array<word, 9> audio_health{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -104,7 +109,10 @@ namespace uwp_gameplay
 			a.ring_rejected.load(), a.ring_holds.load(), a.callback_lock_misses.load(), a.engine_glitches.load(), a.engine_queries.load(), {},
 			a.tag_hits.load(), a.tag_corrections.load(), a.tag_correction_peak.exchange(0), a.repeat_blocks.load(), a.repeat_peak.exchange(0),
 			a.front_active.load(), a.center_active.load(), a.stereo_difference.load(), a.phrase_repeats.load(), a.phrase_lag.exchange(0),
-			a.first_loops.load(), a.other_loops.load(), a.port_lag.exchange(0), a.queue_peak.exchange(0), uwp_continuity::totals.shortened.load(), uwp_pacing::take_io_sample()};
+			a.first_loops.load(), a.other_loops.load(), a.port_lag.exchange(0), a.queue_peak.exchange(0), uwp_continuity::totals.shortened.load(), uwp_pacing::take_io_sample(),
+			uwp_queue_trace::take(), uwp_loading_probe::take(),
+			{a.gap_loops.load(), a.late_wakes.load(), a.very_late_wakes.load(), a.wake_loss.load(), a.protected_waits.load(),
+				a.pressure_ticks.load(), a.paced_ticks.load(), a.writing_checks.load(), a.no_successor.load()}};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -141,6 +149,51 @@ namespace uwp_gameplay
 		word streak{};
 		wide incomplete_us{};
 		bool supplied_quiet{};
+		uwp_queue_trace::sample events{};
+		uwp_loading_probe::sample loading_waits{};
+		std::array<word, 9> audio_health{};
+		std::array<word, 6> render_peaks{};
+
+		void measure_progress(const counters& prev, const counters& now)
+		{
+			for (unsigned i = 0; i < events.size(); ++i)
+				events[i] = i % 3 == 2 ? std::max(events[i], now.events[i]) : narrow(wide{events[i]} + now.events[i]);
+			for (unsigned i = 0; i < loading_waits.size(); ++i)
+				loading_waits[i] += now.loading_waits[i];
+			for (unsigned i = 0; i < audio_health.size(); ++i)
+				audio_health[i] = narrow(wide{audio_health[i]} + delta(now.audio_health[i], prev.audio_health[i]));
+			const auto& g = now.rsx.graphics;
+			const std::array<wide, 6> phases{g.sampler_us, g.framebuffer_us, g.query_us, g.swap_wait_us, g.cleanup_us, g.blit_us};
+			for (unsigned i = 0; i < phases.size(); ++i)
+				render_peaks[i] = std::max(render_peaks[i], narrow(phases[i]));
+		}
+
+		// The inbox also accepts older clients. Use only *inactive* optional
+		// graphics lanes in this version. Never overlay a live trace, even
+		// if no observations arrived. Keep the validated row width and IDs.
+		void report_progress(row& out) const
+		{
+			const auto profile = out[288];
+			if (!(profile & 1u))
+			{
+				std::copy(events.begin(), events.end(), out.begin() + 289);
+				std::copy(loading_waits.begin(), loading_waits.end(), out.begin() + 295);
+				out[298] = audio_health[0];
+				if (profile & 2u)
+					std::copy_n(audio_health.begin() + 1, 6, out.begin() + 300);
+				else
+				{
+					std::copy(render_peaks.begin(), render_peaks.end(), out.begin() + 300);
+					std::copy(audio_health.begin() + 1, audio_health.end(), out.begin() + 307);
+				}
+			}
+			else if (!(profile & 2u))
+			{
+				std::copy_n(events.begin(), 3, out.begin() + 307);
+				std::copy(loading_waits.begin(), loading_waits.end(), out.begin() + 310);
+				std::copy_n(audio_health.begin(), 3, out.begin() + 313);
+			}
+		}
 
 		// Fixed-cost tail on the frame thread. Reduce only on checkpoints.
 		struct sample
@@ -466,6 +519,7 @@ namespace uwp_gameplay
 			// The monitor may serialize this window after the next boot.
 			data[523] = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
 			time += us;
+			measure_progress(prev, now);
 			sample_scene(us, prev, now);
 			sample_audio(us, prev, now);
 			// Counts include parallel readers. Never add their time to the frame.
@@ -742,6 +796,7 @@ namespace uwp_gameplay
 			result[25] = uwp_audio::totals.stretching.load();
 			result[29] = reason;
 			uwp_rsx::report_graphics(result, uwp_rsx::inputs, uwp_rsx::scanout);
+			report_progress(result);
 			result[135] = data[136] ? narrow(queue_sum / data[136]) : 0;
 			return result;
 		}
@@ -777,6 +832,7 @@ namespace uwp_gameplay
 		void begin(word id = 0, wide now_ms = 0)
 		{
 			std::lock_guard guard(lock);
+			uwp_queue_trace::take();
 			session = id;
 			boot_ms = now_ms;
 			last_complete = {};

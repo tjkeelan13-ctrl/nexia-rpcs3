@@ -1723,6 +1723,7 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 	m_uwp_geometry = {};
 	m_uwp_graphics.previous_stream = false;
 	m_uwp_graphics.short_stream = false;
+	m_uwp_graphics.costly_frames = 0;
 	m_uwp_graphics.submitted();
 #endif
 	m_vertex_layout.set_context(ctx);
@@ -3148,6 +3149,8 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 	}
 
 #ifdef RPCS3_UWP
+	uwp_graphics::stage_timer framebuffer_time(m_uwp_graphics.current,
+		&uwp_graphics::frame::framebuffer_us, [] { return get_system_time(); });
 	// Only predict between passes, after all draws to the old attachment
 	// have been recorded and before a new binding can reuse its address.
 	// The normal DMA flag handling below submits any predicted transfers.
@@ -3463,6 +3466,10 @@ bool VKGSRender::on_renderctl(u32 request_code, void* args)
 
 bool VKGSRender::scaled_image_from_memory(const rsx::blit_src_info& src, const rsx::blit_dst_info& dst, bool interpolate)
 {
+#ifdef RPCS3_UWP
+	uwp_graphics::stage_timer blit_time(m_uwp_graphics.current,
+		&uwp_graphics::frame::blit_us, [] { return get_system_time(); });
+#endif
 	if (res()->texture_cache.blit(src, dst, interpolate, res()->surface_cache, *m_current_command_buffer))
 	{
 		m_samplers_dirty.store(true);
@@ -3570,6 +3577,10 @@ void VKGSRender::get_occlusion_query_result(rsx::reports::occlusion_query_info* 
 
 	if (query->num_draws)
 	{
+#ifdef RPCS3_UWP
+		uwp_graphics::stage_timer query_time(m_uwp_graphics.current,
+			&uwp_graphics::frame::query_us, [] { return get_system_time(); });
+#endif
 		if (data.is_current(m_current_command_buffer))
 		{
 			std::lock_guard lock(m_flush_queue_mutex);
