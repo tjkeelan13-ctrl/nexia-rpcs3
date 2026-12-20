@@ -17,6 +17,7 @@ namespace uwp_diagnostics
 	{
 		instant at{}, requested{}, missing{};
 		number mixed{}, retries{}, sent{}, completed{}, frames{}, transitions{};
+		number geometry{}, reads{}, chunks{};
 
 		static poll_activity read(const observation& o)
 		{
@@ -25,13 +26,15 @@ namespace uwp_diagnostics
 			constexpr auto order = std::memory_order_relaxed;
 			return {o.stamps.now, a.requested_us.load(order), a.missing_us.load(order),
 				a.mixed_blocks.load(order), ev.retries, ev.sent,
-				uwp_work::graphics.snapshot(o.stamps.now).completed, o.frame, o.transitions};
+				uwp_work::graphics.snapshot(o.stamps.now).completed, o.frame, o.transitions,
+				completed_geometry.load(order), uwp_pacing::completed_reads.load(order), uwp_pacing::completed_chunks.load(order)};
 		}
 
 		// [387..396] Duration, frame age, requested and missing audio us,
 		// mixed blocks, retry/send and compiler deltas, shell phase, stale
 		// heartbeat mask. Unknown timestamps are not evidence of a stop.
-		using evidence = std::array<number, 10>;
+		// [495..497] Completions on RSX, guest reader and saver threads.
+		using evidence = std::array<number, 13>;
 		evidence difference(const poll_activity& before, const thread_stamps& st) const
 		{
 			if (!before.at || at <= before.at || transitions != before.transitions ||
@@ -46,7 +49,7 @@ namespace uwp_diagnostics
 				narrow(delta(requested, before.requested)), narrow(delta(missing, before.missing)),
 				narrow(delta(mixed, before.mixed)), narrow(delta(retries, before.retries)),
 				narrow(delta(sent, before.sent)), narrow(delta(completed, before.completed)),
-				number(st.shell & 7), flags};
+				number(st.shell & 7), flags, geometry - before.geometry, reads - before.reads, chunks - before.chunks};
 		}
 	};
 

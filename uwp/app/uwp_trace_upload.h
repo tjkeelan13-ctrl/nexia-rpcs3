@@ -60,7 +60,7 @@ namespace uwp_trace_upload
 			if (boot && i == 19 && value > 1) return false;
 			if (!boot && ((i == 2 && value < minimum_ms[stage]) || ((i == 3 || i == 5) && !value) ||
 				(i == 10 && value > 7) || (i == 14 && value > 31) || ((i == 15 || i == 16) && value > 1) ||
-				(i == 17 && value > 15) || (i == 45 && value > 7) || (i == 46 && value > 15) ||
+				(i == 17 && value > 239) || (i == 45 && value > 7) || (i == 46 && value > 15) ||
 				(i == 60 && value > 2) || (i == 61 && value > 31))) return false;
 			body.remove_prefix(end + 1);
 		}

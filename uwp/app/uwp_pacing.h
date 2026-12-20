@@ -47,6 +47,114 @@ namespace uwp_pacing
 	{
 		return demand_driven(mode) ? (risk & holes) != 0 || writing : risk != 0;
 	}
+	// Progress counters outlive a game. A previous cache writer may finish
+	// during the next session. Never reset active counts at a frame boundary.
+	alignas(64) inline std::atomic<word> foreground_reads{}, completed_reads{};
+	alignas(64) inline std::atomic<word> active_writes{}, completed_chunks{}, write_sequence{};
+	inline std::atomic<word> slow_reads_alone{}, cache_yields{};
+	inline std::atomic<us> slow_reads_with_write{}, written_chunks{};
+
+	// Keep each count and peak together so a frame cannot take only one.
+	inline void record_io_peak(std::atomic<us>& pair, us elapsed)
+	{
+		const auto duration = static_cast<word>((std::min)(elapsed, us{UINT32_MAX}));
+		auto prior = pair.load(std::memory_order_relaxed);
+		while (!pair.compare_exchange_weak(prior,
+			(((prior >> 32) + 1) << 32) | (std::max)(static_cast<word>(prior), duration),
+			std::memory_order_relaxed)) {}
+	}
+
+	inline std::array<word, 6> take_io_sample()
+	{
+		const auto reads = slow_reads_with_write.exchange(0, std::memory_order_relaxed);
+		const auto writes = written_chunks.exchange(0, std::memory_order_relaxed);
+		const auto overlap = static_cast<word>(reads >> 32);
+		return {slow_reads_alone.exchange(0, std::memory_order_relaxed) + overlap, overlap,
+			static_cast<word>(reads), static_cast<word>(writes >> 32), static_cast<word>(writes),
+			cache_yields.exchange(0, std::memory_order_relaxed)};
+	}
+
+	// Only the synchronous WriteFile call counts as overlap. Publish every
+	// return, including short writes, before dropping the active count.
+	template <typename Write, typename Clock>
+	inline bool write_cache_chunk(Write write, Clock now)
+	{
+		const us start = now();
+		active_writes.fetch_add(1);
+		const bool complete = write();
+		write_sequence.fetch_add(1);
+		active_writes.fetch_sub(1);
+		if (complete)
+		{
+			record_io_peak(written_chunks, now() - start);
+			completed_chunks.fetch_add(1, std::memory_order_relaxed);
+		}
+		return complete;
+	}
+
+	inline void record_read(us duration);
+	// Count actual guest reads, including time queued on the mount. Release
+	// before emulated drive timing. Early returns only retire the live count.
+	class read_activity
+	{
+		bool active_read;
+		word before{};
+	public:
+		explicit read_activity(bool reading = true) : active_read(reading)
+		{
+			if (active_read)
+			{
+				before = write_sequence.load();
+				foreground_reads.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		read_activity(const read_activity&) = delete;
+		read_activity& operator=(const read_activity&) = delete;
+		void finish()
+		{
+			if (!active_read) return;
+			active_read = false;
+			foreground_reads.fetch_sub(1, std::memory_order_relaxed);
+		}
+		void complete(us duration)
+		{
+			if (!active_read) return;
+			if (duration >= 20'000)
+			{
+				// A write may start and finish entirely inside the guest read,
+				// or remain in flight across multiple frame boundaries.
+				if (active_writes.load() || write_sequence.load() != before)
+					record_io_peak(slow_reads_with_write, duration);
+				else
+					slow_reads_alone.fetch_add(1, std::memory_order_relaxed);
+			}
+			finish();
+			completed_reads.fetch_add(1, std::memory_order_relaxed);
+			record_read(duration);
+		}
+		~read_activity() { finish(); }
+	};
+
+	// Only the background writer waits. Share one second of requested
+	// delays across every chunk and both possible destinations. A stream
+	// of reads cannot indefinitely starve an already captured snapshot.
+	struct cache_write_budget
+	{
+		static constexpr word quantum_us = 4'000;
+		word remaining = 1'000'000 / quantum_us;
+
+		template <typename Running, typename Sleep>
+		void yield_to_reads(Running running, Sleep sleep)
+		{
+			while (remaining && foreground_reads.load(std::memory_order_relaxed) && running())
+			{
+				--remaining;
+				cache_yields.fetch_add(1, std::memory_order_relaxed);
+				sleep(quantum_us);
+			}
+		}
+	};
+
 	inline std::atomic<word> read_peak{};
 	// Count short reads in the same atomic as their aggregate duration.
 	// A submission cannot take the duration and leave its count behind.
@@ -1050,6 +1158,7 @@ namespace uwp_pacing
 	inline void begin(std::string_view id, std::string_view /*title*/)
 	{
 		end_session();
+		take_io_sample();
 		read_peak = 0;
 		short_reads = 0;
 		label_signals = 0;

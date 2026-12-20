@@ -13,6 +13,7 @@
 
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_retirement.h"
+#include <vector>
 #endif
 
 #include <optional>
@@ -54,6 +55,9 @@ namespace vk
 		u32 persistent_window_offset;
 		u32 volatile_window_offset;
 		std::optional<std::tuple<VkDeviceSize, VkIndexType>> index_info;
+#ifdef RPCS3_UWP
+		std::vector<u32> uwp_index_counts{};
+#endif
 	};
 
 	struct command_buffer_chunk : public vk::command_buffer

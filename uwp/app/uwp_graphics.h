@@ -124,6 +124,7 @@ namespace uwp_graphics
 		// Clause and transfer-only submissions are disjoint subsets of large.
 		word target_splits{}, mixed_splits{}, large_splits{}, clause_upload_splits{};
 		word preload_reclaims{}, reclaims{}, unseen_retired{}, new_states{}, new_stages{}, predicted_ready{};
+		word fan_ranges{}, dense_deferrals{}, mixed_dense{};
 	};
 
 	// Do not throw away a game's warm shaders while the intro is still
@@ -340,6 +341,20 @@ namespace uwp_graphics
 				(pending || (allow_transfer_only && !current.transfer_only_splits));
 		}
 
+		// Uploads can use a closed pass only. An upload hint must not
+		// hide an independently eligible geometry split in an open pass.
+		enum class clause_action { none, upload, dense };
+		template<typename Geometry, typename PassOpen>
+		clause_action after_clause(const Geometry& batch, std::uint64_t recording, PassOpen pass_open) const
+		{
+			if (!pending || batch.feedback || !batch.same_recording(recording)) return clause_action::none;
+			const bool upload = upload_ready();
+			const bool dense = batch.ready(current, dense_frames, remaining, previous_draws);
+			if (!upload && !dense) return clause_action::none;
+			if (pass_open()) return dense ? clause_action::dense : clause_action::none;
+			return upload ? clause_action::upload : clause_action::none;
+		}
+
 		// A scene transition can upload several MiB between passes while
 		// drawing thousands of ranges without ever hitting the 16 MiB
 		// transfer-only threshold. Spend one ordinary slot at a target
@@ -441,8 +456,17 @@ namespace uwp_graphics
 			// count. Only defer generic hints, never labels or transfers.
 			const bool reserve = previous_stream || current.mixed_splits || current.large_splits || upload_bytes >= mixed_upload;
 			const word threshold = reserve ? 2048u : 1024u;
-			if ((dense_frames >= 2 || reserve) && current.batches == 1 && pending < threshold && now - first_draw < 12'000)
+			// A dense split already started work on this frame. Use the
+			// usual spacing for the next generic kick, unless a stream or
+			// a fresh transfer would have to wait for it.
+			const bool after_dense = !current.batches && current.dense_splits && dense_frames >= 2 &&
+				previous_draws >= 8192 && !previous_stream && !stream_frames && !upload_bytes;
+			const bool space_second = current.batches == 1 && (dense_frames >= 2 || reserve);
+			if ((after_dense || space_second) && pending < threshold && now - first_draw < 12'000)
+			{
+				if (after_dense) ++current.dense_deferrals;
 				return false;
+			}
 			++current.target_splits;
 			++current.batches;
 			submitted();

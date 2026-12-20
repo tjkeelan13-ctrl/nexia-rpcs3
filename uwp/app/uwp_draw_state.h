@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <span>
+#include <vector>
 
 namespace uwp_draw
 {
@@ -51,6 +53,82 @@ namespace uwp_draw
 			return {bind, 0, static_cast<std::uint32_t>(width == 2 ? offset / 2 : offset / 4)};
 		}
 	};
+
+	// Native Vulkan fans retain every input index, including incomplete
+	// ranges. Only expanded primitives use the generated list length.
+	template <typename ExpandedCount>
+	inline constexpr std::uint32_t indexed_range_count(bool native_fan, std::uint32_t input,
+		std::uint32_t first, std::uint32_t uploaded, ExpandedCount expanded_count)
+	{
+		if (first >= uploaded) return 0;
+		const auto count = native_fan ? input : expanded_count(input);
+		return count <= uploaded - first ? count : uploaded - first;
+	}
+
+	struct expanded_indices
+	{
+		std::uint32_t minimum{UINT32_MAX}, maximum{}, written{};
+	};
+
+	// Restart markers can change the size of each generated range. Keep
+	// boundaries in the output stream, where the draw commands consume them.
+	template <typename T, typename Read, typename Ranges>
+	expanded_indices expand_index_ranges(std::span<T> dst, std::size_t size, Read read, const Ranges& ranges,
+		bool loop, bool restart, std::uint32_t marker, std::vector<std::uint32_t>& counts)
+	{
+		expanded_indices result;
+		counts.clear();
+		counts.reserve(ranges.size());
+		for (const auto& range : ranges)
+		{
+			if (range.first > size || range.count > size - range.first)
+				return {};
+
+			const auto start = result.written;
+			std::uint32_t run = 0;
+			T anchor{}, previous{};
+			for (std::uint32_t i = 0; i < range.count; ++i)
+			{
+				const T index = read(range.first + i);
+				if (restart && index == marker)
+				{
+					if (loop && run)
+					{
+						if (dst.size() - result.written < 2) return {};
+						dst[result.written++] = anchor;
+						dst[result.written++] = static_cast<T>(-1);
+					}
+					run = 0;
+					continue;
+				}
+
+				if (index < result.minimum) result.minimum = index;
+				if (index > result.maximum) result.maximum = index;
+				if (!run) anchor = index;
+				if (loop)
+				{
+					if (result.written == dst.size()) return {};
+					dst[result.written++] = index;
+				}
+				else if (run >= 2)
+				{
+					if (dst.size() - result.written < 3) return {};
+					dst[result.written++] = anchor;
+					dst[result.written++] = previous;
+					dst[result.written++] = index;
+				}
+				previous = index;
+				++run;
+			}
+			if (loop && run)
+			{
+				if (result.written == dst.size()) return {};
+				dst[result.written++] = anchor;
+			}
+			counts.push_back(result.written - start);
+		}
+		return result;
+	}
 
 	// Actual submitted ranges, including instancing. This measures index
 	// or vertex references, not unique vertices or GPU execution time.

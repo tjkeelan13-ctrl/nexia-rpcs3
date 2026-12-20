@@ -271,6 +271,9 @@ void VKGSRender::advance_queued_frames()
 #endif
 		resources->texture_cache.on_frame_end();
 	}
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 78, __LINE__ + 2);
+#endif
 	m_samplers_dirty.store(true);
 
 	vk::remove_unused_framebuffers();

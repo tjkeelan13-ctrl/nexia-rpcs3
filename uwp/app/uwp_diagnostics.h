@@ -13,7 +13,7 @@ namespace uwp_diagnostics
 {
 	using counter = std::atomic<std::uint32_t>;
 	inline counter frames{}, main_loop{}, ui{}, presents{}, linked{}, compiled{}, waiting{}, compiling{}, rsx_pending{};
-	inline counter flags{}, gpu_error{};
+	inline counter flags{}, gpu_error{}, completed_geometry{};
 	inline counter fence_waits{}, flush_waits{}, native_failure{};
 
 	// Record progress on the thread doing the work. Reading a counter
@@ -94,7 +94,7 @@ namespace uwp_diagnostics
 	enum class unit : unsigned { draw = 1, render, present, main, audio, system, pipeline, frontend, xaml, swapchain, texture };
 	struct alignas(64) marker { counter value{}; };
 	inline std::array<marker, 8> locations{};
-	inline counter join_index{}, rsx_phase{};
+	inline counter join_index{};
 	inline void at(lane where, unit file, unsigned op, unsigned line) noexcept
 	{
 		locations[static_cast<unsigned>(where)].value.store((static_cast<unsigned>(file) << 24) |
@@ -103,10 +103,10 @@ namespace uwp_diagnostics
 	inline void clear_sites() noexcept
 	{
 		for (auto& slot : locations) slot.value.store(0, std::memory_order_relaxed);
-		join_index = rsx_phase = 0;
+		join_index = 0;
 	}
 	using site_sample = std::array<std::uint32_t, 20>;
-	inline site_sample last_sites(const site_sample& previous) noexcept
+	inline site_sample last_sites(const site_sample& previous, std::uint32_t rsx_where = 0) noexcept
 	{
 		site_sample now{};
 		for (unsigned i = 0; i < 8; ++i)
@@ -116,7 +116,8 @@ namespace uwp_diagnostics
 		}
 		now[16] = exit_status(saver_phase.load(std::memory_order_relaxed));
 		now[17] = join_index.load(std::memory_order_relaxed);
-		now[18] = rsx_phase.load(std::memory_order_relaxed);
+		// Only the phase. Never upload the method in the low 16 bits.
+		now[18] = (rsx_where >> 16) & 255u;
 		now[19] = live_draws.load(std::memory_order_relaxed);
 		return now;
 	}
@@ -124,6 +125,20 @@ namespace uwp_diagnostics
 	inline bool hold_monitor(bool pause, bool suspend, exit_step step)
 	{
 		return suspend || (pause && step == exit_step::running);
+	}
+
+	struct monitor_state
+	{
+		bool quitting, hold, exit_changed;
+	};
+
+	inline monitor_state monitor_snapshot(const site_sample& current, unsigned previous_exit, bool pause, bool suspend)
+	{
+		// Decide from the same sample we will persist. A paused game can
+		// enter Quit while the memory probe is blocked in WinRT.
+		const auto step = static_cast<exit_step>(current[16] >> 4);
+		const bool quitting = step != exit_step::running;
+		return {quitting, hold_monitor(pause, suspend, step), quitting && previous_exit != (current[16] >> 4)};
 	}
 
 	// The per-session rsx_queue_busy flag can outlast the actual retry.

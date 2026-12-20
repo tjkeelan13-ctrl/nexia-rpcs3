@@ -1,4 +1,5 @@
 #include "uwp_pacing.h"
+#include "uwp_shader_cache.h"
 #include "uwp_yield.h"
 #include <cassert>
 #include <thread>
@@ -858,8 +859,117 @@ static void check_lbp2_dispatch()
 	end_session();
 }
 
+static void check_foreground_reads()
+{
+	using namespace uwp_pacing;
+	using cache = uwp_shader::driver_cache;
+	cache_write_budget budget;
+	unsigned waited = 0;
+	auto live = [] { return true; };
+	auto wait = [&](word us) { waited += us; };
+	read_activity write(false);
+	budget.yield_to_reads(live, wait);
+	assert(!waited && !foreground_reads);
+	{
+		read_activity first;
+		{ read_activity second; assert(foreground_reads == 2); }
+		assert(foreground_reads == 1);
+		budget.yield_to_reads(live, [&](word delay) { wait(delay); first.finish(); });
+		assert(waited == cache_write_budget::quantum_us && !foreground_reads);
+	}
+	assert(!foreground_reads);
+
+	// Continuous reads across three chunks and a fallback must not
+	// renew the budget, truncate a chunk or reorder the saved bytes.
+	read_activity busy;
+	const auto size = 2 * cache::chunk + 17;
+	std::size_t total = 0;
+	unsigned chunks = 0;
+	assert(cache::write_snapshot(size, [&](std::size_t offset, std::size_t count)
+	{
+		budget.yield_to_reads(live, wait);
+		assert(offset == total && count == (chunks < 2 ? cache::chunk : 17));
+		total += count;
+		++chunks;
+		return count;
+	}, [] { return false; }));
+	budget.yield_to_reads(live, wait);
+	assert(total == size && chunks == 3 && !budget.remaining && waited == 1'000'000);
+
+	// A stop can occur inside a wait. The next check must end it.
+	cache_write_budget ending;
+	bool running = true;
+	waited = 0;
+	ending.yield_to_reads([&] { return running; }, [&](word delay) { wait(delay); running = false; });
+	ending.yield_to_reads([&] { return running; }, wait);
+	assert(waited == cache_write_budget::quantum_us);
+	const auto sample = take_io_sample();
+	assert(sample[5] == 251 && !sample[0] && !sample[3]);
+}
+
+static void check_io_overlap()
+{
+	using namespace uwp_pacing;
+	using sample = std::array<word, 6>;
+	const auto reads = completed_reads.load();
+	const auto chunks = completed_chunks.load();
+	us time = 0;
+	const auto now = [&] { return time; };
+	assert(take_io_sample() == sample{});
+	read_activity ignored(false);
+	ignored.complete(30'000);
+	{ read_activity aborted; }
+	assert(completed_reads == reads && !foreground_reads);
+	read_activity{}.complete(19'999);
+	read_activity{}.complete(20'000);
+	assert((take_io_sample() == sample{1, 0, 0, 0, 0, 0}));
+
+	// One write finishes entirely inside the read. Sampling before
+	// the read returns must not erase the evidence of that write.
+	read_activity enclosing;
+	assert(write_cache_chunk([&] { time += 72; return true; }, now));
+	assert((take_io_sample() == sample{0, 0, 0, 1, 72, 0}));
+	enclosing.complete(21'000);
+	enclosing.complete(21'000);
+	assert((take_io_sample() == sample{1, 1, 21'000, 0, 0, 0}));
+
+	// Another write spans two frame samples and several reads. Also
+	// exercise the case where the writer is already live at read start.
+	read_activity before;
+	assert(write_cache_chunk([&]
+	{
+		assert(active_writes == 1);
+		before.complete(20'000);
+		assert((take_io_sample() == sample{1, 1, 20'000, 0, 0, 0}));
+		read_activity{}.complete(23'000);
+		read_activity{}.complete(22'000);
+		read_activity{}.complete(19'000);
+		assert((take_io_sample() == sample{2, 2, 23'000, 0, 0, 0}));
+		time += 75'000;
+		return true;
+	}, now));
+	assert(write_cache_chunk([&] { time += 31; return true; }, now));
+	assert((take_io_sample() == sample{0, 0, 0, 2, 75'000, 0}));
+	// Failed writes can also overlap but never count as completed chunks.
+	read_activity failure;
+	assert(!write_cache_chunk([] { return false; }, now));
+	failure.complete(UINT64_MAX);
+	read_activity{}.complete(30'000);
+	assert((take_io_sample() == sample{2, 1, UINT32_MAX, 0, 0, 0}));
+	assert(completed_reads == reads + 9 && completed_chunks == chunks + 3);
+	assert(!foreground_reads && !active_writes && take_io_sample() == sample{});
+	// Session reset drains old frame counters, keeping monitor totals.
+	read_activity{}.complete(33'000);
+	begin("", "");
+	assert(take_io_sample() == sample{} && completed_reads == reads + 10 && completed_chunks == chunks + 3);
+	end_session();
+}
+
 int main()
 {
+	check_foreground_reads();
+	check_io_overlap();
+	assert(!uwp_pacing::foreground_reads);
 	check_writer_handoffs();
 	check_heap_monitor();
 	check_line_monitor();

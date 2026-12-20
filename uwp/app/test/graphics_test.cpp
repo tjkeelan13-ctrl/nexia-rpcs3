@@ -784,6 +784,56 @@ static void test_busy_scenes()
 	assert(!frame(780'000, 45'000, 900, false));
 }
 
+static void test_target_after_dense_split()
+{
+	using uwp_graphics::scheduler;
+	using type = scheduler::upload_type;
+	scheduler s;
+	// Two dense frames precede an early geometry submission. No regular
+	// slot has been spent, and only work in the new recording counts.
+	for (unsigned i = 0; i < 2; ++i)
+	{
+		s.current.draws = s.current.geometry_draws = 8192;
+		s.next_frame(true, true);
+	}
+	s.current.draws = s.current.geometry_draws = 1024;
+	s.current.dense_splits = s.current.early_dense = 1;
+	s.submitted();
+	for (unsigned i = 0; i < 96; ++i) s.drew([] { return 1; });
+	assert(!s.at_target_change(4'001));
+	assert(s.pending == 96 && !s.current.batches && !s.current.target_splits);
+
+	auto timed = s;
+	assert(!timed.at_target_change(12'000));
+	assert(timed.at_target_change(12'001));
+	auto full = s;
+	for (unsigned i = 96; i < 1023; ++i) full.drew([] { return 2; });
+	assert(!full.at_target_change(4'001));
+	full.drew([] { return 2; });
+	assert(full.at_target_change(4'001) && full.current.batches == 1 && !full.pending);
+
+	// Preserve the first kick, isolated spikes, lighter scenes, streams
+	// and even small fresh transfers in the new recording.
+	auto ordinary = [&](auto change)
+	{
+		auto copy = s;
+		change(copy);
+		assert(copy.at_target_change(4'001));
+	};
+	ordinary([](auto& x) { x.current.dense_splits = x.current.early_dense = 0; });
+	ordinary([](auto& x) { x.dense_frames = 1; });
+	ordinary([](auto& x) { x.previous_draws = 8191; });
+	ordinary([](auto& x) { x.previous_stream = true; });
+	ordinary([](auto& x) { x.stream_frames = 1; });
+	ordinary([](auto& x) { x.uploaded(2, 1, type::plain); });
+
+	// Deferring a target hint never consumes an upload or label slot.
+	assert(s.at_label_wait(1'000));
+	s.uploaded(3, scheduler::large_upload, type::plain);
+	assert(s.at_upload_boundary(true));
+	assert(s.current.batches == 2 && s.current.dense_splits == 1 && !s.current.target_splits);
+}
+
 static void test_pipeline_burst()
 {
 	uwp_rsx::reflection_sampling r{};
@@ -1291,6 +1341,7 @@ int main()
 	test_scene_queue();
 	test_persistent_scene();
 	test_busy_scenes();
+	test_target_after_dense_split();
 	test_sample_pairs();
 	test_color_rebind();
 	using namespace uwp_graphics;

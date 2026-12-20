@@ -5,6 +5,7 @@
 #include "uwp_tls.h"
 #include "uwp_trace_upload.h"
 #include "uwp_automatic_reports.h"
+#include "Emu/RSX/uwp_rsx_sampler.h"
 #include "util/logs.hpp"
 
 #include <bcrypt.h>
@@ -32,7 +33,7 @@ namespace uwp_diagnostics
 		std::string folder;
 		std::mutex queue_mutex;
 		std::mutex session_mutex; // boot/stop and durable heartbeat
-		std::string token, notice, trace_notice, log_notice, live_log;
+		std::string token, notice, trace_notice, log_notice, live_log, live_mesa;
 		std::atomic<bool> pending_details{true}, retry_details{};
 		number detail_cursor{};
 		// Only offsets and random correlation IDs are enqueued for extraction.
@@ -111,18 +112,16 @@ namespace uwp_diagnostics
 			return id;
 		}
 
-		std::string tail(const std::string& path, std::size_t limit, bool allow_larger = false)
+		std::string tail(const std::string& path, std::size_t limit, bool allow_larger = false, u64 from = 0)
 		{
 			fs::file file{path};
 			if (!file) return {};
 			const auto n = file.size();
-			if (n > limit)
-			{
-				if (!allow_larger) return {};
-				file.seek(n - limit);
-			}
-			std::string data(static_cast<std::size_t>(std::min<u64>(n, limit)), '\0');
-			if (data.empty() || file.read(data.data(), data.size()) != data.size()) return {};
+			const auto count = tail_bytes(n, from, limit);
+			if (!count || (!allow_larger && n - from > limit)) return {};
+			if (n > count && file.seek(n - count) != n - count) return {};
+			std::string data(static_cast<std::size_t>(count), '\0');
+			if (file.read(data.data(), data.size()) != data.size()) return {};
 			return data;
 		}
 
@@ -251,7 +250,13 @@ namespace uwp_diagnostics
 				lines.remove_prefix(end + 1);
 			}
 			// No general text, paths, IDs, addresses or chat reach the queue.
-			if (recovered) *recovered = recover_first_fatal(lines);
+			if (recovered)
+			{
+				// The rotated log spans games. Reuse the verified slice for
+				// both the first fatal and the bounded error classification.
+				if (lines.find("UWPIncident: Session ") != lines.npos) return {};
+				*recovered = session_faults(lines);
+			}
 			const auto csv = uwp_log_upload::csv(lines, job.exit);
 			return uwp_trace_upload::encode(job.id, version, csv, uwp_trace_upload::format::log_v1);
 		}
@@ -437,12 +442,13 @@ namespace uwp_diagnostics
 		// Startup only, before any threads are started. Consent is recorded
 		// at game boot and revoked on disconnect, pairing change or normal
 		// exit. Never scan RPCS3.game.log for a detailed capture.
-		void recover_counters(const std::string& config, bool rotated, std::string_view checkpoint, terminal_evidence& evidence)
+		void recover_counters(const std::string& config, bool rotated, std::string_view checkpoint,
+			terminal_evidence& evidence, std::optional<std::uint64_t>& mesa_begin)
 		{
-			const auto bookmark = tail(folder + "active-log.txt", 64);
-			if (!clear_bookmark() || !enabled || !rotated || config.empty()) return;
-			const auto offset = recovery_offset(checkpoint, bookmark);
-			if (!offset) return;
+			const auto bookmark = tail(folder + "active-log.txt", 80);
+			if (!clear_bookmark() || !enabled) return;
+			const auto offset = recovery_offset(checkpoint, bookmark, &mesa_begin);
+			if (!offset || !rotated || config.empty()) return;
 			const std::string id(checkpoint.substr(2, 32));
 			const auto path = config + "RPCS3.prev.log";
 			fs::file previous{path};
@@ -452,14 +458,9 @@ namespace uwp_diagnostics
 			// accept a complete session stamp within a bounded lookahead.
 			std::string prefix(static_cast<std::size_t>(std::min<u64>(end - *offset, 256 * 1024)), '\0');
 			if (previous.seek(*offset) != *offset || previous.read(prefix.data(), prefix.size()) != prefix.size()) return;
-			const std::string stamp = "UWPIncident: Session " + id;
-			const auto pos = prefix.find(stamp);
-			if (pos == prefix.npos) return;
-			const auto after = pos + stamp.size();
-			const auto rest = std::string_view(prefix).substr(after);
-			const auto newline = rest.starts_with("\r\n") ? 2 : rest.starts_with("\n") ? 1 : 0;
-			if (!newline) return;
-			const auto body = log_payload({id, *offset + after + newline, end, true}, path, incident_version(checkpoint), &evidence);
+			const auto start = session_log_start(prefix, id);
+			if (!start) return;
+			const auto body = log_payload({id, *offset + *start, end, true}, path, incident_version(checkpoint), &evidence);
 			if (!body.empty()) save_detail_locked(body, true);
 		}
 
@@ -473,13 +474,15 @@ namespace uwp_diagnostics
 			const auto signal = enabled ? recover_signal(checkpoint, tail(folder + "first-fatal.bin", 4106),
 				read_native_fault(guard)) : terminal_evidence{};
 			terminal_evidence evidence{};
-			recover_counters(config, rotated.core, checkpoint, evidence);
+			std::optional<std::uint64_t> mesa_begin;
+			recover_counters(config, rotated.core, checkpoint, evidence, mesa_begin);
 			if (valid(checkpoint) && checkpoint.front() == '4')
 			{
 				// Preserve the last live sample even if the console terminated us without a callback.
-				const number extra = recovered_faults(
-					rotated.core ? tail(config + "RPCS3.prev.log", 256 * 1024, true) : std::string{},
-					rotated.mesa ? tail(local + "mesa.prev.log", 64 * 1024, true) : std::string{},
+				// Older Xbox builds did not bookmark Mesa. Keep the previous
+				// bounded driver check in that case, independently of core.
+				const number extra = recovered_faults({},
+					rotated.mesa ? tail(local + "mesa.prev.log", 64 * 1024, true, mesa_begin.value_or(0)) : std::string{},
 					guard);
 				// If the OS stopped us after the failure slot was committed
 				// but before its companion log was sealed, never let a weaker
@@ -774,13 +777,11 @@ namespace uwp_diagnostics
 					d = crash ? detector{} : detector(observe(base, built, loaded));
 				}
 				if (!tracking || d.failed) continue;
-				const auto step = shutdown_step.load(std::memory_order_relaxed);
-				const bool quitting = step != exit_step::running;
-				const bool hold = hold_monitor(paused, suspended, step);
-				const auto previous_exit = sites[16] >> 4;
+				const auto previous_exit = first ? 0u : sites[16] >> 4;
 				auto current = observe(base, built, loaded, crash ? &d.last.work : nullptr);
-				sites = last_sites(first ? site_sample{} : sites);
-				const bool exit_changed = quitting && previous_exit != (sites[16] >> 4);
+				// A fatal wake skips the memory probe but still needs a fresh phase.
+				sites = last_sites(first ? site_sample{} : sites, rsx::g_uwp_rsx_where.observe());
+				const auto [quitting, hold, exit_changed] = monitor_snapshot(sites, previous_exit, paused, suspended);
 				const auto trace = enabled ? &sites : nullptr;
 				timer.mark(poll_stage::probe);
 				current.finish_poll(timer, first || hold || held);
@@ -887,6 +888,7 @@ namespace uwp_diagnostics
 		if (local.empty()) return;
 		folder = local + "diagnostics/";
 		live_log = config.empty() ? std::string{} : config + "RPCS3.log";
+		live_mesa = local + "mesa.log";
 		if (!fs::create_path(folder) && !fs::is_dir(folder)) return;
 		read_work = probe;
 		latest_incident = tail(folder + "last-incident.txt", 4096);
@@ -943,9 +945,13 @@ namespace uwp_diagnostics
 			paired_at_boot = enabled.load();
 			have_log_begin = paired_at_boot && !live_log.empty() && log_position(log_begin);
 			active_id = random_id();
-			if (clear_bookmark() && have_log_begin && !active_id.empty() &&
-				save(folder + "active-log.txt", active_id + "|" + std::to_string(log_begin)))
-				incident_log.always()("Session %s", active_id);
+			if (clear_bookmark() && have_log_begin && !active_id.empty())
+			{
+				auto bookmark = active_id + "|" + std::to_string(log_begin);
+				// Mesa's stderr is unbuffered and shared across game launches.
+				if (fs::file mesa{live_mesa}) bookmark += "|m=" + std::to_string(mesa.size());
+				if (save(folder + "active-log.txt", bookmark)) incident_log.always()("Session %s", active_id);
+			}
 		}
 		uwp_spu::reset_startup_report();
 		shutdown_step = exit_step::running;

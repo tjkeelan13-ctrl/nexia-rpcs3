@@ -74,6 +74,74 @@ static void test_index_binding()
 	raw(1, 4, 64, 1, true, 1ull << 32);
 }
 
+static void test_index_ranges()
+{
+	const auto triangles = [](unsigned n) { return n >= 3 ? (n - 2) * 3 : 0; };
+	using uwp_draw::indexed_range_count;
+	// Two four-index fans: the second starts at four in the raw upload,
+	// or six when the uploader generated two independent triangle lists.
+	static_assert(indexed_range_count(true, 4, 0, 8, triangles) == 4);
+	static_assert(indexed_range_count(true, 4, 4, 8, triangles) == 4);
+	static_assert(indexed_range_count(false, 4, 0, 12, triangles) == 6);
+	static_assert(indexed_range_count(false, 4, 6, 12, triangles) == 6);
+	for (unsigned n : {0u, 1u, 2u, 3u, 4u, 11u})
+	{
+		const auto first = indexed_range_count(true, n, 0, n + 5, triangles);
+		assert(first == n && indexed_range_count(true, 5, first, n + 5, triangles) == 5);
+		assert(indexed_range_count(false, n, 0, 64, triangles) == triangles(n));
+	}
+	// A shortened upload must not borrow indices from the next ring slice.
+	static_assert(indexed_range_count(true, 4, 7, 8, triangles) == 1);
+	static_assert(indexed_range_count(false, 4, 6, 9, triangles) == 3);
+	static_assert(indexed_range_count(true, 4, 8, 8, triangles) == 0);
+	static_assert(indexed_range_count(true, 4, 9, 8, triangles) == 0);
+	static_assert(indexed_range_count(true, UINT32_MAX, UINT32_MAX - 1, UINT32_MAX, triangles) == 1);
+}
+
+template <typename T>
+static void test_expansion()
+{
+	struct range { unsigned first, count; };
+	constexpr T guard = static_cast<T>(-19);
+	constexpr T cut = static_cast<T>(-1);
+	const auto check = [&](const std::vector<T>& source, const std::vector<range>& ranges,
+		bool loop, bool restart, const std::vector<T>& expected, const std::vector<unsigned>& lengths)
+	{
+		std::vector<T> output(expected.size() + 2, guard);
+		std::vector<unsigned> counts;
+		const auto expand = [&](unsigned size)
+		{
+			return uwp_draw::expand_index_ranges(std::span(output).subspan(1, size), source.size(),
+				[&](unsigned i) { assert(i < source.size()); return source[i]; }, ranges, loop, restart, 99, counts);
+		};
+		const auto result = expand(expected.size());
+		assert(result.written == expected.size() && counts == lengths);
+		assert(std::equal(expected.begin(), expected.end(), output.begin() + 1));
+		assert(output.front() == guard && output.back() == guard);
+		if (!expected.empty())
+		{
+			output[expected.size()] = guard;
+			const auto bad = expand(expected.size() - 1);
+			assert(!bad.written && bad.minimum > bad.maximum);
+			assert(output[expected.size()] == guard && output.back() == guard);
+		}
+		return result;
+	};
+	const auto pair = check({4, 6, 8, 2, 9, 3}, {{0, 3}, {3, 3}}, true, false,
+		{4, 6, 8, 4, 2, 9, 3, 2}, {4, 4});
+	assert(pair.minimum == 2 && pair.maximum == 9);
+	const auto restarted = check({99, 1, 2, 99, 3, 4, 5, 6}, {{0, 6}, {6, 2}}, true, true,
+		{1, 2, 1, cut, 3, 4, 3, 5, 6, 5}, {7, 3});
+	assert(restarted.minimum == 1 && restarted.maximum == 6);
+	check({0, 1, 2, 3, 4, 5, 6, 7}, {{0, 4}, {4, 4}}, false, false,
+		{0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7}, {6, 6});
+	check({8, 7, 6, 1, 2, 3, 99, 4, 5, 6}, {{0, 1}, {1, 2}, {3, 7}}, false, true,
+		{1, 2, 3, 4, 5, 6}, {0, 0, 6});
+	check({1, cut, 3, 99}, {{0, 4}}, false, false, {1, cut, 3, 1, 3, 99}, {6});
+	check({1, 2}, {{0, 0}, {0, 1}, {1, 1}}, false, false, {}, {0, 0, 0});
+	check({1, 2}, {{1, UINT32_MAX}}, true, false, {}, {});
+}
+
 static void test_boundaries()
 {
 	// VkPipeline is an opaque pointer on the Xbox. No dereference is needed.
@@ -382,6 +450,47 @@ static void test_geometry()
 	assert(frame.geometry_passes == 1 && frame.geometry_run == 8192);
 }
 
+static void test_mixed_clause()
+{
+	using scheduler = uwp_graphics::scheduler;
+	using action = scheduler::clause_action;
+	for (const auto bytes : {scheduler::stream_bytes, scheduler::large_upload / 2, scheduler::large_upload})
+	{
+		scheduler s;
+		if (bytes == scheduler::stream_bytes)
+		{
+			s.previous_stream = true;
+			s.stream_frames = 1;
+		}
+		s.uploaded(7, bytes, scheduler::upload_type::plain);
+		uwp_draw::geometry_batch batch;
+		uwp_draw::geometry_work work;
+		for (unsigned i = 0; i < 32; ++i) work.add(8);
+		const auto choose = [&](bool open)
+		{
+			return s.after_clause(batch, 7, [open] { return open; });
+		};
+		for (unsigned i = 0; i < 256; ++i)
+		{
+			s.drew([] { return 1; });
+			batch.record(s.current, 7, false, work);
+			if (i < 255) assert(choose(true) == action::none);
+		}
+		// Both hints qualify at 8192 ranges. Only the pass determines
+		// which can be used, and selection spends neither budget.
+		assert(s.upload_ready() && choose(true) == action::dense);
+		assert(choose(false) == action::upload);
+		assert(!s.current.batches && !s.current.dense_splits);
+		batch.feedback = true;
+		assert(choose(true) == action::none && choose(false) == action::none);
+		batch.feedback = false;
+		assert(s.after_clause(batch, 8, [] { return true; }) == action::none);
+		assert(!s.at_closed_upload(7, scheduler::upload_point::after_clause, false, true));
+		assert(s.at_closed_upload(7, scheduler::upload_point::after_clause, false, false));
+		assert(choose(true) == action::none && choose(false) == action::none);
+	}
+}
+
 int main()
 {
 	{
@@ -398,7 +507,11 @@ int main()
 		assert(!batch.ready(frame, 2, 1));
 	}
 	test_index_binding();
+	test_index_ranges();
+	test_expansion<std::uint16_t>();
+	test_expansion<std::uint32_t>();
 	test_geometry();
+	test_mixed_clause();
 	test_boundaries();
 	test_values();
 	test_reloads();

@@ -562,7 +562,7 @@ namespace uwp_diagnostics
 			uwp_gameplay::row counts{};
 			const auto width = std::count(s.begin(), s.end(), ',') + 1;
 			if (width != 30 && width != 42 && width != 60 && width != 78 && width != 92 &&
-				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != 256 && width != 288 && width != 320 && width != 360 && width != 365 && width != 402 && width != 433 && width != 465 && width != static_cast<int>(counts.size())) return false;
+				width != 96 && width != 104 && width != 108 && width != 116 && width != 124 && width != 132 && width != 140 && width != 156 && width != 244 && width != 256 && width != 288 && width != 320 && width != 360 && width != 365 && width != 402 && width != 433 && width != 465 && width != 473 && width != static_cast<int>(counts.size())) return false;
 			for (number j = 0; j < static_cast<number>(width); ++j)
 			{
 				const number max = j == 4 || j == 5 ? 1000 : j == 24 ? 250 : j == 25 || j == 30 || j == 55 ? 1 :
@@ -620,7 +620,14 @@ namespace uwp_diagnostics
 			if (width >= 433)
 				for (unsigned i = 424; i < 432; ++i)
 					if (counts[i] > counts[2]) return false;
-			if (width == 473 && (counts[465] > counts[1] || counts[465] * 3ull > counts[344] ||
+			if (width == 503)
+			{
+				std::uint64_t excess = 0;
+				for (unsigned i = 481; i <= 488; ++i) excess += counts[i];
+				if (uwp_gameplay::narrow(excess) != counts[41] || counts[502] > counts[344] ||
+					(!counts[387] && (counts[495] || counts[496] || counts[497]))) return false;
+			}
+			if (width >= 473 && (counts[465] > counts[1] || counts[465] * 3ull > counts[344] ||
 				counts[466] > counts[377] || counts[467] > counts[1] || counts[470] > counts[469] ||
 				counts[472] > counts[1])) return false;
 			if (width >= 465 && (counts[433] > counts[1] || counts[434] > counts[433] || counts[435] > counts[434] ||
@@ -663,20 +670,63 @@ namespace uwp_diagnostics
 		return body.substr(0, body.find('|'));
 	}
 
-	// A disposable local bookmark only. No credential, filename, or user
-	// identifier. The same random incident ID must be present in the watchdog
-	// and the rotated process log before that log can contribute counters.
-	inline std::optional<std::uint64_t> recovery_offset(std::string_view checkpoint, std::string_view bookmark)
+	inline std::optional<std::uint64_t> log_offset(std::string_view value)
 	{
+		if (value.empty() || (value.size() > 1 && value.front() == '0')) return {};
+		std::uint64_t offset{};
+		const auto end = value.data() + value.size();
+		const auto parsed = std::from_chars(value.data(), end, offset);
+		if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
+		return offset;
+	}
+
+	// Local only. The optional Mesa offset extends the original id|core
+	// bookmark. Reject both offsets if either field or the launch ID is bad.
+	inline std::optional<std::uint64_t> recovery_offset(std::string_view checkpoint, std::string_view bookmark,
+		std::optional<std::uint64_t>* mesa = nullptr)
+	{
+		if (mesa) mesa->reset();
 		if (!valid(checkpoint) || checkpoint.front() != '4' || bookmark.size() < 34 ||
 			bookmark.substr(0, 33) != checkpoint.substr(2, 33)) return {};
 		bookmark.remove_prefix(33);
-		if (bookmark.size() > 1 && bookmark.front() == '0') return {};
-		std::uint64_t offset{};
-		const auto end = bookmark.data() + bookmark.size();
-		const auto parsed = std::from_chars(bookmark.data(), end, offset);
-		if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
-		return offset;
+		const auto split = bookmark.find("|m=");
+		const auto core = log_offset(bookmark.substr(0, split));
+		if (core && split != bookmark.npos)
+		{
+			const auto driver = log_offset(bookmark.substr(split + 3));
+			if (!driver) return {};
+			if (mesa) *mesa = driver;
+		}
+		return core;
+	}
+
+	// Pending lines from another game may follow the saved file position.
+	// Only accept the last complete, matching launch stamp in the lookahead.
+	inline std::optional<std::size_t> session_log_start(std::string_view prefix, std::string_view id)
+	{
+		constexpr std::string_view stamp = "UWPIncident: Session ";
+		const auto pos = prefix.rfind(stamp);
+		if (pos == prefix.npos || !hex_string(id, 32)) return {};
+		const auto start = pos + stamp.size();
+		if (prefix.substr(start, id.size()) != id) return {};
+		const auto after = start + id.size();
+		const auto rest = prefix.substr(after);
+		if (rest.starts_with("\r\n")) return after + 2;
+		if (rest.starts_with("\n")) return after + 1;
+		return {};
+	}
+
+	inline std::uint64_t tail_bytes(std::uint64_t size, std::uint64_t from, std::uint64_t limit)
+	{
+		return size > from ? (std::min)(size - from, limit) : 0;
+	}
+
+	inline terminal_evidence session_faults(std::string_view lines)
+	{
+		auto recovered = recover_first_fatal(lines);
+		const auto bytes = tail_bytes(lines.size(), 0, 256 * 1024);
+		recovered.bits |= recovered_faults(lines.substr(lines.size() - bytes), {}, {});
+		return recovered;
 	}
 
 	// An independent copy of the initial checkpoint has no evidentiary

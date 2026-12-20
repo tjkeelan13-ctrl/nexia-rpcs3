@@ -24,6 +24,24 @@ int main()
 	assert(hold_monitor(true, false, exit_step::running));
 	assert(!hold_monitor(true, false, exit_step::queued));
 	assert(hold_monitor(false, true, exit_step::joining));
+	{
+		// Quit entered while the monitor was inside the memory probe.
+		// Keep the new phase and marker even if the pause flag is still set.
+		const auto previous = last_sites({});
+		assert(monitor_snapshot(previous, 0, true, false).hold);
+		shutdown_step = exit_step::joining;
+		saver_phase = 0x45;
+		join_index = 7;
+		const auto current = last_sites(previous, 0xab0dcdefu);
+		const auto state = monitor_snapshot(current, previous[16] >> 4, true, false);
+		assert(state.quitting && !state.hold && state.exit_changed);
+		assert((current[16] & 15) == 5 && current[17] == 7 && current[18] == 13);
+		assert(!monitor_snapshot(current, current[16] >> 4, true, false).exit_changed);
+		assert(monitor_snapshot(current, 0, true, true).hold);
+		shutdown_step = exit_step::running;
+		saver_phase = join_index = 0;
+		assert(!last_sites(current)[18]);
+	}
 	observation o;
 	detector d;
 	// Five minutes with no frames but real compilation/link progress.
@@ -136,6 +154,41 @@ int main()
 	assert(!recovery_offset(v25, std::string(32, 'c') + "|4200"));
 	for (const char* invalid : {"", "-1", "01", "18446744073709551616", "12x", "12|34", "file"})
 		assert(!recovery_offset(v25, id + "|" + invalid));
+	{
+		// Two games shared the process. The previous fatal, device loss
+		// and shutdown timeout must not contaminate the new interruption.
+		const auto prior = std::string(32, 'c');
+		const std::string old_log = "·! UWPIncident: Session " + prior +
+			"\n·F PPU: bad_alloc\n·E SYS: Stopping emulator took too long\n";
+		const auto prefix = old_log + "·! UWPIncident: Session " + id;
+		assert(!session_log_start(prefix, id));
+		assert(!session_log_start(prefix + "0\n", id));
+		assert(!session_log_start(prefix + "\n", prior));
+		const auto clean = prefix + "\r\n·! SYS: Ready\n";
+		const auto start = session_log_start(clean, id);
+		assert(start && *start == prefix.size() + 2);
+		assert(session_log_start(prefix + "\n", id) == prefix.size() + 1);
+		assert(!session_faults(std::string_view(clean).substr(*start)).bits);
+		const auto crashed = clean + "·E RSX: VK_ERROR_OUT_OF_HOST_MEMORY\n·F SYS: Stopping emulator took too long\n";
+		const auto found = session_faults(std::string_view(crashed).substr(*start));
+		assert((found.bits & (fatal | memory_error | stop_timeout | ppu)) == (fatal | memory_error | stop_timeout));
+		assert(((found.bits >> 22) & 31u) == 18u);
+		std::optional<std::uint64_t> mesa;
+		const std::string old_mesa = "DXGI_ERROR_DEVICE_REMOVED\n";
+		const auto extended = bookmark + "|m=" + std::to_string(old_mesa.size());
+		assert(recovery_offset(v25, extended, &mesa) == 4200 && mesa == old_mesa.size());
+		assert(!tail_bytes(old_mesa.size(), *mesa, 65536));
+		assert(!tail_bytes(1, *mesa, 65536));
+		assert(tail_bytes(999999, *mesa, 65536) == 65536);
+		const auto driver = old_mesa + "VK_ERROR_OUT_OF_DEVICE_MEMORY\n";
+		const auto bytes = tail_bytes(driver.size(), *mesa, 65536);
+		assert(recovered_faults({}, std::string_view(driver).substr(driver.size() - bytes), {}) == (memory_error | graphics));
+		assert(recovery_offset(v25, bookmark + "|m=0", &mesa) == 4200 && mesa == 0);
+		assert(recovery_offset(v25, bookmark, &mesa) == 4200 && !mesa);
+		assert(!recovery_offset(v25, prior + "|10|m=22", &mesa) && !mesa);
+		for (const char* invalid : {"", "02", "-1", "x", "0|m=1", "18446744073709551616"})
+			assert(!recovery_offset(v25, bookmark + "|m=" + invalid, &mesa) && !mesa);
+	}
 
 	detector queue;
 	observation q{};
@@ -334,6 +387,16 @@ int main()
 		at(lane::draw, unit::draw, 3, 1490);
 		auto after = last_sites(before);
 		assert((after[0] & 65535) == 1490 && (after[8] & 65535) == 1480);
+		for (unsigned op = 66; op <= 83; ++op)
+		{
+			const auto channel = op < 78 ? lane::draw : op == 78 ? lane::submit : lane::display;
+			const auto file = op < 78 ? unit::draw : op == 78 ? unit::present : unit::main;
+			at(channel, file, op, 1456);
+			const auto marked = last_sites(after, 3u << 16);
+			const auto slot = static_cast<unsigned>(channel);
+			assert(((marked[slot] >> 16) & 255u) == op && marked[slot + 8] == after[slot]);
+			assert(valid(encode(event::interrupted, id, "1.4.0.2", 0, 0, timeline, &marked)));
+		}
 		const auto evidence = encode(event::interrupted, id, "1.4.0.2", 0, 0, timeline, &after);
 		assert(valid(evidence) && !valid(evidence + ",0"));
 		std::cout << evidence << '\n';

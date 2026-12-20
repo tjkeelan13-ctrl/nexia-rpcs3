@@ -1208,7 +1208,6 @@ namespace
 			logs::listener::add(&s_fatal_listener);
 			uwp_diagnostics::initialize(g_local_dir, g_android_config_dir, rotated, []() -> uwp_diagnostics::progress
 			{
-				uwp_diagnostics::rsx_phase = (rsx::g_uwp_rsx_where.observe() >> 16) & 255u;
 				UINT64 limit = 0;
 				const UINT64 usage = get_app_memory_usage(&limit);
 				return {static_cast<u32>(g_progr_pdone), static_cast<u32>(g_progr_ptotal),
@@ -2596,6 +2595,7 @@ namespace
 					uwp_present::pending_readbacks.load(std::memory_order_relaxed) != 0))
 				{
 					enter_shell(shell_phase::waiting_frame);
+					uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 79, __LINE__ + 1);
 					g_frame_ready.wait_for(lock, std::chrono::milliseconds(16), [&] { return g_frame_serial != game.serial; });
 					continue;
 				}
@@ -2606,13 +2606,21 @@ namespace
 			{
 				uwp_rsx::activity copying(uwp_rsx::shell_copies);
 				ID3D11Resource* target = nullptr;
+				uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 80, __LINE__ + 1);
 				g.rtv->GetResource(&target);
 				// In 720p mode upload directly to the current flip buffer. The
 				// retained CPU frame also covers the periodic idle redraw.
 				if (uwp_output::active.direct)
+				{
+					uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 81, __LINE__ + 1);
 					g.ctx->UpdateSubresource(target, 0, nullptr, game.pixels, uwp_output::active.width * 4, 0);
+				}
 				else
+				{
+					uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 82, __LINE__ + 1);
 					g.ctx->CopyResource(target, game.texture);
+				}
+				uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 83, __LINE__ + 1);
 				target->Release();
 			}
 			else

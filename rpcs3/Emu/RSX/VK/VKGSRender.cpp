@@ -2279,18 +2279,16 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 #ifdef RPCS3_UWP
 			// post_draw_hook raised this interrupt after the entire guest
 			// clause, including subdraws and conditional rendering, ended.
-			// A completed upload can use a regular slot if the pass already
-			// ended. Leave an open pass alone until its normal boundary.
-			if (m_uwp_graphics.upload_ready())
+			using action = uwp_graphics::scheduler::clause_action;
+			const auto next = state == rsx::FIFO::state::running && m_current_command_buffer && m_current_command_buffer->is_recording()
+				? m_uwp_graphics.after_clause(m_uwp_geometry, m_current_command_buffer->uwp_recording_id,
+					[&] { return vk::is_renderpass_open(*m_current_command_buffer); })
+				: action::none;
+			if (next == action::upload)
 			{
-				if (state == rsx::FIFO::state::running && m_current_command_buffer && !m_uwp_geometry.feedback &&
-					m_uwp_geometry.same_recording(m_current_command_buffer->uwp_recording_id))
-					uwp_try_submit_uploads(upload_point::after_clause);
+				uwp_try_submit_uploads(upload_point::after_clause);
 			}
-			else if (m_uwp_geometry.ready(m_uwp_graphics.current, m_uwp_graphics.dense_frames, m_uwp_graphics.remaining, m_uwp_graphics.previous_draws) &&
-				state == rsx::FIFO::state::running && m_current_command_buffer && m_current_frame &&
-				m_uwp_geometry.same_recording(m_current_command_buffer->uwp_recording_id) &&
-				m_current_command_buffer->is_recording() && m_uwp_graphics.pending &&
+			else if (next == action::dense && m_current_frame &&
 				uwp_pacing::active.load(std::memory_order_relaxed) && !m_flush_requests.pending() &&
 				!m_current_frame->swap_command_buffer && !m_occlusion_query_active && !m_ctx->cond_render.hw_cond_active &&
 				!(m_ctx->program.fragment_program.ctrl & (RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING | RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)) &&
@@ -2298,11 +2296,11 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 					vk::command_buffer::cb_has_conditional_render | vk::command_buffer::cb_has_dma_transfer |
 					vk::command_buffer::cb_load_occluson_task)) &&
 				!vk::is_uninterruptible() && !RSX(m_ctx)->capture_current_frame &&
-				!RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested) &&
-				vk::is_renderpass_open(*m_current_command_buffer))
+				!RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested))
 			{
 				if (m_uwp_geometry.front_loaded(m_uwp_graphics.current, m_uwp_graphics.dense_frames, m_uwp_graphics.remaining))
 					++m_uwp_graphics.current.early_dense;
+				if (m_uwp_graphics.upload_ready()) ++m_uwp_graphics.current.mixed_dense;
 				++m_uwp_graphics.current.dense_splits;
 				flush_command_queue();
 			}

@@ -19,8 +19,8 @@ namespace uwp_gameplay
 	inline constexpr unsigned series = 156 + uwp_continuity::size;
 	inline constexpr unsigned scheduling = series + 6 * 4;
 	inline constexpr unsigned scene = scheduling + uwp_pacing::measure_count;
-	using row = std::array<word, scene + 217>;
-	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 473);
+	using row = std::array<word, scene + 247>;
+	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 503);
 	inline constexpr unsigned compatible_width = 365;
 	static_assert(11 * compatible_width + 80 <= 4096); // Guaranteed fallback even with all uint32 at maximum width.
 
@@ -73,6 +73,7 @@ namespace uwp_gameplay
 		word tag_hits{}, tag_corrections{}, tag_correction_peak{}, repeat_blocks{}, repeat_peak{};
 		word front_active{}, center_active{}, stereo_difference{}, phrase_repeats{}, phrase_lag{};
 		word first_loops{}, other_loops{}, port_lag{}, queue_peak{}, shortened{};
+		std::array<word, 6> io{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -103,7 +104,7 @@ namespace uwp_gameplay
 			a.ring_rejected.load(), a.ring_holds.load(), a.callback_lock_misses.load(), a.engine_glitches.load(), a.engine_queries.load(), {},
 			a.tag_hits.load(), a.tag_corrections.load(), a.tag_correction_peak.exchange(0), a.repeat_blocks.load(), a.repeat_peak.exchange(0),
 			a.front_active.load(), a.center_active.load(), a.stereo_difference.load(), a.phrase_repeats.load(), a.phrase_lag.exchange(0),
-			a.first_loops.load(), a.other_loops.load(), a.port_lag.exchange(0), a.queue_peak.exchange(0), uwp_continuity::totals.shortened.load()};
+			a.first_loops.load(), a.other_loops.load(), a.port_lag.exchange(0), a.queue_peak.exchange(0), uwp_continuity::totals.shortened.load(), uwp_pacing::take_io_sample()};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -168,6 +169,8 @@ namespace uwp_gameplay
 			dst[462] = narrow(delta(uwp_audio::totals.mixed_blocks.load(), last_mixed));
 			dst[463] = native_failure.load(std::memory_order_relaxed);
 			dst[464] = lifecycle.load(std::memory_order_relaxed) & 3u;
+			dst[498] = uwp_pacing::foreground_reads.load(std::memory_order_relaxed);
+			dst[499] = uwp_pacing::active_writes.load(std::memory_order_relaxed);
 		}
 
 		// Timings are aggregate correlations, never a claim about which sound played.
@@ -317,6 +320,14 @@ namespace uwp_gameplay
 			data[470] = std::max(data[470], narrow(g.bind_peak));
 			data[471] = std::max(data[471], narrow(g.program_peak));
 			data[472] += g.geometry_draws >= 8192 && us > 34'000;
+			for (unsigned i = 0; i < now.io.size(); ++i)
+			{
+				auto& field = data[489 + i];
+				field = (i == 2 || i == 4) ? std::max(field, now.io[i]) : narrow(wide{field} + now.io[i]);
+			}
+			data[500] = narrow(wide{data[500]} + g.fan_ranges);
+			data[501] = narrow(wide{data[501]} + g.dense_deferrals);
+			data[502] += g.mixed_dense;
 			data[416] += g.stream_splits;
 			data[417] += g.early_dense;
 			if (us > 50'000)
@@ -434,6 +445,19 @@ namespace uwp_gameplay
 				data[39] += detail.longest_read >= 20'000;
 				data[40] += now.empty > prev.empty;
 				data[41] = narrow(data[41] + us - 50'000);
+				// Partition the excess once per delivered frame. These signals
+				// can overlap. A coincident read or upload does not prove cause.
+				const auto half = (us + 1) / 2;
+				const auto& g = now.rsx.graphics;
+				const bool starved = fifo + jump >= half;
+				const bool sync = semaphore >= half;
+				const bool display = fence >= half;
+				unsigned bucket = 487;
+				if (unsigned(starved) + unsigned(sync) + unsigned(display) > 1) bucket = 488;
+				else if (starved) bucket = detail.longest_read >= 20'000 ? 481 : 482;
+				else if (display) bucket = g.host_upload_bytes >= (3u << 20) ? 483 : g.geometry_draws >= 4096 ? 484 : 485;
+				else if (sync) bucket = 486;
+				data[bucket] = narrow(wide{data[bucket]} + us - 50'000);
 				data[49] += waits.longest >= (us + 1) / 2;
 				data[50] += waits.flip >= (us + 1) / 2;
 				data[51] += waits.service >= (us + 1) / 2;
@@ -443,6 +467,15 @@ namespace uwp_gameplay
 			if (us > data[6])
 			{
 				data[6] = narrow(us);
+				const auto& g = now.rsx.graphics;
+				data[473] = g.geometry_draws;
+				data[474] = g.host_upload_bytes;
+				data[475] = narrow(g.setup_us);
+				data[476] = narrow(g.texture_us);
+				data[477] = narrow(g.draw_us);
+				data[478] = g.dma_event_us;
+				data[479] = g.dma_submit_us;
+				data[480] = g.submits;
 				const auto& a = prev.rsx;
 				const auto& b = now.rsx;
 				data[9] = a.time ? narrow(delta(b.time, a.time)) : 0;
@@ -740,13 +773,14 @@ namespace uwp_gameplay
 
 		// Attach polling holes to this window only. Avoid overwriting a
 		// decisive long interruption with a smaller delay during recovery.
-		void monitor_gap(const std::array<word, 10>& gap)
+		void monitor_gap(const std::array<word, 13>& gap)
 		{
 			if (!gap[0]) return;
 			std::lock_guard guard(lock);
 			if (started && gap[0] > current.data[387])
 			{
-				std::copy(gap.begin(), gap.end(), current.data.begin() + 387);
+				std::copy_n(gap.begin(), 10, current.data.begin() + 387);
+				std::copy_n(gap.begin() + 10, 3, current.data.begin() + 495);
 				current.capture(current.data);
 			}
 		}

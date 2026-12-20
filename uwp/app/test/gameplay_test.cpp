@@ -418,6 +418,32 @@ int main()
 	more.add(60'000, 0, 0, extra, extra);
 	assert(more.data[103] == 1);
 	assert(more.data[108] == 2 && more.data[109] == 2 && more.data[110] == 3 && more.data[115] == 24);
+	// The excess belongs to one bucket even when two queues waited together.
+	{
+		window losses;
+		for (unsigned i = 0; i < 8; ++i)
+		{
+			counters v{};
+			auto& d = v.rsx.detail;
+			auto& g = v.rsx.graphics;
+			if (i < 2 || i == 7) d.fifo = 20'000, d.jump = 11'000;
+			if (!i) d.longest_read = 20'000;
+			if (i == 5) d.semaphore = 31'000;
+			if (i == 2 || i == 7) g.host_upload_bytes = 3u << 20;
+			if (i == 2 || i == 3 || i == 7) g.geometry_draws = 4096;
+			g.setup_us = i; g.texture_us = 100 + i; g.draw_us = 200 + i;
+			g.dma_event_us = 300 + i; g.dma_submit_us = 400 + i; g.submits = i;
+			g.fan_ranges = 2; g.dense_deferrals = 3; g.mixed_dense = 1; g.dense_splits = 1;
+			v.io = {3, 2, 25'000 + i, 4, 1000 - i, 1};
+			losses.add(60'000 + i, (i >= 2 && i <= 4) || i == 7 ? 31'000 : 0, 0, {}, v);
+			assert(losses.data[481+i] == 10'000+i);
+		}
+		const auto& d = losses.data;
+		assert(d[41] == 80'028 && d[473] == 4096 && d[474] == (3u << 20));
+		assert(d[475] == 7 && d[476] == 107 && d[477] == 207 && d[478] == 307 && d[479] == 407 && d[480] == 7);
+		assert(d[489] == 24 && d[490] == 16 && d[491] == 25007 && d[492] == 32 && d[493] == 1000 && d[494] == 8);
+		assert(d[500] == 16 && d[501] == 24 && d[502] == 8);
+	}
 	window stalls;
 	uwp_timing::window screen;
 	for (const auto& [gap, fence] : {std::pair{266'675, 266'168}, {50'000, 50'000},
@@ -623,7 +649,7 @@ int main()
 		now.loading.now = 1120;
 		tail.frame(80'000, 1000, 0, now, 720);
 		uwp_diagnostics::render(uwp_diagnostics::render_phase::upload, 512, 13000);
-		tail.monitor_gap({20'000,19'995,0,0,0,0,0,0,4,31});
+		tail.monitor_gap({20'000,19'995,0,0,0,0,0,0,4,31,123,44,9});
 		uwp_diagnostics::render(uwp_diagnostics::render_phase::returned, 4, 0);
 		tail.monitor_gap({2'000,0,0,0,0,0,0,0,1,0});
 		assert(!tail.checkpoint());
@@ -637,10 +663,11 @@ int main()
 		assert(saved[387] == 20000 && saved[395] == 4 && saved[396] == 31);
 		assert(saved[418] == 3 && saved[419] == 2 && saved[420] == 501 && saved[421] == 1 && saved[422] == 91234);
 		assert(saved[400] == 8 && saved[401] == 187);
+		assert(saved[495] == 123 && saved[496] == 44 && saved[497] == 9);
 		assert(saved[397] == 15 && saved[398] == 4 && saved[399] == 14);
 		auto encode_short = [&](row r) { return encode_gameplay(id, "0.1.35.99", r); };
 		assert(valid(encode_short(saved)));
-		for (const auto& [key,value] : {std::pair{29, 2}, {378, 1}, {379, 32}, {381, 3}, {382, 2}, {385, 2}, {386, 2}, {395, 8}, {396, 32}, {401, 376}, {416, 1}, {417, 1}, {420, 751}, {421, 2}, {423, 1}, {426, 2}, {433, 3}, {440, 6}, {441, 17}, {455, 16}, {463, 8}, {464, 4}, {465, 1}, {466, 1}, {467, 3}, {470, 1}, {472, 3}})
+		for (const auto& [key,value] : {std::pair{29, 2}, {378, 1}, {379, 32}, {381, 3}, {382, 2}, {385, 2}, {386, 2}, {395, 8}, {396, 32}, {401, 376}, {416, 1}, {417, 1}, {420, 751}, {421, 2}, {423, 1}, {426, 2}, {433, 3}, {440, 6}, {441, 17}, {455, 16}, {463, 8}, {464, 4}, {465, 1}, {466, 1}, {467, 3}, {470, 1}, {472, 3}, {481, 1}, {502, 1}})
 		{
 			auto invalid = saved;
 			invalid[key] = value;
@@ -660,7 +687,7 @@ int main()
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
 	assert(sync[317] == 2 && !sync[319]);
-	for (unsigned trailing : {8, 32, 31, 37, 5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
+	for (unsigned trailing : {30, 8, 32, 31, 37, 5, 40, 32, 32, 12, 88, 16, 8, 8, 8, 8, 4, 8, 4, 14, 18, 18, 12})
 	{
 		for (unsigned i = 0; i < trailing; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy) && !valid(legacy + ",1") && !valid(legacy.substr(0, legacy.rfind(','))));

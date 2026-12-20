@@ -1547,6 +1547,7 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 
 #ifdef RPCS3_UWP
 	const u64 io_start = get_system_time();
+	uwp_pacing::read_activity reading;
 #endif
 	if (nbytes >= 0x100000 && file->type != lv2_file_type::regular)
 	{
@@ -1571,7 +1572,7 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 	const u64 read_offset = read_start != umax ? file->file.pos() : 0;
 	const u64 read_bytes = file->op_read(buf, nbytes);
 #ifdef RPCS3_UWP
-	uwp_pacing::record_read(get_system_time() - io_start);
+	reading.complete(get_system_time() - io_start);
 #endif
 	const bool failure = !read_bytes && file->file.pos() < file->file.size();
 
@@ -2539,6 +2540,7 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 
 #ifdef RPCS3_UWP
 		const u64 io_start = op == 0x8000000a ? get_system_time() : 0;
+		uwp_pacing::read_activity reading(op == 0x8000000a && arg->size != 0);
 #endif
 		if (op == 0x8000000a && file->type != lv2_file_type::regular && arg->size >= 0x100000)
 		{
@@ -2589,7 +2591,7 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 			? file->op_read(arg->buf, arg->size, op_pos)
 			: file->op_write(arg->buf, arg->size);
 #ifdef RPCS3_UWP
-		if (io_start) uwp_pacing::record_read(get_system_time() - io_start);
+		if (op == 0x8000000a) reading.complete(get_system_time() - io_start);
 #endif
 
 		arg->out_size = done_size;

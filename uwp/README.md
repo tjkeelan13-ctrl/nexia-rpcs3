@@ -1191,3 +1191,12 @@ For a console comparison, revisit the pod after the first load, then quit the ga
 - An initial mixed scene can submit 8 MiB of fresh uploads after 256 draws at an eligible boundary. Small useful batches can start earlier while the guest waits for a signal. The signal is still required.
 - Large, already late scenes can submit a third geometry batch under the existing safety checks. The inbox counts these submissions and samples graphics binding and program setup costs. No title checks, resolution changes or frame cap changes.
 - Test level entrances and speech in LittleBigPlanet, the post-tutorial transition in LittleBigPlanet 2, and the first streets and Quit in inFamous. If Xbox returns to the dashboard, relaunch once to recover any pending reports.
+
+## Xbox beta 1.4.0.3
+
+- Install over 1.4.0.2. Keep your profiles, pairing, caches and default graphics settings.
+- Correct index counts for native triangle fans with several ranges. Close each separate line loop inside the uploaded buffer and keep polygon boundaries intact when a restart marker splits a range.
+- Let background pipeline cache saves yield to game reads between chunks. The requested delay is capped at one second per snapshot and stops on Quit. Final saves skip this delay.
+- In dense scenes, allow a safe geometry submission while a pending upload waits for the render pass to close. Space out small follow-up submissions when there is no fresh upload.
+- Paired reports now split the time above 50 ms per frame by the dominant wait, record the workload on the longest frame and check whether file reads overlap cache writes. Source checkpoints distinguish index binding, individual draw paths and the display copy. Restore delayed Quit reports and separate recovered errors by launch.
+- Test decorations and a longer level in LittleBigPlanet, the wooden ride through the tutorial transition in LittleBigPlanet 2, then the first streets and Quit in inFamous. If the Xbox returns to the dashboard, reopen Nexia once to send the recovered report.

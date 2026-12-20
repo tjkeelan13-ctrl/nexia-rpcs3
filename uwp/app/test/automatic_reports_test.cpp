@@ -34,11 +34,15 @@ int main(int argc, char**)
 		after.retries += 3200;
 		after.sent += 20;
 		after.completed += 5;
+		after.geometry += 1100;
+		after.reads += 4;
+		after.chunks += 10;
 		auto moving = stopped_at;
 		moving.main = 439997;
 		const auto audio = after.difference(before, moving);
 		assert(audio[2] == 20'000'000 && audio[3] == 600 && audio[4] == 3750);
 		assert(audio[5] == 3200 && audio[6] == 20 && audio[7] == 5 && audio[9] == 29);
+		assert(audio[10] == 1100 && audio[11] == 4 && audio[12] == 10);
 		after.transitions++;
 		assert(!after.difference(before, moving)[0]);
 		assert(!before.difference(after, stopped_at)[0]);
@@ -79,11 +83,27 @@ int main(int argc, char**)
 		o.waits = n == 3 ? 4 : 0;
 		o.optimized += 2;
 		o.output = n;
+		if (n == 20)
+		{
+			o.saver = 6;
+			shutdown_step = exit_step::joining;
+		}
 		uwp_spu::live_active = n == 2 ? 3 : 0;
 		const auto row = a.tick(o, n == 61 ? 28 : 27, false, 0);
 		const auto stage = n == 6 ? 1 : n == 20 ? 2 : n == 60 ? 3 : n == 61 ? 4 : 0;
 		if (!stage) { assert(row.empty()); continue; }
-		const auto data = encode(id, version, row, format::gap_v1);
+		const auto data = encode(id, n == 20 ? "1.4.0.3" : version, row, format::gap_v1);
+		if (n == 20)
+		{
+			shutdown_step = exit_step::running;
+			o.saver = 0;
+			const auto pos = row.find(",86,", gap_fields.size());
+			assert(pos != std::string::npos);
+			auto invalid = row;
+			invalid.replace(pos + 1, 2, "240");
+			assert(!numeric_valid(invalid, format::gap_v1));
+			if (argc > 2) std::printf("%s", data.c_str());
+		}
 		assert(!data.empty() && valid(data, &kind) && kind == format::gap_v1);
 		assert(!uwp_trace_upload::valid(data + row.substr(gap_fields.size())));
 		const auto prefix = std::to_string(a.session) + "," + std::to_string(stage) + "," + std::to_string(n * 500) + ",1,";

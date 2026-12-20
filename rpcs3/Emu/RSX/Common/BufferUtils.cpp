@@ -567,6 +567,8 @@ namespace
 	std::tuple<T, T, u32> expand_indexed_triangle_fan(std::span<to_be_t<const T>> src, std::span<T> dst, bool is_primitive_restart_enabled, u32 primitive_restart_index)
 	{
 		const T invalid_index = index_limit<T>();
+		if (src.size() < 3)
+			return {invalid_index, 0, 0};
 
 		T min_index = invalid_index;
 		T max_index = 0;
@@ -859,10 +861,10 @@ u32 get_index_count(rsx::primitive_type draw_mode, u32 initial_index_count)
 	switch (draw_mode)
 	{
 	case rsx::primitive_type::line_loop:
-		return initial_index_count + 1;
+		return initial_index_count ? initial_index_count + 1 : 0;
 	case rsx::primitive_type::polygon:
 	case rsx::primitive_type::triangle_fan:
-		return (initial_index_count - 2) * 3;
+		return initial_index_count >= 3 ? (initial_index_count - 2) * 3 : 0;
 	case rsx::primitive_type::quads:
 		return (6 * initial_index_count) / 4;
 	default:
@@ -886,11 +888,15 @@ void write_index_array_for_non_indexed_non_native_primitive_to_buffer(char* dst,
 	switch (draw_mode)
 	{
 	case rsx::primitive_type::line_loop:
+		if (!count)
+			return;
 		iota32(typedDst, count);
 		typedDst[count] = 0;
 		return;
 	case rsx::primitive_type::triangle_fan:
 	case rsx::primitive_type::polygon:
+		if (count < 3)
+			return;
 		for (unsigned i = 0; i < (count - 2); i++)
 		{
 			typedDst[3 * i] = 0;
@@ -941,10 +947,13 @@ namespace
 		{
 		case rsx::primitive_type::line_loop:
 		{
-			const auto &returnvalue = upload_untouched<T>(src, dst, draw_mode, restart_index_enabled, restart_index);
-			const auto index_count = dst.size_bytes() / sizeof(T);
-			dst[index_count] = src[0];
-			return returnvalue;
+			if (src.empty() || dst.size() <= src.size())
+				return {index_limit<T>(), 0, 0};
+
+			const auto [min_index, max_index, count] = upload_untouched<T>(src, dst, draw_mode, restart_index_enabled, restart_index);
+			// The closing index follows the uploaded indices, even in an oversized view.
+			dst[count] = dst[0];
+			return {min_index, max_index, count + 1};
 		}
 		case rsx::primitive_type::polygon:
 		case rsx::primitive_type::triangle_fan:

@@ -5,6 +5,10 @@
 #include "vkutils/buffer_object.h"
 
 #include <span>
+#ifdef RPCS3_UWP
+#include "util/to_endian.hpp"
+#include <cstring>
+#endif
 
 #include "Emu/RSX/NV47/HW/context_accessors.define.h"
 
@@ -64,12 +68,33 @@ namespace
 		vk::data_heap& m_index_buffer_ring_info)
 	{
 		u32 index_count = get_index_count(clause.primitive, vertex_count);
+#ifdef RPCS3_UWP
+		if (!index_count)
+			return {};
+		const bool loop = clause.primitive == rsx::primitive_type::line_loop;
+		const bool separate = (loop || clause.primitive == rsx::primitive_type::polygon) &&
+			!clause.is_trivial_instanced_draw && !clause.is_single_draw();
+		if (separate && loop)
+			index_count = vertex_count + ::size32(clause.get_subranges());
+#endif
 		u32 upload_size = index_count * sizeof(u32);
 
 		VkDeviceSize offset_in_index_buffer = m_index_buffer_ring_info.alloc<256>(upload_size);
 		void* buf = m_index_buffer_ring_info.map(offset_in_index_buffer, upload_size);
 
-		g_fxo->get<rsx::dma_manager>().emulate_as_indexed(buf, clause.primitive, vertex_count);
+#ifdef RPCS3_UWP
+		if (separate)
+		{
+			// Array draws also become indexed for these two topologies.
+			std::vector<u32> counts;
+			index_count = uwp_draw::expand_index_ranges(std::span(static_cast<u32*>(buf), index_count),
+				vertex_count, [](u32 i) { return i; }, clause.get_subranges(), loop, false, 0, counts).written;
+		}
+		else
+#endif
+		{
+			g_fxo->get<rsx::dma_manager>().emulate_as_indexed(buf, clause.primitive, vertex_count);
+		}
 
 		m_index_buffer_ring_info.unmap();
 		return std::make_tuple(
@@ -132,8 +157,35 @@ namespace
 			u32 type_size = get_index_type_size(index_type);
 
 			u32 index_count = REGS(m_ctx)->current_draw_clause.get_elements_count();
+#ifdef RPCS3_UWP
+			const auto& clause = REGS(m_ctx)->current_draw_clause;
+			const bool loop = primitive == rsx::primitive_type::line_loop;
+			const rsx::draw_range_t single{0, 0, index_count};
+			std::span<const rsx::draw_range_t> ranges;
+			if (loop || primitive == rsx::primitive_type::polygon)
+			{
+				if (!clause.is_trivial_instanced_draw && !clause.is_single_draw())
+				{
+					const auto& parts = clause.get_subranges();
+					ranges = {parts.data(), parts.size()};
+				}
+				else if (loop && input_assembly.restart_index_enabled)
+				{
+					ranges = {&single, 1};
+				}
+			}
+			// A loop may require one closure per input index. Independent
+			// polygons never exceed the triangle count of a single large fan.
+			if (loop && !ranges.empty())
+				index_count *= 2;
+			else
+#endif
 			if (primitives_emulated)
 				index_count = get_index_count(primitive, index_count);
+#ifdef RPCS3_UWP
+			if (!index_count)
+				return {prims, false, 0, 0, 0, 0, {}};
+#endif
 			u32 upload_size = index_count * type_size;
 
 			if (emulate_restart) upload_size *= 2;
@@ -157,13 +209,38 @@ namespace
 			* Upload index (and expands it if primitive type is not natively supported).
 			*/
 			u32 min_index, max_index;
-			std::tie(min_index, max_index, index_count) = write_index_array_data_to_buffer(
-				dst,
-				command.raw_index_buffer, index_type,
-				REGS(m_ctx)->current_draw_clause.primitive,
-				input_assembly.restart_index_enabled,
-				input_assembly.restart_index,
-				[](auto prim) { return !vk::is_primitive_native(prim); });
+#ifdef RPCS3_UWP
+			if (!ranges.empty())
+			{
+				const auto expand = [&]<typename T>()
+				{
+					const std::span<const std::byte> src = command.raw_index_buffer;
+					const std::span<T> out{reinterpret_cast<T*>(dst.data()), dst.size_bytes() / sizeof(T)};
+					const auto read = [&](u32 i) -> T
+					{
+						be_t<T> input;
+						std::memcpy(&input, src.data() + std::size_t{i} * sizeof(T), sizeof(T));
+						return input;
+					};
+					return uwp_draw::expand_index_ranges(out, src.size_bytes() / sizeof(T), read,
+						ranges, loop, input_assembly.restart_index_enabled, input_assembly.restart_index, uwp_index_counts);
+				};
+				const auto result = index_type == rsx::index_array_type::u16 ? expand.operator()<u16>() : expand.operator()<u32>();
+				min_index = result.minimum;
+				max_index = result.maximum;
+				index_count = result.written;
+			}
+			else
+#endif
+			{
+				std::tie(min_index, max_index, index_count) = write_index_array_data_to_buffer(
+					dst,
+					command.raw_index_buffer, index_type,
+					REGS(m_ctx)->current_draw_clause.primitive,
+					input_assembly.restart_index_enabled,
+					input_assembly.restart_index,
+					[](auto prim) { return !vk::is_primitive_native(prim); });
+			}
 
 			if (min_index > max_index ||
 				(min_index == max_index && primitive != rsx::primitive_type::points))
@@ -213,6 +290,9 @@ namespace
 			return{ prims, false, 0, vertex_count - 1, index_count, 0, index_info };
 		}
 
+#ifdef RPCS3_UWP
+		std::vector<u32> uwp_index_counts{};
+#endif
 	private:
 		rsx::context* m_ctx;
 		vk::data_heap& m_index_buffer_ring_info;
@@ -380,5 +460,9 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 			index_base,                                   // Index of vertex at data location 0
 			result.vertex_index_offset,                   // Index offset
 			persistent_range_base, volatile_range_base,   // Binding range
-			result.index_info };                          // Index buffer info
+			result.index_info,                            // Index buffer info
+#ifdef RPCS3_UWP
+			std::move(visitor.uwp_index_counts),
+#endif
+	};
 }

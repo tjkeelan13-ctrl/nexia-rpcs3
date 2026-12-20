@@ -153,10 +153,30 @@ namespace vk
 		return true;
 	}
 
-	static bool uwp_commit_pipeline_cache(cache_save_state& session, const std::vector<u8>& data, bool local, u64& wrote)
+	static bool uwp_commit_pipeline_cache(cache_save_state& session, const std::vector<u8>& data, bool local, u64& wrote,
+		uwp_pacing::cache_write_budget* pacing = nullptr)
 	{
 		const auto& path = local ? session.local : session.path;
 		if (path.empty() || session.superseded.load()) return false;
+		// The snapshot has already released session.capture. Give reads
+		// already in flight priority before taking the quota lock or opening
+		// the scratch file. Recheck between chunks for new arrivals.
+		const auto yield_to_reads = [&]
+		{
+			if (!pacing) return;
+			pacing->yield_to_reads([&]
+			{
+				return !session.superseded.load(std::memory_order_relaxed) &&
+					thread_ctrl::state() != thread_state::aborting &&
+					uwp_diagnostics::shutdown_step.load(std::memory_order_relaxed) == uwp_diagnostics::exit_step::running;
+			}, [](u32 delay)
+			{
+				uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 84, __LINE__ + 1);
+				thread_ctrl::wait_for(delay);
+			});
+		};
+		yield_to_reads();
+		if (session.superseded.load(std::memory_order_relaxed)) return false;
 		std::unique_lock budget(g_local_cache_write, std::defer_lock);
 		if (local)
 		{
@@ -176,13 +196,17 @@ namespace vk
 		fs::file file{tmp, fs::rewrite + fs::lock};
 		if (!file) return false;
 		session.set_phase(uwp_saver_writing);
-		uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 54, __LINE__ + 1);
 		const bool written = driver_cache::write_snapshot(data.size(), [&](usz offset, usz size) -> usz
 		{
+			yield_to_reads();
+			if (session.superseded.load(std::memory_order_relaxed)) return 0;
 			DWORD bytes = 0;
-			if (!WriteFile(file.get_handle(), data.data() + offset, static_cast<DWORD>(size), &bytes, nullptr))
-				return 0;
-			return bytes;
+			const bool complete = uwp_pacing::write_cache_chunk([&]
+			{
+				uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 54, __LINE__ + 1);
+				return WriteFile(file.get_handle(), data.data() + offset, static_cast<DWORD>(size), &bytes, nullptr) && bytes == size;
+			}, [] { return get_system_time(); });
+			return complete ? bytes : 0;
 		}, [&] { return session.superseded.load(std::memory_order_relaxed); });
 		session.set_phase(uwp_saver_closing);
 		file.close();
@@ -249,10 +273,11 @@ namespace vk
 		std::vector<u8>{}.swap(session.baseline);
 		const auto checked = get_system_time();
 		u64 wrote = checked;
-		const bool local = uwp_commit_pipeline_cache(session, data, true, wrote);
+		uwp_pacing::cache_write_budget pacing;
+		const bool local = uwp_commit_pipeline_cache(session, data, true, wrote, background ? &pacing : nullptr);
 		// Retain the old destination for low space or unusually large caches.
 		// Only the detachable worker may write to it, never a synchronous stop.
-		if (local || (background && uwp_commit_pipeline_cache(session, data, false, wrote)))
+		if (local || (background && uwp_commit_pipeline_cache(session, data, false, wrote, &pacing)))
 		{
 			const auto& path = local ? session.local : session.path;
 			session.set_phase(uwp_saver_stat);

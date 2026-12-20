@@ -983,13 +983,20 @@ namespace rsx
 #ifdef RPCS3_UWP
 		g_uwp_on_rsx_thread = g_uwp_rsx_trace || g_uwp_perf_sink;
 		g_uwp_rsx_runs++;
-		g_uwp_rsx_where.release(u32{uwp_phase_fifo} << 16);
+		// An inactive sampler has no phase. Do not leave the initial FIFO
+		// marker looking like a live observation through an entire session.
+		g_uwp_rsx_where.release(g_uwp_on_rsx_thread ? (u32{uwp_phase_fifo} << 16) : 0u);
 
 		struct uwp_sampler
 		{
 			std::shared_ptr<atomic_t<bool>> stop = std::make_shared<atomic_t<bool>>(false);
 			std::thread thread;
-			~uwp_sampler() { stop->release(true); if (thread.joinable()) thread.join(); }
+			~uwp_sampler()
+			{
+				stop->release(true);
+				if (thread.joinable()) thread.join();
+				g_uwp_rsx_where.release(0u);
+			}
 		} uwp_sampler_obj;
 
 		if (const thread_base* self = thread_ctrl::get_current(); g_uwp_on_rsx_thread && self)
