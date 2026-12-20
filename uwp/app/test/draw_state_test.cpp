@@ -127,6 +127,10 @@ static void test_expansion()
 		}
 		return result;
 	};
+	const auto short_first = check({cut, 0, 1, 2}, {{0, 1}, {1, 3}}, false, false, {0, 1, 2}, {0, 3});
+	assert(short_first.minimum == 0 && short_first.maximum == 2);
+	const auto empty = check({4, 6, 8}, {{0, 2}, {2, 1}}, false, false, {}, {0, 0});
+	assert(empty.minimum > empty.maximum);
 	const auto pair = check({4, 6, 8, 2, 9, 3}, {{0, 3}, {3, 3}}, true, false,
 		{4, 6, 8, 4, 2, 9, 3, 2}, {4, 4});
 	assert(pair.minimum == 2 && pair.maximum == 9);

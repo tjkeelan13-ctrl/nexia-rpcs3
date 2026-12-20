@@ -77,6 +77,14 @@ namespace uwp_draw
 		bool loop, bool restart, std::uint32_t marker, std::vector<std::uint32_t>& counts)
 	{
 		expanded_indices result;
+		// Incomplete polygons generate no indices and must not widen
+		// the vertex upload span of the next independent polygon.
+		const auto emit = [&](T index)
+		{
+			if (index < result.minimum) result.minimum = index;
+			if (index > result.maximum) result.maximum = index;
+			dst[result.written++] = index;
+		};
 		counts.clear();
 		counts.reserve(ranges.size());
 		for (const auto& range : ranges)
@@ -102,20 +110,18 @@ namespace uwp_draw
 					continue;
 				}
 
-				if (index < result.minimum) result.minimum = index;
-				if (index > result.maximum) result.maximum = index;
 				if (!run) anchor = index;
 				if (loop)
 				{
 					if (result.written == dst.size()) return {};
-					dst[result.written++] = index;
+					emit(index);
 				}
 				else if (run >= 2)
 				{
 					if (dst.size() - result.written < 3) return {};
-					dst[result.written++] = anchor;
-					dst[result.written++] = previous;
-					dst[result.written++] = index;
+					emit(anchor);
+					emit(previous);
+					emit(index);
 				}
 				previous = index;
 				++run;
