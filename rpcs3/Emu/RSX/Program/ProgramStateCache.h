@@ -20,6 +20,7 @@
 #include "uwp/app/uwp_scene_prediction.h"
 #include "uwp/app/uwp_fragment_constants.h"
 #include <algorithm>
+#include <unordered_set>
 #include <vector>
 #endif
 
@@ -246,6 +247,20 @@ protected:
 	// Node addresses survive unordered_map rehash. Pending nodes are
 	// excluded from eviction and are removed here on publication.
 	std::unordered_map<const pipeline_storage_type*, uwp_work::demand> m_pending_draws;
+	// A completed failure is neither a pending job nor a resident pipeline.
+	// Use full key equality, never the scene hint. Reset with this renderer.
+	std::unordered_set<pipeline_key, pipeline_key_hash, pipeline_key_compare> m_rejected_draws;
+	bool m_last_draw_rejected{}; // Only the RSX demand lookup writes this flag.
+
+	void reject_draw(const pipeline_key& key)
+	{
+		std::lock_guard lock(m_pipeline_mutex);
+		const auto it = m_storage.find(key);
+		if (it == m_storage.end() || it->second) return;
+		m_pending_draws.erase(&it->second);
+		m_rejected_draws.insert(key);
+		m_storage.erase(it);
+	}
 #endif
 	bool m_cache_miss_flag = false; // Set if last lookup did not find any usable cached programs
 
@@ -431,10 +446,11 @@ public:
 		};
 #endif
 		// Parallel preload lookups have no HUD and must not write the render thread's flag.
-		const auto set_miss = [&](bool missed)
+		const auto set_miss = [&](bool missed, [[maybe_unused]] bool rejected = false)
 		{
 #ifdef RPCS3_UWP
 			if (!allow_notification) return;
+			m_last_draw_rejected = rejected;
 #endif
 			m_cache_miss_flag = missed;
 		};
@@ -455,6 +471,13 @@ public:
 #endif
 				return { I->second.get(), &vertex_program, &fragment_program };
 			}
+#ifdef RPCS3_UWP
+			if (m_rejected_draws.contains(key))
+			{
+				set_miss(false, true);
+				return { nullptr, &vertex_program, &fragment_program };
+			}
+#endif
 		}
 
 		{
@@ -471,6 +494,11 @@ public:
 			}
 
 #ifdef RPCS3_UWP
+			if (m_rejected_draws.contains(key))
+			{
+				set_miss(false, true);
+				return { nullptr, &vertex_program, &fragment_program };
+			}
 			if (m_plan.enabled)
 			{
 				// Only on insertion, never hash guest code per draw. A hint
@@ -549,6 +577,9 @@ public:
 			{
 				if (!pipeline)
 				{
+#ifdef RPCS3_UWP
+					reject_draw(key);
+#endif
 					return nullptr;
 				}
 
@@ -596,6 +627,9 @@ public:
 			{
 				if (!pipeline)
 				{
+#ifdef RPCS3_UWP
+					reject_draw(key);
+#endif
 					return nullptr;
 				}
 
@@ -625,6 +659,10 @@ public:
 #endif
 			std::forward<Args>(args)...);   // Other arguments
 
+#ifdef RPCS3_UWP
+		// An async submission returns null before its callback, even on success.
+		if (!compile_async && !result) set_miss(false, true);
+#endif
 		return { result, &vertex_program, &fragment_program };
 	}
 
@@ -654,6 +692,7 @@ public:
 
 #ifdef RPCS3_UWP
 	uwp_shader::scene_plan& predictions() { return m_plan; }
+	bool last_draw_rejected() const { return m_last_draw_rejected; }
 
 	// Called on a game flip. A prediction NEVER reserves a null cache slot.
 	// Even a synchronous producer racing this compile must be able to build
@@ -672,7 +711,8 @@ public:
 			token = m_plan.next([&](u64 id)
 			{
 				auto it = m_recipes.find(id);
-				if (it == m_recipes.end() || m_storage.contains(it->second.key)) return false;
+				if (it == m_recipes.end() || m_storage.contains(it->second.key) ||
+					m_rejected_draws.contains(it->second.key)) return false;
 				recipe = &it->second;
 				return true;
 			});
@@ -688,9 +728,18 @@ public:
 		++m_plan.scheduled;
 		auto complete = [this, token, key = recipe->key, job, limit](pipeline_storage_type& result) -> pipeline_type*
 		{
-			if (!result || !job->speculative) return nullptr;
+			if (!job->speculative) return nullptr;
 			std::lock_guard lock(m_pipeline_mutex);
-			if (m_storage.size() >= limit || m_storage.contains(key)) return nullptr;
+			// A cancelled prediction has no callback. If demand superseded
+			// one already running, only that demand owns publication.
+			if (job->superseded.load(std::memory_order_acquire) || m_storage.contains(key) ||
+				m_rejected_draws.contains(key)) return nullptr;
+			if (!result)
+			{
+				m_rejected_draws.insert(key);
+				return nullptr;
+			}
+			if (m_storage.size() >= limit) return nullptr;
 			if (auto it = m_recipes.find(token); it != m_recipes.end()) it->second.deferred = false;
 			result->uwp_hint = token;
 			result->uwp_predicted = true;
@@ -746,6 +795,8 @@ public:
 		m_storage.clear();
 #ifdef RPCS3_UWP
 		m_pending_draws.clear();
+		m_rejected_draws.clear();
+		m_last_draw_rejected = false;
 		m_expiry = {};
 		m_recipes.clear();
 		m_prediction.reset();

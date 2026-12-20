@@ -447,6 +447,38 @@ namespace uwp_log_upload
 		return result;
 	}
 
+	// Only inspect bytes written during this one Vulkan call. A variant
+	// failure, conflicting HRESULT or incomplete probe is inconclusive.
+	// Nothing here requests a second PSO or changes the shader.
+	inline bool rejected_pixel_stage(std::string_view interval)
+	{
+		bool rejected = false, without_pixel = false;
+		while (!interval.empty())
+		{
+			const auto end = interval.find('\n');
+			if (end == interval.npos) return false;
+			auto line = interval.substr(0, end);
+			interval.remove_prefix(end + 1);
+			if (line.ends_with('\r')) line.remove_suffix(1);
+			detail::take(line, "MESA: ");
+			detail::take(line, "error: ");
+			if (!detail::take(line, "dzn: ")) continue;
+			if (line.starts_with("CreatePipelineState ") || line.find(" failed: 0x") != line.npos)
+			{
+				if (rejected || line != "CreatePipelineState for a graphics pipeline failed: 0x80070057")
+					return false;
+				rejected = true;
+			}
+			else if (line.starts_with("  retry with "))
+			{
+				if (!rejected) return false;
+				if (line == "  retry with no pixel shader: 0x00000000") without_pixel = true;
+				if (!line.ends_with(": 0x80070057") && !line.ends_with(": 0x00000000")) return false;
+			}
+		}
+		return rejected && without_pixel;
+	}
+
 	// Parse a bounded, current-session tail on the upload worker only. Older
 	// observations are aggregated per type. Preserve 60 recent one-second
 	// bins so a burst of shader compiles remains visible around a timed test.

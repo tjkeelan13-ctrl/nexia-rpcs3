@@ -1217,7 +1217,7 @@ namespace
 
 			// Mesa's own messages (shader compiler, D3D12 failures) go to stderr; keep them in LocalState.
 			if (FILE* f = std::freopen((g_local_dir + "mesa.log").c_str(), "w", stderr))
-				std::setvbuf(f, nullptr, _IONBF, 0);
+				uwp_diagnostics::redirected_mesa = std::setvbuf(f, nullptr, _IONBF, 0) == 0;
 			_putenv_s("MESA_LOG_LEVEL", "info");
 			// D3D12 debug layer for Dozen only on request (LocalState/d3d12_debug). On the Xbox it is
 			// only partly present and runs since it was enabled by default (builds 12-18) hit heap corruption.

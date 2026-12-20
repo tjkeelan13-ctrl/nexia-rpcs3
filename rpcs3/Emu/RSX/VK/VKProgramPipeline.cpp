@@ -3,6 +3,7 @@
 #include "uwp/app/uwp_compile_work.h"
 #include "uwp/app/uwp_diagnostics.h"
 #include <mutex>
+#include <cstdio>
 #endif
 #include "VKProgramPipeline.h"
 #include "VKResourceManager.h"
@@ -260,6 +261,13 @@ namespace vk
 #endif
 					return false;
 				}
+#ifdef RPCS3_UWP
+				// Hash the module actually submitted, including restored words.
+				// One digest per module, never per draw. No identity leaves the app.
+				if (type == glsl_vertex_program || type == glsl_fragment_program)
+					m_stage_identified = uwp_shader::shader_digest(
+						std::string_view(reinterpret_cast<const char*>(info.pCode), info.codeSize), m_stage_id);
+#endif
 				m_handle = module;
 				return true;
 			};
@@ -338,6 +346,7 @@ namespace vk
 			m_compiled.clear();
 #ifdef RPCS3_UWP
 			m_cached_words.reset();
+			m_stage_identified = false;
 #endif
 
 			if (m_handle)
@@ -416,7 +425,7 @@ namespace vk
 			return *this;
 		}
 
-		program& program::link(VkPipelineCache pipeline_cache, bool separate_objects)
+		program& program::link(VkPipelineCache pipeline_cache, bool separate_objects, [[maybe_unused]] bool guest_strip)
 		{
 			auto p_graphics_info = std::get_if<VkGraphicsPipelineCreateInfo>(&m_info);
 			auto p_compute_info = !p_graphics_info ? std::get_if<VkComputePipelineCreateInfo>(&m_info) : nullptr;
@@ -503,6 +512,10 @@ namespace vk
 				VkGraphicsPipelineCreateInfo create_info = *p_graphics_info;
 				create_info.layout = m_pipeline_layout;
 #ifdef RPCS3_UWP
+				// Scope the driver evidence to this exact call. Dozen maps any
+				// direct PSO rejection to host OOM. Never infer it from a previous
+				// session, generic memory headroom, or the VkResult alone.
+				const long start = guest_strip && uwp_diagnostics::redirected_mesa ? std::ftell(stderr) : -1L;
 				uwp_work::graphics_call driver_call;
 				constexpr unsigned call_line = __LINE__ + 1;
 				const auto result = vkCreateGraphicsPipelines(m_device, pipeline_cache, 1, &create_info, nullptr, &m_pipeline);
@@ -521,6 +534,15 @@ namespace vk
 						ms ? static_cast<unsigned>(ms->rasterizationSamples) : 0u, blends,
 						cs && cs->logicOpEnable, ds && ds->depthTestEnable, ds && ds->stencilTestEnable, ms && ms->alphaToCoverageEnable);
 					const auto failure = result == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : result;
+					if (start >= 0 && failure == VK_ERROR_OUT_OF_HOST_MEMORY && !m_pipeline &&
+						!vk::g_render_device->is_lost() && uwp_diagnostics::rejected_guest_strip(start, std::ftell(stderr)))
+					{
+						// Only the exact guest draw key is unavailable this session.
+						// The compiler never publishes this empty wrapper. Preserve
+						// first_vk_site for unexpected failures later in the game.
+						rsx_log.warning("UWP: Dozen rejected guest strip pixel stage (0x80070057, state 0x%x)", state);
+						return *this;
+					}
 					uwp_diagnostics::pipeline_failure(static_cast<int>(failure), call_line, state);
 					vk::die_with_error(failure, "vkCreateGraphicsPipelines");
 					return *this;

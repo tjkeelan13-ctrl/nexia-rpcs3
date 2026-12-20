@@ -7,16 +7,40 @@
 
 namespace uwp_shader
 {
-	// Old descriptors may carry triangle fans or the restart variant of
-	// a triangle strip. The Xbox uploader now expands fans and joins strips.
-	// Only choose a preload candidate here. A quad strip can still require
-	// restart and will look up its own exact key through the normal path.
+	// A saved restart strip may be a guest strip joined by the uploader
+	// or a quad strip which still needs restart. There is no guest primitive
+	// in that legacy record. Prepare both shaders but let the real draw
+	// choose its assembly. New exact non-restart records still preload.
 	template <typename Assembly, typename Topology>
-	constexpr void prepare_assembly(Assembly& input, Topology strip, Topology fan, Topology list)
+	constexpr bool prepare_assembly(Assembly& input, Topology strip, Topology fan, Topology list)
 	{
-		if (input.topology == fan) input.topology = list;
-		else if (input.topology != strip) return;
-		input.primitiveRestartEnable = 0;
+		if (input.topology == strip && input.primitiveRestartEnable) return false;
+		if (input.topology == fan)
+		{
+			input.topology = list;
+			input.primitiveRestartEnable = 0;
+		}
+		return true;
+	}
+
+	// In Mesa 26.2.5 dzn_graphics_pipeline_compile_shaders the array
+	// link_hashes[BLAKE3_KEY_LEN][2] uses a two-byte row for a neighboring
+	// shader. An otherwise identical stage can reuse DXIL linked for
+	// another partner. Mesa includes the full specialization data in the
+	// stage cache key. Map no constants, leaving shader execution unchanged.
+	// Both module objects outlive the synchronous driver call.
+	using stage_id = std::array<std::uint8_t, 32>;
+	template <typename Stage, typename Specialization>
+	bool pair_strip_stages(Stage (&stages)[2], Specialization (&info)[2],
+		const stage_id* vertex, const stage_id* fragment)
+	{
+		if (!vertex || !fragment || stages[0].pSpecializationInfo || stages[1].pSpecializationInfo)
+			return false;
+		info[0] = {0, nullptr, fragment->size(), fragment->data()};
+		info[1] = {0, nullptr, vertex->size(), vertex->data()};
+		stages[0].pSpecializationInfo = &info[0];
+		stages[1].pSpecializationInfo = &info[1];
+		return true;
 	}
 
 	// RPCS3 stores the VkFormat of the depth/stencil attachment in bits

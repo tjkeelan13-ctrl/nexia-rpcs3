@@ -273,7 +273,11 @@ namespace vk
 			VkShaderModule modules[2],
 			const std::vector<glsl::program_input>& vs_inputs,
 			const std::vector<glsl::program_input>& fs_inputs,
-			op_flags flags);
+			op_flags flags
+#ifdef RPCS3_UWP
+			, const glsl::shader* vertex = nullptr, const glsl::shader* fragment = nullptr
+#endif
+		);
 
 		std::unique_ptr<glsl::program> int_compile_graphics_pipe(
 			graphics_pipe_create_callback_t pipe_info_create_fn,

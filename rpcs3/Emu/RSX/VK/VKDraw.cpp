@@ -1640,7 +1640,7 @@ bool VKGSRender::end_draw()
 	{
 		// Program is not ready, skip drawing this
 #ifdef RPCS3_UWP
-		if (g_cfg.video.shadermode != shader_mode::async_recompiler)
+		if (g_cfg.video.shadermode != shader_mode::async_recompiler && !m_prog_buffer->last_draw_rejected())
 #endif
 			std::this_thread::yield();
 		// res()->surface_cache.on_write(); - breaks games for obvious reasons

@@ -1227,3 +1227,10 @@ Paired gameplay and incident reports identify LittleBigPlanet (1), LittleBigPlan
 - Gameplay startup reuses the validated PPU object when linking the same buffer. The private SPU cache can now hold 6,144 entries within the existing byte limit. SPU replay skips store analysis when no store can move or be removed.
 - Paired incident reports preserve the first Vulkan failure and the failed pipeline settings when available. The report can include a recognized Direct3D error from this launch. Driver text, shader data and addresses stay local. An earlier failure may be unrelated to a later fatal error.
 - Install over the existing beta. Keep the same settings, drive and caches. Try the same LittleBigPlanet decoration, the LittleBigPlanet 2 tutorial transition and video, a level entrance in LittleBigPlanet 3 and the same street in inFamous. Please compare the first and second visits. These changes still need console testing.
+
+## Xbox beta 1.4.0.7
+
+- Emergency startup fix for LittleBigPlanet and LittleBigPlanet 2. Both reports showed a rejected Direct3D pipeline during shader preload. The Xbox driver surfaced the failure as a Vulkan host memory error.
+- Nexia keeps both shaders from old restart strips and waits for an actual draw to select the right geometry. For triangle strips, both shader identities now participate in driver cache lookup. The first launch may take longer while the driver prepares these pairs. Existing save data, settings and caches stay in place.
+- If the driver still rejects a strip and its current diagnostics confirm an invalid pixel stage combination, Nexia isolates that exact pipeline for the renderer session. The affected effect may be missing. The app makes no second pipeline attempt. Other Vulkan failures keep their usual handling.
+- Update in place in Game mode. Check that both games reach their intro, then try a decoration in LittleBigPlanet and the tutorial transition in LittleBigPlanet 2.

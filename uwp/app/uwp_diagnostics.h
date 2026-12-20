@@ -379,6 +379,9 @@ namespace uwp_diagnostics
 		std::uint32_t pdone{}, ptotal{}, fdone{}, ftotal{}, used_mib{}, limit_mib{};
 	};
 
+	// Set once during bootstrap, before any renderer threads exist.
+	inline bool redirected_mesa = false;
+	bool rejected_guest_strip(long start, long end);
 	struct rotated_logs { bool core{}, mesa{}, heap{}; };
 	void initialize(std::string local, std::string config, rotated_logs rotated, progress (*probe)());
 	void begin(unsigned game = 0);

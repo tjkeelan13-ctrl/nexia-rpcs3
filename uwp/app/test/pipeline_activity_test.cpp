@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cassert>
+#include <cstring>
 #include <optional>
 #include <thread>
 
@@ -482,11 +483,70 @@ static void test_preload_variants()
 		{
 			const assembly disk{type, restart, 11};
 			auto warm = disk;
-			uwp_shader::prepare_assembly(warm, strip, fan, list);
+			const bool exact = uwp_shader::prepare_assembly(warm, strip, fan, list);
+			assert(exact == !(type == strip && restart));
 			assert(warm.topology == (type == fan ? list : type));
-			assert(warm.primitiveRestartEnable == (type == strip || type == fan ? 0 : restart));
-			assert(warm.flags == disk.flags && disk.primitiveRestartEnable == restart);
+			assert(warm.primitiveRestartEnable == (type == fan ? 0u : restart));
+			assert(warm.flags == disk.flags && disk.topology == type && disk.primitiveRestartEnable == restart);
+			assert(uwp_shader::prepare_assembly(warm, strip, fan, list) == exact);
+			assert(warm.flags == disk.flags);
 		}
+}
+
+static void test_strip_stage_identity()
+{
+	using namespace uwp_shader;
+	struct specialization
+	{
+		unsigned mapEntryCount{};
+		const void* pMapEntries{};
+		std::size_t dataSize{};
+		const void* pData{};
+	};
+	struct stage
+	{
+		const specialization* pSpecializationInfo{};
+	};
+	stage_id vertex{}, fragment{};
+	vertex.fill(0x3c);
+	fragment.fill(0x3c);
+	vertex.back() = 1;
+	fragment.back() = 2;
+	const specialization existing{1, &vertex, 1, vertex.data()};
+	// A rejected pair must not overwrite either stage or caller storage.
+	for (unsigned mask = 0; mask < 15; ++mask)
+	{
+		stage stages[2]{{mask & 1 ? nullptr : &existing}, {mask & 2 ? nullptr : &existing}};
+		specialization data[2]{existing, existing};
+		assert(!pair_strip_stages(stages, data, mask & 4 ? &vertex : nullptr, mask & 8 ? &fragment : nullptr));
+		for (unsigned i = 0; i < 2; ++i)
+		{
+			assert(stages[i].pSpecializationInfo == (mask & (1u << i) ? nullptr : &existing));
+			assert(data[i].mapEntryCount == 1 && data[i].pMapEntries == &vertex);
+			assert(data[i].dataSize == 1 && data[i].pData == vertex.data());
+		}
+	}
+
+	stage first[2]{}, second[2]{};
+	specialization first_data[2]{}, second_data[2]{};
+	assert(pair_strip_stages(first, first_data, &vertex, &fragment));
+	auto other = fragment;
+	other.back() = 3;
+	assert(pair_strip_stages(second, second_data, &vertex, &other));
+	// The first call's pointers must still refer to its own storage after
+	// another pair has been prepared with an almost identical fragment.
+	const auto verify = [](const stage& s, const specialization& info, const stage_id& opposite)
+	{
+		assert(s.pSpecializationInfo == &info);
+		assert(!info.mapEntryCount && !info.pMapEntries);
+		assert(info.dataSize == opposite.size() && info.pData == opposite.data());
+	};
+	verify(first[0], first_data[0], fragment);
+	verify(first[1], first_data[1], vertex);
+	verify(second[0], second_data[0], other);
+	verify(second[1], second_data[1], vertex);
+	assert(std::memcmp(first_data[0].pData, second_data[0].pData, first_data[0].dataSize) != 0);
+	assert(std::memcmp(first_data[1].pData, second_data[1].pData, first_data[1].dataSize) == 0);
 }
 
 static void test_sustained_burst()
@@ -589,6 +649,7 @@ int main()
 {
 	test_attachment_state();
 	test_preload_variants();
+	test_strip_stage_identity();
 	test_sustained_burst();
 	test_live_ages();
 	test_live_pressure();

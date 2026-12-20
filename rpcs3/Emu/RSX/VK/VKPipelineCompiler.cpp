@@ -541,7 +541,11 @@ namespace vk
 					return std::unique_ptr<glsl::program>{};
 				}
 #endif
-				return int_compile_graphics_pipe(job.graphics_data, job.graphics_modules, job.inputs, {}, job.flags);
+				return int_compile_graphics_pipe(job.graphics_data, job.graphics_modules, job.inputs, {}, job.flags
+#ifdef RPCS3_UWP
+					, job.deferred_shaders[0], job.deferred_shaders[1]
+#endif
+				);
 			}();
 			// Cache publication and file I/O always run at background priority.
 			job.callback_func(compiled);
@@ -647,7 +651,11 @@ namespace vk
 		VkShaderModule modules[2],
 		const std::vector<glsl::program_input>& vs_inputs,
 		const std::vector<glsl::program_input>& fs_inputs,
-		op_flags flags)
+		op_flags flags
+#ifdef RPCS3_UWP
+		, const glsl::shader* vertex, const glsl::shader* fragment
+#endif
+	)
 	{
 #ifdef RPCS3_UWP
 		// Includes precompiled module pairs and jobs queued before recovery.
@@ -764,11 +772,21 @@ namespace vk
 		info.basePipelineHandle = VK_NULL_HANDLE;
 		info.renderPass = vk::get_renderpass(*m_device, create_info.renderpass_key);
 
-		auto linked = int_compile_graphics_pipe(info, vs_inputs, fs_inputs, flags);
 #ifdef RPCS3_UWP
+		auto cache = m_pipeline_cache;
+		VkSpecializationInfo partners[2]{};
+		const bool guest_strip = (flags & SEPARATE_SHADER_OBJECTS) &&
+			create_info.state.ia.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+		if (guest_strip && !uwp_shader::pair_strip_stages(shader_stages, partners,
+			vertex ? vertex->stage_identity() : nullptr, fragment ? fragment->stage_identity() : nullptr))
+			cache = VK_NULL_HANDLE;
+		auto linked = std::make_unique<glsl::program>(*m_device, info, vs_inputs, fs_inputs);
+		linked->link(cache, flags & SEPARATE_SHADER_OBJECTS, guest_strip);
 		// CHECK_RESULT can schedule a renderer replacement and return.
 		// A non-null C++ wrapper does not imply a valid driver pipeline.
-		if (!linked || !linked->value() || m_device->is_lost()) return {};
+		if (!linked->value() || m_device->is_lost()) return {};
+#else
+		auto linked = int_compile_graphics_pipe(info, vs_inputs, fs_inputs, flags);
 #endif
 		return linked;
 	}
@@ -864,7 +882,7 @@ namespace vk
 		{
 			VkShaderModule modules[2]{};
 			if (!uwp_work::compile_draw_stages(*vs, *fs, modules)) return {};
-			return int_compile_graphics_pipe(create_info, modules, vs_inputs, fs_inputs, flags);
+			return int_compile_graphics_pipe(create_info, modules, vs_inputs, fs_inputs, flags, vs, fs);
 		}
 
 		glsl::shader* shaders[] = { vs, fs };

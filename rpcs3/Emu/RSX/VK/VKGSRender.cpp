@@ -2499,7 +2499,7 @@ bool VKGSRender::load_program()
 			uwp_rsx::inputs.producer.lookup(m_prog_buffer->check_cache_missed(),
 				m_program != nullptr, get_system_time() - input_start);
 		}
-		if (!m_program && shadermode == shader_mode::async_recompiler)
+		if (!m_program && !m_prog_buffer->last_draw_rejected() && shadermode == shader_mode::async_recompiler)
 		{
 			// Recheck every publication, even when the scene has already
 			// handed off several times waiting on the same compilation.
@@ -2534,7 +2534,13 @@ bool VKGSRender::load_program()
 		m_program = nullptr;
 	}
 
-	if (shadermode == shader_mode::async_with_interpreter || shadermode == shader_mode::interpreter_only)
+	// A rejected state cannot be repaired by submitting it to another
+	// compiler. Keep the normal interpreter path for work still pending.
+	if (shadermode == shader_mode::interpreter_only || (shadermode == shader_mode::async_with_interpreter
+#ifdef RPCS3_UWP
+		&& !m_prog_buffer->last_draw_rejected()
+#endif
+		))
 	{
 		const bool is_interpreter = !m_program;
 		const bool was_interpreter = m_shader_interpreter.is_interpreter(m_prev_program);

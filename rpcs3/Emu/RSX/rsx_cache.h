@@ -206,7 +206,13 @@ namespace rsx
 					// Select the startup variant on the decoded copy only. Compute
 					// the order hint and link from the same input assembly.
 					if constexpr (requires { m_storage.prepare_preload(std::get<0>(entry)); })
-						m_storage.prepare_preload(std::get<0>(entry));
+					{
+						if (!m_storage.prepare_preload(std::get<0>(entry)))
+						{
+							m_storage.preload_programs(nullptr, std::get<1>(entry), std::get<2>(entry));
+							continue;
+						}
+					}
 					if constexpr (requires { m_storage.scene_hint(std::get<1>(entry), std::get<2>(entry), std::get<0>(entry)); })
 					{
 						if (pos < hints.size() && tmp.mtime > 0)
@@ -424,6 +430,15 @@ namespace rsx
 
 			// Account for any invalid entries
 			entry_count = unpacked.size();
+#ifdef RPCS3_UWP
+			// Stage-only records have no second pass. Avoid a zero progress range.
+			if (!entry_count)
+			{
+				dlg->close();
+				return;
+			}
+			dlg->set_limit(1, entry_count);
+#endif
 
 			compile_shaders(nb_workers, unpacked, entry_count, dlg, skip_after, std::forward<Args>(args)...);
 #ifdef RPCS3_UWP

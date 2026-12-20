@@ -959,6 +959,24 @@ namespace uwp_diagnostics
 		}
 	}
 
+	// Exception path only. live_mesa is fixed at startup. This local check
+	// requires neither a paired console nor the monitor or upload locks.
+	bool rejected_guest_strip(long start, long end)
+	{
+		if (start < 0 || end <= start || end - start > 1024 * 1024 || live_mesa.empty()) return false;
+		static std::mutex guard;
+		static long consumed = 0;
+		std::lock_guard lock(guard);
+		if (start < consumed) return false;
+		log_request job{};
+		job.mesa_start = static_cast<u64>(start);
+		job.mesa_end = static_cast<u64>(end);
+		const auto data = driver_tail(job, live_mesa, 1024 * 1024);
+		if (!uwp_log_upload::rejected_pixel_stage(data)) return false;
+		consumed = end;
+		return true;
+	}
+
 	void initialize(std::string local, std::string config, rotated_logs rotated, progress (*probe)())
 	{
 		if (local.empty()) return;

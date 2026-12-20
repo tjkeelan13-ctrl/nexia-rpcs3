@@ -62,6 +62,22 @@ int main(int argc, char** argv)
 	assert(first_driver_error(first_pso + "dzn:   retry with no flags: 0x80070057\n", &hints));
 	assert(hints == ((7u << 24) | (221u << 16) | 1u));
 	assert(!first_driver_error(blend_ok, &hints) && !hints);
+	using uwp_log_upload::rejected_pixel_stage;
+	const std::string without_ps = "MESA: error: dzn:   retry with no pixel shader: 0x00000000\r\n";
+	const std::string sample = first_pso +
+		"dzn:   retry with only root signature, VS, topology: 0x00000000\n"
+		"dzn:   retry with only root signature, VS, PS, topology, RT formats: 0x80070057\n" + without_ps;
+	assert(rejected_pixel_stage(sample));
+	assert(first_driver_error(sample, &hints) == 0x80070057u && (hints & 65535u) == 0x4080u);
+	assert(!rejected_pixel_stage(first_pso + blend_ok));
+	assert(!rejected_pixel_stage(without_ps));
+	assert(!rejected_pixel_stage(first + without_ps));
+	assert(!rejected_pixel_stage(sample + first_pso));
+	assert(!rejected_pixel_stage(sample + "MESA: error: dzn: ID3D12GraphicsCommandList::Close failed: 0x887a0005\n"));
+	assert(!rejected_pixel_stage(sample.substr(0, sample.size() - 1)));
+	assert(!rejected_pixel_stage("dzn: CreatePipelineState for a graphics pipeline failed: 0x8007000e\n" + without_ps));
+	assert(!rejected_pixel_stage("dzn: CreatePipelineState for a pipeline variant failed: 0x80070057 (strip cut 2)\n" + without_ps));
+	assert(!rejected_pixel_stage(sample + "dzn:   retry with no flags: 0x8007000e\n"));
 	static_assert(uwp_log_upload::columns == 8);
 	assert(csv({}, false) == std::string(uwp_log_upload::header) + "0,0,0,0,0,0,0,0\n");
 	std::string text = line("0:00:02.123000","SYS: private heading password=98413283", 'E');

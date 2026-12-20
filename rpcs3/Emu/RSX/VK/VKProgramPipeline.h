@@ -7,6 +7,9 @@
 #include "vkutils/ex.h"
 
 #include <atomic>
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_pipeline_store.h"
+#endif
 #include <memory>
 #include <string>
 #include <vector>
@@ -121,6 +124,8 @@ namespace vk
 			std::vector<u32> m_compiled;
 #ifdef RPCS3_UWP
 			std::shared_ptr<const std::vector<u32>> m_cached_words;
+			uwp_shader::stage_id m_stage_id{};
+			bool m_stage_identified = false;
 			VkShaderModule compile_module(bool deferred);
 #endif
 
@@ -134,6 +139,10 @@ namespace vk
 #ifdef RPCS3_UWP
 			// compile() once, from any thread (a pipeline compiler thread for deferred shaders).
 			VkShaderModule compile_once();
+			const uwp_shader::stage_id* stage_identity() const
+			{
+				return m_stage_identified ? &m_stage_id : nullptr;
+			}
 			// False means the lock was busy. A failed compile still counts as an attempt.
 			bool try_compile_once(VkShaderModule& module);
 #endif
@@ -247,7 +256,7 @@ namespace vk
 			program(program&& other) = delete;
 			~program();
 
-			program& link(VkPipelineCache pipeline_cache, bool separate_stages);
+			program& link(VkPipelineCache pipeline_cache, bool separate_stages, bool guest_strip = false);
 			program& bind(const vk::command_buffer& cmd, VkPipelineBindPoint bind_point);
 
 			bool has_uniform(program_input_type type, std::string_view uniform_name);

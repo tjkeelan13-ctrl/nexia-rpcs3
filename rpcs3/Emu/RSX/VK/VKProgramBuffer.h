@@ -87,9 +87,11 @@ namespace vk
 			// ownership exactly once. Inline jobs finish on the calling thread.
 			vk::pipe_compiler::callback_t queued;
 			if (compile_async) queued = std::move(callback);
-			if (!vertexProgramData.handle || !fragmentProgramData.handle)
+			if (!vertexProgramData.handle || !fragmentProgramData.handle ||
+				pipelineProperties.state.ia.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)
 			{
-				// Deferred SPIR-V compile; the program objects live in the program cache.
+				// Supply both immutable module identities for strips, even when the
+				// program cache already owns compiled handles. compile_once reuses them.
 				auto result = compiler->compile(
 					pipelineProperties,
 					&const_cast<vertex_program_type&>(vertexProgramData).shader,
@@ -166,10 +168,10 @@ namespace vk
 		}
 
 #ifdef RPCS3_UWP
-		static void prepare_preload(pipeline_props& props)
+		static bool prepare_preload(pipeline_props& props)
 		{
 			uwp_shader::match_attachments(props.state, props.renderpass_key, VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT);
-			uwp_shader::prepare_assembly(props.state.ia, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+			return uwp_shader::prepare_assembly(props.state.ia, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
 				VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 		}
 #endif
