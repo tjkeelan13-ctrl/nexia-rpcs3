@@ -19,8 +19,8 @@ namespace uwp_gameplay
 	inline constexpr unsigned series = 156 + uwp_continuity::size;
 	inline constexpr unsigned scheduling = series + 6 * 4;
 	inline constexpr unsigned scene = scheduling + uwp_pacing::measure_count;
-	using row = std::array<word, scene + 268>;
-	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 524);
+	using row = std::array<word, scene + 312>;
+	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 568);
 	inline constexpr unsigned compatible_width = 365;
 	static_assert(11 * compatible_width + 80 <= 4096); // Guaranteed fallback even with all uint32 at maximum width.
 
@@ -325,7 +325,7 @@ namespace uwp_gameplay
 				auto& field = data[489 + i];
 				field = (i == 2 || i == 4) ? std::max(field, now.io[i]) : narrow(wide{field} + now.io[i]);
 			}
-			const auto add_count = [&](unsigned col, wide amount) { data[col] = narrow(data[col] + amount); };
+			const auto add_count = [&](unsigned col, wide amount) { data[col] = narrow(wide{data[col]} + narrow(amount)); };
 			// In the 523-column format count guest fan ranges expanded on
 			// the CPU separately from the uploads carrying their indices.
 			add_count(500, g.fan_ranges);
@@ -352,6 +352,31 @@ namespace uwp_gameplay
 			// Guest primitive IDs 1..10, before host topology conversion.
 			for (unsigned i = 0; i < g.primitives.size(); ++i)
 				add_count(513 + i, g.primitives[i]);
+			add_count(524, g.joined_strips);
+			add_count(525, g.strip_cuts);
+			add_count(526, g.cut_strips);
+			add_count(527, g.host_restart_draws);
+			// Each delivered frame has a single workload category. A large
+			// upload takes precedence even if no geometry was issued. Stage
+			// timings can overlap delivery and should be compared separately.
+			const bool upload = g.host_upload_bytes >= (3u << 20);
+			const unsigned base = upload ? 528 : g.geometry_draws >= 4096 ? 536 : g.geometry_draws ? 544 : 552;
+			add_count(base, 1);
+			add_count(base + 1, us);
+			add_count(base + 2, g.setup_us);
+			add_count(base + 3, g.vertex_us);
+			add_count(base + 4, g.texture_us);
+			add_count(base + 5, g.draw_us);
+			add_count(base + 6, fence);
+			add_count(base + 7, g.skipped_draws != 0);
+			if (!g.geometry_draws && now.pipelines > prev.pipelines)
+			{
+				add_count(563, 1);
+				if (us > 50'000) add_count(564, us - 50'000);
+			}
+			add_count(565, g.descriptor_changes);
+			data[566] = std::max(data[566], g.postponed);
+			data[567] = std::max(data[567], g.late_links);
 			data[416] += g.stream_splits;
 			data[417] += g.early_dense;
 			if (us > 50'000)
@@ -362,8 +387,16 @@ namespace uwp_gameplay
 				data[427] += g.draw_us >= 20'000;
 				data[428] += delta(b.wait, a.wait) >= 20'000;
 				data[429] += delta(b.submit, a.submit) >= 20'000;
-				data[430] += g.host_upload_bytes >= (3u << 20);
+				data[430] += upload;
 				data[431] += g.geometry_draws >= 4096;
+				// Queue depth is sampled at delivery. It says nothing about
+				// how long work was pending earlier in this interval.
+				if (now.loading.gfx_queue)
+				{
+					add_count(560, 1);
+					add_count(561, us - 50'000);
+				}
+				add_count(562, upload && g.skipped_draws);
 			}
 			if (narrow(fence) > data[63])
 			{

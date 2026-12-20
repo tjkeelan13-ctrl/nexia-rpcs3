@@ -70,6 +70,99 @@ namespace uwp_draw
 		std::uint32_t minimum{UINT32_MAX}, maximum{}, written{};
 	};
 
+	// The RSX rebases into a 20-bit index space. Bound the span, not the
+	// raw maximum: high, tightly packed indices are still representable.
+	template <typename Blocks>
+	inline bool indexed_span_valid(std::uint32_t first, std::uint32_t count, const Blocks& blocks)
+	{
+		constexpr std::uint32_t domain = 1u << 20;
+		if (first >= domain || !count || count > domain) return false;
+
+		// Frequency modifiers can extend a block back to zero. Even then,
+		// 16 blocks of byte-sized strides fit the u32 layout sum throughout
+		// the domain. Only a span crossing the boundary needs a wider sum.
+		static_assert(16ull * UINT8_MAX * domain <= UINT32_MAX);
+		if (first + count <= domain) return true;
+		std::uint64_t bytes = 0;
+		for (auto* block : blocks)
+		{
+			const auto range = block->calculate_required_range(first, count);
+			bytes += std::uint64_t{range.second} * block->attribute_stride;
+		}
+		return bytes <= UINT32_MAX;
+	}
+
+	// Each additional drawable strip needs a cut and at least three
+	// vertices. At most three bridge indices replace that one cut.
+	inline constexpr std::uint32_t strip_capacity(std::uint32_t count, unsigned width)
+	{
+		if (count < 3 || (width != 2 && width != 4)) return 0;
+		const auto limit = std::uint64_t{count} + 2ull * ((count - 3) / 4);
+		return limit <= UINT32_MAX / width ? static_cast<std::uint32_t>(limit) : 0;
+	}
+
+	// Keep one native triangle strip per guest subrange. A degenerate
+	// bridge joins complete runs and restores even parity for the next
+	// triangle. Read the actual guest marker before any Vulkan remapping.
+	template <typename T, typename Read, typename Ranges>
+	expanded_indices expand_restart_strips(std::span<T> dst, std::size_t size, Read read, const Ranges& ranges,
+		std::uint32_t marker, std::uint32_t& cuts, std::vector<std::uint32_t>* counts = nullptr)
+	{
+		expanded_indices result;
+		cuts = 0;
+		if (counts)
+		{
+			counts->clear();
+			counts->reserve(ranges.size());
+		}
+		const auto emit = [&](T index)
+		{
+			if (index < result.minimum) result.minimum = index;
+			if (index > result.maximum) result.maximum = index;
+			dst[result.written++] = index;
+		};
+		for (const auto& range : ranges)
+		{
+			if (range.first > size || range.count > size - range.first) return {};
+			const auto start = result.written;
+			unsigned run = 0;
+			T first{}, second{}, last{};
+			for (std::uint32_t i = 0; i < range.count; ++i)
+			{
+				const T index = read(range.first + i);
+				if (index == marker)
+				{
+					++cuts;
+					run = 0;
+					continue;
+				}
+				// Discard incomplete runs without changing vertex bounds.
+				if (!run) { first = index; ++run; continue; }
+				if (run == 1) { second = index; ++run; continue; }
+				if (run == 2)
+				{
+					const auto prior = result.written - start;
+					const auto bridge = prior ? 2u + (prior & 1u) : 0u;
+					if (dst.size() - result.written < bridge + 3) return {};
+					if (prior)
+					{
+						dst[result.written++] = last;
+						if (prior & 1u) dst[result.written++] = last;
+						dst[result.written++] = first;
+					}
+					emit(first);
+					emit(second);
+					++run;
+				}
+				else if (result.written == dst.size()) return {};
+				emit(index);
+				last = index;
+			}
+			if (counts) counts->push_back(result.written - start);
+		}
+		return result;
+	}
+
 	enum class expansion { line_loop, quads, fan_first, fan_last };
 
 	// Restart markers can change the size of each generated range. Keep

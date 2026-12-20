@@ -277,6 +277,9 @@ namespace vk
 			!current_draw.is_disjoint_primitive &&
 			current_draw.command == rsx::draw_command::indexed &&
 #ifdef RPCS3_UWP
+			// The indexed uploader joins guest triangle strips with
+			// degenerate triangles. Avoid a Dozen strip-cut PSO variant.
+			current_draw.primitive != rsx::primitive_type::triangle_strip &&
 			// A closed loop is emitted as a line strip with restart
 			// separators. Expanded triangle lists contain no separators.
 			(!emulated_primitive || current_draw.primitive == rsx::primitive_type::line_loop) &&
@@ -1719,6 +1722,7 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 	m_uwp_sampler_checks = {};
 	m_uwp_geometry = {};
 	m_uwp_graphics.previous_stream = false;
+	m_uwp_graphics.short_stream = false;
 	m_uwp_graphics.submitted();
 #endif
 	m_vertex_layout.set_context(ctx);

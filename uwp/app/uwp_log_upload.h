@@ -38,6 +38,8 @@ namespace uwp_log_upload
 			mlaa = 31, optimizer_waiters, present_max_us, hitches, sampled_zero_yields,
 			queue_claims = 36, helper_claims, deep_claims, promotions, queue_peak, queue_wait_ms,
 			sets_reused = 42, sets_changed, rescue_success, rescue_deferred,
+			draw_pso_compile_us = 46, draw_pso_load_us, variant_failed_disabled, variant_failed_u16, variant_failed_u32,
+			graphics_pso_failed = 51, list_close_failed, list_reset_failed, allocator_reset_failed,
 			event_count
 		};
 
@@ -121,6 +123,52 @@ namespace uwp_log_upload
 		// preload. Runtime here includes non-worker setup on the RSX thread.
 		// Pipeline timings reflect only calls logged by VKProgramPipeline.
 		using bucket = std::array<sample, event_count>;
+		// Only match whole messages emitted by the bundled Xbox Dozen
+		// patches. Mesa stderr carries no timestamp, so keep these in a
+		// single session aggregate with zero time fields. Neither HRESULTs
+		// nor any text are copied. The driver limits draw timings to the
+		// first 200 logged variants across the lifetime of the process.
+		inline void measure_driver(view s, bucket& b)
+		{
+			take(s, "MESA: ");
+			if (!take(s, "warning: ")) take(s, "error: ");
+			if (!take(s, "dzn: ")) return;
+			number tenths{};
+			if (s.starts_with("PSO variant made at draw time: "))
+			{
+				if (!field(s, "PSO variant made at draw time: ", tenths, " ms (", 1)) return;
+				if (s == "from the PSO library)") b[draw_pso_load_us].add(0, tenths * 100);
+				else if (s == "compiled)" || s == "compiled, not in the PSO library)")
+					b[draw_pso_compile_us].add(0, tenths * 100);
+				return;
+			}
+			// %08x always emits eight lowercase hex characters. The
+			// failure branch can only report HRESULTs with the high bit set.
+			constexpr view failure = " failed: 0x";
+			const auto pos = s.find(failure);
+			if (pos == view::npos) return;
+			const auto operation = s.substr(0, pos);
+			s.remove_prefix(pos + failure.size());
+			if (s.size() < 8 || s.front() < '8' ||
+				s.substr(0, 8).find_first_not_of("0123456789abcdef") != view::npos) return;
+			s.remove_prefix(8);
+			if (operation == "CreatePipelineState for a pipeline variant")
+			{
+				if (s == " (strip cut 0)") b[variant_failed_disabled].add(0);
+				if (s == " (strip cut 1)") b[variant_failed_u16].add(0);
+				if (s == " (strip cut 2)") b[variant_failed_u32].add(0);
+			}
+			else if (operation == "CreatePipelineState for a graphics pipeline" && s.empty())
+				b[graphics_pso_failed].add(0);
+			else if (operation == "ID3D12GraphicsCommandList::Close" && s.empty())
+				b[list_close_failed].add(0);
+			else if (operation == "ID3D12GraphicsCommandList::Reset" &&
+				(s == " (list type 0)" || s == " (list type 1)" || s == " (list type 2)" || s == " (list type 3)"))
+				b[list_reset_failed].add(0);
+			else if (operation == "ID3D12CommandAllocator::Reset" && s.empty())
+				b[allocator_reset_failed].add(0);
+		}
+
 		inline void measure(const record& r, bucket& b)
 		{
 			const auto add = [&](event e, number value = 1) { b[e].add(r.at, value); };
@@ -330,11 +378,11 @@ namespace uwp_log_upload
 	// bins so a burst of shader compiles remains visible around a timed test.
 	// "first_ms" and "last_ms" are process-relative, elapsed_ms is relative
 	// to the first timestamped record in this capture. A retry reuses the CSV.
-	inline std::string csv(std::string_view tail, bool exit)
+	inline std::string csv(std::string_view tail, bool exit, std::string_view driver = {})
 	{
 		using namespace detail;
 		constexpr std::size_t seconds = 60;
-		static_assert(1 + (seconds + 1) * (event_count - 1) <= 4096);
+		static_assert(1 + (seconds + 1) * (draw_pso_compile_us - 1) + (event_count - draw_pso_compile_us) <= 4096);
 		sample all;
 		auto session = tail;
 		scan(tail, [&](const record& r, view rest)
@@ -356,7 +404,8 @@ namespace uwp_log_upload
 		const auto emit = [&](number code, const sample& a)
 		{
 			out += std::to_string(code);
-			for (const auto v : {a.first - all.first, a.count, a.total, a.peak, a.first, a.last})
+			const number elapsed = code < draw_pso_compile_us ? a.first - all.first : 0;
+			for (const auto v : {elapsed, a.count, a.total, a.peak, a.first, a.last})
 			{
 				out += ',';
 				out += std::to_string(v);
@@ -365,8 +414,20 @@ namespace uwp_log_upload
 		};
 		emit(records, all);
 		for (const auto& bin : bins)
-			for (std::size_t i = 1; i < event_count; ++i)
+			for (std::size_t i = 1; i < draw_pso_compile_us; ++i)
 				if (bin[i].count) emit(i, bin[i]);
+		bucket mesa{};
+		while (!driver.empty())
+		{
+			const auto end = driver.find('\n');
+			if (end == driver.npos) break;
+			auto line = driver.substr(0, end);
+			driver.remove_prefix(end + 1);
+			if (line.ends_with('\r')) line.remove_suffix(1);
+			if (line.size() <= 192) measure_driver(line, mesa);
+		}
+		for (std::size_t i = draw_pso_compile_us; i < event_count; ++i)
+			if (mesa[i].count) emit(i, mesa[i]);
 		return out;
 	}
 }

@@ -14,6 +14,7 @@
 #include <chrono>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 LOG_CHANNEL(incident_log, "UWPIncident");
@@ -44,9 +45,12 @@ namespace uwp_diagnostics
 			u64 start{}, end{};
 			bool exit{};
 			clock_type::time_point ready{};
+			std::optional<u64> mesa_start{};
+			u64 mesa_end{};
 		};
 		std::deque<log_request> log_requests;
 		u64 log_begin{}, pairing_epoch{};
+		std::optional<u64> driver_begin;
 		bool paired_at_boot{}, have_log_begin{};
 		std::string active_id; // session_mutex, stable only for this boot
 		std::string latest_incident, acknowledged_incident, incident_notice;
@@ -163,6 +167,7 @@ namespace uwp_diagnostics
 		{
 			++pairing_epoch;
 			paired_at_boot = have_log_begin = false;
+			driver_begin.reset();
 			log_requests.clear();
 			pending_details = false;
 			trace_notice.clear();
@@ -230,10 +235,37 @@ namespace uwp_diagnostics
 			if (!row.empty()) reports.published = save_automatic(uwp_trace_upload::format::boot_v1, row);
 		}
 
+		// Both open logs can continue growing after the queue lock is
+		// released. Never extend a sealed range, even on an exit capture.
+		u64 driver_position(const std::string& path)
+		{
+			if (!path.empty())
+				if (fs::file file{path}) return file.size();
+			return 0;
+		}
+
+		std::string driver_tail(const log_request& job, const std::string& path)
+		{
+			if (!job.mesa_start || job.mesa_end <= *job.mesa_start || path.empty()) return {};
+			fs::file file{path};
+			if (!file || file.size() < job.mesa_end) return {};
+			const auto count = std::min<u64>(job.mesa_end - *job.mesa_start, 64 * 1024);
+			const auto from = job.mesa_end - count;
+			std::string text(static_cast<std::size_t>(count), '\0');
+			if (file.seek(from) != from || file.read(text.data(), count) != count) return {};
+			if (from > *job.mesa_start)
+			{
+				const auto end = text.find('\n');
+				if (end == text.npos) return {};
+				text.erase(0, end + 1);
+			}
+			return text;
+		}
+
 		// Extract counters from at most the final 4 MiB of this session's log.
 		// Never open a saved game log belonging to an earlier pairing.
 		std::string log_payload(const log_request& job, const std::string& path, std::string_view version,
-			terminal_evidence* recovered = nullptr)
+			const std::string& driver_path, terminal_evidence* recovered = nullptr)
 		{
 			constexpr u64 limit = 4 * 1024 * 1024;
 			if (job.end <= job.start) return {};
@@ -257,7 +289,7 @@ namespace uwp_diagnostics
 				if (lines.find("UWPIncident: Session ") != lines.npos) return {};
 				*recovered = session_faults(lines);
 			}
-			const auto csv = uwp_log_upload::csv(lines, job.exit);
+			const auto csv = uwp_log_upload::csv(lines, job.exit, driver_tail(job, driver_path));
 			return uwp_trace_upload::encode(job.id, version, csv, uwp_trace_upload::format::log_v1);
 		}
 
@@ -272,6 +304,7 @@ namespace uwp_diagnostics
 			// Let the normal log writer drain without forcing a gameplay disk sync.
 			// Exit follows sync_all, so earlier captures may be sealed immediately.
 			log_request job{id, log_begin, 0, exit, clock_type::now() + (exit ? 0ms : 100ms)};
+			job.mesa_start = driver_begin;
 			if (exit) log_requests.push_front(std::move(job));
 			else log_requests.push_back(std::move(job));
 		}
@@ -297,8 +330,13 @@ namespace uwp_diagnostics
 				log_notice = "Game log inaccessible.";
 				return;
 			}
+			const auto mesa_end = driver_begin ? driver_position(live_mesa) : 0;
 			for (auto& job : log_requests)
-				if (!job.end) job.end = end;
+			{
+				if (job.end) continue;
+				job.end = end;
+				job.mesa_end = mesa_end;
+			}
 		}
 
 		// Called only on the diagnostics monitor, independent of HTTP retries
@@ -313,9 +351,13 @@ namespace uwp_diagnostics
 				job = std::move(log_requests.front());
 				log_requests.pop_front();
 				epoch = pairing_epoch;
-				if (!job.end) log_position(job.end);
+				if (!job.end)
+				{
+					log_position(job.end);
+					if (job.mesa_start) job.mesa_end = driver_position(live_mesa);
+				}
 			}
-			const auto body = log_payload(job, live_log, RPCS3_XBOX_VERSION);
+			const auto body = log_payload(job, live_log, RPCS3_XBOX_VERSION, live_mesa);
 			std::lock_guard lock(queue_mutex);
 			if (enabled && epoch == pairing_epoch) save_detail_locked(body, true);
 		}
@@ -443,7 +485,7 @@ namespace uwp_diagnostics
 		// at game boot and revoked on disconnect, pairing change or normal
 		// exit. Never scan RPCS3.game.log for a detailed capture.
 		void recover_counters(const std::string& config, bool rotated, std::string_view checkpoint,
-			terminal_evidence& evidence, std::optional<std::uint64_t>& mesa_begin)
+			terminal_evidence& evidence, std::optional<std::uint64_t>& mesa_begin, const std::string& driver_path)
 		{
 			const auto bookmark = tail(folder + "active-log.txt", 80);
 			if (!clear_bookmark() || !enabled) return;
@@ -460,7 +502,10 @@ namespace uwp_diagnostics
 			if (previous.seek(*offset) != *offset || previous.read(prefix.data(), prefix.size()) != prefix.size()) return;
 			const auto start = session_log_start(prefix, id);
 			if (!start) return;
-			const auto body = log_payload({id, *offset + *start, end, true}, path, incident_version(checkpoint), &evidence);
+			log_request job{id, *offset + *start, end, true};
+			job.mesa_start = mesa_begin;
+			if (mesa_begin) job.mesa_end = driver_position(driver_path);
+			const auto body = log_payload(job, path, incident_version(checkpoint), driver_path, &evidence);
 			if (!body.empty()) save_detail_locked(body, true);
 		}
 
@@ -475,14 +520,15 @@ namespace uwp_diagnostics
 				read_native_fault(guard)) : terminal_evidence{};
 			terminal_evidence evidence{};
 			std::optional<std::uint64_t> mesa_begin;
-			recover_counters(config, rotated.core, checkpoint, evidence, mesa_begin);
+			const auto driver_path = rotated.mesa ? local + "mesa.prev.log" : std::string{};
+			recover_counters(config, rotated.core, checkpoint, evidence, mesa_begin, driver_path);
 			if (valid(checkpoint) && checkpoint.front() == '4')
 			{
 				// Preserve the last live sample even if the console terminated us without a callback.
 				// Older Xbox builds did not bookmark Mesa. Keep the previous
 				// bounded driver check in that case, independently of core.
 				const number extra = recovered_faults({},
-					rotated.mesa ? tail(local + "mesa.prev.log", 64 * 1024, true, mesa_begin.value_or(0)) : std::string{},
+					rotated.mesa ? tail(driver_path, 64 * 1024, true, mesa_begin.value_or(0)) : std::string{},
 					guard);
 				// If the OS stopped us after the failure slot was committed
 				// but before its companion log was sealed, never let a weaker
@@ -944,12 +990,17 @@ namespace uwp_diagnostics
 			if (!log_requests.empty()) seal_logs_locked();
 			paired_at_boot = enabled.load();
 			have_log_begin = paired_at_boot && !live_log.empty() && log_position(log_begin);
+			driver_begin.reset();
 			active_id = random_id();
 			if (clear_bookmark() && have_log_begin && !active_id.empty())
 			{
 				auto bookmark = active_id + "|" + std::to_string(log_begin);
 				// Mesa's stderr is unbuffered and shared across game launches.
-				if (fs::file mesa{live_mesa}) bookmark += "|m=" + std::to_string(mesa.size());
+				if (fs::file mesa{live_mesa})
+				{
+					driver_begin = mesa.size();
+					bookmark += "|m=" + std::to_string(*driver_begin);
+				}
 				if (save(folder + "active-log.txt", bookmark)) incident_log.always()("Session %s", active_id);
 			}
 		}

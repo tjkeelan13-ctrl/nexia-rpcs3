@@ -174,7 +174,7 @@ int main()
 			{
 				const auto wire = make(kind);
 				assert(valid(wire) && wire == make(kind, &expected));
-				assert(wire.ends_with("," + std::to_string(code)));
+				assert(wire.ends_with("," + std::to_string(code) + ",0,0,0,0,0,0"));
 			}
 			assert(make(event::previous) == previous && make(event::test) == test);
 		}
@@ -182,8 +182,8 @@ int main()
 		game_code = 0;
 		assert(make(event::interrupted) == plain && captured[32] == 4);
 		const auto labeled = make(event::interrupted, &captured);
-		assert(valid(labeled) && labeled.ends_with(",4"));
-		assert(with_faults(labeled, fatal, native_fault::execution).ends_with(",4"));
+		assert(valid(labeled) && labeled.ends_with(",4,0,0,0,0,0,0"));
+		assert(with_faults(labeled, fatal, native_fault::execution).ends_with(",4,0,0,0,0,0,0"));
 		captured[32] = 5;
 		assert(!valid(make(event::interrupted, &captured)));
 	}
@@ -441,19 +441,29 @@ int main()
 		}
 		const auto evidence = encode(event::interrupted, id, "1.4.0.2", 0, 0, timeline, &after);
 		assert(valid(evidence) && !valid(evidence + ",0"));
-		auto legacy = evidence.substr(0, evidence.rfind(','));
+		auto legacy = evidence;
+		for (int i = 0; i < 6; ++i) legacy.resize(legacy.rfind(','));
+		assert(valid(legacy)); // 60-field game label
+		legacy.resize(legacy.rfind(','));
 		assert(valid(legacy) && !valid(legacy + ",5") && !valid(legacy + ",-1") && !valid(legacy + ",LBP"));
 		for (int i = 0; i < 12; ++i) legacy.resize(legacy.rfind(','));
 		assert(valid(legacy));
 		const unsigned shape = 7u | (3u << 8) | (15u << 16);
-		const auto one = live_call.enter(71, 1456, shape, 42, 120, 80, 65536, 300, 400);
+		const auto one = live_call.enter(71, 1456, shape, 42, 120, 80, 65536, 300, 400, {28, 2, 0, 275, 41, 3});
 		const auto entered = last_sites(after, 0, 410);
 		assert(entered[26] == one && entered[28] == 10);
 		const auto blocked = last_sites(entered, 0, 3400);
 		assert(blocked[20] == 7 && blocked[21] == 3 && blocked[22] == 15 && blocked[23] == 42 && blocked[24] == 120);
 		assert(!blocked[25] && blocked[26] == one && blocked[27] == one && blocked[28] == 3000);
 		assert(blocked[29] == 80 && blocked[30] == 65536 && blocked[31] == 300);
-		const auto stalled = encode(event::interrupted, id, "1.4.0.4", 0, 0, timeline, &blocked);
+		assert(blocked[33] == 28 && blocked[34] == 2 && !blocked[35] && blocked[36] == 275 && blocked[37] == 41 && blocked[38] == 3);
+		const auto stalled = encode(event::interrupted, id, "1.4.0.5", 0, 0, timeline, &blocked);
+		for (unsigned i : {33u, 34u, 38u})
+		{
+			auto bad = blocked;
+			bad[i] = i == 33 ? 256u : i == 34 ? 3u : 5u;
+			assert(!valid(encode(event::interrupted, id, "1.4.0.5", 0, 0, timeline, &bad)));
+		}
 		assert(valid(stalled));
 		std::cout << stalled << '\n';
 		for (unsigned i = 20; i <= 22; ++i)
@@ -463,7 +473,7 @@ int main()
 			assert(!valid(encode(event::interrupted, id, "1.4.0.4", 0, 0, timeline, &bad)));
 		}
 		live_call.leave(one);
-		assert(!last_sites(blocked)[26]);
+		assert(!last_sites(blocked)[26] && !last_sites(blocked)[33]);
 		const auto two = live_call.enter(71, 1456, shape, 6, 121, 81, 65536, 301, 3500);
 		const auto changed = last_sites(blocked, 0, 3499);
 		assert(changed[25] == 1 && changed[26] == two && two != one && changed[27] == one && !changed[28]);

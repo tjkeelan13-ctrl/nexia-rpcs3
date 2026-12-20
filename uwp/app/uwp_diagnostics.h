@@ -151,13 +151,18 @@ namespace uwp_diagnostics
 	// No strings, resources, pointers or guest data enter this snapshot.
 	// The reader discards a sample if the writer crosses it. Odd serials
 	// denote a partial update. All payload accesses are atomic as well.
+	struct draw_context
+	{
+		unsigned state{}, descriptor_sets{}, cuts{}, vertices{}, binds{}, colors{};
+	};
 	struct alignas(64) draw_probe
 	{
 		counter serial{}, kind{}, count{}, ranges{}, sets{}, upload{}, total{}, returned{};
+		counter state{}, cuts{}, vertices{}, binds{};
 		std::atomic<instant> started{};
 
 		unsigned enter(unsigned op, unsigned line, unsigned shape, unsigned elements, unsigned recorded,
-			unsigned changes, unsigned bytes, unsigned draws, instant start = millis()) noexcept
+			unsigned changes, unsigned bytes, unsigned draws, instant start = millis(), draw_context context = {}) noexcept
 		{
 			constexpr auto order = std::memory_order_relaxed;
 			const unsigned old = serial.load(order);
@@ -170,6 +175,10 @@ namespace uwp_diagnostics
 			sets.store(changes, order);
 			upload.store(bytes, order);
 			total.store(draws, order);
+			state.store(context.state | (context.descriptor_sets << 8) | (context.colors << 16), order);
+			cuts.store(context.cuts, order);
+			vertices.store(context.vertices, order);
+			binds.store(context.binds, order);
 			started.store(start, order);
 			at(lane::draw, unit::draw, op, line);
 			serial.store(next, std::memory_order_release);
@@ -188,7 +197,7 @@ namespace uwp_diagnostics
 		live_call.serial = 0;
 		live_call.returned = 0;
 	}
-	struct site_sample : std::array<std::uint32_t, 33>
+	struct site_sample : std::array<std::uint32_t, 39>
 	{
 		unsigned completed{}; // local only, excluded from the array on the wire
 	};
@@ -218,6 +227,8 @@ namespace uwp_diagnostics
 			const auto start = live_call.started.load(order);
 			const auto count = live_call.count.load(order), recorded = live_call.ranges.load(order);
 			const auto sets = live_call.sets.load(order), bytes = live_call.upload.load(order), draws = live_call.total.load(order);
+			const auto state = live_call.state.load(order), cuts = live_call.cuts.load(order);
+			const auto vertices = live_call.vertices.load(order), binds = live_call.binds.load(order);
 			std::atomic_thread_fence(std::memory_order_acquire);
 			if (sequence == live_call.serial.load(order))
 			{
@@ -232,6 +243,12 @@ namespace uwp_diagnostics
 				now[29] = sets;
 				now[30] = bytes;
 				now[31] = draws;
+				now[33] = state & 255u;
+				now[34] = (state >> 8) & 255u;
+				now[35] = cuts;
+				now[36] = vertices;
+				now[37] = binds;
+				now[38] = state >> 16;
 			}
 		}
 		return now;

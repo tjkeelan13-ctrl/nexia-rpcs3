@@ -128,6 +128,8 @@ namespace uwp_graphics
 		word fan_ranges{}, dense_deferrals{}, mixed_dense{};
 		word indexed_single{}, expanded_fans{}, quad_draws{}, reused_index{}, pipeline_skips{}, pipeline_binds{}, ranges_peak{}, descriptor_changes{};
 		std::array<word, 10> primitives{};
+		word joined_strips{}, strip_cuts{}, cut_strips{}, host_restart_draws{};
+		word postponed{}, late_links{};
 	};
 
 	// Do not throw away a game's warm shaders while the intro is still
@@ -224,7 +226,7 @@ namespace uwp_graphics
 		us first_draw{};
 		static constexpr word large_upload = 16u << 20;
 		static constexpr word mixed_upload = large_upload / 4;
-		bool previous_stream{};
+		bool previous_stream{}, short_stream{};
 		bool sustained_geometry{};
 		word large_uploads{}, upload_splits{}, combined_splits{}, mixed_splits{};
 		word upload_bytes{};
@@ -281,6 +283,11 @@ namespace uwp_graphics
 				current.geometry_draws >= 16'384 && current.host_upload_bytes < (256u << 10);
 			previous_draws = enabled ? current.geometry_draws : 0;
 			previous_stream = enabled && current.draws >= 384 && current.host_upload_bytes >= mixed_upload;
+			// A short frame can repeatedly upload a large texture even when
+			// running smoothly. Only arm the next frame after costly texture
+			// work on the producer, never from a long flip or FIFO wait alone.
+			short_stream = enabled && current.draws >= 32 && current.draws < 384 &&
+				current.texture_us >= 20'000 && current.host_upload_bytes >= mixed_upload;
 			current = {};
 			submitted();
 			if (!enabled) remaining = stream_frames = 0;
@@ -371,13 +378,18 @@ namespace uwp_graphics
 		// change. Repeated streaming can start earlier on the next frame.
 		bool mixed_candidate() const
 		{
-			return upload_bytes >= (previous_stream ? mixed_upload / 2 : mixed_upload) &&
-				!current.mixed_splits && current.batches < 2 && pending && current.draws >= 384;
+			if (current.mixed_splits || current.batches >= 2 || !pending) return false;
+			// For short passes spend only the first slot and require a
+			// full fresh batch. Keep the second available for a label.
+			if (current.draws < 384)
+				return short_stream && !current.batches && pending >= 32 && upload_bytes >= mixed_upload;
+			return upload_bytes >= (previous_stream ? mixed_upload / 2 : mixed_upload);
 		}
 
 		bool at_mixed_boundary(std::uint64_t recording, word recorded_draws)
 		{
-			if (!mixed_candidate() || !recording || recording != upload_recording || recorded_draws < 96)
+			if (!mixed_candidate() || !recording || recording != upload_recording ||
+				recorded_draws < (current.draws < 384 ? 32u : 96u))
 				return false;
 			++mixed_splits;
 			++current.mixed_splits;

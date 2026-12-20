@@ -1232,6 +1232,50 @@ static void test_upload_boundaries()
 	using type = scheduler::upload_type;
 	constexpr word limit = scheduler::large_upload;
 	{
+		// Model a costly 64-draw flip followed by a short pass. Only the
+		// per-frame totals are known, not the distribution across recordings.
+		constexpr word batch = scheduler::mixed_upload;
+		auto prepare = [](word draws, word bytes, us texture, bool enabled = true)
+		{
+			scheduler s;
+			s.current.draws = s.current.geometry_draws = draws;
+			s.current.texture_us = texture;
+			s.uploaded(1, bytes, type::plain);
+			s.next_frame(enabled, false);
+			s.uploaded(2, scheduler::mixed_upload - 1, type::plain);
+			for (word i = 0; i < 31; ++i) s.drew([] { return 1; });
+			assert(!s.mixed_candidate());
+			s.drew([] { return 1; });
+			assert(!s.mixed_candidate());
+			s.uploaded(2, 1, type::plain);
+			return s;
+		};
+		assert(!prepare(31, batch, 20'000).mixed_candidate());
+		assert(!prepare(384, batch, 20'000).mixed_candidate());
+		assert(!prepare(64, batch - 1, 20'000).mixed_candidate());
+		assert(!prepare(64, 11'059'200, 19'999).mixed_candidate());
+		assert(!prepare(64, batch, 20'000, false).mixed_candidate());
+		assert(prepare(32, batch, 20'000).mixed_candidate());
+		auto s = prepare(64, 28'143'180, 192'073);
+		assert(s.mixed_candidate() && !s.upload_ready(true));
+		assert(!s.at_mixed_boundary(2, 31) && !s.at_mixed_boundary(3, 32));
+		auto reset = s;
+		reset.check_recording(3);
+		assert(!reset.mixed_candidate() && !reset.at_mixed_boundary(3, 32));
+		auto used = s;
+		assert(used.at_label_wait(1'000));
+		used.uploaded(3, batch, type::plain);
+		for (word i = 0; i < 32; ++i) used.drew([] { return 1; });
+		assert(!used.mixed_candidate());
+		assert(s.at_mixed_boundary(2, 32));
+		assert(s.current.mixed_splits == 1 && s.current.batches == 1 && !s.pending && !s.upload_bytes);
+		s.uploaded(3, batch, type::swap);
+		for (word i = 0; i < 32; ++i) s.drew([] { return 1; });
+		assert(!s.mixed_candidate() && s.at_label_wait(1'000) && s.current.batches == 2);
+		s.next_frame(true, false);
+		assert(!s.short_stream);
+	}
+	{
 		scheduler transition;
 		transition.current.draws = transition.current.geometry_draws = 2;
 		transition.next_frame(true, false);

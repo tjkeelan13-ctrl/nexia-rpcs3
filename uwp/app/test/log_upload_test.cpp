@@ -31,7 +31,8 @@ namespace
 				assert(std::getline(r, t, ',') && !t.empty());
 				n = std::stoull(t);
 			}
-			assert(fields[0] <= 45 && ((fields[0] == 0) == (count == 0)));
+			assert(fields[0] <= 54 && ((fields[0] == 0) == (count == 0)));
+			if (fields[0] >= 46) assert(!fields[1] && !fields[5] && !fields[6]);
 			assert(fields[4] <= fields[3] && fields[5] <= fields[6] && fields[7] == static_cast<unsigned>(exit));
 			assert(++count <= 4096);
 		}
@@ -103,6 +104,42 @@ int main(int argc, char** argv)
 	assert(extra.find("41,0,1,124,124,") != std::string::npos);
 	assert(extra.find("42,100,1,20,20,") != std::string::npos);
 	assert(extra.find("44,200,1,1,1,") != std::string::npos);
+	// Xbox Dozen diagnostics have no timestamps. Aggregate them independently
+	// of core bins and never include driver-supplied text or result codes.
+	const std::string mesa =
+		"MESA: warning: dzn: PSO variant made at draw time: 0.1 ms (compiled)\r\n"
+		"MESA: warning: dzn: PSO variant made at draw time: 1204.5 ms (compiled, not in the PSO library)\n"
+		"MESA: warning: dzn: PSO variant made at draw time: 2.7 ms (from the PSO library)\n"
+		"MESA: error: dzn: CreatePipelineState for a pipeline variant failed: 0x80070057 (strip cut 0)\n"
+		"MESA: error: dzn: CreatePipelineState for a pipeline variant failed: 0x80070057 (strip cut 1)\n"
+		"MESA: error: dzn: CreatePipelineState for a pipeline variant failed: 0x80070057 (strip cut 2)\n"
+		"MESA: error: dzn: CreatePipelineState for a graphics pipeline failed: 0x887a0005\n"
+		"MESA: error: dzn: ID3D12GraphicsCommandList::Close failed: 0x887a0005\r\n"
+		"dzn: ID3D12GraphicsCommandList::Reset failed: 0x887a0005 (list type 0)\n"
+		"dzn: ID3D12CommandAllocator::Reset failed: 0x8007000e\n";
+	const auto drivers = csv(text, true, mesa);
+	assert(validate(drivers, true) == validate(report, true) + 9);
+	assert(drivers == report +
+		"46,0,2,1204600,1204500,0,0,1\n"
+		"47,0,1,2700,2700,0,0,1\n"
+		"48,0,1,1,1,0,0,1\n"
+		"49,0,1,1,1,0,0,1\n"
+		"50,0,1,1,1,0,0,1\n"
+		"51,0,1,1,1,0,0,1\n"
+		"52,0,1,1,1,0,0,1\n"
+		"53,0,1,1,1,0,0,1\n"
+		"54,0,1,1,1,0,0,1\n");
+	assert(csv({}, false, mesa + mesa).ends_with("54,0,2,2,1,0,0,0\n"));
+	assert(csv(mesa, false) == csv({}, false));
+	assert(csv(text, true,
+		"C:/private/98413283 MESA: error: dzn: ID3D12GraphicsCommandList::Close failed: 0x887a0005\n"
+		"dzn: PSO variant made at draw time: 12345678.9 ms (compiled)\n"
+		"dzn: PSO variant made at draw time: 1.25 ms (compiled)\n"
+		"dzn: PSO variant made at draw time: 3.1 ms (compiled) token=98413283\n"
+		"dzn: CreatePipelineState for a pipeline variant failed: 0x80070057 (strip cut 3)\n"
+		"dzn: ID3D12GraphicsCommandList::Close failed: 0x00000000\n"
+		"dzn: ID3D12GraphicsCommandList::Close failed: 0x8007\n"
+		"dzn: ID3D12GraphicsCommandList::Close failed: 0x80070057") == report);
 	if (argc > 1)
 	{
 		std::ifstream file(argv[1], std::ios::binary);

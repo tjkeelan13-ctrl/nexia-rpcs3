@@ -198,6 +198,8 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 			stats.new_states = plan.new_states;
 			stats.new_stages = plan.new_stages;
 			stats.predicted_ready = plan.ready_hits;
+			stats.postponed = plan.postponed;
+			stats.late_links = plan.late_links;
 		}
 		uwp_gameplay::current_submit = {submit_time, idle,
 			vk::g_uwp_fence_wait_us.load(), vk::g_uwp_submit_us.load(), uwp_pacing::snapshot(submit_time),

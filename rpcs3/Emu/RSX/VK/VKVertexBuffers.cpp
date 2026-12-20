@@ -173,7 +173,14 @@ namespace
 			const auto& input_assembly = m_ctx->draw_state.input_assembly;
 			const auto primitive = REGS(m_ctx)->current_draw_clause.primitive;
 			const auto [prims, primitives_emulated] = vk::get_appropriate_topology(primitive);
+#ifdef RPCS3_UWP
+			// Match decode_vertex_input_assembly_state. The source may
+			// contain real all-ones indices when a custom marker is used.
+			const bool strip = input_assembly.restart_index_enabled && primitive == rsx::primitive_type::triangle_strip;
+			const bool emulate_restart = !strip && input_assembly.restart_index_enabled && vk::emulate_primitive_restart(primitive);
+#else
 			const bool emulate_restart = input_assembly.restart_index_enabled && vk::emulate_primitive_restart(primitive);
+#endif
 
 			rsx::index_array_type index_type = REGS(m_ctx)->current_draw_clause.is_immediate_draw ?
 				rsx::index_array_type::u32 :
@@ -187,7 +194,7 @@ namespace
 			const bool loop = primitive == rsx::primitive_type::line_loop;
 			const rsx::draw_range_t single{0, 0, index_count};
 			std::span<const rsx::draw_range_t> ranges;
-			if (primitives_emulated)
+			if (strip || primitives_emulated)
 			{
 				if (!clause.is_trivial_instanced_draw && !clause.is_single_draw())
 				{
@@ -202,7 +209,9 @@ namespace
 			}
 			// A loop may require one closure per input index. Independent
 			// polygons never exceed the triangle count of a single large fan.
-			if (loop && !ranges.empty())
+			if (strip)
+				index_count = uwp_draw::strip_capacity(index_count, type_size);
+			else if (loop && !ranges.empty())
 				index_count *= 2;
 			else
 #endif
@@ -248,6 +257,9 @@ namespace
 						std::memcpy(&input, src.data() + std::size_t{i} * sizeof(T), sizeof(T));
 						return input;
 					};
+					if (strip)
+						return uwp_draw::expand_restart_strips(out, src.size_bytes() / sizeof(T), read,
+							ranges, input_assembly.restart_index, uwp_strip_cuts, ranges.size() > 1 ? &uwp_index_counts : nullptr);
 					return uwp_draw::expand_index_ranges(out, src.size_bytes() / sizeof(T), read,
 						ranges, expansion_for(m_ctx, primitive), input_assembly.restart_index_enabled,
 						input_assembly.restart_index, ranges.size() > 1 ? &uwp_index_counts : nullptr);
@@ -319,6 +331,7 @@ namespace
 
 #ifdef RPCS3_UWP
 		std::vector<u32> uwp_index_counts{};
+		u32 uwp_strip_cuts{};
 #endif
 	private:
 		rsx::context* m_ctx;
@@ -345,10 +358,19 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 	{
 		vertex_base = rsx::get_index_from_base(vertex_base, REGS(m_ctx)->vertex_data_base_index());
 		index_base = result.min_index;
+#ifdef RPCS3_UWP
+		if (!uwp_draw::indexed_span_valid(vertex_base, vertex_count, m_vertex_layout.interleaved_blocks))
+			return {};
+#endif
 	}
 
 	//Do actual vertex upload
 	auto required = RSX(m_ctx)->draw_processor()->calculate_memory_requirements(m_vertex_layout, vertex_base, vertex_count);
+#ifdef RPCS3_UWP
+	// Both R8 views must be addressable before allocating or copying.
+	if (result.index_rebase && (required.first > m_texbuffer_view_size || required.second > m_texbuffer_view_size))
+		return {};
+#endif
 	u32 persistent_range_base = -1, volatile_range_base = -1;
 	usz persistent_offset = -1, volatile_offset = -1;
 
@@ -495,6 +517,7 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 			result.index_info,                            // Index buffer info
 #ifdef RPCS3_UWP
 			std::move(visitor.uwp_index_counts),
+			visitor.uwp_strip_cuts,
 #endif
 	};
 }

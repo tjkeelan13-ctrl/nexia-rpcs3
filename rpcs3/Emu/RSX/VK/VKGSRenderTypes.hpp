@@ -57,6 +57,7 @@ namespace vk
 		std::optional<std::tuple<VkDeviceSize, VkIndexType>> index_info;
 #ifdef RPCS3_UWP
 		std::vector<u32> uwp_index_counts{};
+		u32 uwp_strip_cuts{};
 #endif
 	};
 

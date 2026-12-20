@@ -65,11 +65,90 @@ int main()
 		probe.add(70'000, 0, 0, values, {});
 		assert(d[510] == 4 && d[511] == 30'001 && d[512] == 1 && d[28] == 2);
 		probe.data[26] = 720;
-		const auto body = uwp_diagnostics::encode_gameplay(std::string(32, 'a'), "1.4.0.4", probe.summarize(4));
-		assert(uwp_diagnostics::valid(body) && std::count(body.begin(), body.end(), ',') == 523);
+		const auto body = uwp_diagnostics::encode_gameplay(std::string(32, 'a'), "1.4.0.5", probe.summarize(4));
+		assert(uwp_diagnostics::valid(body) && std::count(body.begin(), body.end(), ',') == 567);
 		g.indexed_single = g.primitives.back() = UINT32_MAX;
 		probe.add(10'000, 0, 0, values, values);
 		assert(d[503] == UINT32_MAX && d[522] == UINT32_MAX);
+	}
+	{
+		using namespace uwp_gameplay;
+		window probe{};
+		counters values{};
+		auto& g = values.rsx.graphics;
+		constexpr word large = 3u << 20;
+		g.geometry_draws = 4096;
+		g.host_upload_bytes = large;
+		g.setup_us = 2300;
+		g.vertex_us = 2100;
+		g.texture_us = 29000;
+		g.draw_us = 9500;
+		g.skipped_draws = 12;
+		g.joined_strips = 44;
+		g.strip_cuts = 120;
+		g.cut_strips = 14;
+		g.host_restart_draws = 3;
+		g.primitives[5] = 44;
+		g.descriptor_changes = 204;
+		g.postponed = 8;
+		g.late_links = 4;
+		values.loading.gfx_queue = 3;
+		probe.add(60'000, 500, 0, {}, values);
+		// Uploads take precedence over both dense geometry and empty flips.
+		g = {};
+		g.host_upload_bytes = large;
+		g.skipped_draws = 1;
+		g.postponed = 6;
+		g.late_links = 5;
+		values.pipelines = 1;
+		probe.add(50'001, 300, 0, {}, values);
+		g = {};
+		g.host_upload_bytes = large - 1;
+		g.geometry_draws = 4096;
+		g.joined_strips = 1;
+		g.primitives[5] = 1;
+		g.descriptor_changes = 230;
+		probe.add(50'000, 2700, 0, values, values);
+		g = {};
+		g.geometry_draws = 4095;
+		g.skipped_draws = 3;
+		probe.add(49'000, 2300, 0, values, values);
+		// Empty flips with unrelated waits and with pipeline completions.
+		probe.add(59'000, 20, 0, values, {});
+		g = {};
+		probe.add(25'000, 30, 0, {}, values);
+		const auto& d = probe.data;
+		assert(d[524] == 45 && d[525] == 120 && d[526] == 14 && d[527] == 3);
+		assert(d[528] == 2 && d[529] == 110'001 && d[530] == 2300 && d[531] == 2100);
+		assert(d[532] == 29000 && d[533] == 9500 && d[534] == 800 && d[535] == 2);
+		assert(d[536] == 1 && d[537] == 50'000 && d[542] == 2700 && !d[543]);
+		assert(d[544] == 1 && d[545] == 49'000 && d[550] == 2300 && d[551] == 1);
+		assert(d[552] == 2 && d[553] == 84'000 && d[558] == 50 && !d[559]);
+		assert(d[560] == 2 && d[561] == 10'001 && d[562] == 2 && d[563] == 2);
+		assert(d[564] == 1 && d[565] == 434 && d[566] == 8 && d[567] == 5);
+		assert(d[1] == 6 && d[259] == 3 && d[64] == 5850 && d[510] == 3);
+		probe.data[26] = 720;
+		const auto valid = [](const row& r)
+		{
+			return uwp_diagnostics::valid(uwp_diagnostics::encode_gameplay(std::string(32, 'c'), "1.4.0.5", r));
+		};
+		const auto saved = probe.summarize(4);
+		assert(valid(saved));
+		for (const auto& [key, value] : {std::pair{524, 13}, {525, 13}, {528, 3}, {534, 801}, {535, 1},
+			{560, 4}, {561, 19'002}, {562, 3}, {563, 0}, {563, 4}, {564, 9002}})
+		{
+			auto invalid = saved;
+			invalid[key] = value;
+			assert(!valid(invalid));
+		}
+		// Preserve partial totals at saturation, including 64-bit stage timers.
+		g.host_upload_bytes = large;
+		g.setup_us = UINT64_MAX;
+		g.texture_us = UINT32_MAX;
+		g.joined_strips = g.strip_cuts = g.descriptor_changes = UINT32_MAX;
+		probe.add(75'000, 500, 0, values, values);
+		assert(d[524] == UINT32_MAX && d[525] == UINT32_MAX && d[565] == UINT32_MAX);
+		assert(d[530] == UINT32_MAX && d[532] == UINT32_MAX);
 	}
 	{
 		using namespace uwp_guest_trace;
@@ -737,7 +816,10 @@ int main()
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
 	assert(sync[317] == 2 && !sync[319]);
-	assert(std::count(body.begin(), body.end(), ',') == 523);
+	assert(std::count(body.begin(), body.end(), ',') == 567);
+	for (unsigned i = 0; i < 44; ++i) legacy.resize(legacy.rfind(','));
+	assert(valid(legacy) && !valid(legacy + ",0"));
+	assert(std::count(legacy.begin(), legacy.end(), ',') == 523);
 	legacy.resize(legacy.rfind(','));
 	assert(valid(legacy) && !valid(legacy.substr(0, legacy.rfind(','))));
 	for (unsigned code = 0; code <= 4; ++code) assert(valid(legacy + "," + std::to_string(code)));

@@ -98,6 +98,126 @@ static void test_index_ranges()
 	static_assert(indexed_range_count(true, UINT32_MAX, UINT32_MAX - 1, UINT32_MAX, triangles) == 1);
 }
 
+struct attribute_block
+{
+	std::uint8_t attribute_stride = UINT8_MAX;
+	bool from_zero{};
+	unsigned calls{};
+	auto calculate_required_range(unsigned first, unsigned count)
+	{
+		++calls;
+		return from_zero ? std::pair{0u, first + count} : std::pair{first, count};
+	}
+};
+
+static void test_indexed_span()
+{
+	using uwp_draw::indexed_span_valid;
+	attribute_block data;
+	std::array<attribute_block*, 16> blocks;
+	blocks.fill(&data);
+	constexpr unsigned domain = 1u << 20;
+	assert(indexed_span_valid(0, 65536, blocks));
+	assert(indexed_span_valid(0, domain, blocks));
+	assert(indexed_span_valid(domain - 3, 3, blocks));
+	assert(!indexed_span_valid(0, domain + 1, blocks));
+	assert(!indexed_span_valid(0, 0, blocks));
+	assert(!indexed_span_valid(2, UINT32_MAX - 1, blocks));
+	assert(!data.calls);
+	// The same crossing span fits for normal attributes. Extending all
+	// blocks back to zero would wrap the layout's u32 byte sum.
+	assert(indexed_span_valid(domain - 1, 65536, blocks));
+	data.from_zero = true;
+	assert(!indexed_span_valid(domain - 1, 65536, blocks));
+}
+
+template <typename T>
+static void test_restart_strips()
+{
+	using uwp_draw::strip_capacity;
+	static_assert(!strip_capacity(2, sizeof(T)) && !strip_capacity(3, 3));
+	static_assert(strip_capacity(3, sizeof(T)) == 3 && strip_capacity(7, sizeof(T)) == 9);
+	static_assert(!strip_capacity(UINT32_MAX, sizeof(T)) && !strip_capacity(UINT32_MAX / sizeof(T), sizeof(T)));
+	struct range { unsigned first, count; };
+	constexpr T limit = static_cast<T>(-1);
+	constexpr T guard = static_cast<T>(-17);
+	const auto check = [&](const std::vector<T>& source, const std::vector<range>& ranges,
+		unsigned marker, const std::vector<T>& expected, const std::vector<unsigned>& lengths, unsigned cuts)
+	{
+		assert(expected.size() <= strip_capacity(static_cast<unsigned>(source.size()), sizeof(T)));
+		std::vector<T> output(expected.size() + 2, guard);
+		std::vector<unsigned> counts;
+		unsigned actual = UINT32_MAX;
+		const auto expand = [&](unsigned capacity)
+		{
+			return uwp_draw::expand_restart_strips(std::span(output).subspan(1, capacity), source.size(),
+				[&](unsigned i) { assert(i < source.size()); return source[i]; }, ranges, marker, actual, &counts);
+		};
+		const auto r = expand(static_cast<unsigned>(expected.size()));
+		assert(r.written == expected.size() && actual == cuts && counts == lengths);
+		assert(std::equal(expected.begin(), expected.end(), output.begin() + 1));
+		assert(output.front() == guard && output.back() == guard);
+		if (expected.empty()) assert(r.minimum > r.maximum);
+		else
+		{
+			output[expected.size()] = guard;
+			const auto bad = expand(static_cast<unsigned>(expected.size() - 1));
+			assert(!bad.written && bad.minimum > bad.maximum && output[expected.size()] == guard);
+		}
+		return r;
+	};
+	// Leading, repeated and trailing markers, with a short discarded
+	// run containing a value outside the actual attribute upload.
+	const auto a = check({99, 99, 8, 9, 10, 99, 0, limit, 99, 12, 13, 14, 99}, {{0, 13}}, 99,
+		{8, 9, 10, 10, 10, 12, 12, 13, 14}, {9}, 5);
+	assert(a.minimum == 8 && a.maximum == 14);
+	const auto b = check({2, 3, 4, 5, 99, limit, 7, 8}, {{0, 8}}, 99,
+		{2, 3, 4, 5, 5, limit, limit, 7, 8}, {9}, 1);
+	assert(b.minimum == 2 && b.maximum == limit);
+	attribute_block block{16};
+	assert(uwp_draw::indexed_span_valid(b.minimum, b.maximum - b.minimum + 1, std::array{&block}) == (sizeof(T) == 2));
+	if constexpr (sizeof(T) == 2)
+		check({2, limit, 4, 5}, {{0, 4}}, UINT32_MAX, {2, limit, 4, 5}, {4}, 0);
+	// Every subdraw starts at even local parity, regardless of its
+	// absolute offset in the generated upload. Keep zero-length ranges.
+	check({3, 4, 5, 99, 6, 7, 8, 9, 10, 99, 11, 12, 13}, {{0, 3}, {3, 3}, {6, 7}}, 99,
+		{3, 4, 5, 8, 9, 10, 10, 10, 11, 11, 12, 13}, {3, 0, 9}, 2);
+	check({1, 2, limit, limit, 3, limit}, {{0, 6}}, limit, {}, {0}, 3);
+	check({1, 2, 3}, {{1, UINT32_MAX}}, limit, {}, {}, 0);
+
+	// Compare every marker placement against separately drawn strips.
+	// Degenerate bridge triangles must never produce a visible primitive.
+	using triangle = std::array<T, 3>;
+	const auto triangles = [](const std::vector<T>& indices)
+	{
+		std::vector<triangle> out;
+		unsigned run = 0;
+		for (unsigned i = 0; i < indices.size(); ++i)
+		{
+			if (indices[i] == limit) { run = 0; continue; }
+			if (++run < 3) continue;
+			T a = indices[i - 2], b = indices[i - 1], c = indices[i];
+			if (a == b || a == c || b == c) continue;
+			out.push_back(run & 1u ? triangle{a, b, c} : triangle{b, a, c});
+		}
+		return out;
+	};
+	for (unsigned mask = 0; mask < (1u << 12); ++mask)
+	{
+		std::vector<T> source;
+		for (unsigned i = 0; i < 12; ++i)
+			source.push_back(mask & (1u << i) ? limit : static_cast<T>(20 + i));
+		std::vector<T> output(strip_capacity(12, sizeof(T)));
+		const std::array<range, 1> single{{{0, 12}}};
+		unsigned cuts{};
+		const auto r = uwp_draw::expand_restart_strips(std::span(output), source.size(),
+			[&](unsigned i) { return source[i]; }, single, limit, cuts);
+		assert(r.written <= output.size() && cuts == static_cast<unsigned>(std::popcount(mask)));
+		output.resize(r.written);
+		assert(triangles(source) == triangles(output));
+	}
+}
+
 template <typename T>
 static void test_expansion()
 {
@@ -546,6 +666,9 @@ int main()
 	}
 	test_index_binding();
 	test_index_ranges();
+	test_indexed_span();
+	test_restart_strips<std::uint16_t>();
+	test_restart_strips<std::uint32_t>();
 	test_expansion<std::uint16_t>();
 	test_expansion<std::uint32_t>();
 	test_geometry();

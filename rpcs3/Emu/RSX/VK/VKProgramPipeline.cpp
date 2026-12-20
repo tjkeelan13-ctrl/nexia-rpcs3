@@ -658,6 +658,14 @@ namespace vk
 				}
 
 #ifdef RPCS3_UWP
+				// Most dense draws keep at least one table. Take the same
+				// clean-handle path here without entering either commit routine.
+				// Still bind below so a new recording/layout sees both sets.
+				if (!set.m_any_descriptors_dirty && set.m_descriptor_set)
+				{
+					bind_sets[count++] = set.m_descriptor_set.value();
+					continue;
+				}
 				bind_sets[count++] = set.m_descriptor_set.is_small_table() ? set.commit_draw(cmd) : set.commit();
 #else
 				bind_sets[count++] = set.commit();   // Commit variable changes and return handle to the new set

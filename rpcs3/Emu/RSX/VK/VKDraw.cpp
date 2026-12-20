@@ -1348,6 +1348,10 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	uwp_draw::geometry_work emitted;
 	bool reused_index = false;
 	const bool fan = draw_call.primitive == rsx::primitive_type::triangle_fan;
+	const bool joined_strip = draw_call.command == rsx::draw_command::indexed &&
+		draw_call.primitive == rsx::primitive_type::triangle_strip && m_ctx->draw_state.input_assembly.restart_index_enabled;
+	const auto& pipeline_state = m_pipeline_properties.state;
+	const bool host_restart = !!pipeline_state.ia.primitiveRestartEnable;
 	unsigned draw_sequence = 0;
 	const auto mark_draw = [&](unsigned op, unsigned line)
 	{
@@ -1363,8 +1367,17 @@ void VKGSRender::emit_geometry(u32 sub_index)
 			(draw_call.is_trivial_instanced_draw ? 32u : 0u) | (reused_index ? 64u : 0u) | (programmable_blend ? 128u : 0u);
 		const unsigned shape = static_cast<unsigned>(draw_call.primitive) |
 			(static_cast<unsigned>(upload_info.primitive) << 8) | (mode << 16);
+		// Keep the host pipeline and guest restart request distinct.
+		// The clock and fixed numbers share the existing draw sequence.
+		const unsigned state = (host_restart ? 1u : 0u) | (joined_strip ? 2u : 0u) |
+			(m_current_command_buffer->uwp_pipeline_reused ? 4u : 0u) | (g_uwp_static_pipeline_state ? 8u : 0u) |
+			(m_ctx->draw_state.depth_stencil.stencil_test_enabled ? 16u : 0u) |
+			(m_ctx->draw_state.raster.poly_offset_fill_enabled ? 32u : 0u) | (pass_changed ? 64u : 0u) |
+			(recording != m_current_command_buffer->uwp_recording_id ? 128u : 0u);
 		draw_sequence = uwp_diagnostics::live_call.enter(op, line, shape, upload_info.vertex_draw_count, prior + partial,
-			frame.descriptor_changes, frame.host_upload_bytes, frame.geometry_draws + partial);
+			frame.descriptor_changes, frame.host_upload_bytes, frame.geometry_draws + partial, uwp_diagnostics::millis(),
+			{state, m_current_command_buffer->uwp_changed_sets, upload_info.uwp_strip_cuts, upload_info.allocated_vertex_count,
+				frame.pipeline_binds, static_cast<unsigned>(pipeline_state.cs.attachmentCount)});
 	};
 	// The old entry marker covered every Vulkan draw variant, index
 	// binding, range construction and the return to the guest clause.
@@ -1560,6 +1573,13 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		if (upload_info.index_info && !draw_call.is_trivial_instanced_draw && draw_call.is_single_draw())
 			++progress.indexed_single;
 		progress.reused_index += reused_index;
+		progress.host_restart_draws += host_restart;
+		if (joined_strip)
+		{
+			++progress.joined_strips;
+			progress.strip_cuts += upload_info.uwp_strip_cuts;
+			progress.cut_strips += upload_info.uwp_strip_cuts != 0;
+		}
 		if (m_uwp_geometry.draws > progress.ranges_peak) progress.ranges_peak = m_uwp_geometry.draws;
 	}
 	if (emitted.draws && (progress.geometry_draws == emitted.draws ||
@@ -1736,7 +1756,10 @@ bool VKGSRender::end_draw()
 	{
 		emit_geometry(sub_index++);
 #ifdef RPCS3_UWP
-		uwp_diagnostics::completed_geometry.fetch_add(1, std::memory_order_relaxed);
+		// Only this RSX thread publishes progress. The watchdog reads it
+		// without resetting it, so avoid a locked increment per subdraw.
+		auto& completed = uwp_diagnostics::completed_geometry;
+		completed.store(completed.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
 		uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 77, __LINE__ + 2);
 #endif
 		if (draw_call.is_trivial_instanced_draw)
