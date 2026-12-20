@@ -1,5 +1,6 @@
 #pragma once
 
+#include "uwp_depth_clip.h"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -39,7 +40,7 @@ namespace uwp_shader
 		using code = std::vector<word>;
 		using digest = std::array<std::uint8_t, 32>;
 		using hash_fn = bool (*)(std::string_view, digest&);
-		static constexpr unsigned max_packs = 3;
+		static constexpr unsigned max_packs = 4;
 		static constexpr std::size_t max_file = 8u << 20, max_module = 512u << 10, max_count = 2048;
 		static constexpr std::uint64_t max_total = 96u << 20, reserve = 256u << 20;
 		static constexpr std::string_view magic = "NSPIRV01";
@@ -205,6 +206,23 @@ namespace uwp_shader
 				return true;
 			}
 
+			// Only after a real, successfully created vertex module: identify
+			// the exact previous source for the restricted depth fallback.
+			// Never resolve the new shader using code from the old source.
+			key previous{};
+			bool migrated = false;
+			if (!model)
+			{
+				const auto marker = uwp_depth_clip::new_expression;
+				if (const auto at = source.find(marker); at != source.npos &&
+					source.find(marker, at + marker.size()) == source.npos)
+				{
+					std::string prior(source);
+					prior.replace(at, marker.size(), uwp_depth_clip::old_expression);
+					migrated = sha256(prior, previous.first) && previous != id;
+				}
+			}
+
 			const auto bytes = prefix + words.size() * sizeof(word);
 			std::lock_guard lock(mutex);
 			if (entries.contains(id))
@@ -212,10 +230,18 @@ namespace uwp_shader
 				++spirv_duplicate;
 				return true;
 			}
-			// Backfill smaller holes before using any overflow storage.
+			// Prefer a replacement in the original bank. Preserve the old
+			// entry if there is no room for its larger successor. Readers
+			// retain shared ownership even when the original key is gone.
+			const auto old = migrated ? entries.find(previous) : entries.end();
+			const auto prior_bank = old == entries.end() ? pack_count : old->second.bank;
+			const auto reclaimed = old == entries.end() ? 0 : prefix + old->second.words->size() * sizeof(word);
 			unsigned bank = 0;
-			while (bank < pack_count && bytes > max_file - occupied[bank]) ++bank;
-			if (bank == pack_count || entries.size() >= max_count)
+			if (prior_bank < pack_count && bytes <= max_file - occupied[prior_bank] + reclaimed)
+				bank = prior_bank;
+			else
+				while (bank < pack_count && bytes > max_file - occupied[bank]) ++bank;
+			if (bank == pack_count || (old == entries.end() && entries.size() >= max_count))
 			{
 				++spirv_full;
 				return true;
@@ -224,6 +250,12 @@ namespace uwp_shader
 			auto saved = shared ? std::make_shared<const code>(std::move(words)) : std::make_shared<const code>(words);
 			if (shared) *shared = saved;
 			entries.emplace(id, record{std::move(saved), bank});
+			if (old != entries.end())
+			{
+				occupied[prior_bank] -= reclaimed;
+				entries.erase(old);
+				dirty[prior_bank] = true;
+			}
 			occupied[bank] += bytes;
 			report_size();
 			++spirv_added;
@@ -271,7 +303,7 @@ namespace uwp_shader
 			unsigned bank;
 		};
 		std::map<key, record> entries;
-		std::array<std::size_t, max_packs> occupied{overhead, overhead, overhead};
+		std::array<std::size_t, max_packs> occupied{overhead, overhead, overhead, overhead};
 		std::array<bool, max_packs> dirty{};
 
 		void report_size() const

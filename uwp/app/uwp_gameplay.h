@@ -84,7 +84,8 @@ namespace uwp_gameplay
 		uwp_writer_timing::sample writer_detail{};
 		uwp_device_timing::sample device_detail{};
 		uwp_loading_probe::detail guest_detail{};
-		uwp_window_detail::quartet source_detail{}, mixer_detail{}, polling{};
+		uwp_window_detail::quartet source_detail{}, mixer_detail{}, polling{}, polling_extra{};
+		std::array<word, 2> cube_cache{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -538,6 +539,7 @@ namespace uwp_gameplay
 			audio.add(time, us, prev, now);
 			diagnostics.add(now);
 			diagnostics.count_polling(prev.polling, now.polling);
+			diagnostics.count_extra(prev, now);
 			measure_progress(prev, now);
 			sample_scene(us, prev, now);
 			sample_audio(us, prev, now);
@@ -857,6 +859,7 @@ namespace uwp_gameplay
 			std::lock_guard guard(lock);
 			uwp_queue_trace::take();
 			uwp_window_detail::discard_pending();
+			uwp_stall_calls::gaps.reset();
 			uwp_writer_timing::take();
 			uwp_device_timing::take();
 			session = id;

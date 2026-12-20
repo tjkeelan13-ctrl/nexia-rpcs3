@@ -210,14 +210,19 @@ namespace
 			worker = std::thread([&] {
 				timing.note_backend(true, 31, 500);
 				timing.note_backend(true, 32, 1500);
+				timing.note_replay({1000, 2000, 4000, 6000});
 			});
 		for (auto& worker : emitters) worker.join();
+		report.record_replay(timing.replay_us);
 		report.record_backend(timing.timer_misses, timing.short_misses, 129, 2, timing.backend_us);
 		publish_startup_report(id, report);
 		const auto copy = read_startup_report();
 		assert(copy.mode == 1 && copy.built == 100 && copy.hits == 42 && copy.elapsed_ms == 500);
 		assert(copy.miss_profile == (12u | (6u << 16)));
 		assert(copy.overflow == (129u | (2u << 16)) && copy.backend_ms == 12);
+		assert(copy.ir_cost == (1u | (3u << 16)) && copy.object_cost == (6u | (9u << 16)));
+		report.record_replay({3999, ~std::uint64_t{}, 4000, 0});
+		assert(report.ir_cost == 0xffff0000u && report.object_cost == 1u);
 		report.record_backend(65536, 0, 1, 99999, ~std::uint64_t{});
 		assert(report.miss_profile == 65535 && report.overflow == 0xffff0001u && report.backend_ms == 0xffffffffu);
 		live_pending = 2;
@@ -234,6 +239,7 @@ namespace
 			reset_startup_report();
 			publish_startup_report(id, report);
 			assert(!read_startup_report().mode);
+			assert(!read_startup_report().ir_cost && !read_startup_report().object_cost);
 			assert(!read_startup_report().miss_profile && !read_startup_report().overflow && !read_startup_report().backend_ms);
 		}
 		assert(!live_active && !live_pending && !live_deferred && !live_stall_deferred);

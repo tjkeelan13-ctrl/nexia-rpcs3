@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -21,6 +22,18 @@ namespace uwp_spu
 		// Additional gameplay diagnostics. The original boot upload stays
 		// byte-compatible. Each half saturates independently.
 		std::uint32_t miss_profile{}, overflow{}, backend_ms{};
+		std::uint32_t ir_cost{}, object_cost{};
+
+		void record_replay(const std::array<std::uint64_t, 4>& us)
+		{
+			// Four ms per count, packed only after summing across workers.
+			const auto units = [](std::uint64_t n)
+			{
+				return static_cast<std::uint32_t>(std::min<std::uint64_t>(n / 4000, 65535));
+			};
+			ir_cost = units(us[0]) | (units(us[1]) << 16);
+			object_cost = units(us[2]) | (units(us[3]) << 16);
+		}
 
 		void record_backend(std::uint32_t timers, std::uint32_t small, std::uint32_t bytes,
 			std::uint32_t oversize, std::uint64_t total_us)

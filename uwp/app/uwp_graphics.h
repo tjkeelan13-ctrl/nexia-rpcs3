@@ -172,6 +172,27 @@ namespace uwp_graphics
 		counts[1] += exposed(levels, base_level, level_count) < requested;
 	}
 
+	// One snapshot on the command recording containing the last piece
+	// of a query. A recycled recording must not be charged to an old read.
+	struct query_dispatch
+	{
+		std::uint64_t recording{};
+		us started{};
+		word geometry{}, ordinal{};
+		bool lead{}, expedited{};
+
+		std::array<word, 2> describe(std::uint64_t id, word at_close, us read) const
+		{
+			if (!id || id != recording || read < started) return {0, UINT32_MAX};
+			const bool known = at_close != UINT32_MAX && at_close <= geometry;
+			const word tail = known ? geometry - at_close : 0;
+			return {(std::min)(geometry, 4095u) | ((std::min)(tail, 4095u) << 12) |
+				((std::min)(ordinal, 31u) << 24) | (word{lead} << 29) |
+				(word{expedited} << 30) | (word{known} << 31),
+				static_cast<word>((std::min)(read - started, us{UINT32_MAX - 1u}))};
+		}
+	};
+
 	struct frame
 	{
 		word scale = 100, used_mib{}, budget_mib{}, draws{}, batches{};
@@ -209,10 +230,15 @@ namespace uwp_graphics
 		// Command-fence and post-fence times (us), slowest single result
 		// (us) and the recording progress observed at that read.
 		std::array<word, 4> query_cost{};
+		std::array<word, 2> query_tail{};
+		word primary_lists{};
+		bool first_report_late{}, query_lead{}, expediting{};
 		std::array<word, 4> sky{}; // cube requests, corrections, null and valid fragment bindings
 		std::array<word, 2> cube_checks{}; // unexpected face layout, fewer mips than requested
+		std::array<word, 4> sky_detail{};
 
-		void finish_query(us elapsed, us fence, us publication, word guest_draws, bool split)
+		void finish_query(us elapsed, us fence, us publication, word guest_draws, bool split,
+			std::array<word, 2> tail = {})
 		{
 			const auto add = [](word& dest, us delta)
 			{
@@ -221,7 +247,14 @@ namespace uwp_graphics
 			add(queries[4], elapsed);
 			add(query_cost[0], fence);
 			add(query_cost[1], publication);
+			// The first report can be tiny yet blocked behind hundreds
+			// of earlier draws. Distinguish a command wait from late
+			// result publication or a genuinely large query.
+			if (queries[0] == 1 && fence >= 50'000 && draws >= 192 &&
+				guest_draws && guest_draws <= 64 && !split)
+				first_report_late = true;
 			if (elapsed <= query_cost[2]) return;
+			query_tail = tail;
 			query_cost[2] = static_cast<word>((std::min)(elapsed, us{UINT32_MAX}));
 			const auto mib = static_cast<word>((us{host_upload_bytes} + 0xfffff) >> 20);
 			query_cost[3] = (std::min)(draws, 1023u) | ((std::min)(guest_draws, 255u) << 10) |
@@ -330,6 +363,7 @@ namespace uwp_graphics
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
 		word costly_frames{};
 		bool query_pressure{};
+		word lead_frames{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
 		// with otherwise fast frames. Only arm on a late, busy stream. A
 		// sign-in pause, a FIFO stall or a reset idle counter cannot arm it.
@@ -428,6 +462,9 @@ namespace uwp_graphics
 			short_stream = enabled && current.draws >= 32 && current.draws < 384 &&
 				current.texture_us >= 20'000 && current.host_upload_bytes >= mixed_upload;
 			query_pressure = enabled && current.query_us >= 20'000 && current.queries[5] && current.draws >= 32;
+			if (!enabled || current.draws < 96 || !current.queries[0]) lead_frames = 0;
+			else if (current.first_report_late) lead_frames = 2;
+			else if (lead_frames) --lead_frames;
 			current = {};
 			submitted();
 			if (!enabled) remaining = stream_frames = costly_frames = 0;
@@ -444,7 +481,27 @@ namespace uwp_graphics
 		// target-change slot and only work from this recording.
 		bool query_candidate() const
 		{
-			return query_pressure && pending >= 16 && current.batches < 2 && !current.queries[2];
+			const bool short_first = lead_frames && !current.queries[0] && pending >= 2;
+			return ((query_pressure && pending >= 16) || short_first) && current.batches < 2 && !current.queries[2];
+		}
+
+		// A delayed query may sit at the very end of a long recording.
+		// Start the commands ahead of it at an ordinary pass boundary.
+		// Reserve the other slot for the report itself or a transfer.
+		bool lead_candidate() const
+		{
+			return lead_frames && !current.batches && !current.queries[0] &&
+				pending >= 96 && upload_bytes < mixed_upload;
+		}
+
+		bool at_query_lead()
+		{
+			if (!lead_candidate()) return false;
+			current.query_lead = true;
+			++current.target_splits;
+			++current.batches;
+			submitted();
+			return true;
 		}
 
 		// A guest report closes a query then can immediately start the
@@ -459,6 +516,7 @@ namespace uwp_graphics
 		{
 			if (!query_candidate()) return false;
 			++current.queries[2];
+			current.expediting = true;
 			++current.target_splits;
 			++current.batches;
 			submitted();

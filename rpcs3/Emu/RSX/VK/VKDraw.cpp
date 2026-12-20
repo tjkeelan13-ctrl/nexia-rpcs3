@@ -1,4 +1,8 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_viewport_timing.h"
+#include "uwp/app/uwp_depth_clip.h"
+#endif
 #include "../Common/BufferUtils.h"
 #include "../Program/GLSLCommon.h"
 #include "../rsx_methods.h"
@@ -195,7 +199,17 @@ void VKGSRender::update_draw_state()
 #ifdef RPCS3_UWP
 	// New passes, overlay draws and viewport changes request a reload.
 	// A recycled command buffer also starts a new recording.
-	const bool full_reload = (m_current_command_buffer->flags & vk::command_buffer::cb_reload_dynamic_state) != 0;
+	bool full_reload = (m_current_command_buffer->flags & vk::command_buffer::cb_reload_dynamic_state) != 0;
+	// A new program can switch between vertex depth normalization and
+	// fragment depth emulation without touching the viewport registers.
+	if ((full_reload || !m_current_command_buffer->uwp_pipeline_reused) && !m_config.supports_extended_depth_range)
+	{
+		const auto& vp = m_ctx->draw_state.viewport;
+		full_reload |= uwp_depth_clip::restore(m_viewport, vp.z_clip_min, vp.z_clip_max,
+			m_device->get_shader_types_support().allow_float64,
+			!!(m_ctx->program.vertex_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE),
+			m_shader_interpreter.is_interpreter(m_program));
+	}
 	const auto [set_blend, set_stencil] = m_uwp_draw_state.prepare(
 		m_current_command_buffer->uwp_recording_id, m_program->value(), full_reload,
 		g_uwp_static_pipeline_state, blend, depth_stencil);
@@ -1820,6 +1834,14 @@ bool VKGSRender::end_draw()
 	res()->surface_cache.on_write(m_ctx->fb.layout.color_write_enabled, m_ctx->fb.layout.zeta_write_enabled);
 #ifdef RPCS3_UWP
 	uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 12, __LINE__ + 1);
+	if (res()->texture_cache.uwp_reflections.sky_enabled)
+	{
+		const auto& vp = m_ctx->draw_state.viewport;
+		uwp_viewport_timing::count(m_uwp_graphics.current.sky_detail,
+			!!(m_ctx->program.vertex_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE),
+			m_device->get_shader_types_support().allow_float64, m_config.supports_extended_depth_range,
+			vp.z_clip_min, vp.z_clip_max);
+	}
 	m_uwp_graphics.drew([] { return get_system_time(); });
 #endif
 

@@ -3,6 +3,7 @@
 #include "uwp_trace_upload.h"
 #include "uwp_frame_timing.h"
 #include "uwp_output.h"
+#include "uwp_viewport_timing.h"
 #include <cassert>
 #include <cstdio>
 #include <thread>
@@ -170,6 +171,96 @@ int main()
 		row = {};
 		t.write(row, {}, {}, true);
 		assert(row[220] == t.tag && row[199] == 65536 && !ch::errors.read(false)[0]);
+	}
+	{
+		namespace calls = uwp_stall_calls;
+		static_assert(calls::classify("_sys_net_bnet_poll") == 0x20002000);
+		static_assert(calls::classify("sys_net_bnet_recvfrom") == 0x40002000);
+		static_assert(calls::classify("sys_net_bnet_sendto") == 0x80002000);
+		static_assert(calls::classify("sys_net_bnet_connect") == 0x10002000);
+		static_assert(calls::classify("sceNpManagerInit") == 0x1000);
+		calls::gaps.reset();
+		calls::gaps.observe(0x20002000, true, 4'012);
+		calls::gaps.observe(0x20006000, false, 80'001);
+		uwp_window_detail::totals t{};
+		uwp_gameplay::row row{};
+		t.write(row, {}, {}, true);
+		assert(row[212] == 0x20006000 && row[213] == 0x20002000 && row[214] == 80'001);
+		for (unsigned i = 1; i < 7; ++i)
+		{
+			row = {};
+			t.write(row, {}, {}, true);
+			assert(!(row[220] & t.stalled));
+		}
+		for (const bool consume : {false, true})
+		{
+			row = {};
+			t.write(row, {}, {}, consume);
+			assert(row[220] == (t.tag | t.stalled | t.prior_stall | t.boot_in_query));
+			assert(row[214] == 80'001);
+		}
+		calls::gaps.reset();
+		bool repeated = true;
+		assert(!calls::gaps.read(false, &repeated).age_ms && !repeated);
+	}
+	{
+		uwp_gameplay::counters a{}, b{};
+		uwp_gameplay::row row{};
+		uwp_window_detail::totals t{};
+		uwp_spu::startup_report boot{};
+		boot.ir_cost = 0x10002;
+		boot.object_cost = 0x80000003;
+		uwp_spu::publish_startup_report(uwp_spu::startup_generation(), boot);
+		t.write(row, {}, {});
+		assert(row[220] == (t.tag | t.boot_cost) && row[209] == boot.ir_cost && row[210] == boot.object_cost);
+		a.cube_cache = {UINT32_MAX, 9};
+		b.cube_cache = {1, 10};
+		a.polling_extra = {UINT32_MAX, 5, 7, 10};
+		b.polling_extra = {1, 6, 12, 11};
+		t.count_extra(a, b);
+		t.polling = {8,5,20,80};
+		auto& g = b.rsx.graphics;
+		g.sky = {9, 0, 0, 87};
+		namespace clips = uwp_viewport_timing;
+		clips::count(g.sky_detail, false, false, false, 0.f, 10.f);
+		clips::count(g.sky_detail, false, true, false, 1.f, 1.f);
+		clips::count(g.sky_detail, false, true, false, 1.f, 0.f);
+		clips::count(g.sky_detail, false, true, true, 0.f, .9f);
+		clips::count(g.sky_detail, true, false, false, 0.f, 10.f);
+		clips::count(g.sky_detail, false, false, false, 0.f, 1.f);
+		t.add(b);
+		row = {};
+		t.write(row, {}, {});
+		assert(row[220] == (t.tag | t.cubes | t.graphics_detail | t.poll_detail));
+		assert(row[206] == 2 && row[207] == 1 && row[208] == 1 && row[209] == 2 && row[210] == 1 && row[211] == 1);
+		assert(row[216] == 0x20008 && row[217] == 0x10005 && row[218] == 0x50014 && row[219] == 0x10050);
+		t.polling[1] = 65536;
+		t.queries[0] = 51;
+		row = {};
+		t.write(row, {}, {});
+		assert(row[220] == (t.tag | t.cubes) && row[217] == 65536 && row[206] == 51);
+		uwp_spu::reset_startup_report();
+	}
+	{
+		uwp_window_detail::totals t{};
+		uwp_gameplay::counters sample{};
+		auto& g = sample.rsx.graphics;
+		g.queries = {30,2,3,17,99,26};
+		g.query_cost = {22,3,71,0x80000006};
+		g.query_tail = {0x80000323,123};
+		t.add(sample);
+		g.query_cost[2] = 50;
+		g.query_tail = {100,99};
+		t.add(sample);
+		uwp_gameplay::row row{};
+		t.write(row, {}, {});
+		assert(row[220] == (t.tag | t.graphics_detail) && row[196] == 71 && row[197] == 0x80000006);
+		assert(row[206] == 0x4003c && row[207] == 0x80000323 && row[208] == 0x340006 && row[211] == 123);
+		assert(row[209] == 34 && row[210] == 198);
+		row = {};
+		t.queries[0] = 65536;
+		t.write(row, {}, {});
+		assert(row[220] == t.tag && row[206] == 65536 && row[207] == 4 && row[211] == 52);
 	}
 	{
 		uwp_writer_timing::tracker writer;

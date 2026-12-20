@@ -304,6 +304,17 @@ When `(row[220] & 0xffff00) == 0x415600`, bits in the low byte identify the foll
 - **Bits 1 and 2 clear** use 212–214 for SPU startup. **Bit 3 set** moves those startup fields to 206–208 when a gap uses 212–214 and the query totals are empty. The first word packs misses with inline timer generation and misses under 32 words in the low and high 16 bits. The second packs byte-limit skips and oversized objects. The third is summed backend ms across workers. These per-launch values may repeat across windows.
 - **Bit 4 set** packs the original four quiet-source counts into 198–199, low half first. Column 200 contains an error-channel mask in the low half and the graphics error count in the high half. Column 201 contains the most frequent channel group in the low byte and its count above it. See `uwp_error_classes::family`. Counts saturate in their respective fields. The categories use fixed channel names, with no log text or user data in the measurement.
 
+#### Automatic timing detail in 1.4.0.11
+
+For this release, test `(row[220] & 0xfffe00) == 0x415600` and decode the previous extension with these additional bits. Active port data and manual trials still take precedence.
+
+- **Bit 5** packs four single-port audio counts into the high halves of 216–219. They measure short holds using time gained during early refill, audible recoveries on those holds, onsets with under 47 ms queued, and onsets directly after an accelerated block. The low halves keep the four previous metrics. If a value exceeds 16 bits, the extension stays off and the original words remain intact.
+- **Bit 6 with bit 0** uses otherwise empty query columns for inFamous rendering. Columns 206–207 count corrected cubemap upload spans and rejected cube layout aliases. Columns 208–211 count completed draw clauses using extended clip values on the lower-precision path, nondefault legal viewport ranges on the double-precision path on restricted hardware, reversed bounds, and flat far planes at depth one. Categories may overlap. No image, texture or geometry is transmitted.
+- **Bit 6 without bit 0** packs counts 207 and 211 into the high halves of 206 and 208 respectively. Columns 207 and 211 now describe the same slowest query as column 196. In 207, bits 0–11 count geometry draws in its submission, 12–23 count draws after query close, and 24–28 give the one-based submission number. These counts saturate. Bits 29, 30 and 31 indicate an early submission ahead of the first report, an expedited query submission and a matched closure. Column 211 is the time from submission to acquisition in µs, or UINT32_MAX for an unavailable recording.
+- **Bit 7** identifies a previous gap carried forward in 212–214. A long session can retain the worst sampled gap in every eighth report when there is no newer gap in that window. Do not count this as a new incident. Call mask bits 28–31 distinguish connect or accept, polling, receiving and sending. They describe observed waits, without identifying an endpoint.
+- **Bit 8** uses 209–210 for aggregate SPU worker time in 4 ms units. The low and high halves of 209 cover IR preparation and optimization. Those of 210 cover key generation and object compilation, lookup and linking. The last interval overlaps backend time. Startup values may repeat across reports.
+- On shutdown, steps 24 and 25 separate shader compiler and interpreter cleanup from pipeline map release. At primary pool release or renderer completion, the low byte of 216 keeps the step. Bits 8–17 give the primary slot high-water mark, 18–27 the deepest pending queue, and 28–31 the number of times all 512 slots were occupied, capped at 15.
+
 ## Branches
 
 - `main` is the base for console-tested changes.
@@ -1319,3 +1330,13 @@ The 568-column row keeps its zero-based game code at 523. The following addition
 - **Quit Game.** Nexia releases idle command buffers in batches and lets pending shader writes finish alongside renderer cleanup. It waits for the writer before exiting.
 - **Paired reports.** Added details for stalled calls, error categories, audio recovery, cubemap layouts, GPU waits, SPU cache misses and slow shutdown steps. Raw logs stay on the console.
 - Update in place with your existing settings, caches and saves. Xbox testing is still needed to confirm audio, loading, frame times and sky rendering.
+
+## Xbox beta 1.4.0.11
+
+- **inFamous and distant scenery.** Corrected depth handling for distant geometry and flat far planes. Cubemap uploads now account for alignment between faces, and the texture cache rejects mismatched face layouts. Sky rendering still needs console verification.
+- **Audio.** A single stream that repeatedly supplies late audio can use a short, bounded hold after an early refill. The mixer reacts sooner to severe scheduling delays when its buffer is low.
+- **LittleBigPlanet 3.** After an expensive visibility check, the renderer can submit preceding geometry sooner. It still waits for the actual GPU result and keeps the existing submission limit.
+- **Startup.** SPU timer blocks can be reused across launches at different memory addresses. The shader cache can use a fourth 8 MiB file when memory permits, with the same overall disk cap. This targets repeated compilation in LittleBigPlanet 2.
+- **Quit Game.** Primary command buffers are allocated in a smaller initial group and reused more closely. All 512 remain available for heavy scenes.
+- **Paired reports.** Added measurements for sky rendering, GPU queries, audio recovery, compiler time and resource cleanup. Long sessions keep the worst sampled stall visible in later reports.
+- Update in place and keep existing settings, caches and saves. The first launch may rebuild affected timer blocks and vertex shaders. Compare the second launch for warm startup time.

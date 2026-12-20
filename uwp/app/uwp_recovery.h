@@ -103,7 +103,7 @@ namespace uwp_recovery
 		{
 			return queued < 35'000 || (now < protect_until && protect_until - now <= 250'000);
 		}
-		void observe(us now, us slip)
+		void observe(us now, us slip, bool low_reserve = false)
 		{
 			if (slip < 2'000) return;
 			if (slip >= 10'000)
@@ -113,8 +113,14 @@ namespace uwp_recovery
 			}
 			// Repeated misses despite monitor protection can mean runnable
 			// workers are competing for the same time slice as the mixer.
-			if (now < protect_until && protect_until - now <= 250'000) park_until = now + 250'000;
+			if ((now < protect_until && protect_until - now <= 250'000) || (slip >= 10'000 && low_reserve))
+				park_until = now + 250'000;
 			protect_until = now + 250'000;
+		}
+
+		us recent_hazard(us now) const
+		{
+			return now < hazard_until && hazard_until - now <= 500'000 ? hazard : 0;
 		}
 
 		// An event-driven writer may need the next MIX. For half a
@@ -123,8 +129,9 @@ namespace uwp_recovery
 		// tag or another supplied port retains its full opportunity.
 		us event_deadline(us now, us queued, unsigned active, unsigned missing) const
 		{
-			if (!active || active != missing || now >= hazard_until || hazard_until - now > 500'000) return 0;
-			const auto reserve = hazard + 26'000;
+			const auto delay = recent_hazard(now);
+			if (!active || active != missing || !delay) return 0;
+			const auto reserve = delay + 26'000;
 			return queued > reserve ? now + queued - reserve : now;
 		}
 

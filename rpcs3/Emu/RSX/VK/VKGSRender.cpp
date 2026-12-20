@@ -1021,10 +1021,16 @@ VKGSRender::~VKGSRender()
 	// the join after the GPU cleanup below.
 	uwp_quit_progress::mark(uwp_quit_progress::shader_pack);
 	if (m_shaders_cache) m_shaders_cache->begin_drain();
-	uwp_quit_progress::mark(uwp_quit_progress::shaders);
+	uwp_quit_progress::mark(uwp_quit_progress::compiler_finalize);
 #endif
 	spirv::finalize_compiler_context(); // Shut down the glslang compiler
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::shaders);
+#endif
 	m_prog_buffer->clear();             // Delete shader objects
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::interpreter);
+#endif
 	m_shader_interpreter.destroy();
 
 #ifdef RPCS3_UWP
@@ -1073,8 +1079,9 @@ VKGSRender::~VKGSRender()
 
 	// Command buffer
 #ifdef RPCS3_UWP
-	// Both pools are idle and private to their chains. Free all 512
+	// Both pools are idle and private to their chains. Free the allocated
 	// buffers in each pool together, then release the per-buffer fences.
+	uwp_quit_progress::record_primary_usage(m_primary_cb_list.primary_usage());
 	uwp_quit_progress::release_idle_chain(m_command_buffer_pool, m_primary_cb_list,
 		uwp_quit_progress::primary_pool, uwp_quit_progress::primary_fences);
 	uwp_quit_progress::release_idle_chain(m_secondary_command_buffer_pool, m_secondary_cb_list,
@@ -3169,6 +3176,16 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore 
 	}
 
 #ifdef RPCS3_UWP
+	auto& frame = m_uwp_graphics.current;
+	++frame.primary_lists;
+	if (m_current_command_buffer->flags & vk::command_buffer::cb_has_occlusion_task)
+	{
+		const auto recording = m_current_command_buffer->uwp_recording_id;
+		const auto draws = m_uwp_geometry.same_recording(recording) ? m_uwp_geometry.draws : 0u;
+		m_current_command_buffer->uwp_query = {recording, get_system_time(), draws,
+			frame.primary_lists, frame.query_lead, frame.expediting};
+	}
+	frame.expediting = false;
 	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::render, 14, __LINE__ + 2);
 #endif
 	m_current_command_buffer->submit(primary_submit_info, force_flush);
@@ -3186,11 +3203,11 @@ bool VKGSRender::is_framebuffer_bound() const
 }
 
 #ifdef RPCS3_UWP
-bool VKGSRender::uwp_can_submit_query()
+bool VKGSRender::uwp_can_submit_query(bool before_query)
 {
 	const auto* cmd = m_current_command_buffer;
 	return cmd && m_current_frame && !m_current_frame->swap_command_buffer && !m_occlusion_query_active &&
-		(cmd->flags & vk::command_buffer::cb_has_occlusion_task) &&
+		(!!(cmd->flags & vk::command_buffer::cb_has_occlusion_task) != before_query) &&
 		!(cmd->flags & (vk::command_buffer::cb_load_occluson_task | vk::command_buffer::cb_has_open_query |
 			vk::command_buffer::cb_has_conditional_render | vk::command_buffer::cb_has_dma_transfer)) &&
 		m_uwp_geometry.same_recording(cmd->uwp_recording_id) && !m_uwp_geometry.feedback &&
@@ -3232,6 +3249,8 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 		m_current_command_buffer->is_recording() && !(m_current_command_buffer->flags & vk::command_buffer::cb_load_occluson_task) &&
 		uwp_pacing::active.load(std::memory_order_relaxed) && !RSX(m_ctx)->capture_current_frame;
 	const bool launch_query = m_uwp_graphics.query_candidate() && uwp_can_submit_query();
+	const bool start_lead = !launch_query && m_uwp_graphics.lead_candidate() &&
+		m_uwp_geometry.draws >= 96 && uwp_can_submit_query(true) && RSX(m_ctx)->is_current_thread();
 	if (!m_uwp_graphics.pending && m_uwp_graphics.upload_ready(true))
 	{
 		// The core sets in_begin_end before binding a new target and
@@ -3240,13 +3259,14 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 			m_ctx->fb.current_context == rsx::framebuffer_creation_context::context_draw;
 		uwp_try_submit_uploads(before_draw ? upload_point::before_draw : upload_point::blit_or_wait);
 	}
-	else if (m_draw_fbo && !layout.ignore_change && (m_uwp_graphics.active() || mixed || launch_query || m_uwp_graphics.upload_ready()) &&
+	else if (m_draw_fbo && !layout.ignore_change && (m_uwp_graphics.active() || mixed || launch_query || start_lead || m_uwp_graphics.upload_ready()) &&
 		!m_occlusion_query_active && !vk::is_uninterruptible() && !(m_queue_status & flush_queue_state::flushing) &&
 		!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
 			vk::command_buffer::cb_has_conditional_render | vk::command_buffer::cb_has_dma_transfer)) &&
 		(m_uwp_graphics.at_upload_boundary() ||
 			(mixed && m_uwp_graphics.at_mixed_boundary(m_current_command_buffer->uwp_recording_id, m_uwp_geometry.draws)) ||
 			(launch_query && m_uwp_graphics.at_query_boundary()) ||
+			(start_lead && m_uwp_graphics.at_query_lead()) ||
 			m_uwp_graphics.at_target_change(get_system_time())))
 	{
 		flush_command_queue();
@@ -3612,16 +3632,20 @@ void VKGSRender::end_occlusion_query(rsx::reports::occlusion_query_info* query)
 	m_occlusion_query_active = false;
 	m_active_query_info = nullptr;
 #ifdef RPCS3_UWP
+	auto& ended = m_occlusion_map[query->slot_index];
+	if (ended.is_current(m_current_command_buffer) && !ended.indices.empty() &&
+		m_uwp_geometry.same_recording(ended.uwp_query_recording))
+		ended.uwp_draws_at_close = m_uwp_geometry.draws;
+
 	// read_report can begin another query before the next framebuffer
 	// change. Submit this completed report while its pass is still the
 	// end of the recording. Never wait for a slot or disturb a flush.
 	if (m_ctx && m_uwp_graphics.report_candidate(*query, m_ctx->in_begin_end) && uwp_can_submit_query() &&
 		RSX(m_ctx)->is_current_thread())
 	{
-		const auto& data = m_occlusion_map[query->slot_index];
 		std::unique_lock lock(m_flush_queue_mutex, std::try_to_lock);
-		if (lock && !m_flush_requests.pending() && data.is_current(m_current_command_buffer) &&
-			!data.indices.empty() && m_uwp_graphics.at_query_boundary())
+		if (lock && !m_flush_requests.pending() && ended.is_current(m_current_command_buffer) &&
+			!ended.indices.empty() && m_uwp_graphics.at_query_boundary())
 		{
 			flush_command_queue();
 		}
@@ -3730,7 +3754,8 @@ void VKGSRender::get_occlusion_query_result(rsx::reports::occlusion_query_info* 
 		uwp_graphics::resolve_queries(probe, wait, pause, cancelled, stats[5]);
 		const auto finished = get_system_time();
 		m_uwp_graphics.current.finish_query(finished - before_result, fence_us, after_fence ? finished - after_fence : 0,
-			query->num_draws, data.indices.size() > 1);
+			query->num_draws, data.indices.size() > 1, data.command_buffer_to_wait->uwp_query.describe(
+				data.uwp_query_recording, data.uwp_draws_at_close, before_result));
 #else
 		// Gather data
 		for (const auto occlusion_id : data.indices)

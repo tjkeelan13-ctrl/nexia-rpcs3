@@ -1,4 +1,6 @@
+#include "cube_cache_test.h"
 #include "uwp_spu_images.h"
+#include "uwp_depth_clip.h"
 #include "uwp_graphics.h"
 #include "uwp_pipeline_store.h"
 #include "uwp_rsx_transfer.h"
@@ -8,6 +10,7 @@
 #include <cassert>
 #include <bitset>
 #include <cmath>
+#include <limits>
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -1352,6 +1355,73 @@ static void test_visibility_reports()
 	s.pending = 16;
 	assert(!s.at_query_boundary() && s.current.batches == 1);
 	assert(!s.report_candidate(claimed, false));
+
+	// A tiny first report spent nearly a second waiting behind a long
+	// recording. Start the next frame's prefix while the CPU builds the
+	// rest, still using no more than two early launches in total.
+	auto delayed_state = [](word draws, word ordinal, word guest, us fence, bool split, bool enabled)
+	{
+		scheduler state;
+		state.current.draws = draws;
+		state.current.queries[0] = ordinal;
+		state.current.queries[5] = 1;
+		state.current.query_us = 998'191;
+		state.current.finish_query(998'191, fence, 0, guest, split);
+		state.next_frame(enabled, false);
+		state.pending = 96;
+		return state;
+	};
+	assert(!delayed_state(191,1,7,998'000,false,true).lead_candidate());
+	assert(!delayed_state(469,2,7,998'000,false,true).lead_candidate());
+	assert(!delayed_state(469,1,65,998'000,false,true).lead_candidate());
+	assert(!delayed_state(469,1,7,49'999,false,true).lead_candidate());
+	assert(!delayed_state(469,1,7,998'000,true,true).lead_candidate());
+	assert(!delayed_state(469,1,7,998'000,false,false).lead_candidate());
+	auto lead = delayed_state(469,1,7,998'000,false,true);
+	lead.pending = 95;
+	assert(!lead.at_query_lead());
+	lead.pending = 96;
+	lead.upload_bytes = scheduler::mixed_upload;
+	assert(!lead.at_query_lead());
+	lead.upload_bytes = 0;
+	lead.current.queries[0] = 1;
+	assert(!lead.at_query_lead());
+	lead.current.queries[0] = 0;
+	assert(lead.at_query_lead() && !lead.pending && lead.current.query_lead && !lead.current.expediting);
+	lead.pending = 96;
+	assert(!lead.at_query_lead());
+	lead.pending = 1;
+	assert(!lead.at_query_boundary());
+	lead.pending = 2;
+	assert(lead.report_candidate(claimed, false) && lead.at_query_boundary() && lead.current.expediting);
+	assert(lead.current.batches == 2 && lead.current.target_splits == 2 && lead.current.queries[2] == 1);
+	lead.pending = 96;
+	assert(!lead.at_query_boundary());
+	lead.current.draws = 469;
+	lead.current.queries[0] = 1;
+	lead.next_frame(true, false);
+	lead.pending = 96;
+	assert(lead.lead_candidate());
+	lead.current.draws = 469;
+	lead.current.queries[0] = 1;
+	lead.next_frame(true, false);
+	lead.pending = 96;
+	assert(!lead.lead_candidate());
+
+	query_dispatch stamp{9,80,374,3,true,false};
+	const auto tail = stamp.describe(9,361,1'080);
+	assert(tail[0] == (374u | (13u << 12) | (3u << 24) | (1u << 29) | (1u << 31)) && tail[1] == 1'000);
+	assert((stamp.describe(8,361,1'080) == std::array<word, 2>{0,UINT32_MAX}));
+	assert(!(stamp.describe(9,UINT32_MAX,1'080)[0] >> 31));
+	assert(!(stamp.describe(9,375,1'080)[0] >> 31));
+	assert(stamp.describe(9,361,70)[1] == UINT32_MAX);
+	stamp = {10,40,9000,83,true,true};
+	assert(stamp.describe(10,1,UINT64_MAX)[0] == UINT32_MAX);
+	assert(stamp.describe(10,1,UINT64_MAX)[1] == UINT32_MAX - 1);
+	frame details;
+	details.finish_query(300,200,90,16,false, tail);
+	details.finish_query(250,200,40,20,false, {});
+	assert(details.query_tail == tail);
 }
 
 static void test_stage_timing()
@@ -1643,6 +1713,43 @@ static void test_upload_boundaries()
 	}
 }
 
+static void test_viewport_depth()
+{
+	struct { float minDepth = 0.f, maxDepth = 1.f; } viewport;
+	const auto restore = [&](float n, float f, bool fp64 = true, bool manual = false, bool interpreter = false)
+	{
+		return uwp_depth_clip::restore(viewport, n, f, fp64, manual, interpreter);
+	};
+	const auto window_z = [&](float normalized)
+	{
+		return viewport.minDepth + normalized * (viewport.maxDepth - viewport.minDepth);
+	};
+
+	assert(!restore(0, 1));
+	assert(restore(1, 1) && window_z(0) == 1 && window_z(1) == 1);
+	assert(!restore(1, 1));
+	assert(restore(.75f, 1.f));
+	assert(window_z(0) == .75f && window_z(.5f) == .875f && window_z(1) == 1.f);
+	// The shader sorted its input range. Reversal is already in the
+	// guest position, so its window-space value must round trip.
+	assert(!restore(1.f, .75f) && window_z(.25f) == .8125f);
+	for (const float w : {.5f, 1.f, 8.f, 256.f})
+	{
+		const float clip_z = .9375f * w;
+		const float normalized = (clip_z - .75f * w) / (.25f * w);
+		assert(window_z(normalized) == clip_z / w);
+	}
+	// Same guest bounds, different pipeline. Restore the unit viewport
+	// when the program itself already supplies the output range.
+	assert(restore(.75f, 1.f, true, true) && window_z(.25f) == .25f);
+	assert(restore(.75f, 1.f));
+	assert(restore(.75f, 1.f, true, false, true) && window_z(0) == 0);
+	assert(!restore(.75f, 1.f, false));
+	constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+	assert(!restore(-1, 1) && !restore(0, 10) && !restore(nan, 1) && !restore(0, nan));
+	assert(!restore(0, std::numeric_limits<float>::infinity()));
+}
+
 static void test_cube_directions()
 {
 	std::array<unsigned, 2> counts{};
@@ -1698,7 +1805,9 @@ static void test_cube_directions()
 
 int main()
 {
+	test_cube_cache();
 	test_cube_directions();
+	test_viewport_depth();
 	{
 		using scheduler = uwp_graphics::scheduler;
 		scheduler s;

@@ -336,9 +336,8 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 	// workers. Do not construct this for an interpreter-only instance.
 	std::unique_ptr<optimization_passes> m_cached_passes;
 #if defined(ARCH_X64)
-	// Diagnostics only. A timer literal can change across launches or
-	// disappear during optimization. Always hash the complete optimized IR.
-	bool m_inline_timer = false;
+	// These flags belong to this compiler and the current guest block only.
+	bool m_inline_timer = false, m_archive_timer = false;
 #endif
 #else
 	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string())};
@@ -1935,7 +1934,13 @@ public:
 
 		const usz func_size = _func.data.size();
 #if defined(RPCS3_UWP) && defined(ARCH_X64)
+		auto* const archive = g_cfg.core.spu_debug ? nullptr : uwp_spu::startup_batch::archive(func_size);
 		m_inline_timer = false;
+		m_archive_timer = archive != nullptr;
+
+		using replay_clock = std::chrono::steady_clock;
+		const auto replay_start = archive ? replay_clock::now() : replay_clock::time_point{};
+		replay_clock::time_point transforms_start{}, key_start{}, object_start{};
 #endif
 
 		const auto add_loc = m_spurt->add_empty(std::move(_func));
@@ -4404,6 +4409,9 @@ public:
 			m_function_table->eraseFromParent();
 		}
 
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+		if (archive) transforms_start = replay_clock::now();
+#endif
 		// Keep registration and the pass pipeline private to a startup worker.
 		// All per-module results must be gone before LLVM frees the IR.
 #ifdef RPCS3_UWP
@@ -4569,10 +4577,12 @@ public:
 				m_jit.add(std::move(_module), m_spurt->get_cache_path() + "llvm/");
 			}
 #if defined(RPCS3_UWP) && defined(ARCH_X64)
-			else if (auto* pack = uwp_spu::startup_batch::archive(func_size))
+			else if (archive)
 			{
 				auto& engine = m_jit.get_engine();
-				spu_replay_cache cache(*pack, *_module, *engine.getTargetMachine(), func_size, m_inline_timer);
+				key_start = replay_clock::now();
+				spu_replay_cache cache(*archive, *_module, *engine.getTargetMachine(), func_size, m_inline_timer);
+				object_start = replay_clock::now();
 				struct cache_scope
 				{
 					llvm::ExecutionEngine& owner;
@@ -4594,6 +4604,17 @@ public:
 		// Register function pointer
 		const spu_function_t fn = reinterpret_cast<spu_function_t>(m_jit.get_engine().getPointerToFunction(main_func));
 
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+		if (archive)
+		{
+			const auto us = [](replay_clock::duration d)
+			{
+				return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
+			};
+			archive->note_replay({us(transforms_start - replay_start), us(key_start - transforms_start),
+				us(object_start - key_start), us(replay_clock::now() - object_start)});
+		}
+#endif
 		// Install unconditionally, possibly replacing existing one from spu_fast
 		add_loc->compiled = fn;
 
@@ -5194,6 +5215,27 @@ public:
 		return exec_rdch(_spu, SPU_RdInMbox);
 	}
 
+#if defined(ARCH_X64) || defined(ARCH_ARM64)
+	llvm::Value* load_timebase_offset()
+	{
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+		m_inline_timer = true;
+		if (m_archive_timer)
+		{
+			// The executable can load at a new address on every launch.
+			// Bind this mutable global on every module, including cache
+			// hits. MCJIT resolves the data relocation as it loads the
+			// object. Keep the calibrated frequency literal and all of the
+			// inline timer math in the verified IR and its cache key.
+			auto* offset = m_module->getOrInsertGlobal("spu_timebase_offset", get_type<u64>());
+			m_engine->updateGlobalMapping("spu_timebase_offset", reinterpret_cast<u64>(&g_timebase_offs));
+			return m_ir->CreateLoad(get_type<u64>(), offset);
+		}
+#endif
+		return m_ir->CreateLoad(get_type<u64>(), m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&g_timebase_offs)), get_type<u64*>()));
+	}
+#endif
+
 	static u32 exec_read_dec(spu_thread* _spu)
 	{
 		const u32 res = _spu->read_dec().first;
@@ -5347,10 +5389,7 @@ public:
 #if defined(ARCH_X64) || defined(ARCH_ARM64)
 			if (utils::get_tsc_freq() && !(g_cfg.core.spu_loop_detection) && (g_cfg.core.clocks_scale == 100))
 			{
-#if defined(RPCS3_UWP) && defined(ARCH_X64)
-				m_inline_timer = true;
-#endif
-				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&g_timebase_offs)), get_type<u64*>()));
+				const auto timebase_offs = load_timebase_offset();
 				const auto timestamp = m_ir->CreateLoad(get_type<u64>(), spu_ptr(&spu_thread::ch_dec_start_timestamp));
 				const auto dec_value = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::ch_dec_value));
 				const auto tsc = m_ir->CreateCall(get_intrinsic(llvm::Intrinsic::readcyclecounter));
@@ -6215,10 +6254,7 @@ public:
 #if defined(ARCH_X64) || defined(ARCH_ARM64)
 			if (utils::get_tsc_freq() && !(g_cfg.core.spu_loop_detection) && (g_cfg.core.clocks_scale == 100))
 			{
-#if defined(RPCS3_UWP) && defined(ARCH_X64)
-				m_inline_timer = true;
-#endif
-				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&g_timebase_offs)), get_type<u64*>()));
+				const auto timebase_offs = load_timebase_offset();
 				const auto tsc = m_ir->CreateCall(get_intrinsic(llvm::Intrinsic::readcyclecounter));
 				const auto tscx = m_ir->CreateMul(m_ir->CreateUDiv(tsc, m_ir->getInt64(utils::get_tsc_freq())), m_ir->getInt64(80000000));
 				const auto tscm = m_ir->CreateUDiv(m_ir->CreateMul(m_ir->CreateURem(tsc, m_ir->getInt64(utils::get_tsc_freq())), m_ir->getInt64(80000000)), m_ir->getInt64(utils::get_tsc_freq()));

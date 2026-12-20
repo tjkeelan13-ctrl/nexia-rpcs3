@@ -39,6 +39,7 @@
 #include "uwp_stall_calls.h"
 #include "uwp_error_classes.h"
 #include "uwp_polling_audio.h"
+#include "uwp_cube_cache.h"
 #include "uwp_guest_trace.h"
 #include "Emu/RSX/uwp_rsx_sampler.h"
 #include "uwp_output.h"
@@ -3016,6 +3017,8 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 			{
 				constexpr auto order = std::memory_order_relaxed;
 				counts.polling = uwp_polling_audio::read();
+				counts.polling_extra = uwp_polling_audio::read_extra();
+				counts.cube_cache = uwp_cube_cache::read();
 				counts.writer_detail = uwp_writer_timing::take();
 				counts.device_detail = uwp_device_timing::take();
 				counts.guest_detail = uwp_loading_probe::take_detail();

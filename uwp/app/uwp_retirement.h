@@ -14,37 +14,47 @@ namespace uwp_vk
 	{
 		std::array<std::uint64_t, (Count + 63) / 64> pending{};
 
-		// Dozen retains per-command-buffer descriptor heaps across resets.
-		// Reuse the same 64 buffers in ordinary scenes, keeping the rest
-		// available for bursts without introducing an earlier fence wait.
+		// Dozen resets upload storage, but keeps descriptor heaps per
+		// recording object until its pool is destroyed. Reserve 64 command
+		// buffers up front and concentrate light workloads in 16 of them.
+		static constexpr std::size_t window = Count < 16 ? Count : 16;
+		static constexpr std::size_t reserve = Count < 64 ? Count : 64;
+		std::size_t touched = 1, peak_depth = 0, saturated = 0;
+
 		std::size_t next_primary(std::size_t previous)
 		{
-			// trim() may finish out of order. Only recycle a completed prefix:
-			// a queued presentation can still refer to a younger, finished slot.
+			// Fence completion can arrive out of order. Even a completed
+			// younger slot can still be referenced by a queued presentation.
+			// Release only a completed prefix, in original submission order.
 			while (depth && !is_pending(order[head]))
 				release_oldest();
 
 			order[(head + depth) % Count] = static_cast<std::uint16_t>(previous);
+			held[previous / 64] |= std::uint64_t{1} << (previous % 64);
 			++depth;
-			if (previous < window)
-			{
-				++hot;
-				next_hot = (previous + 1) % window;
-			}
-			else
-			{
-				next_spare = previous + 1 == Count ? window : previous + 1;
-			}
+			if (peak_depth < depth) peak_depth = depth;
+			if (previous < window) next_hot = (previous + 1) % window;
 
-			// Both sub-rings are FIFO. At saturation the slot made available
-			// here is the oldest of all Count submissions. The caller still
-			// checks its fence and resets it through the normal wait path.
+			// At capacity the only available slot is the oldest of all
+			// Count submissions. Its caller still checks and waits for the
+			// fence before reset, exactly as for a full fixed-size chain.
 			if (depth == Count)
+			{
 				release_oldest();
+				++saturated;
+			}
 
-			if (depth == hot)
-				next_spare = window;
-			const auto current = hot < window ? next_hot : next_spare;
+			// If the hot ring is still in flight, prefer the lowest free
+			// spare. A sustained 20-buffer backlog should keep circulating
+			// 21 buffers rather than eventually filling the whole pool.
+			auto current = next_hot;
+			if (held[0] & (std::uint64_t{1} << current))
+			{
+				std::size_t i = 0;
+				while (held[i] == UINT64_MAX) ++i; // depth < Count
+				current = i * 64 + std::countr_zero(~held[i]);
+			}
+			if (touched <= current) touched = current + 1;
 			advance(previous, current);
 			return current;
 		}
@@ -71,9 +81,9 @@ namespace uwp_vk
 
 	private:
 		static_assert(Count > 1 && Count - 1 <= UINT16_MAX);
-		static constexpr std::size_t window = Count < 64 ? Count : 64;
+		std::array<std::uint64_t, (Count + 63) / 64> held{};
 		std::array<std::uint16_t, Count> order{};
-		std::size_t head{}, depth{}, hot{}, next_hot{}, next_spare{window};
+		std::size_t head{}, depth{}, next_hot{};
 
 		bool is_pending(std::size_t slot) const
 		{
@@ -82,8 +92,8 @@ namespace uwp_vk
 
 		void release_oldest()
 		{
-			if (order[head] < window)
-				--hot;
+			const auto slot = order[head];
+			held[slot / 64] &= ~(std::uint64_t{1} << (slot % 64));
 			head = (head + 1) % Count;
 			--depth;
 		}

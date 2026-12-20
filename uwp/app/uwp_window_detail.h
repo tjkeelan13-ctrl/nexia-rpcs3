@@ -28,10 +28,15 @@ namespace uwp_window_detail
 		// A tagged optional extension in a window with no activity on
 		// physical ports 3-7. Never remove a real port or manual bin.
 		static constexpr word tag = 0x415600;
-		enum profile : word { cubes = 1, exiting = 2, stalled = 4, boot_in_query = 8, channels = 16 };
+		enum profile : word
+		{
+			cubes = 1, exiting = 2, stalled = 4, boot_in_query = 8, channels = 16,
+			poll_detail = 32, graphics_detail = 64, prior_stall = 128, boot_cost = 256
+		};
 		uwp_loading_probe::detail guest{};
 		quartet sky{}, source{}, mixer{}, query_cost{}, polling{};
-		std::array<word, 2> cube_checks{};
+		quartet polling_extra{}, sky_detail{};
+		std::array<word, 2> cube_checks{}, cube_cache{}, query_tail{};
 		std::array<word, 6> queries{};
 
 		template<class Dest, class Src>
@@ -49,6 +54,20 @@ namespace uwp_window_detail
 		}
 
 		template<class Counters>
+		void count_extra(const Counters& prev, const Counters& now)
+		{
+			for (unsigned i = 0; i < polling_extra.size(); ++i)
+				polling_extra[i] += now.polling_extra[i] - prev.polling_extra[i];
+			for (unsigned i = 0; i < cube_cache.size(); ++i)
+				cube_cache[i] += now.cube_cache[i] - prev.cube_cache[i];
+		}
+
+		static bool any(const auto& fields)
+		{
+			return std::any_of(fields.begin(), fields.end(), [](word n){ return n != 0; });
+		}
+
+		template<class Counters>
 		void add(const Counters& c)
 		{
 			sum(guest, c.guest_detail);
@@ -57,6 +76,7 @@ namespace uwp_window_detail
 			sum(mixer, c.mixer_detail);
 			sum(queries, c.rsx.graphics.queries);
 			sum(cube_checks, c.rsx.graphics.cube_checks);
+			sum(sky_detail, c.rsx.graphics.sky_detail);
 			const auto& cost = c.rsx.graphics.query_cost;
 			for (unsigned i = 0; i < 2; ++i)
 				query_cost[i] = static_cast<word>((std::min)(wide{UINT32_MAX}, wide{query_cost[i]} + cost[i]));
@@ -64,6 +84,7 @@ namespace uwp_window_detail
 			{
 				query_cost[2] = cost[2];
 				query_cost[3] = cost[3];
+				query_tail = c.rsx.graphics.query_tail;
 			}
 		}
 
@@ -72,7 +93,8 @@ namespace uwp_window_detail
 		{
 			// Snapshots must not consume pending measurements or split an
 			// interval. A finished manual or full-port window discards them.
-			const auto gap = uwp_stall_calls::gaps.read(consume);
+			bool replay = false;
+			const auto gap = uwp_stall_calls::gaps.read(consume, &replay);
 			const auto errors = uwp_error_classes::errors.read(consume);
 			const auto count = [consume](auto& n)
 			{
@@ -83,7 +105,7 @@ namespace uwp_window_detail
 			row[220] = tag;
 			for (unsigned i = 0; i < guest.size(); ++i)
 				row[190 + i / 4] |= (std::min)(guest[i], 255u) << (8 * (i % 4));
-			if (std::any_of(sky.begin(), sky.end(), [](word value){ return value != 0; }) || cube_checks[0] || cube_checks[1])
+			if (any(sky) || any(cube_checks) || any(sky_detail))
 			{
 				row[220] |= cubes;
 				std::copy(sky.begin(), sky.end(), row.begin() + 194);
@@ -101,19 +123,48 @@ namespace uwp_window_detail
 			}
 			else std::copy(source.begin(), source.end(), row.begin() + 198);
 			std::copy(mixer.begin(), mixer.end(), row.begin() + 202);
-			std::copy(queries.begin(), queries.end(), row.begin() + 206);
+			const bool idle_queries = !any(queries);
+			const bool sky_window = (row[220] & cubes) != 0;
+			const bool sky_extra = idle_queries && sky_window && (any(sky_detail) || any(cube_cache));
+			if (sky_extra)
+			{
+				row[220] |= graphics_detail;
+				std::copy(cube_cache.begin(), cube_cache.end(), row.begin() + 206);
+				std::copy(sky_detail.begin(), sky_detail.end(), row.begin() + 208);
+			}
+			else
+			{
+				std::copy(queries.begin(), queries.end(), row.begin() + 206);
+				// Only compress when all four original counts fit exactly.
+				if (!idle_queries && !sky_window && any(query_tail) &&
+					(queries[0] | queries[1] | queries[2] | queries[5]) <= 65535u)
+				{
+					row[220] |= graphics_detail;
+					row[206] |= queries[1] << 16;
+					row[208] |= queries[5] << 16;
+					row[207] = query_tail[0];
+					row[211] = query_tail[1];
+				}
+			}
 			if (!t.phase)
 			{
 				row[215] = wakes;
 				std::copy(polling.begin(), polling.end(), row.begin() + 216);
+				if (any(polling_extra) && *std::max_element(polling.begin(), polling.end()) <= 65535u &&
+					*std::max_element(polling_extra.begin(), polling_extra.end()) <= 65535u)
+				{
+					row[220] |= poll_detail;
+					for (unsigned i = 0; i < 4; ++i) row[216 + i] |= polling_extra[i] << 16;
+				}
 				unsigned start = 212;
 				if (gap.age_ms)
 				{
 					row[220] |= stalled;
+					if (replay) row[220] |= prior_stall;
 					row[212] = gap.seen;
 					row[213] = gap.common;
 					row[214] = gap.age_ms;
-					if (std::any_of(queries.begin(), queries.end(), [](word n){ return n != 0; })) return;
+					if (!idle_queries || sky_extra) return;
 					row[220] |= boot_in_query;
 					start = 206;
 				}
@@ -121,6 +172,12 @@ namespace uwp_window_detail
 				row[start] = boot.miss_profile;
 				row[start + 1] = boot.overflow;
 				row[start + 2] = boot.backend_ms;
+				if (idle_queries && !sky_extra && (boot.ir_cost || boot.object_cost))
+				{
+					row[220] |= boot_cost;
+					row[209] = boot.ir_cost;
+					row[210] = boot.object_cost;
+				}
 				return;
 			}
 			row[220] |= exiting;

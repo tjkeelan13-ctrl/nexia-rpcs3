@@ -1197,7 +1197,8 @@ void cell_audio_thread::operator()()
 		const bool early = m_dynamic_period < cfg.audio_block_period &&
 			commit_time < m_last_period_end + cfg.audio_block_period;
 		single.commit(port, missing != 0, sound != 0, m_uwp_ahead != 0, held != 0,
-			held && writers.adaptive_single, early, port && missing ? ringbuffer->get_enqueued_playtime() : 0);
+			held && writers.adaptive_single, early, port && missing ? ringbuffer->get_enqueued_playtime() : 0,
+			{commit_time, cfg.audio_block_period, held && writers.repaying});
 		if (starts || !polling_group(commit_time))
 			polling = {};
 		else
@@ -1236,7 +1237,9 @@ void cell_audio_thread::operator()()
 			[&](u64 delay) { utils::spin_on_cacheline_once(idle_line, 0u, delay); });
 		if (slip >= 2'000)
 		{
-			wake.observe(get_system_time(), slip);
+			// With little reserve left after a callback-sized slip, don't
+			// wait for a second late wake to protect normal mixer sleeps.
+			wake.observe(get_system_time(), slip, slip >= 10'000 && ringbuffer->get_enqueued_playtime() < 65'000);
 			writer_timing.delayed = true;
 			++uwp_audio::totals.late_wakes;
 			if (slip >= 10'000) ++uwp_audio::totals.very_late_wakes;
@@ -1583,7 +1586,8 @@ void cell_audio_thread::operator()()
 						m_dynamic_period = uwp_recovery::polling_period(m_dynamic_period, cfg.audio_block_period,
 							enqueued_playtime, (m_uwp_ahead & m_uwp_started_mask) != 0);
 						m_dynamic_period = single.period(polling_port(), m_dynamic_period, cfg.audio_block_period,
-							enqueued_playtime, m_uwp_near_wrap);
+							enqueued_playtime, m_uwp_near_wrap || m_uwp_queue_pressure,
+							(m_uwp_ahead & m_uwp_started_mask) != 0);
 					}
 					// A single polling port can also have a late producer.
 					// Use the existing bounded worker hint only for an
@@ -1741,13 +1745,20 @@ void cell_audio_thread::operator()()
 			// Try one short recheck after the unmarked-sample rescue. The
 			// existing writer history backs off after an unsuccessful hold.
 			if (cfg.uwp_lbp_media && m_uwp_polling && !media.active && !g_cfg.audio.disable_sampling_skip &&
-				untouched && !in_progress && writers.check_single(get_system_time(), ringbuffer->get_enqueued_playtime(),
-					m_uwp_open_mask, m_uwp_missing_mask, m_uwp_ahead, m_uwp_queue_pressure || m_uwp_near_wrap,
-					uwp_pacing::signal_pending(), uwp_continuity::totals, single.protect(polling_port())))
+				untouched && !in_progress)
 			{
-				uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_writer, [] { return get_system_time(); });
-				mixer_wait(get_system_time() + 500, 0, true);
-				continue;
+				const auto now = get_system_time();
+				const auto depth = ringbuffer->get_enqueued_playtime();
+				const auto port = polling_port();
+				const auto earned = single.deadline(port, now, cfg.audio_block_period, depth, wake.recent_hazard(now));
+				if (writers.check_single(now, depth, m_uwp_open_mask, m_uwp_missing_mask, m_uwp_ahead,
+					m_uwp_queue_pressure || m_uwp_near_wrap, uwp_pacing::signal_pending(),
+					uwp_continuity::totals, single.protect(port), earned))
+				{
+					uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_writer, [] { return get_system_time(); });
+					mixer_wait(std::min<u64>(writers.until, now + 500), 0, true);
+					continue;
+				}
 			}
 			// A write can resume just after a long scheduling interruption.
 			// The elapsed time since the last MIX is not the time this

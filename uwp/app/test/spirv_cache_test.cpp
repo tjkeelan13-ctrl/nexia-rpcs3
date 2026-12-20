@@ -104,7 +104,9 @@ namespace
 		static_assert(cache::pack_limit(reserve + cache::max_file * 3, reserve) == 2);
 		static_assert(cache::pack_limit(reserve + cache::max_file * 4 - 1, reserve) == 2);
 		static_assert(cache::pack_limit(reserve + cache::max_file * 4, reserve) == 3);
-		static_assert(cache::pack_limit(~std::uint64_t{}, reserve) == 3);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 5 - 1, reserve) == 3);
+		static_assert(cache::pack_limit(reserve + cache::max_file * 5, reserve) == 4);
+		static_assert(cache::pack_limit(~std::uint64_t{}, reserve) == 4);
 
 		// Synthetic workload sized to fit 299 of 523 distinct modules in
 		// the original pack. No driver is involved in this framing test.
@@ -231,7 +233,7 @@ namespace
 			assert(compiled == 33 && spirv_full == before + 66);
 		}
 		{
-			cache warm("private", {}, hash, ~0u);
+			cache warm("private", {}, hash, 2);
 			assert(warm.packs() == 3 && !warm.restore(last, 3));
 			assert(warm.restore(primary) && warm.restore(extra, 1));
 			last.back() ^= 1;
@@ -245,7 +247,54 @@ namespace
 			for (unsigned i = total; i < 3 * per_bank; ++i) assert(use(warm, i));
 			assert(!use(warm, 3 * per_bank) && spirv_full == before + 67);
 			assert(spirv_bytes <= cache::max_file * 3);
+			last = warm.snapshot(2);
 		}
+		// Restore the old three full packs unchanged. Only the overflow
+		// bank needs to be written when the reserve admits a fourth pack.
+		{
+			cache next("private", {}, hash, ~0u);
+			assert(next.packs() == 4 && next.filename(3) == "private.extra3");
+			assert(next.restore(primary) && next.restore(extra, 1) && next.restore(last, 2));
+			compiled = 0;
+			for (unsigned i = 0; i < 4 * per_bank; ++i) assert(use(next, i));
+			assert(compiled == per_bank && !use(next, 4 * per_bank));
+			assert(next.snapshot().empty() && next.snapshot(1).empty() && next.snapshot(2).empty());
+			const auto extra3 = next.snapshot(3);
+			assert(!extra3.empty() && extra3.size() <= cache::max_file);
+			cache warm("private", {}, hash, 3);
+			assert(warm.restore(extra3, 3) && !warm.restore(extra3, 4));
+			compiled = 0;
+			for (unsigned i = 3 * per_bank; i < 4 * per_bank; ++i) assert(use(warm, i));
+			assert(!compiled && warm.snapshot(3).empty());
+		}
+	}
+
+	void changed_vertex_source()
+	{
+		cache pack("private", {}, hash);
+		const auto before = "a" + std::string(uwp_depth_clip::old_expression);
+		const auto after = "a" + std::string(uwp_depth_clip::new_expression);
+		std::shared_ptr<const code> active;
+		code words;
+		const auto ok = []{ return true; };
+		const auto translate = [&]{ words = module(0); return true; };
+		const auto miss = []{ return false; };
+		assert(pack.resolve(0, before, words, translate, ok, &active));
+		assert(pack.resolve(4, before, words, [&]{ words = module(4); return true; }, ok));
+		assert(pack.resolve(0, "unrelated", words, translate, ok));
+		const auto original = pack.snapshot();
+		assert(!pack.resolve(0, after, words, miss, ok));
+		assert(!pack.resolve(0, after, words, translate, miss));
+		assert(pack.snapshot() == original);
+		assert(pack.resolve(0, after, words, [&]{ words = module(0); words[2] = 42; return true; }, ok));
+		assert(active && (*active)[2] == 0);
+		const auto updated = pack.snapshot();
+		assert(updated.size() == original.size() && updated != original);
+		cache next("private", {}, hash);
+		assert(next.restore(updated));
+		assert(next.resolve(0, after, words, miss, [&]{ return words[2] == 42; }));
+		assert(!next.resolve(0, before, words, miss, ok));
+		assert(next.resolve(4, before, words, miss, ok) && next.resolve(0, "unrelated", words, miss, ok));
 	}
 
 	void shared_rejection_and_duplicate()
@@ -336,6 +385,7 @@ int main()
 	malformed();
 	spill();
 	third_pack();
+	changed_vertex_source();
 	shared_rejection_and_duplicate();
 	concurrent();
 }

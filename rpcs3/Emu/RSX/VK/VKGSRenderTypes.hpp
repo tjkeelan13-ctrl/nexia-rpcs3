@@ -12,6 +12,7 @@
 #include "util/asm.hpp"
 
 #ifdef RPCS3_UWP
+#include "uwp/app/uwp_graphics.h"
 #include "uwp/app/uwp_retirement.h"
 #include <vector>
 #endif
@@ -69,6 +70,7 @@ namespace vk
 #ifdef RPCS3_UWP
 		// Executed but not yet reset: the driver still holds this buffer's temporary resources
 		bool needs_trim = false;
+		uwp_graphics::query_dispatch uwp_query{};
 #endif
 
 		command_buffer_chunk() = default;
@@ -270,6 +272,10 @@ namespace vk
 		rsx::simple_array<u32> indices;
 		command_buffer_chunk* command_buffer_to_wait = nullptr;
 		u64 command_buffer_sync_id = 0;
+#ifdef RPCS3_UWP
+		u64 uwp_query_recording{};
+		u32 uwp_draws_at_close = UINT32_MAX;
+#endif
 
 		bool is_current(command_buffer_chunk* cmd) const
 		{
@@ -280,6 +286,10 @@ namespace vk
 		{
 			command_buffer_to_wait = cmd;
 			command_buffer_sync_id = cmd->reset_id;
+#ifdef RPCS3_UWP
+			uwp_query_recording = cmd->uwp_recording_id;
+			uwp_draws_at_close = UINT32_MAX;
+#endif
 		}
 
 		void sync()
@@ -417,9 +427,18 @@ namespace vk
 		{
 #ifdef RPCS3_UWP
 			m_retirement = {};
-#endif
+			m_current_index = 0;
+			// Only the primary chain has a single recording owner. Allocate
+			// every secondary entry before concurrent access is possible.
+			const auto initial = access == vk::command_buffer::access_type_hint::flush_only
+				? uwp_vk::retirement<Count>::reserve : m_cb_list.size();
+			for (usz i = 0; i < initial; ++i)
+			{
+				auto& cb = m_cb_list[i];
+#else
 			for (auto& cb : m_cb_list)
 			{
+#endif
 				cb.create(pool);
 				cb.access_hint = access;
 			}
@@ -473,14 +492,23 @@ namespace vk
 		command_buffer_chunk* next_primary()
 		{
 			const auto slot = m_retirement.next_primary(m_current_index % Count);
-			m_current_index = static_cast<u32>(slot);
 			auto* result = &m_cb_list[slot];
+			if (slot >= uwp_vk::retirement<Count>::reserve && !static_cast<VkCommandBuffer>(*result))
+			{
+				// The reserve may overflow during a GPU burst. Keep the
+				// full capacity without waiting on a busy earlier slot.
+				result->create(m_cb_list.front().get_command_pool());
+				result->access_hint = m_cb_list.front().access_hint;
+			}
+			m_current_index = static_cast<u32>(slot);
 			if (!result->poke())
 			{
 				rsx_log.error("CB chain has run out of free entries!");
 			}
 			return result;
 		}
+
+		const auto& primary_usage() const { return m_retirement; }
 
 		void trim()
 		{

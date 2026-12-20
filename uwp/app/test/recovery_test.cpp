@@ -148,6 +148,13 @@ int main()
 		assert(polling_period(2666, 5333, 85'000, true) == 2666);
 		assert(polling_period(6000, 5333, 95'000, false) == 6000);
 		mixer_wake wake;
+		mixer_wake low;
+		low.observe(10'000, 12'000, true);
+		assert(low.park_until == 260'000 && low.recent_hazard(10'000) == 12'000);
+		assert(!low.recent_hazard(510'000) && !low.recent_hazard(9'999));
+		mixer_wake minor;
+		minor.observe(10'000, 9999, true);
+		assert(!minor.park_until && !minor.recent_hazard(10'000));
 		assert(!wake.urgent(0, 90'000) && wake.urgent(0, 11'140));
 		wake.observe(1'000, 2'100);
 		assert(wake.urgent(250'999, 90'000) && !wake.urgent(251'000, 90'000));

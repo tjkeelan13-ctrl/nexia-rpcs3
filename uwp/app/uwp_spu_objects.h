@@ -79,6 +79,15 @@ namespace uwp_spu
 		unsigned hits{}, misses{}, added{}, skipped{}, invalid{};
 		unsigned byte_skips{}, oversize{}, timer_misses{}, short_misses{};
 		std::uint64_t backend_us{};
+		// Four non-overlapping CPU worker intervals. Backend work on
+		// misses is already included in the last (object) interval.
+		std::array<std::uint64_t, 4> replay_us{};
+
+		void note_replay(const std::array<std::uint64_t, 4>& elapsed)
+		{
+			std::lock_guard lock(mutex);
+			for (unsigned i = 0; i < replay_us.size(); ++i) replay_us[i] += elapsed[i];
+		}
 
 		// These are overlapping observations on a newly emitted object.
 		// Time excludes IR transforms, archive lookup, compression and linking.

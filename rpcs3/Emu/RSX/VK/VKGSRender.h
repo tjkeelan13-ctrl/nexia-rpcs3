@@ -117,7 +117,7 @@ private:
 	uwp_graphics::scheduler m_uwp_graphics;
 	using upload_point = uwp_graphics::scheduler::upload_point;
 	bool uwp_try_submit_uploads(upload_point point = upload_point::blit_or_wait);
-	bool uwp_can_submit_query();
+	bool uwp_can_submit_query(bool before_query = false);
 	uwp_rsx::blit_batch m_uwp_blits;
 	std::string m_uwp_order_path;
 	u64 m_uwp_next_trim_check = 0;

@@ -79,6 +79,7 @@ static void test_primary_window()
 {
 	constexpr std::size_t count = 512;
 	uwp_vk::retirement<count> work;
+	static_assert(work.window == 16 && work.reserve == 64);
 	std::size_t current = 0;
 	for (unsigned round = 0; round < 4; ++round)
 	{
@@ -94,9 +95,33 @@ static void test_primary_window()
 		for (std::size_t i = 0; i <= 1024; ++i)
 		{
 			current = work.next_primary(current);
-			assert(current == i % 64);
+			assert(current == i % work.window);
 			work.visit([](std::size_t) { return true; });
 		}
+	}
+	assert(work.touched == 76 && work.peak_depth == 75 && !work.saturated);
+
+	// A long uniform backlog should never spread recordings across all
+	// 512 slots just because it is a little larger than the hot ring.
+	for (unsigned lag : {0u, 14u, 15u, 16u, 63u, 64u, 73u, 200u})
+	{
+		uwp_vk::retirement<count> ring;
+		std::array<unsigned, count> retirement{};
+		std::size_t slot = 0;
+		for (unsigned step = 1; step < 4096; ++step)
+		{
+			retirement[slot] = step + lag;
+			slot = ring.next_primary(slot);
+			assert(!retirement[slot]);
+			ring.visit([&](std::size_t i)
+			{
+				if (retirement[i] > step) return false;
+				retirement[i] = 0;
+				return true;
+			});
+		}
+		assert(ring.touched == (std::max)(ring.window, std::size_t(lag + 2)));
+		assert(ring.peak_depth == lag + 1 && !ring.saturated);
 	}
 
 	// Model swap references in submission order independently of slot
@@ -135,6 +160,22 @@ static void test_primary_window()
 		});
 	}
 	assert(waits && spare_waits);
+	assert(work.peak_depth == count && work.touched == count && work.saturated == waits);
+	namespace quit = uwp_quit_progress;
+	quit::record_primary_usage(work);
+	quit::mark(quit::primary_pool, 0, 100);
+	const auto status = quit::read(111);
+	assert((status.position & 255u) == 18 && status.since_ms == 11);
+	assert(((status.position >> 8) & 1023u) == 512 && ((status.position >> 18) & 1023u) == 512);
+	assert((status.position >> 28) == 15);
+	quit::mark(quit::primary_fences, 0, 200);
+	assert(quit::read(201).position == quit::primary_fences);
+	quit::mark(quit::complete, 0, 210);
+	const auto done = quit::read(222);
+	assert((done.position & 255u) == 16 && (done.position >> 8) == (status.position >> 8));
+	assert(done.peak_position == 18 && done.peak_ms == 100);
+	quit::clear();
+	assert(!quit::primary_usage.load());
 }
 
 int main()

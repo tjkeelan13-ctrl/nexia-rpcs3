@@ -303,6 +303,70 @@ int main()
 	}
 	{
 		using namespace uwp_continuity;
+		constexpr us tick = 5333;
+		uwp_polling_audio::stream stream;
+		writer_guard writer;
+		counters stats;
+		us now = 10'000;
+		const auto initial = uwp_polling_audio::read_extra();
+		const auto advance = [&](us elapsed, bool early, bool missing, bool audible, bool held, us depth)
+		{
+			now += elapsed;
+			stream.commit(1, missing, audible, false, held, false, early, depth,
+				{now, tick, held && writer.repaying});
+			writer.finish(now, 1, missing, audible, stats);
+		};
+		// A new or silent port has no history to borrow against.
+		for (unsigned i = 0; i < 8; ++i) advance(tick / 2, true, false, true, false, 53'000);
+		assert(!stream.deadline(1, now + tick, tick, 53'000, 0));
+		for (unsigned i = 0; i < 8; ++i) advance(tick, false, true, false, false, 44'000);
+		for (unsigned i = 0; i < 4; ++i) advance(tick, false, false, true, false, 53'000);
+		assert(stream.protect(1));
+		assert(!stream.deadline(1, now + tick, tick, 53'000, 0));
+		// Two complete half-speed intervals fund at most one deadline.
+		advance(tick / 2, true, false, true, false, 53'000);
+		advance(tick / 2, true, false, true, false, 53'000);
+		assert(stream.credit == tick);
+		assert(stream.period(1, 4445, tick, 53'000, false, false) == tick);
+		assert(stream.period(1, 4445, tick, 46'999, false, false) == 4445);
+		assert(stream.period(1, 2666, tick, 53'000, false, true) == 2666);
+		assert(stream.period(1, 2666, tick, 53'000, true, false) == 2666);
+		const auto due = now + tick;
+		const auto until = stream.deadline(1, due, tick, 53'000, 0);
+		assert(until == due + tick);
+		assert(!stream.deadline(1, due + tick, tick, 53'000, 0));
+		assert(!stream.deadline(1, due, tick, 65'000, 0));
+		assert(!stream.deadline(1, due, tick, 46'999, 0));
+		assert(!stream.deadline(1, due, tick, 53'000, 30'000));
+		assert(!stream.deadline(2, due, tick, 53'000, 0));
+		assert(stream.deadline(1, due, tick, 47'000, 0) == due + 1667);
+		assert(stream.deadline(1, due, tick, 53'000, 25'000) == due + 2000);
+		auto silent = stream;
+		silent.commit(1, false, false, false, false, false, false, 53'000, {due, tick});
+		assert(!silent.deadline(1, due + tick, tick, 53'000, 0));
+		// A short hold requires every dependency guard and cannot reopen
+		// or extend an earlier hold. Device drainage cancels it immediately.
+		assert(!writer.check_single(due, 53'000, 1, 1, 0, false, false, stats, true));
+		assert(!writer.check_single(due, 53'000, 1, 1, 0, false, true, stats, true, until));
+		assert(!writer.check_single(due, 53'000, 1, 1, 1, false, false, stats, true, until));
+		assert(!writer.check_single(due, 53'000, 1, 1, 0, true, false, stats, true, until));
+		assert(!writer.check_single(due, 53'000, 3, 3, 0, false, false, stats, true, until));
+		assert(!writer.check_single(due, 53'000, 1, 1, 0, false, false, stats, false, until));
+		auto ordinary = writer;
+		assert(ordinary.check_single(due, 92'000, 1, 1, 0, false, false, stats, true));
+		assert(!ordinary.check_single(due + 500, 64'000, 1, 1, 0, false, false, stats, true, until));
+		assert(writer.check_single(due, 53'000, 1, 1, 0, false, false, stats, true, until));
+		assert(writer.repaying && !writer.adaptive_single && writer.until == until);
+		assert(writer.check_single(due + 500, 53'000, 1, 1, 0, false, false, stats, true, until + 500));
+		assert(writer.until == until);
+		assert(!writer.check_single(due + 600, 43'000, 1, 1, 0, false, false, stats, true, until));
+		advance(tick + 600, false, false, true, writer.held, 43'000);
+		assert(!writer.repaying && !stream.credit);
+		const auto final = uwp_polling_audio::read_extra();
+		for (unsigned i = 0; i < final.size(); ++i) assert(final[i] - initial[i] == 1);
+	}
+	{
+		using namespace uwp_continuity;
 		// A recovered independent producer can sustain a new late block
 		// within the former retry window. Vary its arrival deterministically.
 		for (unsigned j = 0; j < 256; ++j)

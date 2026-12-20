@@ -28,7 +28,15 @@ namespace uwp_stall_calls
 		if (f.starts_with("cellGame") || f.starts_with("cellHddGame")) return 1u << 10;
 		if (f.starts_with("sceNpTrophy")) return 1u << 11;
 		if (f.starts_with("sceNp")) return 1u << 12;
-		if (f.starts_with("sys_net_") || f.starts_with("cellNet") || f.starts_with("cellHttp") || f.starts_with("cellSsl")) return 1u << 13;
+		if (f.starts_with("sys_net_") || f.starts_with("cellNet") || f.starts_with("cellHttp") || f.starts_with("cellSsl"))
+		{
+			constexpr word net = 1u << 13;
+			if (f.ends_with("_connect") || f.ends_with("_accept")) return net | (1u << 28);
+			if (f.ends_with("_poll") || f.ends_with("_select")) return net | (1u << 29);
+			if (f.ends_with("_recvfrom") || f.ends_with("_recvmsg") || f.ends_with("_recv")) return net | (1u << 30);
+			if (f.ends_with("_sendto") || f.ends_with("_sendmsg") || f.ends_with("_send")) return net | (1u << 31);
+			return net;
+		}
 		if (f.starts_with("sys_event_queue_")) return 1u << 14;
 		if (f.starts_with("sys_event_") || f.starts_with("cellSpursEventFlag")) return 1u << 15;
 		if (f.starts_with("sys_lwmutex_") || f.starts_with("sys_mutex_")) return 1u << 16;
@@ -55,7 +63,15 @@ namespace uwp_stall_calls
 	{
 		word seen{}, common{};
 		std::mutex gate;
-		sample longest{};
+		sample longest{}, worst{};
+		word windows{};
+
+		void reset()
+		{
+			std::lock_guard lock(gate);
+			worst = longest = {};
+			windows = 0;
+		}
 
 		void observe(word mask, bool first, wide ms)
 		{
@@ -66,11 +82,21 @@ namespace uwp_stall_calls
 			if (age > longest.age_ms) longest = {seen, common, age};
 		}
 
-		sample read(bool consume)
+		// A long session can outlive the rolling gameplay inbox. Carry
+		// its worst gap into every eighth quiet window with a separate
+		// marker. Never count it as another incident or replace a new gap.
+		sample read(bool consume, bool* repeated = nullptr)
 		{
 			std::lock_guard lock(gate);
-			const auto result = longest;
-			if (consume) longest = {};
+			const bool replay = repeated && !longest.age_ms && worst.age_ms >= 3000 && (windows & 7u) == 7u;
+			if (repeated) *repeated = replay;
+			const auto result = replay ? worst : longest;
+			if (consume)
+			{
+				if (longest.age_ms > worst.age_ms && repeated) worst = longest;
+				longest = {};
+				if (repeated) ++windows;
+			}
 			return result;
 		}
 	};

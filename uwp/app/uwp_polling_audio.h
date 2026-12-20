@@ -21,12 +21,29 @@ namespace uwp_polling_audio
 		return result;
 	}
 
+	enum extra_metric : unsigned { short_holds, short_returns, very_low_onsets, immediate_onsets };
+	inline std::array<std::atomic<word>, 4> extra{};
+	inline sample read_extra()
+	{
+		sample result{};
+		for (unsigned i = 0; i < result.size(); ++i)
+			result[i] = extra[i].load(std::memory_order_relaxed);
+		return result;
+	}
+
+	struct timing
+	{
+		us now{}, tick{};
+		bool repaid{};
+	};
+
 	// A late write to a slot just cleared by the mixer can cost a whole
 	// ring. Learn from a return on the held index or after exactly eight
 	// empty slots. Only a single independent polling writer qualifies.
 	struct stream
 	{
 		word port{}, lease{}, run{}, holes{}, thin{}, recent_refills{};
+		us next{}, credit{};
 
 		bool protect(word active) const
 		{
@@ -37,14 +54,34 @@ namespace uwp_polling_audio
 		// up at double speed the moment its first two blocks arrive.
 		// Restore ordinary refill after four supplied successors. Keep
 		// full refill for a shallow device, a full ring or a new stream.
-		us period(word active, us proposed, us tick, us queued, bool wrap) const
+		us period(word active, us proposed, us tick, us queued, bool wrap, bool ahead = true) const
 		{
-			if (!lease || port != active || !thin || wrap || queued < 100'000) return proposed;
+			if (!lease || port != active || wrap) return proposed;
+			// The ordinary polling guard already protects the last ready
+			// slot above 65 ms. After an early burst, take this one at
+			// normal speed too. Keep emergency refill below 47 ms.
+			if (!ahead && run >= 4 && recent_refills && queued >= 47'000 && queued < 65'000)
+				return (std::max)(proposed, tick);
+			if (!thin || queued < 100'000) return proposed;
 			return (std::max)(proposed, tick - tick / 6);
 		}
 
+		// One polling writer, no event listener. Let it use only time
+		// already gained by consuming its previous blocks early. Pay back
+		// at most one block, leaving four callbacks plus a block or enough
+		// for another recent scheduler interruption, whichever is greater.
+		us deadline(word active, us now, us tick, us queued, us hazard) const
+		{
+			if (!protect(active) || !recent_refills || !credit || next <= now ||
+				queued < 47'000 || queued >= 65'000) return 0;
+			const us floor = (std::max)(40'000 + tick, 26'000 + hazard);
+			if (queued <= floor) return 0;
+			const us left = (std::min)({next - now, credit, tick, queued - floor});
+			return left >= 500 ? now + left : 0;
+		}
+
 		void commit(word active, bool missing, bool audible, bool ahead, bool held,
-			bool adaptive, bool early, us queued)
+			bool adaptive, bool early, us queued, timing time = {})
 		{
 			if (!active || (active & (active - 1)) || port != active)
 			{
@@ -57,6 +94,11 @@ namespace uwp_polling_audio
 				totals[adaptive_holds].fetch_add(1, std::memory_order_relaxed);
 				if (audible) totals[audible_returns].fetch_add(1, std::memory_order_relaxed);
 			}
+			if (time.repaid)
+			{
+				extra[short_holds].fetch_add(1, std::memory_order_relaxed);
+				if (audible) extra[short_returns].fetch_add(1, std::memory_order_relaxed);
+			}
 			if (lease) --lease;
 			if (missing)
 			{
@@ -64,6 +106,8 @@ namespace uwp_polling_audio
 				{
 					if (queued < 65'000) totals[low_onsets].fetch_add(1, std::memory_order_relaxed);
 					if (recent_refills) totals[refill_onsets].fetch_add(1, std::memory_order_relaxed);
+					if (queued < 47'000) extra[very_low_onsets].fetch_add(1, std::memory_order_relaxed);
+					if (recent_refills & 1u) extra[immediate_onsets].fetch_add(1, std::memory_order_relaxed);
 				}
 				if (run || holes) holes = (std::min)(holes + 1, 9u);
 				run = 0;
@@ -84,6 +128,11 @@ namespace uwp_polling_audio
 			if (!ahead || missing) thin = 4;
 			else if (thin) --thin;
 			recent_refills = ((recent_refills << 1) | word{early}) & 255u;
+			// A late commit spends accumulated lead. Nominal periods and
+			// early tag polls can never earn new credit on their own.
+			credit = run > 1 && recent_refills && !held && time.tick && next > time.now ?
+				(std::min)(next - time.now, early ? time.tick : credit) : 0;
+			next = run && time.tick ? time.now + time.tick + credit : 0;
 		}
 	};
 }

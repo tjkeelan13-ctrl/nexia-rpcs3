@@ -3,6 +3,7 @@
 #include "uwp_teardown.h"
 #include <algorithm>
 #include <array>
+#include <cstddef>
 
 namespace uwp_quit_progress
 {
@@ -14,12 +15,14 @@ namespace uwp_quit_progress
 	{
 		none, device_idle, scheduler, workers, queues, saver, final_snapshot, destroy_cache,
 		scene_order, shader_writer, shaders, frame_objects, descriptors, readback, globals, device, complete,
-		query_objects, primary_pool, primary_fences, secondary_pool, secondary_fences, shader_pack, heaps
+		query_objects, primary_pool, primary_fences, secondary_pool, secondary_fences, shader_pack, heaps,
+		compiler_finalize, interpreter
 	};
 	enum job : word { starting, parked, selecting, compiling, callback, returned };
 	inline constexpr unsigned slots = 16;
 	inline std::array<std::atomic<word>, slots> jobs{};
 	inline std::atomic<stamp> current{}, longest{};
+	inline std::atomic<word> primary_usage{};
 	inline constexpr auto relaxed = std::memory_order_relaxed;
 
 	// Each value carries the stage, one-based worker number if applicable,
@@ -39,7 +42,21 @@ namespace uwp_quit_progress
 		uwp_teardown::clear();
 		current.store(0, relaxed);
 		longest.store(0, relaxed);
+		primary_usage.store(0, relaxed);
 		for (auto& j : jobs) j.store(0, relaxed);
+	}
+
+	// A pool release has no compiler worker. Keep the low status byte
+	// unchanged and preserve counts even when a later stage was slower.
+	template <typename Usage>
+	void record_primary_usage(const Usage& usage) noexcept
+	{
+		const auto bound = [](std::size_t n, word limit)
+		{
+			return static_cast<word>((std::min)(n, static_cast<std::size_t>(limit)));
+		};
+		primary_usage.store((bound(usage.touched, 1023) << 8) |
+			(bound(usage.peak_depth, 1023) << 18) | (bound(usage.saturated, 15) << 28), relaxed);
 	}
 
 	// Only for a dedicated pool after device idle and the last CPU user.
@@ -73,7 +90,9 @@ namespace uwp_quit_progress
 		const unsigned lane = (cur >> 8) & 255u;
 		const auto in = lane && lane <= slots ? jobs[lane - 1].load(relaxed) : 0u;
 		const auto age = phase && phase != complete && now > (cur >> 16) ? now - (cur >> 16) : 0;
-		return {static_cast<word>(cur & 65535) | (in << 16),
+		const auto position = phase == primary_pool || phase == complete
+			? phase | primary_usage.load(relaxed) : static_cast<word>(cur & 65535) | (in << 16);
+		return {position,
 			static_cast<word>((std::min)(age, stamp{UINT32_MAX})), static_cast<word>(peak & 65535),
 			static_cast<word>((std::min)(peak >> 16, stamp{UINT32_MAX}))};
 	}

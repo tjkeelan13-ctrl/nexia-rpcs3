@@ -22,6 +22,10 @@ namespace uwp_cache
 	// 1.4.0.10 changes only object retention, decoder reuse and counters.
 	// The verified optimized IR, cache key and relocatable format are unchanged.
 	inline constexpr std::string_view spu_14010_pack = "8ac782fa952f3537ce87248b12894568d3a027f39e0097d25f8e8d105875de6a";
+	// 1.4.0.11 binds the timebase as an external in archived code.
+	// Timer modules get a distinct verified IR key. Other modules keep
+	// the same code generator, object format and launcher ABI.
+	inline constexpr std::string_view spu_14011_timer = "b38ec292e76f60aeb6af4fec487fdec8af2181ebeba8b42b647707d6c592118d";
 	inline constexpr std::string_view glsl_90 = "0e456f0b1202b4784848b8ecd24d68043c6852533f406719f0f80b79a256ddc3";
 	inline constexpr std::string_view legacy_90 =
 		"0.1.35.90/0.0.43-1-2c688b73 Alpha | xbox/first-run-and-cache | local_build";
@@ -31,7 +35,8 @@ namespace uwp_cache
 		if (inputs.size() != 64 || inputs.find_first_not_of("0123456789abcdef") != inputs.npos)
 			return "isolated/" + isolated;
 		if (inputs == baseline || (baseline == spu_90 && (inputs == spu_92_admission ||
-			inputs == spu_94_dispatch || inputs == spu_1406_startup || inputs == spu_14010_pack)))
+			inputs == spu_94_dispatch || inputs == spu_1406_startup || inputs == spu_14010_pack ||
+			inputs == spu_14011_timer)))
 			return std::string(legacy_90);
 		return "xbox-codegen-v1/" + std::string(inputs);
 	}

@@ -10,6 +10,8 @@
 #include "texture_cache_blit_helpers.h"
 
 #ifdef RPCS3_UWP
+#include "Emu/Memory/vm.h"
+#include "uwp/app/uwp_cube_cache.h"
 #include "uwp/app/uwp_input_writes.h"
 #include "uwp/app/uwp_rsx_inputs.h"
 #include "uwp/app/uwp_rsx_transfer.h"
@@ -1970,6 +1972,15 @@ namespace rsx
 					// We must validate
 					tex.sync_protection();
 
+#ifdef RPCS3_UWP
+					// An exact-range cube alias may still be sampled, including
+					// when a volume of depth six occupies the same bytes. A read
+					// invalidation preserves locked read-only sections. Never
+					// hand one to create_new_texture for overwriting.
+					if (attr.depth == 6 && create_if_not_found && confirm_dimensions && allow_dirty &&
+						(tex.is_locked() || tex.get_mipmaps() != attr.mipmaps))
+						continue;
+#endif
 					if (allow_dirty || !tex.is_dirty())
 					{
 						if (!confirm_dimensions || tex.matches(attr.gcm_format, attr.width, attr.height, attr.depth, attr.mipmaps))
@@ -2485,6 +2496,14 @@ namespace rsx
 					if (It->second.first.encoded_properties() != desc_key)
 						continue;
 
+#ifdef RPCS3_UWP
+					if ((desc.op == deferred_request_command::cubemap_gather || desc.op == deferred_request_command::cubemap_unwrap) &&
+						!uwp_cube_cache::same_faces(It->second.first, desc))
+					{
+						uwp_cube_cache::aliases.fetch_add(1, std::memory_order_relaxed);
+						continue;
+					}
+#endif
 					if (desc.op == deferred_request_command::copy_image_dynamic)
 						update_image_contents(cmd, It->second.second, desc);
 
@@ -2614,10 +2633,35 @@ namespace rsx
 			rsx::texture_dimension_extended extended_dimension,
 			SurfaceStoreType& m_rtts, Args&&... /*extras*/)
 		{
+#ifdef RPCS3_UWP
+			const auto cube_compatible = [&](const auto& tex)
+			{
+				return uwp_cube_cache::compatible(tex, attr,
+					extended_dimension == rsx::texture_dimension_extended::texture_dimension_cubemap,
+					tex.get_image_type() == rsx::texture_dimension_extended::texture_dimension_cubemap);
+			};
+#endif
 			if (options.is_compressed_format) [[likely]]
 			{
 				// Most mesh textures are stored as compressed to make the most of the limited memory
-				if (auto cached_texture = find_texture_from_dimensions(attr.address, attr.gcm_format, attr.width, attr.height, attr.depth))
+				const auto lookup = [&]() -> section_storage_type*
+				{
+#ifdef RPCS3_UWP
+					if (attr.depth == 6)
+					{
+						// A different layout can legally coexist at this address.
+						// Continue past it to avoid uploading the same cube again.
+						for (auto& tex : m_storage.block_for(attr.address))
+						{
+							if (!tex.is_dirty() && tex.matches(attr.address, attr.gcm_format, attr.width, attr.height, attr.depth, 0) &&
+								cube_compatible(tex) && tex.sync_protection()) return &tex;
+						}
+						return nullptr;
+					}
+#endif
+					return find_texture_from_dimensions(attr.address, attr.gcm_format, attr.width, attr.height, attr.depth);
+				};
+				if (auto cached_texture = lookup())
 				{
 					return
 					{
@@ -2779,6 +2823,9 @@ namespace rsx
 						// The possibility that a texture will be split into parts on the CPU like this is very rare
 						continue;
 					}
+#endif
+#ifdef RPCS3_UWP
+					if (attr.depth == 6 && !cube_compatible(*cached_texture)) continue;
 #endif
 					if (attr.swizzled != cached_texture->is_swizzled())
 					{
@@ -3538,6 +3585,14 @@ namespace rsx
 				tex_size = static_cast<u32>(get_texture_size(tex));
 			}
 
+#ifdef RPCS3_UWP
+			if (extended_dimension == rsx::texture_dimension_extended::texture_dimension_cubemap)
+			{
+				tex_size = uwp_cube_cache::upload_span(subresources_layout, attributes.mipmaps, attributes.address, tex_size,
+					[](u32 addr, u32 length){ return vm::check_addr(addr, vm::page_readable, length); });
+				if (!tex_size) return {};
+			}
+#endif
 			lock.upgrade();
 
 			// Invalidate

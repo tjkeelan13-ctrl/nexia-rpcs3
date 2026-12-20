@@ -245,7 +245,7 @@ namespace uwp_continuity
 			return sound;
 		}
 		us opened{}, until{};
-		bool probed{}, held{}, adaptive_single{};
+		bool probed{}, held{}, adaptive_single{}, repaying{};
 		// Whole-port holes can be waiting for the next index, even if
 		// the preceding run had supplied hundreds of blocks. Learn only
 		// from repeated long, completely fruitless polling waits. Never
@@ -279,10 +279,19 @@ namespace uwp_continuity
 		// it has had a bounded chance to finish. Never wait for a stream
 		// that needs a MIX event, a ready successor or a shallow queue.
 		bool check_single(us now, us queued, word active, word holes, word ahead, bool pressure_now,
-			bool pending, counters& stats, bool trained = false)
+			bool pending, counters& stats, bool trained = false, us earned_until = 0)
 		{
-			if (!active || (active & (active - 1)) || holes != active || queued < 65'000 ||
+			if (!active || (active & (active - 1)) || holes != active ||
 				pressure_now || (active & ahead)) return false;
+			if (queued < 65'000 || repaying)
+			{
+				// A normal hold crossing 65 ms must still end. Only a
+				// freshly observed gap can qualify for earned time.
+				if (queued < 47'000 || !trained || pending || earned_until <= now || (probed && !repaying))
+					return false;
+				repaying = true;
+				return check(now, queued, active, holes, ahead, false, false, stats, true, earned_until, true);
+			}
 			// The ordinary 10 ms limit stays in force until a proven
 			// producer has resumed with four consecutive audible slots.
 			// With ample reserve, allow at most ~one 60 Hz frame. Never
@@ -323,7 +332,7 @@ namespace uwp_continuity
 					// A subsequent phrase can arrive just after its deadline.
 					// Only probe an actual hole following a steady writer that
 					// has carried sound. Never wait for written silence itself.
-					if (single && h.complete < (adaptive_single ? 4u : 8u)) continue;
+					if (single && h.complete < (adaptive_single || repaying ? 4u : 8u)) continue;
 					if (!h.recent)
 					{
 						if (index_driven && h.onset_armed && h.complete >= 8 &&
@@ -468,7 +477,7 @@ namespace uwp_continuity
 			if (masked) stats.add(lost_over_music);
 			first_active = first_missing = protect = watched = 0;
 			opened = until = 0;
-			probed = held = short_probe = whole_poll = shortened = adaptive_single = false;
+			probed = held = short_probe = whole_poll = shortened = adaptive_single = repaying = false;
 		}
 	};
 }
