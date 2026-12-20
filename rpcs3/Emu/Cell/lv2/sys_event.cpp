@@ -648,7 +648,7 @@ error_code sys_event_queue_drain(ppu_thread& ppu, u32 equeue_id)
 
 		queue.events.clear();
 #ifdef RPCS3_UWP
-		queue.uwp_full = {};
+		queue.uwp_full.discard();
 #endif
 	});
 

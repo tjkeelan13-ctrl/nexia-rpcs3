@@ -2,7 +2,10 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 
 namespace uwp_queue_trace
 {
@@ -11,6 +14,42 @@ namespace uwp_queue_trace
 	using sample = std::array<word, 6>;
 	enum class source : unsigned { vblank, mix, none };
 	inline thread_local source active = source::none;
+
+	// A wake is only a hint. The sender must reacquire and revalidate
+	// its context and perform the real send even after a notification.
+	// Never take a queue, scheduler or context lock while holding gate.
+	class space_signal
+	{
+		std::atomic<word> sequence{};
+		std::mutex gate;
+		std::condition_variable changed;
+	public:
+		word ticket() const noexcept { return sequence.load(std::memory_order_acquire); }
+
+		void signal()
+		{
+			{
+				std::lock_guard lock(gate);
+				sequence.fetch_add(1, std::memory_order_release);
+			}
+			changed.notify_all();
+		}
+
+		bool wait(word before)
+		{
+			std::unique_lock lock(gate);
+			return changed.wait_for(lock, std::chrono::milliseconds(12), [&]{ return before != ticket(); });
+		}
+	};
+
+	inline space_signal blank_space;
+	inline std::atomic<word> notified{}, expired{};
+
+	inline void wait_for_blank(word before)
+	{
+		const bool woke = blank_space.wait(before);
+		(woke ? notified : expired).fetch_add(1, std::memory_order_relaxed);
+	}
 
 	// Classify only the producer's send. Do not infer the event type from
 	// a queue name, payload, user-supplied key or emulated address.
@@ -54,6 +93,12 @@ namespace uwp_queue_trace
 	{
 		std::array<wide, 2> since{};
 
+		void discard()
+		{
+			if (since[0]) blank_space.signal();
+			since = {};
+		}
+
 		template <typename Clock>
 		void full(Clock now) noexcept
 		{
@@ -69,6 +114,7 @@ namespace uwp_queue_trace
 		{
 			if (!(since[0] | since[1])) return;
 			const wide end = now();
+			if (since[0]) blank_space.signal();
 			for (unsigned i = 0; i < since.size(); ++i)
 			{
 				if (!since[i]) continue;

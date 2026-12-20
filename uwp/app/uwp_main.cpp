@@ -36,6 +36,9 @@
 #include "uwp_present.h"
 #include "uwp_guest_progress.h"
 #include "uwp_loading_probe.h"
+#include "uwp_stall_calls.h"
+#include "uwp_error_classes.h"
+#include "uwp_polling_audio.h"
 #include "uwp_guest_trace.h"
 #include "Emu/RSX/uwp_rsx_sampler.h"
 #include "uwp_output.h"
@@ -1196,6 +1199,8 @@ namespace
 			{
 				void log(u64, const logs::message& msg, std::string_view prefix, std::string_view text) override
 				{
+					if (logs::level{msg} == logs::level::error && uwp_diagnostics::paired())
+						uwp_error_classes::errors.record(msg->name ? msg->name : "");
 					if (logs::level{msg} == logs::level::fatal && !(msg->name && std::string_view{msg->name} == "PAT"))
 					{
 						uwp_diagnostics::signal_fatal(msg->name ? msg->name : "", text, prefix);
@@ -2063,12 +2068,17 @@ namespace
 		std::string out;
 		if (detail) out = fmt::format("UWP stall: no new frame for %.0fs (frame %u):", (now - last_change) / 1000.0, serial);
 		const auto blocked = cpu_flag::wait + cpu_flag::pause + cpu_flag::suspend;
+		u32 calls = 0;
 		idm::select<named_thread<ppu_thread>>([&](u32 id, ppu_thread& ppu)
 		{
 			const auto flags = +ppu.state;
 			const auto pc = atomic_storage<u32>::load(ppu.cia);
 			const char* func = atomic_storage<const char*>::load(ppu.current_function);
-			if (!is_stopped(flags)) guest.ppu(id, pc, !!(flags & blocked), func);
+			if (!is_stopped(flags))
+			{
+				guest.ppu(id, pc, !!(flags & blocked), func);
+				if (flags & blocked) calls |= uwp_stall_calls::classify(func ? func : "");
+			}
 			if (!detail) return;
 			const char* last = atomic_storage<const char*>::load(ppu.last_function);
 			fmt::append(out, "\n  %s: cia=0x%x state=%s func=%s last=%s", ppu.get_name(), pc, flags,
@@ -2089,6 +2099,8 @@ namespace
 				render->last_sema_addr, render->last_sema_cmd);
 		}
 		const auto summary = guest.result();
+		if (uwp_diagnostics::paired() && epoch == uwp_guest_progress::generation.load())
+			uwp_stall_calls::gaps.observe(calls, reports == 1, now - last_change);
 		uwp_diagnostics::rsx_pending = summary.rsx;
 		uwp_guest_progress::publish(epoch, summary);
 		if (!detail) return;
@@ -3003,6 +3015,7 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 			if (uwp_diagnostics::paired())
 			{
 				constexpr auto order = std::memory_order_relaxed;
+				counts.polling = uwp_polling_audio::read();
 				counts.writer_detail = uwp_writer_timing::take();
 				counts.device_detail = uwp_device_timing::take();
 				counts.guest_detail = uwp_loading_probe::take_detail();

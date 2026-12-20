@@ -671,6 +671,9 @@ error_code sys_fs_symbolic_link(ppu_thread& ppu, vm::cptr<char> target, vm::cptr
 error_code sys_fs_chmod(ppu_thread& ppu, vm::cptr<char> path, s32 mode);
 error_code sys_fs_chown(ppu_thread& ppu, vm::cptr<char> path, s32 uid, s32 gid);
 error_code sys_fs_disk_free(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> total_free, vm::ptr<u64> avail_free);
+#ifdef RPCS3_UWP
+error_code uwp_fs_available(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> avail_free);
+#endif
 error_code sys_fs_utime(ppu_thread& ppu, vm::cptr<char> path, vm::cptr<CellFsUtimbuf> timep);
 error_code sys_fs_acl_read(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<void>);
 error_code sys_fs_acl_write(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<void>);

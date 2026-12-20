@@ -19,6 +19,9 @@ namespace uwp_cache
 	// and skips store analysis only when neither pass can modify IR.
 	// Same LLVM, relocatable object format and full verified IR key.
 	inline constexpr std::string_view spu_1406_startup = "e174551e8cdb8018d2df9d260286157c8c9a4e6cc2f27123c768b519a9d05a31";
+	// 1.4.0.10 changes only object retention, decoder reuse and counters.
+	// The verified optimized IR, cache key and relocatable format are unchanged.
+	inline constexpr std::string_view spu_14010_pack = "8ac782fa952f3537ce87248b12894568d3a027f39e0097d25f8e8d105875de6a";
 	inline constexpr std::string_view glsl_90 = "0e456f0b1202b4784848b8ecd24d68043c6852533f406719f0f80b79a256ddc3";
 	inline constexpr std::string_view legacy_90 =
 		"0.1.35.90/0.0.43-1-2c688b73 Alpha | xbox/first-run-and-cache | local_build";
@@ -28,7 +31,7 @@ namespace uwp_cache
 		if (inputs.size() != 64 || inputs.find_first_not_of("0123456789abcdef") != inputs.npos)
 			return "isolated/" + isolated;
 		if (inputs == baseline || (baseline == spu_90 && (inputs == spu_92_admission ||
-			inputs == spu_94_dispatch || inputs == spu_1406_startup)))
+			inputs == spu_94_dispatch || inputs == spu_1406_startup || inputs == spu_14010_pack)))
 			return std::string(legacy_90);
 		return "xbox-codegen-v1/" + std::string(inputs);
 	}

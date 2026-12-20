@@ -36,7 +36,9 @@ int main()
 	assert(identity(spu_94_dispatch, glsl_90, "next") != old);
 	assert(identity(spu_1406_startup, spu_90, "next") == old);
 	assert(identity(spu_1406_startup, glsl_90, "next") != old);
-	for (const auto reviewed : {spu_92_admission, spu_94_dispatch, spu_1406_startup})
+	assert(identity(spu_14010_pack, spu_90, "next") == old);
+	assert(identity(spu_14010_pack, glsl_90, "next") != old);
+	for (const auto reviewed : {spu_92_admission, spu_94_dispatch, spu_1406_startup, spu_14010_pack})
 	{
 		auto altered = std::string(reviewed);
 		altered.back() = altered.back() == 'f' ? 'e' : 'f';
@@ -55,7 +57,7 @@ int main()
 	uwp_spu::object_pack before, after;
 	before.insert(key(old, "module"), "object");
 	assert(after.load(before.save(hash_bytes), hash_bytes));
-	const auto spu = identity(spu_1406_startup, spu_90, "next");
+	const auto spu = identity(spu_14010_pack, spu_90, "next");
 	assert(after.lookup(key(spu, "module")) == "object");
 	assert(after.lookup(key(spu, "modified module")).empty());
 	assert(after.lookup(key(identity(changed, spu_90, "next"), "module")).empty());

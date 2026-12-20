@@ -1,4 +1,5 @@
 #include "uwp_audio.h"
+#include "uwp_polling_audio.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -226,6 +227,79 @@ int main()
 		assert(source.check_single(160'000, 140'000, 1, 1, 0, false, false, stats));
 		source.finish(161'000, 1, 0, 0, stats);
 		assert(!source.check_single(170'000, 140'000, 1, 1, 0, false, false, stats));
+	}
+	{
+		using namespace uwp_continuity;
+		// A return after one whole ring should protect a late writer,
+		// but only after it supplies four consecutive audible slots.
+		uwp_polling_audio::stream stream;
+		counters stats;
+		writer_guard writer;
+		const auto start = uwp_polling_audio::read();
+		const auto commit = [&](bool hole, bool early = false)
+		{
+			stream.commit(1, hole, !hole, false, false, false, early, 55'000);
+			writer.finish(0, 1, hole, !hole, stats);
+		};
+		commit(false, true);
+		for (unsigned i = 0; i < 8; ++i) commit(true);
+		assert(!stream.protect(1));
+		for (unsigned i = 0; i < 4; ++i)
+		{
+			assert(!stream.protect(1));
+			commit(false);
+		}
+		assert(stream.protect(1) && !stream.protect(2));
+		assert(stream.period(1, 2666, 5333, 100'000, false) == 4445);
+		assert(stream.period(1, 2666, 5333, 99'999, false) == 2666);
+		assert(stream.period(1, 2666, 5333, 120'000, true) == 2666);
+		assert(stream.period(2, 2666, 5333, 120'000, false) == 2666);
+		assert(stream.period(1, 5500, 5333, 120'000, false) == 5500);
+		const auto after = uwp_polling_audio::read();
+		assert(after[2] == start[2] + 1 && after[3] == start[3] + 1);
+		auto ordinary = writer;
+		assert(!ordinary.check_single(100'000, 120'000, 1, 1, 0, false, false, stats));
+		auto hold = writer;
+		assert(hold.check_single(100'000, 120'000, 1, 1, 0, false, false, stats, stream.protect(1)));
+		assert(hold.adaptive_single && hold.until == 116'000);
+		auto pending = hold, drained = hold;
+		assert(!pending.check_single(110'000, 110'000, 1, 1, 0, false, true, stats, true));
+		assert(!drained.check_single(110'000, 64'999, 1, 1, 0, false, false, stats, true));
+		assert(hold.check_single(115'999, 102'000, 1, 1, 0, false, false, stats, true));
+		assert(!hold.check_single(116'000, 102'000, 1, 1, 0, false, false, stats, true));
+		stream.commit(1, true, false, false, true, hold.adaptive_single, false, 102'000);
+		hold.finish(116'000, 1, 1, 0, stats);
+		assert(!stream.protect(1) && !hold.adaptive_single);
+		for (unsigned i = 0; i < 4; ++i) hold.finish(120'000 + i * 5333, 1, 0, 1, stats);
+		assert(!hold.check_single(150'000, 120'000, 1, 1, 0, false, false, stats, true));
+		for (unsigned i = 0; i < 8; ++i) commit(false);
+		assert(!stream.protect(1));
+		stream.commit(1, false, true, false, true, false, false, 115'000);
+		assert(stream.protect(1));
+		for (unsigned i = 0; i < 4; ++i)
+			stream.commit(1, false, true, true, false, false, true, 115'000);
+		assert(stream.period(1, 2666, 5333, 120'000, false) == 2666);
+		auto expired = stream, changed = stream, silent = stream;
+		for (unsigned i = 0; i < 188; ++i)
+			expired.commit(1, false, true, false, false, false, false, 115'000);
+		changed.commit(0, false, false, false, false, false, false, 0);
+		silent.commit(1, false, false, true, false, false, false, 100'000);
+		assert(!expired.protect(1) && !changed.protect(1) && !silent.protect(1));
+		for (unsigned i = 0; i < 16; ++i)
+		{
+			auto plain = writer;
+			auto trained = writer;
+			const us arrival = 110'100 + i * 380;
+			assert(plain.check_single(100'000, 120'000, 1, 1, 0, false, false, stats));
+			assert(!plain.check_single(110'000, 110'000, 1, 1, 0, false, false, stats));
+			assert(trained.check_single(100'000, 120'000, 1, 1, 0, false, false, stats, stream.protect(1)));
+			assert(trained.check_single(arrival - 1, 100'000, 1, 1, 0, false, false, stats, true));
+			assert(!trained.check_single(arrival, 100'000, 1, 0, 0, false, false, stats, true));
+			stream.commit(1, false, true, false, trained.held, trained.adaptive_single, false, 100'000);
+			trained.finish(arrival, 1, 0, 1, stats);
+		}
+		const auto end = uwp_polling_audio::read();
+		assert(end[0] - start[0] == 17 && end[1] - start[1] == 16);
 	}
 	{
 		using namespace uwp_continuity;
@@ -514,13 +588,18 @@ int main()
 		float pcm[480 * 8]{};
 		const auto* data = reinterpret_cast<const std::uint8_t*>(pcm);
 		for (unsigned i = 0; i < 3; ++i) meter.submitted<float>(data, 480, 8, 48000).publish(stats);
+		assert(stats.nonquiet_us.load() == 0);
 		pcm[7] = 0.5f;
 		meter.submitted<float>(data, 480, 8, 48000).publish(stats);
 		const auto out = stats.read();
 		assert(out[device_quiet_us] == 39'000 && out[device_peak_us] == 30'000 && out[device_gaps] == 1);
+		assert(stats.nonquiet_us.load() == 1'000);
 		std::int16_t mono[48]{};
 		mono[47] = 4;
-		assert(meter.submitted<std::int16_t>(reinterpret_cast<const std::uint8_t*>(mono), 48, 1, 48000).quiet == 0);
+		const auto measured = meter.submitted<std::int16_t>(reinterpret_cast<const std::uint8_t*>(mono), 48, 1, 48000);
+		assert(!measured.quiet && measured.nonquiet == 1'000 && stats.nonquiet_us.load() == 1'000);
+		measured.publish(stats);
+		assert(stats.nonquiet_us.load() == 2'000);
 	}
 	{
 		using namespace uwp_audio;

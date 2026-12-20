@@ -11,6 +11,7 @@
 #endif
 #include "vkutils/buffer_object.h"
 #include "vkutils/chip_class.h"
+#include <bit>
 #include <vulkan/vulkan_core.h>
 
 #include "Emu/RSX/NV47/HW/context_accessors.define.h"
@@ -368,13 +369,14 @@ rsx::flags32_t VKGSRender::load_texture_env()
 	{
 		fragment_refs = vertex_refs = 0;
 	}
-#endif
-	for (u32 textures_ref = fragment_refs, i = 0; textures_ref; textures_ref >>= 1, ++i)
+	else
 	{
-		if (!(textures_ref & 1))
-		{
-			continue;
-		}
+		checks.trim_prefix(fragment_refs, vertex_refs);
+	}
+#endif
+	for (u32 textures_ref = fragment_refs; textures_ref; textures_ref &= textures_ref - 1)
+	{
+		const u32 i = std::countr_zero(textures_ref);
 
 		if (!m_fs_sampler_descriptors[i])
 		{
@@ -622,12 +624,9 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			border_color, compare_enabled, depth_compare_mode);
 	}
 
-	for (u32 textures_ref = vertex_refs, i = 0; textures_ref; textures_ref >>= 1, ++i)
+	for (u32 textures_ref = vertex_refs; textures_ref; textures_ref &= textures_ref - 1)
 	{
-		if (!(textures_ref & 1))
-		{
-			continue;
-		}
+		const u32 i = std::countr_zero(textures_ref);
 
 		if (!m_vs_sampler_descriptors[i])
 		{
@@ -766,13 +765,9 @@ bool VKGSRender::bind_texture_env()
 {
 	bool out_of_memory = false;
 
-	for (u32 textures_ref = m_ctx->program.fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+	for (u32 textures_ref = m_ctx->program.fp_metadata.referenced_textures_mask; textures_ref; textures_ref &= textures_ref - 1)
 	{
-		if (!(textures_ref & 1))
-		{
-			// Unused TIU
-			continue;
-		}
+		const u32 i = std::countr_zero(textures_ref);
 
 		if (m_fs_binding_table->ftex_location[i] == umax)
 		{
@@ -804,7 +799,28 @@ bool VKGSRender::bind_texture_env()
 		{
 #ifdef RPCS3_UWP
 			if (sampler_state->image_type == rsx::texture_dimension_extended::texture_dimension_cubemap) [[unlikely]]
-				res()->texture_cache.uwp_reflections.cube_binding(true);
+			{
+				auto& reflections = res()->texture_cache.uwp_reflections;
+				reflections.cube_binding(true);
+				if (reflections.sky_enabled)
+				{
+					auto& counts = m_uwp_graphics.current.cube_checks;
+					if (const auto resource = view->image())
+					{
+						const auto& image = resource->info;
+						const auto& range = view->info.subresourceRange;
+						uwp_graphics::check_cube(counts,
+							view->info.viewType == VK_IMAGE_VIEW_TYPE_CUBE, image.extent.width, image.extent.height,
+							image.arrayLayers, range.baseArrayLayer, range.layerCount,
+							image.mipLevels, range.baseMipLevel, range.levelCount,
+							REGS(m_ctx)->fragment_textures[i].get_exact_mipmap_count());
+					}
+					else
+					{
+						++counts[0];
+					}
+				}
+			}
 #endif
 			m_program->bind_uniform({ *view, *fs_sampler_handles[i] },
 				vk::glsl::binding_set_index_fragment,
@@ -853,13 +869,9 @@ bool VKGSRender::bind_texture_env()
 		}
 	}
 
-	for (u32 textures_ref = m_ctx->program.vp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+	for (u32 textures_ref = m_ctx->program.vp_metadata.referenced_textures_mask; textures_ref; textures_ref &= textures_ref - 1)
 	{
-		if (!(textures_ref & 1))
-		{
-			// Unused TIU
-			continue;
-		}
+		const u32 i = std::countr_zero(textures_ref);
 
 		if (m_vs_binding_table->vtex_location[i] == umax)
 		{
@@ -1036,10 +1048,9 @@ bool VKGSRender::bind_interpreter_texture_env()
 		return image->get_view(decoded_remap, base->info.subresourceRange.aspectMask);
 	};
 
-	for (u32 textures_ref = m_ctx->program.fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
+	for (u32 textures_ref = m_ctx->program.fp_metadata.referenced_textures_mask; textures_ref; textures_ref &= textures_ref - 1)
 	{
-		if (!(textures_ref & 1))
-			continue;
+		const u32 i = std::countr_zero(textures_ref);
 
 		vk::image_view* view = nullptr;
 		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(m_fs_sampler_descriptors[i].get());

@@ -196,6 +196,7 @@ namespace vk
 #ifdef RPCS3_UWP
 			uwp_descriptors::draw_key m_uwp_key;
 			uwp_descriptors::recent_sets<VkDescriptorSet> m_uwp_recent;
+			uwp_descriptors::immediate_writes<VkWriteDescriptorSet> m_uwp_immediate_writes;
 			VkDescriptorSet commit_draw(const vk::command_buffer& cmd);
 #endif
 
@@ -204,9 +205,11 @@ namespace vk
 			{
 #ifdef RPCS3_UWP
 				m_uwp_key.changed(slot);
+				m_uwp_immediate_writes.assign(m_descriptor_slots[slot], data);
+#else
+				m_descriptor_slots[slot] = data;
 #endif
 				m_descriptors_dirty[slot] = true;
-				m_descriptor_slots[slot] = data;
 				m_any_descriptors_dirty = true;
 			}
 		};

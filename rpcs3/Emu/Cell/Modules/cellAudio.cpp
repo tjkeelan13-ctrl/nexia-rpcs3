@@ -26,6 +26,7 @@
 #include "uwp/app/uwp_queue_trace.h"
 #include "uwp/app/uwp_writer_timing.h"
 #include "uwp/app/uwp_source_timing.h"
+#include "uwp/app/uwp_polling_audio.h"
 #endif
 #include "util/video_provider.h"
 
@@ -1146,6 +1147,12 @@ void cell_audio_thread::operator()()
 	uwp_recovery::block_clock mixer_clock;
 	uwp_recovery::media_clock media;
 	uwp_recovery::polling_gap polling;
+	uwp_polling_audio::stream single;
+	const auto polling_port = [&]() -> u32
+	{
+		return !media.active && m_uwp_polling && m_uwp_started_mask == m_uwp_open_mask &&
+			!g_cfg.audio.disable_sampling_skip ? m_uwp_started_mask : 0;
+	};
 	const auto polling_group = [&](u64 now)
 	{
 		return media.active && now >= media.through && m_uwp_polling &&
@@ -1186,6 +1193,11 @@ void cell_audio_thread::operator()()
 		const auto held = writers.held ? writers.watched : 0u;
 		const auto opened = writers.opened;
 		const auto commit_time = get_system_time();
+		const auto port = polling_port();
+		const bool early = m_dynamic_period < cfg.audio_block_period &&
+			commit_time < m_last_period_end + cfg.audio_block_period;
+		single.commit(port, missing != 0, sound != 0, m_uwp_ahead != 0, held != 0,
+			held && writers.adaptive_single, early, port && missing ? ringbuffer->get_enqueued_playtime() : 0);
 		if (starts || !polling_group(commit_time))
 			polling = {};
 		else
@@ -1388,6 +1400,7 @@ void cell_audio_thread::operator()()
 					mixer_clock = {};
 					media = {};
 					polling = {};
+					single = {};
 					writers = {};
 					writer_timing.reset();
 					partial_write = {};
@@ -1487,6 +1500,7 @@ void cell_audio_thread::operator()()
 			if (m_uwp_starts_seen)
 			{
 				polling = {};
+				single = {};
 				restarted |= m_uwp_starts_seen;
 				for (u32 i = 0; i < AUDIO_PORT_COUNT; ++i)
 					if (m_uwp_starts_seen & (1u << i)) m_uwp_history[i].reset();
@@ -1565,8 +1579,12 @@ void cell_audio_thread::operator()()
 				else if (cfg.uwp_lbp_media)
 				{
 					if (m_uwp_polling && active_ports == 1)
+					{
 						m_dynamic_period = uwp_recovery::polling_period(m_dynamic_period, cfg.audio_block_period,
 							enqueued_playtime, (m_uwp_ahead & m_uwp_started_mask) != 0);
+						m_dynamic_period = single.period(polling_port(), m_dynamic_period, cfg.audio_block_period,
+							enqueued_playtime, m_uwp_near_wrap);
+					}
 					// A single polling port can also have a late producer.
 					// Use the existing bounded worker hint only for an
 					// actual hole with a recently audible writer.
@@ -1667,6 +1685,7 @@ void cell_audio_thread::operator()()
 				blanks = {};
 				mixer_clock = {};
 				polling = {};
+				single = {};
 				writers = {};
 				writer_timing.reset();
 				partial_write = {};
@@ -1724,7 +1743,7 @@ void cell_audio_thread::operator()()
 			if (cfg.uwp_lbp_media && m_uwp_polling && !media.active && !g_cfg.audio.disable_sampling_skip &&
 				untouched && !in_progress && writers.check_single(get_system_time(), ringbuffer->get_enqueued_playtime(),
 					m_uwp_open_mask, m_uwp_missing_mask, m_uwp_ahead, m_uwp_queue_pressure || m_uwp_near_wrap,
-					uwp_pacing::signal_pending(), uwp_continuity::totals))
+					uwp_pacing::signal_pending(), uwp_continuity::totals, single.protect(polling_port())))
 			{
 				uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_writer, [] { return get_system_time(); });
 				mixer_wait(get_system_time() + 500, 0, true);

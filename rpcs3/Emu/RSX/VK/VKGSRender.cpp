@@ -26,6 +26,7 @@
 #include "uwp/app/uwp_ready_draw.h"
 #include "uwp/app/uwp_rsx_inputs.h"
 #include <chrono>
+#include <mutex>
 #include <thread>
 #endif
 #include "Emu/RSX/Core/RSXRendererFactory.h"
@@ -1016,17 +1017,19 @@ VKGSRender::~VKGSRender()
 		rsx_log.notice("UWP: scene hints %u inferred, %u unused preloads retired, %u repeat preload misses, %u new states, %u pipelines needing new shader stages",
 			plan.inferred(), plan.unseen_retired, plan.from_preload, plan.new_states, plan.new_stages);
 	}
-	// Producers have stopped. Drain the renderer's own writer and join it.
-	uwp_quit_progress::mark(uwp_quit_progress::shader_writer);
-	m_shaders_cache.reset();
-#endif
-#ifdef RPCS3_UWP
+	// No new pipeline jobs. Keep the writer and all its data alive until
+	// the join after the GPU cleanup below.
+	uwp_quit_progress::mark(uwp_quit_progress::shader_pack);
+	if (m_shaders_cache) m_shaders_cache->begin_drain();
 	uwp_quit_progress::mark(uwp_quit_progress::shaders);
 #endif
 	spirv::finalize_compiler_context(); // Shut down the glslang compiler
 	m_prog_buffer->clear();             // Delete shader objects
 	m_shader_interpreter.destroy();
 
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::heaps);
+#endif
 	m_persistent_attribute_storage.reset();
 	m_volatile_attribute_storage.reset();
 
@@ -1062,15 +1065,29 @@ VKGSRender::~VKGSRender()
 	m_stencil_mirror_sampler.reset();
 
 	// Queries
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::query_objects);
+#endif
 	m_occlusion_query_manager.reset();
 	m_cond_render_buffer.reset();
 
 	// Command buffer
+#ifdef RPCS3_UWP
+	// Both pools are idle and private to their chains. Free all 512
+	// buffers in each pool together, then release the per-buffer fences.
+	uwp_quit_progress::release_idle_chain(m_command_buffer_pool, m_primary_cb_list,
+		uwp_quit_progress::primary_pool, uwp_quit_progress::primary_fences);
+	uwp_quit_progress::release_idle_chain(m_secondary_command_buffer_pool, m_secondary_cb_list,
+		uwp_quit_progress::secondary_pool, uwp_quit_progress::secondary_fences);
+	uwp_quit_progress::mark(uwp_quit_progress::shader_writer);
+	m_shaders_cache.reset();
+#else
 	m_primary_cb_list.destroy();
 	m_secondary_cb_list.destroy();
 
 	m_command_buffer_pool.destroy();
 	m_secondary_command_buffer_pool.destroy();
+#endif
 
 	// Descriptors
 #ifdef RPCS3_UWP
@@ -3168,6 +3185,22 @@ bool VKGSRender::is_framebuffer_bound() const
 	return !!m_draw_fbo;
 }
 
+#ifdef RPCS3_UWP
+bool VKGSRender::uwp_can_submit_query()
+{
+	const auto* cmd = m_current_command_buffer;
+	return cmd && m_current_frame && !m_current_frame->swap_command_buffer && !m_occlusion_query_active &&
+		(cmd->flags & vk::command_buffer::cb_has_occlusion_task) &&
+		!(cmd->flags & (vk::command_buffer::cb_load_occluson_task | vk::command_buffer::cb_has_open_query |
+			vk::command_buffer::cb_has_conditional_render | vk::command_buffer::cb_has_dma_transfer)) &&
+		m_uwp_geometry.same_recording(cmd->uwp_recording_id) && !m_uwp_geometry.feedback &&
+		!m_ctx->cond_render.hw_cond_active && !m_flush_requests.pending() && !vk::is_uninterruptible() &&
+		!(m_queue_status & flush_queue_state::deadlock) && !(m_queue_status & flush_queue_state::flushing) &&
+		cmd->is_recording() && uwp_pacing::active.load(std::memory_order_relaxed) &&
+		!RSX(m_ctx)->capture_current_frame && !RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested);
+}
+#endif
+
 bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 {
 	if (m_draw_fbo && layout.ignore_change)
@@ -3198,13 +3231,7 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 		!m_ctx->cond_render.hw_cond_active && !m_flush_requests.pending() && !(m_queue_status & flush_queue_state::deadlock) &&
 		m_current_command_buffer->is_recording() && !(m_current_command_buffer->flags & vk::command_buffer::cb_load_occluson_task) &&
 		uwp_pacing::active.load(std::memory_order_relaxed) && !RSX(m_ctx)->capture_current_frame;
-	const bool launch_query = m_uwp_graphics.query_candidate() && m_current_frame && !m_current_frame->swap_command_buffer &&
-		(m_current_command_buffer->flags & vk::command_buffer::cb_has_occlusion_task) &&
-		!(m_current_command_buffer->flags & vk::command_buffer::cb_load_occluson_task) &&
-		m_uwp_geometry.same_recording(m_current_command_buffer->uwp_recording_id) && !m_uwp_geometry.feedback &&
-		!m_ctx->cond_render.hw_cond_active && !m_flush_requests.pending() && !(m_queue_status & flush_queue_state::deadlock) &&
-		m_current_command_buffer->is_recording() && uwp_pacing::active.load(std::memory_order_relaxed) &&
-		!RSX(m_ctx)->capture_current_frame && !RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested);
+	const bool launch_query = m_uwp_graphics.query_candidate() && uwp_can_submit_query();
 	if (!m_uwp_graphics.pending && m_uwp_graphics.upload_ready(true))
 	{
 		// The core sets in_begin_end before binding a new target and
@@ -3584,6 +3611,22 @@ void VKGSRender::end_occlusion_query(rsx::reports::occlusion_query_info* query)
 
 	m_occlusion_query_active = false;
 	m_active_query_info = nullptr;
+#ifdef RPCS3_UWP
+	// read_report can begin another query before the next framebuffer
+	// change. Submit this completed report while its pass is still the
+	// end of the recording. Never wait for a slot or disturb a flush.
+	if (m_ctx && m_uwp_graphics.report_candidate(*query, m_ctx->in_begin_end) && uwp_can_submit_query() &&
+		RSX(m_ctx)->is_current_thread())
+	{
+		const auto& data = m_occlusion_map[query->slot_index];
+		std::unique_lock lock(m_flush_queue_mutex, std::try_to_lock);
+		if (lock && !m_flush_requests.pending() && data.is_current(m_current_command_buffer) &&
+			!data.indices.empty() && m_uwp_graphics.at_query_boundary())
+		{
+			flush_command_queue();
+		}
+	}
+#endif
 }
 
 bool VKGSRender::check_occlusion_query_status(rsx::reports::occlusion_query_info* query)
@@ -3651,11 +3694,18 @@ void VKGSRender::get_occlusion_query_result(rsx::reports::occlusion_query_info* 
 			return uwp_graphics::probe_queries(data.indices, *m_occlusion_query_manager,
 				!!g_cfg.video.precise_zpass_count, query->result, later);
 		};
+		u64 fence_us = 0, after_fence = 0;
 		const auto wait = [&]
 		{
 			// Only an unavailable mandatory read waits. A failed submission
 			// already triggered renderer recovery. Never wait on its query.
-			return !m_device->is_lost() && data.command_buffer_to_wait->wait_for_queries(data.command_buffer_sync_id) == VK_SUCCESS;
+			if (m_device->is_lost()) return false;
+			const auto start = get_system_time();
+			const auto status = data.command_buffer_to_wait->wait_for_queries(data.command_buffer_sync_id);
+			const auto end = get_system_time();
+			fence_us = end - start;
+			if (status == VK_SUCCESS) after_fence = end;
+			return status == VK_SUCCESS;
 		};
 		const auto pause = [](unsigned step)
 		{
@@ -3678,7 +3728,9 @@ void VKGSRender::get_occlusion_query_result(rsx::reports::occlusion_query_info* 
 				uwp_diagnostics::shutdown_step.load(std::memory_order_relaxed) >= uwp_diagnostics::exit_step::stopping;
 		};
 		uwp_graphics::resolve_queries(probe, wait, pause, cancelled, stats[5]);
-		stats[4] += static_cast<u32>(get_system_time() - before_result);
+		const auto finished = get_system_time();
+		m_uwp_graphics.current.finish_query(finished - before_result, fence_us, after_fence ? finished - after_fence : 0,
+			query->num_draws, data.indices.size() > 1);
 #else
 		// Gather data
 		for (const auto occlusion_id : data.indices)

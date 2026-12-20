@@ -293,6 +293,17 @@ A scan is attempted once per second for five minutes, then once every two second
 
 If a quit stalls during object cleanup with no active draw, column 50 of the final 66-field incident sample carries `0x515401`. Columns 51–58 give packed phases and families, fixed class code, reverse ordinal, object count, age, elapsed reset time, slowest completed type and ms. Columns 62–64 give the renderer step including worker state, age in ms and longest completed step duration. The family table and step definitions are in `uwp_teardown.h` and `uwp_quit_progress.h`. The type code comes from the compiled emulator type name. It contains no guest data.
 
+#### Automatic timing detail in 1.4.0.10
+
+When `(row[220] & 0xffff00) == 0x415600`, bits in the low byte identify the following alternatives to the previous extension. The 568-column length, game code, manual trial layout and active audio ports are unchanged. All columns are zero-based. A missing measurement is unknown.
+
+- **Bit 0 set** keeps the four sky fields. Columns 195–196 have 24-bit counts with saturated high bytes for unexpected cubemap views or layer geometry and insufficient mip levels respectively. With bit 0 clear, 194–197 instead record summed command fence µs, summed result publication µs after the fence, longest individual result retrieval µs and the corresponding draw context. Bits 0–9, 10–17, 18–23 and 24–29 of the context are frame draws so far, guest query draws, uploaded MiB rounded up and one-based read ordinal, all saturated. Bits 30–31 mean early submission in the frame and a split query.
+- **Bit 1 set** keeps 212–219 for shutdown. Steps 17–23 distinguish query objects, primary command pool, primary fences, secondary pool, secondary fences, shader queue closure and packing, then heaps and upscaler. Step 9 now measures the remaining shader writer join.
+- **Bit 1 clear** uses 215 for notification wakes and timeouts in the low and high 16 bits. Columns 216–219 count adaptive single-port holds, audible returns during those holds, missing-sound onsets below 65 ms of queued output and onsets after early refill within eight slots. The last two categories may overlap.
+- **Bit 2 set** uses 212–214 for call groups seen at least once and on every observation in the longest sampled gap, then its last observed age in ms. See `uwp_stall_calls::classify` for the bit mapping. Multiple threads can contribute a group. These measurements record coincidence and cannot prove which thread blocked progress.
+- **Bits 1 and 2 clear** use 212–214 for SPU startup. **Bit 3 set** moves those startup fields to 206–208 when a gap uses 212–214 and the query totals are empty. The first word packs misses with inline timer generation and misses under 32 words in the low and high 16 bits. The second packs byte-limit skips and oversized objects. The third is summed backend ms across workers. These per-launch values may repeat across windows.
+- **Bit 4 set** packs the original four quiet-source counts into 198–199, low half first. Column 200 contains an error-channel mask in the low half and the graphics error count in the high half. Column 201 contains the most frequent channel group in the low byte and its count above it. See `uwp_error_classes::family`. Counts saturate in their respective fields. The categories use fixed channel names, with no log text or user data in the measurement.
+
 ## Branches
 
 - `main` is the base for console-tested changes.
@@ -1299,3 +1310,12 @@ The 568-column row keeps its zero-based game code at 523. The following addition
 - **Quit Game.** Idle Vulkan workers recheck shutdown on a timer. Cache saving receives the stop request before the compiler joins. Diagnostics identify the cleanup step and worker during slow exits.
 - **Paired reports.** Adds source, mixer, Xbox output, loading, cubemap and visibility timings. Detailed interval logs stay on the console. Loading observations continue beyond the first five minutes.
 - Update in place and keep existing settings, saves and caches. Console testing is needed to confirm the impact on audio, level loading, sky rendering and exit time.
+
+## Xbox beta 1.4.0.10
+
+- **Audio.** A game that repeatedly writes a sound block late can get a little more time to finish it when there is enough buffered sound. The mixer also spaces out refills when a single stream is struggling. Audio reports now measure nonquiet output directly.
+- **Loading.** A full display event queue can wake its waiting producer as soon as the game frees space. Free-space checks skip an unused directory scan. SPU startup can retain more compiled objects per game within the existing overall cache limit.
+- **Graphics.** Heavy visibility queries have an earlier opportunity to reach the GPU. Dense scenes spend less CPU work preparing repeated texture and descriptor updates. Vulkan pipeline creation still uses one attempt.
+- **Quit Game.** Nexia releases idle command buffers in batches and lets pending shader writes finish alongside renderer cleanup. It waits for the writer before exiting.
+- **Paired reports.** Added details for stalled calls, error categories, audio recovery, cubemap layouts, GPU waits, SPU cache misses and slow shutdown steps. Raw logs stay on the console.
+- Update in place with your existing settings, caches and saves. Xbox testing is still needed to confirm audio, loading, frame times and sky rendering.

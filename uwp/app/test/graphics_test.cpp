@@ -1175,6 +1175,24 @@ static void test_sampler_checks()
 	};
 	const descriptor plain{};
 	sampler_checks checks;
+	// Preserve all checks after the first unit with possible side effects.
+	// In particular a fragment upload may invalidate a clean vertex unit.
+	for (unsigned clean = 0; clean < 256; ++clean)
+	for (unsigned refs = 0; refs < 256; ++refs)
+	{
+		checks.fragment = clean & 15;
+		checks.vertex = clean >> 4;
+		unsigned fs = refs & 15, vs = refs >> 4;
+		checks.trim_prefix(fs, vs);
+		unsigned pending = refs;
+		for (unsigned bit = 1; bit < 256; bit <<= 1)
+		{
+			if (pending & bit & ~clean) break;
+			pending &= ~bit;
+		}
+		assert((fs | (vs << 4)) == pending);
+	}
+	checks = {};
 	const auto remember = [&]
 	{
 		checks.checked(checks.fragment, 0, plain, true);
@@ -1272,7 +1290,32 @@ static void test_visibility_reports()
 	assert(!resolve_queries(probe, wait, pause, [] { return true; }, blocked));
 	assert(!result && waits == 2 && pauses == 3 && blocked == 3);
 
+	frame f;
+	f.draws = 308;
+	f.host_upload_bytes = (10u << 20) + 1;
+	f.queries[0] = 3;
+	f.finish_query(776'123, 775'000, 1'000, 17, true);
+	f.draws = 400;
+	f.queries[0] = 4;
+	f.finish_query(33, 0, 0, 0, false);
+	assert(f.queries[4] == 776'156 && f.query_cost[0] == 775'000 && f.query_cost[1] == 1'000);
+	assert(f.query_cost[2] == 776'123);
+	assert(f.query_cost[3] == (308u | (17u << 10) | (11u << 18) | (3u << 24) | (1u << 31)));
+	f.draws = f.queries[0] = f.host_upload_bytes = UINT32_MAX;
+	f.queries[2] = 1;
+	f.finish_query(782'000, 781'990, 9, 256, false);
+	assert(f.query_cost[3] == 0x7fffffffu);
+	f.finish_query(UINT32_MAX + us{5}, UINT32_MAX, 1, 257, true);
+	assert(f.queries[4] == UINT32_MAX && f.query_cost[0] == UINT32_MAX);
+	assert(f.query_cost[2] == UINT32_MAX && f.query_cost[3] == UINT32_MAX);
+
 	scheduler s;
+	struct report
+	{
+		bool owned, active;
+		word num_draws;
+	};
+	const report claimed{true, true, 1};
 	const auto record = [&](word draws, us duration, word pending, bool enabled)
 	{
 		s.current.draws = draws;
@@ -1287,19 +1330,28 @@ static void test_visibility_reports()
 	assert(!s.query_candidate());
 	record(388, 19'999, 1, true);
 	assert(!s.query_candidate());
+	assert(!s.report_candidate(claimed, false));
 	record(388, 995'476, 1, true);
+	assert(!s.report_candidate(report{false, true, 1}, false));
+	assert(!s.report_candidate(report{true, false, 1}, false));
+	assert(!s.report_candidate(report{true, true, 0}, false));
+	assert(!s.report_candidate(claimed, true));
 	s.pending = 15;
 	assert(!s.at_query_boundary());
+	assert(!s.report_candidate(claimed, false));
 	s.pending = 16;
 	s.current.batches = 2;
 	assert(!s.at_query_boundary());
+	assert(!s.report_candidate(claimed, false));
 	s.current.batches = 1;
+	assert(s.report_candidate(claimed, false));
 	assert(s.at_query_boundary() && s.current.batches == 2 && s.current.queries[2] == 1 && !s.pending);
 	assert(s.current.target_splits == 1);
 	record(44, 20'000, 1, true);
 	assert(s.at_query_boundary());
 	s.pending = 16;
 	assert(!s.at_query_boundary() && s.current.batches == 1);
+	assert(!s.report_candidate(claimed, false));
 }
 
 static void test_stage_timing()
@@ -1593,6 +1645,14 @@ static void test_upload_boundaries()
 
 static void test_cube_directions()
 {
+	std::array<unsigned, 2> counts{};
+	uwp_graphics::check_cube(counts, true, 64, 64, 6, 0, ~0u, 7, 0, ~0u, 7);
+	uwp_graphics::check_cube(counts, true, 64, 64, 12, 6, 6, 7, 2, 5, 5);
+	assert(!counts[0] && !counts[1]);
+	uwp_graphics::check_cube(counts, true, 64, 64, 6, 1, ~0u, 7, 1, ~0u, 7);
+	uwp_graphics::check_cube(counts, true, 64, 32, 6, 0, 6, 7, 0, 3, 7);
+	uwp_graphics::check_cube(counts, false, 64, 64, 6, 0, 6, 7, 0, 7, 7);
+	assert(counts[0] == 3 && counts[1] == 2);
 	struct scale3 { float width, height, depth; };
 	uwp_rsx::reflection_sampling r;
 	for (const auto serial : {"BCUS98119", "BCES00609", "NPUA80480"})

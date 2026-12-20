@@ -98,16 +98,18 @@ namespace uwp_audio_observations
 			const auto demand = change(c.requested, p.requested);
 			const word quiet = c.sound[uwp_continuity::device_quiet_us] - p.sound[uwp_continuity::device_quiet_us];
 			const bool source = c.primary_sound > p.primary_sound || c.other_sound > p.other_sound;
-			// First observation at a frame boundary. Ignore a sub-ms
-			// difference from the independent output meter's rounding.
+			// Read the measured nonquiet duration directly. The device
+			// publishes quiet time and request time separately, so their
+			// difference can report sound on a completely silent stream.
 			const word stamp_ms = narrow((stamp + 999) / 1000);
 			if (source && !first_source_ms) first_source_ms = stamp_ms;
 			if (demand && !first_submit_ms) first_submit_ms = stamp_ms;
-			const bool output = demand > wide{quiet} + 999;
+			const word signal_us = c.nonquiet_us - p.nonquiet_us;
+			const bool output = signal_us >= 1'000;
 			if (output && !first_output_ms) first_output_ms = stamp_ms;
 			const auto prior_idle = idle_us, prior_quiet = quiet_us;
-			idle_us = !demand && c.mixed > p.mixed ? idle_us + duration : 0;
-			quiet_us = source && !output && demand ? quiet_us + demand : 0;
+			idle_us = !demand && !quiet && !signal_us && c.mixed > p.mixed ? idle_us + duration : 0;
+			quiet_us = source && !signal_us && quiet ? quiet_us + quiet : 0;
 			word flags = 0;
 			if (prior_idle < 100'000 && idle_us >= 100'000) flags |= output_idle;
 			// The ring deliberately primes silence. Give the first sound

@@ -1,4 +1,5 @@
 #include "uwp_retirement.h"
+#include "uwp_quit_progress.h"
 #include "uwp_output.h"
 #include "uwp_graphics.h"
 #include "uwp_shader_cache.h"
@@ -10,7 +11,69 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
+#include <thread>
+
+static void test_shutdown()
+{
+	namespace quit = uwp_quit_progress;
+	static_assert(quit::complete == 16);
+	struct pool
+	{
+		quit::stage step;
+		bool alive = true;
+		void destroy()
+		{
+			assert(alive && quit::read().position == step);
+			alive = false;
+		}
+	};
+	struct chain
+	{
+		pool& owner;
+		quit::stage step;
+		bool fences_alive = true;
+		void destroy()
+		{
+			assert(!owner.alive && fences_alive && quit::read().position == step);
+			fences_alive = false;
+		}
+	};
+	pool a{quit::primary_pool}, b{quit::secondary_pool};
+	chain primary{a, quit::primary_fences}, secondary{b, quit::secondary_fences};
+	quit::clear();
+
+	// Delay an in-flight write across both pool releases. Its bytes must
+	// survive mutation of the producer's data and the queue close.
+	struct descriptor { unsigned fragment_program_hash, vertex_program_hash; };
+	uwp_shader::write_queue<descriptor> queue;
+	std::array<unsigned char, 16> code{};
+	code.fill(42);
+	if (!queue.submit({1,2}, code.data(), 16, code.data(), 16)) std::abort();
+	code.fill(0);
+	std::atomic<bool> started{}, resume{};
+	std::thread writer([&]
+	{
+		queue.run([&](bool fragment, unsigned hash, const void* bytes, std::size_t size)
+		{
+			started.store(true);
+			while (!resume.load()) std::this_thread::yield();
+			assert(hash == (fragment ? 1u : 2u) && size == 16);
+			return static_cast<const unsigned char*>(bytes)[0] == 42;
+		}, [](const descriptor&) { return true; });
+	});
+	while (!started.load()) std::this_thread::yield();
+	queue.close();
+	quit::release_idle_chain(a, primary, quit::primary_pool, quit::primary_fences);
+	assert(!primary.fences_alive && b.alive && secondary.fences_alive);
+	quit::release_idle_chain(b, secondary, quit::secondary_pool, quit::secondary_fences);
+	assert(!secondary.fences_alive);
+	resume.store(true);
+	writer.join();
+	assert(queue.report().saved == 1);
+	quit::clear();
+}
 
 static void test_primary_window()
 {
@@ -76,6 +139,7 @@ static void test_primary_window()
 
 int main()
 {
+	test_shutdown();
 	test_primary_window();
 	using cache = uwp_shader::driver_cache;
 	const auto hash = [](std::string_view path, auto& digest)

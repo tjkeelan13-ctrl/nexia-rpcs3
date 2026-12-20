@@ -7,6 +7,7 @@
 #include "uwp/app/uwp_pacing.h"
 #include "Emu/Cell/timers.hpp"
 #include "Crypto/sha256.h"
+#include <memory>
 #include <zstd.h>
 #endif
 
@@ -1004,7 +1005,14 @@ void spu_cache::initialize(bool build_existing_cache)
 		[](std::string_view packed, std::span<char> output)
 		{
 			if (ZSTD_getFrameContentSize(packed.data(), packed.size()) != output.size()) return false;
-			return ZSTD_decompress(output.data(), output.size(), packed.data(), packed.size()) == output.size();
+			// Reuse one decoder on each startup worker instead of allocating a
+			// fresh context for each of several thousand independent frames.
+			static thread_local const std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)>
+				decoder{ZSTD_createDCtx(), &ZSTD_freeDCtx};
+			const auto size = decoder
+				? ZSTD_decompressDCtx(decoder.get(), output.data(), output.size(), packed.data(), packed.size())
+				: ZSTD_decompress(output.data(), output.size(), packed.data(), packed.size());
+			return size == output.size();
 		});
 	std::string archive;
 	const auto checksum = [](std::string_view bytes)
@@ -1596,6 +1604,9 @@ void spu_cache::initialize(bool build_existing_cache)
 		report.added = objects.added;
 		report.skipped = objects.skipped;
 		report.invalid = objects.invalid + (read_archive && !loaded ? 1u : 0u);
+		report.record_backend(objects.timer_misses, objects.short_misses, objects.byte_skips, objects.oversize, objects.backend_us);
+		spu_log.always()("UWP SPU object details: %u misses with inline timers, %u short misses, %u byte-cap skips, %u oversized, %u backend worker ms",
+			objects.timer_misses, objects.short_misses, objects.byte_skips, objects.oversize, report.backend_ms);
 		spu_log.always()("UWP SPU phases (ms): setup/read %u, dedup/order %u, interpreter %u, pack %u (%u waiting), compile %u, dispatch %u (%u prefixes), save %u",
 			report.read_ms, report.order_ms, report.interpreter_ms, report.pack_ms, report.pack_wait_ms,
 			report.compile_ms, report.dispatch_ms, ::size32(keys), report.save_ms);

@@ -64,11 +64,19 @@ namespace vk
 
 	void command_buffer::destroy()
 	{
+#ifdef RPCS3_UWP
+		// Renderer shutdown may already have freed every buffer in this
+		// dedicated pool. A live pool still needs its usual individual free.
+		if (pool && static_cast<VkCommandPool>(*pool))
+			vkFreeCommandBuffers(pool->get_owner(), (*pool), 1, &commands);
+		commands = VK_NULL_HANDLE;
+		pool = nullptr;
+#else
 		vkFreeCommandBuffers(pool->get_owner(), (*pool), 1, &commands);
+#endif
 
 		if (m_submit_fence)
 		{
-			//vkDestroyFence(pool->get_owner(), m_submit_fence, nullptr);
 			delete m_submit_fence;
 			m_submit_fence = nullptr;
 		}

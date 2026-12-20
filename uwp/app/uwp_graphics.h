@@ -20,6 +20,20 @@ namespace uwp_graphics
 		std::uint64_t recording{}, surface_tag{};
 		word fragment{}, vertex{};
 
+		// In a mixed draw, the first dirty slot or framebuffer dependency
+		// can upload, evict resources or replace the recording. Only omit
+		// the already-checked prefix before that point, in FS then VS order.
+		void trim_prefix(word& fs, word& vs) const
+		{
+			auto remaining = [](word used, word clean)
+			{
+				const word pending = used & ~clean;
+				return used & (pending | (0u - pending));
+			};
+			fs = remaining(fs, fragment);
+			if (!fs) vs = remaining(vs, vertex);
+		}
+
 		bool reusable(std::uint64_t command, std::uint64_t surfaces, bool invalidated,
 			word fs, word dirty_fs, word vs, word dirty_vs)
 		{
@@ -145,6 +159,19 @@ namespace uwp_graphics
 		return true;
 	}
 
+	// A view can use the Vulkan "remaining" sentinel. Resolve it against
+	// the image before comparing the exposed range with the guest request.
+	inline void check_cube(std::array<word, 2>& counts, bool cube, word width, word height,
+		word layers, word base_layer, word layer_count, word levels, word base_level, word level_count, word requested)
+	{
+		auto exposed = [](word total, word base, word count)
+		{
+			return base < total ? (std::min)(total - base, count) : 0u;
+		};
+		counts[0] += !cube || !width || width != height || exposed(layers, base_layer, layer_count) != 6;
+		counts[1] += exposed(levels, base_level, level_count) < requested;
+	}
+
 	struct frame
 	{
 		word scale = 100, used_mib{}, budget_mib{}, draws{}, batches{};
@@ -179,7 +206,28 @@ namespace uwp_graphics
 		// Reads, later-piece deferrals, early launches, submit/publication
 		// time, result acquisition time (both in us), forced waits.
 		std::array<word, 6> queries{};
+		// Command-fence and post-fence times (us), slowest single result
+		// (us) and the recording progress observed at that read.
+		std::array<word, 4> query_cost{};
 		std::array<word, 4> sky{}; // cube requests, corrections, null and valid fragment bindings
+		std::array<word, 2> cube_checks{}; // unexpected face layout, fewer mips than requested
+
+		void finish_query(us elapsed, us fence, us publication, word guest_draws, bool split)
+		{
+			const auto add = [](word& dest, us delta)
+			{
+				dest += static_cast<word>((std::min)(delta, us{UINT32_MAX - dest}));
+			};
+			add(queries[4], elapsed);
+			add(query_cost[0], fence);
+			add(query_cost[1], publication);
+			if (elapsed <= query_cost[2]) return;
+			query_cost[2] = static_cast<word>((std::min)(elapsed, us{UINT32_MAX}));
+			const auto mib = static_cast<word>((us{host_upload_bytes} + 0xfffff) >> 20);
+			query_cost[3] = (std::min)(draws, 1023u) | ((std::min)(guest_draws, 255u) << 10) |
+				((std::min)(mib, 63u) << 18) | ((std::min)(queries[0], 63u) << 24) |
+				(queries[2] ? 1u << 30 : 0u) | (split ? 1u << 31 : 0u);
+		}
 
 		us timed_us() const
 		{
@@ -397,6 +445,14 @@ namespace uwp_graphics
 		bool query_candidate() const
 		{
 			return query_pressure && pending >= 16 && current.batches < 2 && !current.queries[2];
+		}
+
+		// A guest report closes a query then can immediately start the
+		// next. A discard or context switch must never trigger a launch.
+		template<class Query>
+		bool report_candidate(const Query& query, bool in_draw) const
+		{
+			return query_candidate() && query.owned && query.active && query.num_draws && !in_draw;
 		}
 
 		bool at_query_boundary()

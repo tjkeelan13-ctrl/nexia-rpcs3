@@ -3,6 +3,7 @@
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_spu_cache.h"
 #include "Crypto/sha256.h"
+#include <chrono>
 #endif
 
 #include "Emu/System.h"
@@ -152,12 +153,16 @@ namespace
 		uwp_spu::object_pack& objects;
 		const llvm::Module* module;
 		const std::size_t words; // Admission priority only. Never part of the object key.
+		const bool timer;
+		using clock = std::chrono::steady_clock;
+		std::optional<clock::time_point> missed;
 		uwp_spu::object_pack::key id{};
 		bool valid{};
 
 	public:
-		spu_replay_cache(uwp_spu::object_pack& pack, const llvm::Module& source, const llvm::TargetMachine& target, std::size_t size)
-			: objects(pack), module(&source), words(size)
+		spu_replay_cache(uwp_spu::object_pack& pack, const llvm::Module& source, const llvm::TargetMachine& target,
+			std::size_t size, bool inline_timer)
+			: objects(pack), module(&source), words(size), timer(inline_timer)
 		{
 			// Full optimized IR includes all immediates, even embedded host
 			// addresses and timer constants. A changed literal must miss.
@@ -178,13 +183,24 @@ namespace
 				buffer = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(size, source->getName());
 				if (!buffer) return {};
 				return {buffer->getBufferStart(), buffer->getBufferSize()};
-			}, words)) return nullptr;
+			}, words))
+			{
+				missed = clock::now();
+				return nullptr;
+			}
 			return buffer;
 		}
 
 		void notifyObjectCompiled(const llvm::Module* source, llvm::MemoryBufferRef image) override
 		{
-			if (valid && source == module) objects.insert(id, {image.getBufferStart(), image.getBufferSize()}, words);
+			if (!valid || source != module) return;
+			if (missed)
+			{
+				const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - *missed);
+				objects.note_backend(timer, words, static_cast<std::uint64_t>(elapsed.count()));
+				missed.reset();
+			}
+			objects.insert(id, {image.getBufferStart(), image.getBufferSize()}, words);
 		}
 	};
 }
@@ -319,6 +335,11 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 	// Per compiler instance, lazily reused by both startup and runtime LLVM
 	// workers. Do not construct this for an interpreter-only instance.
 	std::unique_ptr<optimization_passes> m_cached_passes;
+#if defined(ARCH_X64)
+	// Diagnostics only. A timer literal can change across launches or
+	// disappear during optimization. Always hash the complete optimized IR.
+	bool m_inline_timer = false;
+#endif
 #else
 	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string())};
 #endif
@@ -1913,6 +1934,9 @@ public:
 		reset_transforms();
 
 		const usz func_size = _func.data.size();
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+		m_inline_timer = false;
+#endif
 
 		const auto add_loc = m_spurt->add_empty(std::move(_func));
 
@@ -4548,7 +4572,7 @@ public:
 			else if (auto* pack = uwp_spu::startup_batch::archive(func_size))
 			{
 				auto& engine = m_jit.get_engine();
-				spu_replay_cache cache(*pack, *_module, *engine.getTargetMachine(), func_size);
+				spu_replay_cache cache(*pack, *_module, *engine.getTargetMachine(), func_size, m_inline_timer);
 				struct cache_scope
 				{
 					llvm::ExecutionEngine& owner;
@@ -5323,6 +5347,9 @@ public:
 #if defined(ARCH_X64) || defined(ARCH_ARM64)
 			if (utils::get_tsc_freq() && !(g_cfg.core.spu_loop_detection) && (g_cfg.core.clocks_scale == 100))
 			{
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+				m_inline_timer = true;
+#endif
 				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&g_timebase_offs)), get_type<u64*>()));
 				const auto timestamp = m_ir->CreateLoad(get_type<u64>(), spu_ptr(&spu_thread::ch_dec_start_timestamp));
 				const auto dec_value = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::ch_dec_value));
@@ -6188,6 +6215,9 @@ public:
 #if defined(ARCH_X64) || defined(ARCH_ARM64)
 			if (utils::get_tsc_freq() && !(g_cfg.core.spu_loop_detection) && (g_cfg.core.clocks_scale == 100))
 			{
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+				m_inline_timer = true;
+#endif
 				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&g_timebase_offs)), get_type<u64*>()));
 				const auto tsc = m_ir->CreateCall(get_intrinsic(llvm::Intrinsic::readcyclecounter));
 				const auto tscx = m_ir->CreateMul(m_ir->CreateUDiv(tsc, m_ir->getInt64(utils::get_tsc_freq())), m_ir->getInt64(80000000));

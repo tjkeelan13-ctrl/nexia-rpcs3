@@ -122,6 +122,8 @@ namespace
 		static_assert(!overlap_pack_read(3700 * mib, 5120 * mib, 1, 1));
 		static_assert(!overlap_pack_read(3000 * mib, 5120 * mib, 2048, 128));
 		static_assert(overlap_pack_read(2100 * mib, 5120 * mib, 1280, 128));
+		static_assert(overlap_pack_read(3656 * mib, 5120 * mib, 1280, 128));
+		static_assert(!overlap_pack_read(3656 * mib + 1, 5120 * mib, 1280, 128));
 
 		startup_report report;
 		unsigned reads = 0;
@@ -202,9 +204,22 @@ namespace
 		report.built = 100;
 		report.hits = 42;
 		report.elapsed_ms = 500;
+		object_pack timing;
+		std::array<std::thread, 6> emitters;
+		for (auto& worker : emitters)
+			worker = std::thread([&] {
+				timing.note_backend(true, 31, 500);
+				timing.note_backend(true, 32, 1500);
+			});
+		for (auto& worker : emitters) worker.join();
+		report.record_backend(timing.timer_misses, timing.short_misses, 129, 2, timing.backend_us);
 		publish_startup_report(id, report);
 		const auto copy = read_startup_report();
 		assert(copy.mode == 1 && copy.built == 100 && copy.hits == 42 && copy.elapsed_ms == 500);
+		assert(copy.miss_profile == (12u | (6u << 16)));
+		assert(copy.overflow == (129u | (2u << 16)) && copy.backend_ms == 12);
+		report.record_backend(65536, 0, 1, 99999, ~std::uint64_t{});
+		assert(report.miss_profile == 65535 && report.overflow == 0xffff0001u && report.backend_ms == 0xffffffffu);
 		live_pending = 2;
 		{
 			optimizer_job first;
@@ -219,6 +234,7 @@ namespace
 			reset_startup_report();
 			publish_startup_report(id, report);
 			assert(!read_startup_report().mode);
+			assert(!read_startup_report().miss_profile && !read_startup_report().overflow && !read_startup_report().backend_ms);
 		}
 		assert(!live_active && !live_pending && !live_deferred && !live_stall_deferred);
 		assert(copy.hits == 42);

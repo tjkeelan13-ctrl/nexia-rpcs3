@@ -13,7 +13,8 @@ namespace uwp_quit_progress
 	enum stage : word
 	{
 		none, device_idle, scheduler, workers, queues, saver, final_snapshot, destroy_cache,
-		scene_order, shader_writer, shaders, frame_objects, descriptors, readback, globals, device, complete
+		scene_order, shader_writer, shaders, frame_objects, descriptors, readback, globals, device, complete,
+		query_objects, primary_pool, primary_fences, secondary_pool, secondary_fences, shader_pack, heaps
 	};
 	enum job : word { starting, parked, selecting, compiling, callback, returned };
 	inline constexpr unsigned slots = 16;
@@ -39,6 +40,18 @@ namespace uwp_quit_progress
 		current.store(0, relaxed);
 		longest.store(0, relaxed);
 		for (auto& j : jobs) j.store(0, relaxed);
+	}
+
+	// Only for a dedicated pool after device idle and the last CPU user.
+	// Destroying the pool frees its buffers. Their fences still belong to
+	// the individual wrappers, so finalize those before device destruction.
+	template <typename Pool, typename Chain>
+	void release_idle_chain(Pool& pool, Chain& chain, stage pool_step, stage fence_step)
+	{
+		mark(pool_step);
+		pool.destroy();
+		mark(fence_step);
+		chain.destroy();
 	}
 
 	struct worker

@@ -762,6 +762,9 @@ namespace vk
 				bind_slots_count += type_arr.size();
 			}
 
+#ifdef RPCS3_UWP
+			m_uwp_immediate_writes.reset();
+#endif
 			m_descriptor_slots.resize(bind_slots_count);
 			std::fill(m_descriptor_slots.begin(), m_descriptor_slots.end(), descriptor_slot_t{});
 
@@ -949,16 +952,13 @@ namespace vk
 			{
 				// Key refresh above excludes arrays. This is a fresh set,
 				// never an update to a set referenced by a previous draw.
-				// The slots live through the synchronous Vulkan call. No
-				// pointer to them may enter a deferred writer.
+				// The layout and slot vector stay fixed between commits.
+				// Do not share these pointers with the deferred writer.
 				set = allocate_descriptor_set();
-				VkWriteDescriptorSet writes[uwp_descriptors::max_bindings];
-				for (u32 i = 0; i < slots; ++i)
+				const auto writes = m_uwp_immediate_writes.prepare(slots, set, [this](u32 i, VkWriteDescriptorSet& write)
 				{
-					auto& write = writes[i];
 					write = {
 						.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-						.dstSet = set,
 						.dstBinding = i,
 						.descriptorCount = 1,
 						.descriptorType = m_descriptor_types[i],
@@ -970,7 +970,7 @@ namespace vk
 						write.pBufferInfo = buffer;
 					else
 						write.pTexelBufferView = &std::get<VkDescriptorBufferViewEx>(slot).view;
-				}
+				});
 				vkUpdateDescriptorSets(m_device, slots, writes, 0, nullptr);
 				m_descriptor_set.adopt_draw_set(set);
 				m_any_descriptors_dirty = false;

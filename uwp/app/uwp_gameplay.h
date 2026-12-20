@@ -80,10 +80,11 @@ namespace uwp_gameplay
 		uwp_queue_trace::sample events{};
 		uwp_loading_probe::sample loading_waits{};
 		std::array<word, 9> audio_health{};
+		word nonquiet_us{};
 		uwp_writer_timing::sample writer_detail{};
 		uwp_device_timing::sample device_detail{};
 		uwp_loading_probe::detail guest_detail{};
-		uwp_window_detail::quartet source_detail{}, mixer_detail{};
+		uwp_window_detail::quartet source_detail{}, mixer_detail{}, polling{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -117,7 +118,8 @@ namespace uwp_gameplay
 			a.first_loops.load(), a.other_loops.load(), a.port_lag.exchange(0), a.queue_peak.exchange(0), uwp_continuity::totals.shortened.load(), uwp_pacing::take_io_sample(),
 			uwp_queue_trace::take(), uwp_loading_probe::take(),
 			{a.gap_loops.load(), a.late_wakes.load(), a.very_late_wakes.load(), a.wake_loss.load(), a.protected_waits.load(),
-				a.pressure_ticks.load(), a.paced_ticks.load(), a.writing_checks.load(), a.no_successor.load()}};
+				a.pressure_ticks.load(), a.paced_ticks.load(), a.writing_checks.load(), a.no_successor.load()},
+			uwp_continuity::totals.nonquiet_us.load(std::memory_order_relaxed)};
 	}
 
 	inline constexpr word narrow(wide n) { return static_cast<word>(std::min<wide>(n, UINT32_MAX)); }
@@ -157,11 +159,11 @@ namespace uwp_gameplay
 		uwp_audio_observations::timeline audio{};
 		uwp_window_detail::totals diagnostics{};
 
-		void automatic(row& out) const
+		void automatic(row& out, bool consume = false) const
 		{
 			audio.automatic(out);
 			const auto quit = uwp_teardown::read();
-			diagnostics.write(out, quit, quit.phase ? uwp_quit_progress::read() : uwp_quit_progress::progress{});
+			diagnostics.write(out, quit, quit.phase ? uwp_quit_progress::read() : uwp_quit_progress::progress{}, consume);
 		}
 		uwp_queue_trace::sample events{};
 		uwp_loading_probe::sample loading_waits{};
@@ -535,6 +537,7 @@ namespace uwp_gameplay
 			time += us;
 			audio.add(time, us, prev, now);
 			diagnostics.add(now);
+			diagnostics.count_polling(prev.polling, now.polling);
 			measure_progress(prev, now);
 			sample_scene(us, prev, now);
 			sample_audio(us, prev, now);
@@ -838,7 +841,8 @@ namespace uwp_gameplay
 			if (current.time < (reason == 4 ? 1'000u : 5'000'000u) || current.data[1] < (reason == 4 ? 1u : 2u)) return;
 			ready = current.summarize(reason);
 			ready_audio = current.audio;
-			if (!testing) current.automatic(*ready);
+			if (!testing) current.automatic(*ready, true);
+			else uwp_window_detail::discard_pending();
 			uwp_rsx::check_input_progress(*ready, last_complete);
 			last_complete = *ready;
 			// A new boot can clear the flags before the uploader takes this window.
@@ -852,6 +856,7 @@ namespace uwp_gameplay
 		{
 			std::lock_guard guard(lock);
 			uwp_queue_trace::take();
+			uwp_window_detail::discard_pending();
 			uwp_writer_timing::take();
 			uwp_device_timing::take();
 			session = id;

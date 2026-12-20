@@ -5,6 +5,7 @@
 #include "uwp_output.h"
 #include <cassert>
 #include <cstdio>
+#include <thread>
 
 int main()
 {
@@ -73,7 +74,7 @@ int main()
 		uwp_gameplay::row row{};
 		row[189] = 13;
 		t.write(row, obj::read(), status);
-		assert(row[220] == t.tag && row[189] == 13 && row[190] == 1024 && row[191] == 255 && row[194] == 6);
+		assert(row[220] == (t.tag | t.cubes | t.exiting) && row[189] == 13 && row[190] == 1024 && row[191] == 255 && row[194] == 6);
 		assert(row[198] == 1600 && row[205] == 16 && row[209] == 4068 && row[219] == 100);
 		row = {};
 		row[219] = 4;
@@ -82,6 +83,93 @@ int main()
 		assert(row == original);
 		quit::clear();
 		assert(obj::read().phase == obj::idle && !quit::read().position);
+	}
+	{
+		using namespace uwp_queue_trace;
+		// A receive before the waiting thread has parked is still a wake.
+		// MIX receives and forced discards never count as VBlank receives.
+		pending q;
+		const auto ticket = blank_space.ticket();
+		{
+			const source_scope mark{source::mix};
+			q.full([]{ return 1u; });
+			q.removed([]{ return 2u; });
+		}
+		assert(ticket == blank_space.ticket());
+		{
+			const source_scope mark{source::vblank};
+			q.full([]{ return 10u; });
+			q.removed([]{ return 20u; });
+			wait_for_blank(ticket);
+			q.full([]{ return 50u; });
+			const auto before = blank_space.ticket();
+			std::thread receiver([&]{ q.discard(); });
+			blank_space.wait(before);
+			receiver.join();
+			assert(before != blank_space.ticket());
+		}
+		const auto events = take();
+		assert(events[0] == 2 && events[1] == 1 && events[2] == 10);
+		wait_for_blank(blank_space.ticket()); // Timeout permits revalidation on shutdown.
+		assert(notified == 1 && expired == 1);
+	}
+	{
+		namespace calls = uwp_stall_calls;
+		static_assert(calls::classify("_sys_fs_read") == 4);
+		static_assert(calls::classify("cellSaveDataAutoSave2") == 256);
+		static_assert(calls::classify("sceNpTrophyRegisterContext") == 2048);
+		static_assert(calls::classify("sys_fs_disk_free") != calls::classify("sys_fs_fcntl"));
+		static_assert(calls::classify("sys_net_bnet_select") != calls::classify("sceNpInit"));
+		uwp_spu::startup_report boot{};
+		boot.miss_profile = 44;
+		boot.overflow = 129;
+		boot.backend_ms = 706;
+		uwp_spu::publish_startup_report(uwp_spu::startup_generation(), boot);
+		calls::gaps.observe(3, true, 1'000);
+		calls::gaps.observe(5, false, 2'001);
+		calls::gaps.observe(8, true, 1'002);
+		uwp_window_detail::totals t{};
+		t.count_polling({UINT32_MAX,2,5,1}, {1,5,9,6});
+		uwp_gameplay::row row{};
+		t.write(row, {}, {});
+		assert(row[220] == (t.tag | t.stalled | t.boot_in_query) && row[206] == 44 && row[207] == 129 && row[208] == 706);
+		assert(row[212] == 7 && row[213] == 1 && row[214] == 2001 && row[215] == 65537);
+		assert(row[216] == 2 && row[217] == 3 && row[218] == 4 && row[219] == 5);
+		uwp_gameplay::counters c{};
+		c.rsx.graphics.queries = {1,0,1,2,8,1};
+		c.rsx.graphics.query_cost = {4,3,8,144};
+		t.add(c);
+		c.rsx.graphics.query_cost = {3,2,6,183};
+		t.add(c);
+		row = {};
+		t.write(row, {}, {}, true);
+		assert(row[220] == (t.tag | t.stalled) && row[206] == 2 && row[208] == 2 && row[214] == 2001);
+		assert(row[194] == 7 && row[195] == 5 && row[196] == 8 && row[197] == 144);
+		row = {};
+		t.sky = {5,3,0x1000000,1};
+		t.cube_checks = {500,1};
+		t.write(row, {}, {});
+		assert(row[220] == (t.tag | t.cubes) && row[195] == 0xff000003 && row[196] == 0x1ffffff);
+		assert(row[212] == 44 && row[213] == 129 && row[214] == 706 && !row[215]);
+		uwp_spu::reset_startup_report();
+	}
+	{
+		namespace ch = uwp_error_classes;
+		static_assert(ch::category("sys_rsx") == ch::graphics && ch::category("sceNpTrophy") == ch::trophy);
+		static_assert(ch::category("unknown") == ch::other);
+		ch::errors.record("RSX");
+		ch::errors.record("cellFs");
+		ch::errors.record("sys_fs");
+		uwp_window_detail::totals t{};
+		t.source = {3, 4, 6, 9};
+		uwp_gameplay::row row{};
+		t.write(row, {}, {});
+		assert(row[220] == (t.tag | t.channels) && row[198] == 0x40003 && row[199] == 0x90006);
+		assert(row[200] == 0x10012 && row[201] == 0x204);
+		t.source[1] = 65536;
+		row = {};
+		t.write(row, {}, {}, true);
+		assert(row[220] == t.tag && row[199] == 65536 && !ch::errors.read(false)[0]);
 	}
 	{
 		uwp_writer_timing::tracker writer;
@@ -161,6 +249,7 @@ int main()
 		v.events = {};
 		v.rsx.detail.longest_read = 0;
 		v.requested += 40'000;
+		v.nonquiet_us += 40'000;
 		v.mixed = 7;
 		v.primary_sound = 7;
 		v.loading.now = 1120;
@@ -223,6 +312,7 @@ int main()
 		assert(t.last[1].flags & obs::output_idle);
 		prev = now;
 		now.requested += 30'000;
+		now.nonquiet_us += 30'000;
 		t.add(785'000, 30'000, prev, now);
 		prev = now;
 		now.primary_sound += 20;
@@ -230,6 +320,21 @@ int main()
 		now.sound[uwp_continuity::device_quiet_us] += 100'000;
 		t.add(885'000, 100'000, prev, now);
 		assert(t.count == 3 && (t.last[2].flags & obs::output_quiet));
+		// Two frame reads straddling one silent callback must not
+		// fabricate a nonquiet onset. A real signal survives wrap.
+		obs::timeline split{};
+		counters a0{}, a1{};
+		a0.nonquiet_us = a1.nonquiet_us = UINT32_MAX - 900;
+		a1.sound[uwp_continuity::device_quiet_us] += 10'000;
+		split.add(10'000, 10'000, a0, a1);
+		a0 = a1;
+		a1.requested += 10'000;
+		split.add(20'000, 10'000, a0, a1);
+		assert(!split.first_output_ms && split.first_submit_ms == 20);
+		a0 = a1;
+		a1.nonquiet_us += 1'000;
+		split.add(30'000, 10'000, a0, a1);
+		assert(split.first_output_ms == 30);
 		t = {};
 		for (unsigned i = 1; i <= 17; ++i)
 		{

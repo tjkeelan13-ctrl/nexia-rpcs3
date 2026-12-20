@@ -327,6 +327,7 @@ int main()
 	assert(crowded.lookup(a) == bytes);
 	const auto replacement = crowded.save(hash);
 	assert(crowded.skipped == 1 && crowded.added == object_pack::max_records - 1);
+	assert(!crowded.byte_skips && !crowded.oversize);
 	assert(again.load(replacement, hash) && again.lookup(a) == bytes);
 
 	// Short jobs finishing first cannot reserve the last slot ahead of
@@ -337,6 +338,25 @@ int main()
 		std::memcpy(k.data(), &i, sizeof(i));
 		return k;
 	};
+	{
+		// Synthetic 5,302-program pass. The first 5,045 objects fit
+		// in a 24 MiB pack, but the complete set is larger.
+		static_assert(object_pack::max_total == (256u << 20));
+		static_assert(object_pack::max_object == (2u << 20));
+		object_pack legacy, next, repeat;
+		const std::string data(4820, 'q');
+		for (unsigned i = 0; i < 5045; ++i) legacy.insert(numbered(i), data);
+		const auto old = legacy.save(hash);
+		assert(old.size() <= (24u << 20) && next.load(old, hash));
+		for (unsigned i = 0; i < 5045; ++i) assert(next.lookup(numbered(i)) == data);
+		for (unsigned i = 5045; i < 5302; ++i) next.insert(numbered(i), data, 31);
+		const auto larger = next.save(hash);
+		assert(larger.size() > (24u << 20) && larger.size() <= object_pack::max_file);
+		assert(!next.skipped && next.added == 257 && repeat.load(larger, hash));
+		for (unsigned i = 0; i < 5302; ++i) assert(repeat.lookup(numbered(i)) == data);
+		repeat.insert(extra, std::string(object_pack::max_object + 1, 'x'));
+		assert(repeat.oversize == 1 && !repeat.byte_skips && repeat.skipped == 1);
+	}
 	{
 		// Upgrade a 4,088-entry archive in place. The newly eligible
 		// short programs should become hits on the next launch.
@@ -378,16 +398,18 @@ int main()
 		previous.insert(b, small, 31);
 		assert(staged.load(previous.save(hash), hash));
 		assert(staged.lookup(b, 31) == small);
-		for (unsigned i = 0; i < 11; ++i)
+		constexpr auto count = object_pack::max_file / object_pack::max_object - 1;
+		for (unsigned i = 0; i < count; ++i)
 			staged.insert(numbered(i), std::string(object_pack::max_object, 'x'), 128);
 		staged.insert(extra, small, 1);
 		const std::string late(1792u << 10, 'L');
-		staged.insert(numbered(11), late, 32);
-		assert(staged.skipped == 1 && staged.added == 12);
+		staged.insert(numbered(count), late, 32);
+		assert(staged.skipped == 1 && staged.added == count + 1);
+		assert(staged.byte_skips == 1 && !staged.oversize);
 		assert(staged.lookup(a) == bytes);
 		const auto full = staged.save(hash);
 		assert(full.size() <= object_pack::max_file && loaded.load(full, hash));
-		assert(loaded.lookup(a) == bytes && loaded.lookup(numbered(11), 32) == late);
+		assert(loaded.lookup(a) == bytes && loaded.lookup(numbered(count), 32) == late);
 		assert(loaded.lookup(b, 31).empty() && loaded.lookup(extra, 1).empty());
 	}
 

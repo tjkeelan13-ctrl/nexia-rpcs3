@@ -229,9 +229,16 @@ static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1
 	}
 
 	constexpr u64 vblank_event_flags = (SYS_RSX_EVENT_VBLANK | SYS_RSX_EVENT_SECOND_VBLANK_BASE | SYS_RSX_EVENT_SECOND_VBLANK_BASE * 2);
+#ifdef RPCS3_UWP
+	u32 blank_ticket = 0;
+#endif
 	const auto send = [&]()
 	{
 #ifdef RPCS3_UWP
+		// Snapshot before the attempt so a PPU receive between CELL_EBUSY
+		// and parking cannot be missed.
+		if (event_flags & vblank_event_flags)
+			blank_ticket = uwp_queue_trace::blank_space.ticket();
 		const uwp_queue_trace::source_scope trace_blank{
 			(event_flags & vblank_event_flags) ? uwp_queue_trace::source::vblank : uwp_queue_trace::source::none};
 #endif
@@ -266,7 +273,12 @@ static bool send_context_event(rsx::thread* render, rsx::context* ctx, u64 data1
 			// Never hold the context mutex over that scheduler handoff.
 			if (cpu && cpu->get_class() == thread_class::ppu)
 				lv2_obj::sleep(*cpu, 100);
-			thread_ctrl::wait_for(pressure.retry_us(blank));
+			// Only the dedicated, pure VBlank path can park. Short bursts,
+			// flip events and CPU callers retain their original schedule.
+			if (blank && pressure.retries >= 8)
+				uwp_queue_trace::wait_for_blank(blank_ticket);
+			else
+				thread_ctrl::wait_for(pressure.retry_us(blank));
 		};
 #else
 		if (cpu && cpu->get_class() == thread_class::ppu)

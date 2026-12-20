@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -17,6 +18,21 @@ namespace uwp_spu
 		std::uint32_t compile_ms{}, dispatch_ms{}, save_ms{}, workers{}, written{};
 		// pack_ms can overlap interpreter_ms. Only this wait adds to startup.
 		std::uint32_t pack_wait_ms{};
+		// Additional gameplay diagnostics. The original boot upload stays
+		// byte-compatible. Each half saturates independently.
+		std::uint32_t miss_profile{}, overflow{}, backend_ms{};
+
+		void record_backend(std::uint32_t timers, std::uint32_t small, std::uint32_t bytes,
+			std::uint32_t oversize, std::uint64_t total_us)
+		{
+			const auto pair = [](std::uint32_t low, std::uint32_t high)
+			{
+				return std::min(low, 65535u) | (std::min(high, 65535u) << 16);
+			};
+			miss_profile = pair(timers, small);
+			overflow = pair(bytes, oversize);
+			backend_ms = static_cast<std::uint32_t>(std::min<std::uint64_t>(total_us / 1000, 0xffffffffu));
+		}
 	};
 
 	// Pending counts registered work up to admission by the memory gate.

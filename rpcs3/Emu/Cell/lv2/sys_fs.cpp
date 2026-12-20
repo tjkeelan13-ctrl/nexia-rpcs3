@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #ifdef RPCS3_UWP
+#include "Emu/Memory/vm_var.h"
 #include "uwp/app/uwp_pacing.h"
 #endif
 #include "sys_sync.h"
@@ -3522,7 +3523,7 @@ error_code sys_fs_chown(ppu_thread&, vm::cptr<char> path, s32 uid, s32 gid)
 	return CELL_OK;
 }
 
-error_code sys_fs_disk_free(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> total_free, vm::ptr<u64> avail_free)
+static error_code disk_free_impl(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> total_free, vm::ptr<u64> avail_free, bool measure_total)
 {
 	lv2_obj::sleep(ppu);
 
@@ -3591,7 +3592,10 @@ error_code sys_fs_disk_free(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> t
 
 	// HACK: Hopefully nothing uses this value or once at max because its hacked here:
 	// The total size can change based on the size of the directory
-	const u64 total = available + fs::get_dir_size(local_path, mp->sector_size);
+	// The internal cellFsGetFreeSize call discards the total. Avoid a
+	// recursive walk of the entire mount just to populate its scratch word.
+	// A direct LV2 query still gets both original values.
+	const u64 total = measure_total ? available + fs::get_dir_size(local_path, mp->sector_size) : 0;
 
 	ppu.check_state();
 	*total_free = total;
@@ -3599,6 +3603,18 @@ error_code sys_fs_disk_free(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> t
 
 	return CELL_OK;
 }
+
+error_code sys_fs_disk_free(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> total_free, vm::ptr<u64> avail_free)
+{
+	return disk_free_impl(ppu, path, total_free, avail_free, true);
+}
+
+#ifdef RPCS3_UWP
+error_code uwp_fs_available(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> avail_free)
+{
+	return disk_free_impl(ppu, path, vm::var<u64>{}, avail_free, false);
+}
+#endif
 
 error_code sys_fs_utime(ppu_thread& ppu, vm::cptr<char> path, vm::cptr<CellFsUtimbuf> timep)
 {

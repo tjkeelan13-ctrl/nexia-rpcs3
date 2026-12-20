@@ -3,9 +3,57 @@
 #include <cassert>
 #include <cstdint>
 #include <limits>
+#include <variant>
+
+static void test_immediate_writes()
+{
+	struct image { unsigned handle; };
+	struct buffer { unsigned offset; };
+	struct write
+	{
+		unsigned dstSet{}, index{};
+		const image* tex{};
+		const buffer* data{};
+	};
+	using slot = std::variant<image, buffer>;
+	std::vector<slot> resources(32);
+	uwp_descriptors::immediate_writes<write> writes;
+	unsigned builds = 0;
+	const auto prepare = [&](unsigned destination)
+	{
+		const auto* records = writes.prepare(32, destination, [&](unsigned i, write& w)
+		{
+			w = {0, i, std::get_if<image>(&resources[i]), std::get_if<buffer>(&resources[i])};
+			++builds;
+		});
+		for (unsigned i = 0; i < 32; ++i)
+		{
+			assert(records[i].dstSet == destination && records[i].index == i);
+			assert(records[i].tex == std::get_if<image>(&resources[i]));
+			assert(records[i].data == std::get_if<buffer>(&resources[i]));
+		}
+		return records;
+	};
+	writes.assign(resources[31], buffer{1});
+	for (unsigned i = 1; i <= 10000; ++i)
+	{
+		writes.assign(resources[i % 31], image{i});
+		writes.assign(resources[31], buffer{2 * i});
+		if (i % 4 == 0) continue; // An intervening immutable set hit.
+		auto* records = prepare(i);
+		assert(records[i % 31].tex->handle == i && records[31].data->offset == 2 * i);
+	}
+	assert(builds == 32);
+	writes.assign(resources[31], image{55});
+	assert(prepare(10001)[31].tex->handle == 55 && builds == 64);
+	writes.reset();
+	resources = std::vector<slot>(32, buffer{123});
+	assert(prepare(10002)[0].data->offset == 123 && builds == 96);
+}
 
 int main()
 {
+	test_immediate_writes();
 	using namespace uwp_descriptors;
 	static_assert(!immediate(0, 0));
 	static_assert(immediate(1, 0));

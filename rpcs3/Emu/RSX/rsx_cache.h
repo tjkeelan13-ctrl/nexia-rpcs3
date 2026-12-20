@@ -92,6 +92,7 @@ namespace rsx
 		uwp_shader::recent_descriptors<pipeline_data> descriptor_files;
 		uwp_shader::write_queue<pipeline_data> writes;
 		std::thread writer;
+		bool draining = false;
 		std::shared_ptr<uwp_shader::spirv_cache> compiled_shaders;
 
 		bool replace_file(const std::string& path, const void* data, usz size)
@@ -348,13 +349,21 @@ namespace rsx
 		}
 
 #ifdef RPCS3_UWP
+		// Renderer thread only, once the pipeline producers have joined.
+		// The writer consumes owned raw bytes and descriptors and never
+		// touches m_storage. It can drain while GPU objects are released.
+		void begin_drain()
+		{
+			if (draining || !writer.joinable()) return;
+			draining = true;
+			writes.close();
+			if (compiled_shaders) uwp_shader::end_spirv_cache(compiled_shaders);
+		}
+
 		~shaders_cache()
 		{
 			if (!writer.joinable()) return;
-			writes.close();
-			// The Vulkan renderer joins its pipeline workers before
-			// destroying this cache. Save local bytecode as raw files drain.
-			if (compiled_shaders) uwp_shader::end_spirv_cache(compiled_shaders);
+			begin_drain();
 			writer.join();
 			const auto stats = writes.report();
 			rsx_log.notice("UWP: shader writer saved %u, failed %u, merged %u, skipped %u, peak backlog %u",

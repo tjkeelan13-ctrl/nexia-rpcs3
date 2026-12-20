@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -35,7 +36,9 @@ namespace uwp_spu
 	{
 	public:
 		using key = std::array<std::uint8_t, 32>;
-		static constexpr std::size_t max_file = 24u << 20;
+		// A warm 5,302-program cache can run out of bytes before slots.
+		// Reserve four more MiB per title inside the same aggregate quota.
+		static constexpr std::size_t max_file = 28u << 20;
 		static constexpr std::size_t max_total = 256u << 20;
 		static constexpr std::size_t max_object = 2u << 20;
 		// A 4,870-program cache previously had to compile hundreds of short
@@ -74,6 +77,18 @@ namespace uwp_spu
 
 		// Read after join only.
 		unsigned hits{}, misses{}, added{}, skipped{}, invalid{};
+		unsigned byte_skips{}, oversize{}, timer_misses{}, short_misses{};
+		std::uint64_t backend_us{};
+
+		// These are overlapping observations on a newly emitted object.
+		// Time excludes IR transforms, archive lookup, compression and linking.
+		void note_backend(bool timer, std::size_t words, std::uint64_t elapsed_us)
+		{
+			std::lock_guard lock(mutex);
+			timer_misses += timer;
+			short_misses += words < priority_words;
+			backend_us += elapsed_us;
+		}
 
 		// Validate the complete archive before exposing any bytes to LLVM.
 		template<typename Hash>
@@ -173,6 +188,7 @@ namespace uwp_spu
 			{
 				std::lock_guard lock(mutex);
 				++skipped;
+				oversize += !read_only && object.size() > max_object;
 				return;
 			}
 			auto encoded = compress && expand ? compress(object) : std::string{};
@@ -187,6 +203,7 @@ namespace uwp_spu
 			if (staged + cost > max_file || pending.size() >= max_records || (spare && full()))
 			{
 				++skipped;
+				byte_skips += staged + cost + (spare ? spare_bytes : 0) > max_file;
 				return;
 			}
 			const auto [it, ok] = records.try_emplace(id, record{std::move(encoded), static_cast<std::uint32_t>(object.size()), false, true, spare});
@@ -202,6 +219,7 @@ namespace uwp_spu
 				// .91. Each short candidate can be removed at most once.
 				while (full())
 				{
+					byte_skips += staged + spare_bytes + cost > max_file;
 					const auto victim = spare_pending.back();
 					spare_bytes -= overhead + victim->second.bytes.size();
 					records.erase(victim);
@@ -226,6 +244,7 @@ namespace uwp_spu
 				{
 					if (item.fresh)
 					{
+						byte_skips += occupied + overhead + item.bytes.size() > max_file;
 						++skipped;
 						--added;
 					}
@@ -243,11 +262,14 @@ namespace uwp_spu
 			spare_pending.clear();
 			spare_bytes = 0;
 			if (!added) return {};
+			// All workers have joined and no borrowed payload is live. Drop
+			// superseded objects before reserving the output buffer. At most
+			// two packs of payload coexist, including when every key changed.
+			std::erase_if(records, [](const auto& entry) { return !entry.second.used; });
 			std::string out(magic);
 			out.reserve(occupied);
 			for (const auto& [id, item] : records)
 			{
-				if (!item.used) continue;
 				const auto size = static_cast<std::uint32_t>(item.bytes.size());
 				out.append(reinterpret_cast<const char*>(id.data()), id.size());
 				out.append(reinterpret_cast<const char*>(&size), sizeof(size));

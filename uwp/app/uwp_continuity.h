@@ -30,7 +30,7 @@ namespace uwp_continuity
 	}
 	struct counters
 	{
-		std::atomic<word> shortened{};
+		std::atomic<word> shortened{}, nonquiet_us{};
 		std::array<std::atomic<word>, size> n{};
 		void add(unsigned index, word amount = 1)
 		{
@@ -132,13 +132,14 @@ namespace uwp_continuity
 	// A silent slice may be intentional. This is not a speech detector.
 	struct output_meter
 	{
-		word run{}, fraction{};
+		word run{}, fraction{}, nonquiet_fraction{};
 		struct result
 		{
-			word quiet{}, peak{}, gaps{};
+			word quiet{}, peak{}, gaps{}, nonquiet{};
 			void publish(counters& stats) const
 			{
 				if (quiet) stats.add(device_quiet_us, quiet);
+				if (nonquiet) stats.nonquiet_us.fetch_add(nonquiet, std::memory_order_relaxed);
 				if (peak) stats.peak(device_peak_us, peak);
 				if (gaps) stats.add(device_gaps, gaps);
 			}
@@ -148,7 +149,7 @@ namespace uwp_continuity
 		{
 			if (!channels || !rate) return {};
 			const unsigned slice = std::max(1u, rate / 1000);
-			unsigned quiet = 0, peak = 0, gaps = 0;
+			unsigned quiet = 0, peak = 0, gaps = 0, nonquiet_frames = 0;
 			while (frames)
 			{
 				const unsigned count = std::min(slice, frames);
@@ -171,11 +172,19 @@ namespace uwp_continuity
 					peak = std::max(peak, run);
 					gaps += before < 20'000 && run >= 20'000;
 				}
-				else run = 0;
+				else
+				{
+					run = 0;
+					nonquiet_frames += count;
+				}
 				buf += count * channels * sizeof(Sample);
 				frames -= count;
 			}
-			return {quiet, peak, gaps};
+			// Count nonquiet slices in the same scan. The callback
+			// publishes both durations only if submission succeeded.
+			const us scaled = us{nonquiet_frames} * 1'000'000 + nonquiet_fraction;
+			nonquiet_fraction = static_cast<word>(scaled % rate);
+			return {quiet, peak, gaps, static_cast<word>(scaled / rate)};
 		}
 	};
 
@@ -236,7 +245,7 @@ namespace uwp_continuity
 			return sound;
 		}
 		us opened{}, until{};
-		bool probed{}, held{};
+		bool probed{}, held{}, adaptive_single{};
 		// Whole-port holes can be waiting for the next index, even if
 		// the preceding run had supplied hundreds of blocks. Learn only
 		// from repeated long, completely fruitless polling waits. Never
@@ -270,13 +279,18 @@ namespace uwp_continuity
 		// it has had a bounded chance to finish. Never wait for a stream
 		// that needs a MIX event, a ready successor or a shallow queue.
 		bool check_single(us now, us queued, word active, word holes, word ahead, bool pressure_now,
-			bool pending, counters& stats)
+			bool pending, counters& stats, bool trained = false)
 		{
 			if (!active || (active & (active - 1)) || holes != active || queued < 65'000 ||
 				pressure_now || (active & ahead)) return false;
-			// The first miss determines the deadline. Further calls can
-			// only shorten it. Budget one 10 ms device callback at most.
-			return check(now, queued, active, holes, ahead, false, pending, stats, true, now + 10'000, true);
+			// The ordinary 10 ms limit stays in force until a proven
+			// producer has resumed with four consecutive audible slots.
+			// With ample reserve, allow at most ~one 60 Hz frame. Never
+			// extend a deadline on a recheck or override failure backoff.
+			if (!probed) adaptive_single = trained && !pending && queued >= 90'000;
+			const us bound = adaptive_single && !pending ? 16'000 : 10'000;
+			const us start = probed ? opened : now;
+			return check(now, queued, active, holes, ahead, false, pending, stats, true, start + bound, true);
 		}
 
 		bool check(us now, us queued, word active, word holes, word ahead, bool pressure_now,
@@ -309,7 +323,7 @@ namespace uwp_continuity
 					// A subsequent phrase can arrive just after its deadline.
 					// Only probe an actual hole following a steady writer that
 					// has carried sound. Never wait for written silence itself.
-					if (single && h.complete < 8) continue;
+					if (single && h.complete < (adaptive_single ? 4u : 8u)) continue;
 					if (!h.recent)
 					{
 						if (index_driven && h.onset_armed && h.complete >= 8 &&
@@ -454,7 +468,7 @@ namespace uwp_continuity
 			if (masked) stats.add(lost_over_music);
 			first_active = first_missing = protect = watched = 0;
 			opened = until = 0;
-			probed = held = short_probe = whole_poll = shortened = false;
+			probed = held = short_probe = whole_poll = shortened = adaptive_single = false;
 		}
 	};
 }

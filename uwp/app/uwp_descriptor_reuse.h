@@ -36,6 +36,38 @@ namespace uwp_descriptors
 	using binding = std::array<std::uint64_t, 4>;
 	inline std::atomic<std::uint64_t> recorded{}, reused{};
 
+	// A fixed slot vector owns the actual descriptor data. Assigning the
+	// same variant alternative updates that object in place. If a slot
+	// changes type or the table is reinitialized, rebuild all pointers.
+	// This template is only for synchronous updates to newly allocated sets.
+	template<typename Write>
+	class immediate_writes
+	{
+		std::vector<Write> records;
+	public:
+		void reset() { records.clear(); }
+
+		template<typename Slot, typename Value>
+		void assign(Slot& slot, const Value& value)
+		{
+			const auto type = slot.index();
+			slot = value;
+			if (type != slot.index()) reset();
+		}
+
+		template<typename Handle, typename Init>
+		const Write* prepare(unsigned slots, Handle destination, Init init)
+		{
+			if (records.size() != slots)
+			{
+				records.resize(slots);
+				for (unsigned i = 0; i < slots; ++i) init(i, records[i]);
+			}
+			for (auto& record : records) record.dstSet = destination;
+			return records.data();
+		}
+	};
+
 	// A graphics draw generally changes the vertex set or the fragment
 	// set, but not both. Only retain neighbors under the identical layout.
 	// Each command recording and each pipeline bind point has its own state.
