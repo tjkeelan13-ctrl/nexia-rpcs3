@@ -469,6 +469,14 @@ namespace uwp_diagnostics
 			if (save_gameplay_locked(encode_gameplay(random_id(), RPCS3_XBOX_VERSION, *pending, context)))
 				fs::remove_file(folder + "active-gameplay.txt");
 			log_audio(audio, *pending);
+			const auto& r = *pending;
+			if (r[220] == uwp_window_detail::totals::tag)
+			{
+				incident_log.always()("Timing detail v1 end_ms=%u guest=%u/%u/%u/%u cube=%u/%u/%u/%u source=%u/%u/%u/%u mixer=%u/%u/%u/%u query=%u/%u/%u/%u/%u/%u",
+					r[257], r[190], r[191], r[192], r[193], r[194], r[195], r[196], r[197],
+					r[198], r[199], r[200], r[201], r[202], r[203], r[204], r[205],
+					r[206], r[207], r[208], r[209], r[210], r[211]);
+			}
 		}
 
 		void queue_gameplay(progress memory)
@@ -879,6 +887,8 @@ namespace uwp_diagnostics
 				sites = last_sites(first ? site_sample{} : sites, rsx::g_uwp_rsx_where.observe());
 				const auto [quitting, hold, exit_changed] = monitor_snapshot(sites, previous_exit, paused, suspended);
 				const auto trace = enabled ? &sites : nullptr;
+				if (trace && quitting && (sites[16] >> 4) >= static_cast<number>(exit_step::objects))
+					uwp_quit_progress::annotate(sites, uwp_teardown::read(), uwp_quit_progress::read());
 				// Keep a real device-removal reason authoritative. A prior
 				// PSO rejection need not explain an unrelated later fatal.
 				if (trace && !gpu_error && !driver_result &&
@@ -1100,6 +1110,7 @@ namespace uwp_diagnostics
 		// publishing the selected title for the new launch.
 		game_code.store(game <= 4 ? game : 0, std::memory_order_relaxed);
 		uwp_spu::reset_startup_report();
+		uwp_quit_progress::clear();
 		shutdown_step = exit_step::running;
 		clear_sites();
 		reports.begin(active_id, millis(), frames.load());
@@ -1157,6 +1168,12 @@ namespace uwp_diagnostics
 			// Keep a completed interval and its tail if the player quits
 			// before the half-second monitor tick. Never wait for the network.
 			const auto memory = read_work();
+			const auto objects = uwp_teardown::read();
+			const auto renderer = uwp_quit_progress::read();
+			if (objects.phase)
+				incident_log.always()("Quit timing v1 phase=%u objects=%u elapsed_ms=%u peak_family=%u peak_type=%u peak_ms=%u render_step=%u render_ms=%u",
+					objects.phase, objects.total, objects.elapsed_ms, objects.peak_family, objects.peak_type, objects.peak_ms,
+					renderer.peak_position, renderer.peak_ms);
 			std::lock_guard lock(queue_mutex);
 			queue_gameplay_locked(memory);
 			uwp_gameplay::reports.boundary(true);

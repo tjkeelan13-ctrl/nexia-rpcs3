@@ -7,7 +7,11 @@
 #include <thread>
 #include <tuple>
 #include <functional>
+#include <limits>
 #include "device.h"
+#if __has_include("uwp/app/uwp_source_timing.h")
+#include "uwp/app/uwp_source_timing.h"
+#endif
 namespace fmt
 {
 template <class... T> [[noreturn]] void throw_exception(T...) { std::abort(); }
@@ -733,6 +737,30 @@ int main()
 	assert(!t.failed && !stale && !bad_time && !crossed && t.played == 6631680);
 	a.cfg.uwp_lbp_media = true;
 #ifndef TEST_PREVIOUS
+	// Only supplied, post-gain quiet primary blocks enter the source
+	// breakdown. Empty and audible slots leave all four counts unchanged.
+	{
+		auto& primary = a.ports[0];
+		uwp_source_timing::take();
+		for (unsigned i = 0; i < 6; ++i)
+		{
+			auto* samples = a.get_buffer(primary);
+			if (i != 5) std::fill_n(samples, primary.block_size(), 0.f);
+			if (i == 0) samples[0] = -0.f;
+			if (i == 1) samples[0] = -.0001f;
+			if (i == 2 || i == 4) samples[0] = -.25f;
+			if (i == 3) samples[0] = std::numeric_limits<float>::quiet_NaN();
+			primary.level = i == 2 ? .0001f : 1.f;
+			a.count_port_buffer_tags();
+			std::array<float, 512> result{};
+			const auto now = a.m_last_period_end + 5333;
+			const bool mixed = a.mix<AudioChannelCnt::STEREO, AudioChannelCnt::SURROUND_7_1>(result.data(), now);
+			assert(mixed && (uwp_audio::quiet_mix(result.data(), 512) == (i != 4)));
+			a.advance(now, mixed);
+		}
+		assert((uwp_source_timing::take() == uwp_source_timing::sample{1, 1, 1, 1}));
+		assert(uwp_source_timing::take() == uwp_source_timing::sample{});
+	}
 	// Single and combined channel activity are counted before downmix.
 	// Stereo still follows the ordinary routing and preserves guest mute.
 	{

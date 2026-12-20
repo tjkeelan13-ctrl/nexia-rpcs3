@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <span>
@@ -7,7 +8,24 @@
 
 namespace uwp_draw
 {
-	// renderpass_op already compared both handles. Descriptor allocation
+	// A transfer or overlay can end and reopen a pass without changing
+	// the recording. Invalidate hints on every active-pass map mutation.
+	inline std::atomic<std::uint64_t> pass_revision{1};
+
+	template <typename Pass, typename Framebuffer>
+	struct pass_hint
+	{
+		std::uint64_t revision{}, recording{};
+		Pass pass{};
+		Framebuffer fbo{};
+
+		bool matches(std::uint64_t current, std::uint64_t id, Pass requested, Framebuffer target) const
+		{
+			return current == revision && id && id == recording && requested && requested == pass && target && target == fbo;
+		}
+	};
+
+	// Both handles were already compared. Descriptor allocation
 	// can flush a command list, so check the recording again after binding.
 	inline constexpr bool keep_pass(bool matched, bool programmable_blend, std::uint64_t recording,
 		std::uint64_t current)

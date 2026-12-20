@@ -21,6 +21,7 @@
 #include "uwp/app/uwp_shader_cache.h"
 #include "uwp/app/uwp_driver_cache_keys.h"
 #include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_quit_progress.h"
 #include "uwp/app/uwp_spu_startup_report.h"
 #include <array>
 #include <windows.h>
@@ -516,10 +517,14 @@ namespace vk
 #ifdef RPCS3_UWP
 		uwp_work::draw_priority priority;
 		uwp_work::draw_relief relief;
+		uwp_quit_progress::worker activity;
 		const auto initial_frame = uwp_diagnostics::frame_beat.read();
 #endif
-		const auto run = [this](pipe_compiler_job& job, [[maybe_unused]] bool promoted = false)
+		const auto run = [&](pipe_compiler_job& job, [[maybe_unused]] bool promoted = false)
 		{
+#ifdef RPCS3_UWP
+			activity.set(uwp_quit_progress::compiling);
+#endif
 			if (!job.is_graphics_job)
 			{
 				auto compiled = int_compile_compute_pipe(job.compute_data, job.inputs, job.flags);
@@ -553,11 +558,18 @@ namespace vk
 				);
 			}();
 			// Cache publication and file I/O always run at background priority.
+#ifdef RPCS3_UWP
+			activity.set(uwp_quit_progress::callback);
+#endif
 			job.callback_func(compiled);
 		};
 
 		while (thread_ctrl::state() != thread_state::aborting)
 		{
+#ifdef RPCS3_UWP
+			activity.index = m_worker_index.load(std::memory_order_acquire);
+			activity.set(uwp_quit_progress::selecting);
+#endif
 			for (auto&& entry : m_work_queue.pop_all())
 			{
 				if (thread_ctrl::state() == thread_state::aborting)
@@ -625,8 +637,14 @@ namespace vk
 				}
 				continue;
 			}
-#endif
+			// Keep the ordinary immediate notification, but also recheck
+			// abort on a bounded timeout if an idle worker missed a wake.
+			activity.set(uwp_quit_progress::parked);
+			if (thread_ctrl::state() == thread_state::aborting) return;
+			thread_ctrl::wait_on_custom<1>([&](auto& list) { list.template set<0>(m_work_queue); }, 100'000);
+#else
 			thread_ctrl::wait_on(m_work_queue);
+#endif
 		}
 	}
 
@@ -1100,8 +1118,14 @@ namespace vk
 		g_num_pipe_compilers = num_worker_threads;
 
 		// Initialize the workers. At least one inline compiler shall exist (doesn't actually run)
+#ifdef RPCS3_UWP
+		unsigned worker_index = 0;
+#endif
 		for (pipe_compiler& compiler : *g_pipe_compilers.get())
 		{
+#ifdef RPCS3_UWP
+			compiler.set_worker_index(worker_index++);
+#endif
 			compiler.initialize(g_render_device, g_pipeline_cache);
 		}
 	}
@@ -1139,7 +1163,20 @@ namespace vk
 		}
 
 #ifdef RPCS3_UWP
-		uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 56, __LINE__ + 2);
+		// Stop the saver before joining, so it cannot begin new work
+		// while the render thread is waiting for a compiler. No live
+		// device users are detached. All workers still join before reset.
+		if (g_uwp_cache_saver) *g_uwp_cache_saver = thread_state::aborting;
+		if (g_pipe_compilers)
+		{
+			for (unsigned i = g_pipe_compilers->size(); i; --i)
+			{
+				uwp_quit_progress::mark(uwp_quit_progress::workers, i);
+				uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 56, __LINE__ + 1);
+				g_pipe_compilers->begin()[i - 1] = thread_state::finished;
+			}
+		}
+		uwp_quit_progress::mark(uwp_quit_progress::queues);
 #endif
 		g_pipe_compilers.reset();
 #ifdef RPCS3_UWP
@@ -1151,7 +1188,7 @@ namespace vk
 		if (g_uwp_cache_saver)
 		{
 			auto& session = *g_cache_state;
-			*g_uwp_cache_saver = thread_state::aborting;
+			uwp_quit_progress::mark(uwp_quit_progress::saver);
 			const u64 stop_start = get_system_time();
 			{
 				uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 57, __LINE__ + 1);
@@ -1185,6 +1222,7 @@ namespace vk
 			if (const u64 took = get_system_time() - stop_start; took >= 1'000'000)
 				rsx_log.warning("UWP: the pipeline cache saver took %.0f ms to stop", took / 1000.);
 
+			uwp_quit_progress::mark(uwp_quit_progress::final_snapshot);
 			if (g_pipeline_cache && g_uwp_pipelines_created != session.saved)
 			{
 				if (!left_running)
@@ -1216,6 +1254,7 @@ namespace vk
 			uwp_diagnostics::saver_phase.store(0, std::memory_order_relaxed);
 			g_cache_state.reset();
 		}
+		uwp_quit_progress::mark(uwp_quit_progress::destroy_cache);
 		g_num_pipe_compilers = 0;
 		g_compiler_index = 0;
 		g_uwp_pipelines_created = 0;

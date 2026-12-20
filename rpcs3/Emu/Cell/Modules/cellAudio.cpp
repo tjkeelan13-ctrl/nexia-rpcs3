@@ -25,11 +25,15 @@
 #include "uwp/app/uwp_recovery.h"
 #include "uwp/app/uwp_queue_trace.h"
 #include "uwp/app/uwp_writer_timing.h"
+#include "uwp/app/uwp_source_timing.h"
 #endif
 #include "util/video_provider.h"
 
 #include <cmath>
 #include <utility>
+#if defined(RPCS3_UWP) && defined(_WIN32)
+#include <windows.h>
+#endif
 
 LOG_CHANNEL(cellAudio);
 
@@ -1141,6 +1145,12 @@ void cell_audio_thread::operator()()
 	uwp_recovery::partial_gap blanks;
 	uwp_recovery::block_clock mixer_clock;
 	uwp_recovery::media_clock media;
+	uwp_recovery::polling_gap polling;
+	const auto polling_group = [&](u64 now)
+	{
+		return media.active && now >= media.through && m_uwp_polling &&
+			m_uwp_started_mask == m_uwp_open_mask && !g_cfg.audio.disable_sampling_skip;
+	};
 	uwp_continuity::writer_guard writers;
 	static_assert(AUDIO_PORT_COUNT == uwp_writer_timing::tracker::ports);
 	uwp_writer_timing::tracker writer_timing;
@@ -1176,6 +1186,16 @@ void cell_audio_thread::operator()()
 		const auto held = writers.held ? writers.watched : 0u;
 		const auto opened = writers.opened;
 		const auto commit_time = get_system_time();
+		if (starts || !polling_group(commit_time))
+			polling = {};
+		else
+		{
+			const auto refund = polling.commit(m_uwp_started_mask, missing, sound, m_uwp_ahead,
+				m_uwp_near_wrap || m_uwp_queue_pressure, ringbuffer->get_enqueued_playtime(), cfg.audio_block_period);
+			// Only offset the media clock for a block actually borrowed
+			// from this stream. Fractional time and sample rate stay intact.
+			if (refund && media.due > refund) media.due -= refund;
+		}
 		writers.finish(commit_time, m_uwp_open_mask, missing, sound, uwp_continuity::totals, m_uwp_ahead);
 		writer_timing.commit(commit_time, m_uwp_started_mask, starts, missing, sound,
 			held, opened, m_uwp_near_wrap, m_uwp_queue_pressure != 0, pending);
@@ -1186,7 +1206,20 @@ void cell_audio_thread::operator()()
 	const auto mixer_wait = [&](u64 deadline, u64 margin, bool urgent)
 	{
 		if (urgent && timed_idle) ++uwp_audio::totals.protected_waits;
-		const auto slip = wake.wait(deadline, margin, timed_idle, urgent,
+		const auto slip = wake.scheduled_wait(deadline, margin, timed_idle, urgent,
+			[](bool raise)
+			{
+#ifdef _WIN32
+				// The ordinary mixer and runnable PPU threads both use
+				// ABOVE_NORMAL. Never use time-critical priority.
+				if (SetThreadPriority(GetCurrentThread(), raise ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL))
+					return true;
+				if (!raise) thread_ctrl::set_native_priority(+1);
+#else
+				(void)raise;
+#endif
+				return false;
+			},
 			[] { return get_system_time(); }, [](u64 delay) { thread_ctrl::wait_for(delay); },
 			[&](u64 delay) { utils::spin_on_cacheline_once(idle_line, 0u, delay); });
 		if (slip >= 2'000)
@@ -1354,6 +1387,7 @@ void cell_audio_thread::operator()()
 					wake = {};
 					mixer_clock = {};
 					media = {};
+					polling = {};
 					writers = {};
 					writer_timing.reset();
 					partial_write = {};
@@ -1452,6 +1486,7 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 			if (m_uwp_starts_seen)
 			{
+				polling = {};
 				restarted |= m_uwp_starts_seen;
 				for (u32 i = 0; i < AUDIO_PORT_COUNT; ++i)
 					if (m_uwp_starts_seen & (1u << i)) m_uwp_history[i].reset();
@@ -1631,6 +1666,7 @@ void cell_audio_thread::operator()()
 				grace = {};
 				blanks = {};
 				mixer_clock = {};
+				polling = {};
 				writers = {};
 				writer_timing.reset();
 				partial_write = {};
@@ -1714,18 +1750,26 @@ void cell_audio_thread::operator()()
 			// Decide only after the tag and unmarked-sample checks. Keep
 			// the same guest slot and index during retries, with no port
 			// lock held and no duplicate notification to the writer.
-			if (media.active && bounded_partial && !in_progress &&
-				writers.check(get_system_time(), ringbuffer->get_enqueued_playtime(), m_uwp_open_mask, m_uwp_missing_mask,
-					m_uwp_ahead, m_uwp_queue_pressure || m_uwp_near_wrap,
-					uwp_pacing::signal_pending(), uwp_continuity::totals, m_uwp_polling))
+			if (media.active && bounded_partial && !in_progress)
 			{
-				grace.waiting |= writers.protect;
-				grace.guarded |= writers.protect;
-				if (uwp_pacing::demand_driven(uwp_pacing::session_assist.load(std::memory_order_relaxed)))
-					uwp_pacing::update_audio(get_system_time(), true);
-				uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_writer, [] { return get_system_time(); });
-				mixer_wait(get_system_time() + 500, 0, true);
-				continue;
+				const auto now = get_system_time();
+				const auto depth = ringbuffer->get_enqueued_playtime();
+				const auto until = !m_uwp_polling ?
+					wake.event_deadline(now, depth, m_uwp_open_mask, m_uwp_missing_mask) :
+					polling_group(now) ? polling.deadline(now, depth, cfg.audio_block_period,
+						m_uwp_started_mask, m_uwp_missing_mask, m_uwp_ahead) : 0;
+				if (writers.check(now, depth, m_uwp_open_mask, m_uwp_missing_mask,
+					m_uwp_ahead, m_uwp_queue_pressure || m_uwp_near_wrap,
+					uwp_pacing::signal_pending(), uwp_continuity::totals, m_uwp_polling, until))
+				{
+					grace.waiting |= writers.protect;
+					grace.guarded |= writers.protect;
+					if (uwp_pacing::demand_driven(uwp_pacing::session_assist.load(std::memory_order_relaxed)))
+						uwp_pacing::update_audio(get_system_time(), true);
+					uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_writer, [] { return get_system_time(); });
+					mixer_wait(get_system_time() + 500, 0, true);
+					continue;
+				}
 			}
 			if (cfg.uwp_recovery_enabled && untouched == active_ports && !g_cfg.audio.disable_sampling_skip)
 			{
@@ -1738,9 +1782,9 @@ void cell_audio_thread::operator()()
 				finish_media(0);
 				finish_grace(0, timestamp);
 				++uwp_audio::totals.empty_blocks;
-				// Keep the movie on its original timeline. A hole in
-				// input cannot be repaid by speeding up the next line.
-				const bool covered = !media.active && grace.bridge(enqueued_playtime, cfg.audio_block_period);
+				// Decoder and event-driven streams retain the media clock.
+				const bool covered = media.active ? polling.covered :
+					grace.bridge(enqueued_playtime, cfg.audio_block_period);
 				if (covered)
 				{
 					// The next queue observation accounts for the borrowed
@@ -2100,6 +2144,7 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 		// Attribute activity by active port order, without storing samples.
 		const bool other = ordinal++ != 0;
 		uwp_audio::port_key signature;
+		uwp_source_timing::probe source;
 		bool has_audio = false, center_used = false;
 		bool sides = false, bass = false, muted_input = false;
 		bool front = false, center_active = false, different = false;
@@ -2150,6 +2195,7 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 			if (cfg.uwp_lbp_media)
 			{
 				const float clean = uwp_audio::finite_sample(sample);
+				if (!has_audio && !other) source.observe(value);
 				has_audio |= std::abs(clean) > 0.0001f;
 				if (m == 0.f && !muted_input) muted_input = std::abs(uwp_audio::finite_sample(value)) > 0.0001f;
 				return clean;
@@ -2298,6 +2344,7 @@ bool cell_audio_thread::mix(float* out_buffer, [[maybe_unused]] u64 timestamp)
 		{
 			if (center_used) ++uwp_audio::totals.center_blocks;
 			const bool supplied = !(m_uwp_missing_mask & (1u << port.number));
+			if (supplied && !other && !has_audio && port.num_channels) source.record_quiet();
 			m_uwp_history[port.number].observe(signature.key, supplied && port.num_channels != 0,
 				front && has_audio, other, uwp_audio::totals);
 			if (supplied && has_audio)

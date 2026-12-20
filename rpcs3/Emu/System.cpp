@@ -43,6 +43,7 @@
 
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_quit_progress.h"
 #include "uwp/app/uwp_disc_install.h"
 #include "uwp/app/uwp_scanout.h"
 #endif
@@ -4358,7 +4359,12 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 47, __LINE__ + 1);
 			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::objects;
 #endif
-			g_fxo->reset();
+			{
+#ifdef RPCS3_UWP
+				uwp_teardown::scope trace;
+#endif
+				g_fxo->reset();
+			}
 
 			sys_log.notice("Objects cleared...");
 

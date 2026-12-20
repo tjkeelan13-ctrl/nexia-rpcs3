@@ -240,6 +240,18 @@ namespace vk
 			return ret;
 		}
 
+#ifdef RPCS3_UWP
+		// A query can outlive its command buffer recording. A newer
+		// recording has no dependency on this read. Leave fence reset
+		// and retirement to the usual owner of the command buffer.
+		VkResult wait_for_queries(u64 recording)
+		{
+			reader_lock lock(guard_mutex);
+			if (!is_pending || reset_id != recording) return VK_SUCCESS;
+			return vk::wait_for_fence(m_submit_fence);
+		}
+#endif
+
 		void flush()
 		{
 			reader_lock lock(guard_mutex);

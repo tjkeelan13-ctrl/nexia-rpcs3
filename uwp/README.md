@@ -252,9 +252,9 @@ For each beta, keep a baseline for smooth play too. Match the game, workload, se
 
 When the monitor wakes late, the incident history retains its last active observation before the gap. It also preserves the highest sampled memory reading when the timestamps allow. Check the waits on both sides of the gap. A recorded wait indicates activity at that instant. A period when the monitor itself could not sample leaves the intervening work unknown.
 
-### Audio timing on the development branch
+### Audio and shutdown timing in 1.4.0.9
 
-The paired gameplay summary and automatic checkpoints keep the 568-column format and the existing size limit. Read the zero-based columns below **only when 220 equals `0x415501`**. Other rows keep the earlier six five-second bins at 220–243, including manual 30-second tests and their checkpoints. A checkpoint and its completed window can describe the same events.
+The paired gameplay summary and automatic checkpoints keep the 568-column format and the existing size limit. Read the zero-based columns below **only when 220 equals `0x415501` or `0x415502`**. Other rows keep the earlier six five-second bins at 220–243, including manual 30-second tests and their checkpoints. A checkpoint and its completed window can describe the same events.
 
 | Column | Measurement |
 | --- | --- |
@@ -274,6 +274,24 @@ An onset counts once per slot, even if multiple ports stop together. Eight 256-s
 The local RPCS3 log includes one `Audio timing v1` summary and up to eight `Audio interval v1` entries per completed window, covering the first, highest-priority and six most recent distinct intervals. The monitor also writes `Audio frame gap v1` deltas on its existing stall and recovery schedule, even if the game has stopped presenting frames. Compare requests, accepted duration, missing duration, quiet duration and guest activity over each interval. Logs use counts and timestamps only. The detailed lines stay on the console.
 
 Quiet output may be intentional, and music can mask missing dialogue. An idle flag requires 100 ms of mixer activity without accepted output. The quiet flag requires game signal during 100 ms of quiet output, extended to 500 ms before the first nonquiet output in each window to allow for initial buffering. A late callback may have queued audio in reserve. OnBufferStart measures voice processing, which precedes physical playback. Independently sampled counters can land on adjacent frames. Timing overlap alone cannot establish a cause.
+
+#### Optional timing detail
+
+When **220 equals `0x415502`**, all of the port counters for ports 3 through 7 were zero. Columns 190–219 then contain the following extension. The other marker preserves every port. Manual trials always keep the original port and time series layout.
+
+| Column | Meaning |
+| --- | --- |
+| 190–193 | Four counts per word, least significant byte first, capped at 255. In order, successful scans, sync, event, timer, media, GPU, other, all observed PPUs waiting, all observed SPUs waiting, busy registry, file, network, ready PPU, ready SPU, PPU position changed, SPU position changed |
+| 194–197 | inFamous cubemap requests including cache hits, changed direction transforms, missing bindings, valid bindings |
+| 198–201 | Supplied quiet primary blocks classified as raw zero, below threshold, attenuated or nonfinite |
+| 202–205 | Elevated mixer waits, those at least 2 ms late, scheduling API failures, simultaneous empty slots covered from queued sound |
+| 206–211 | Visibility reads, deferred checks on later query pieces, early submissions, submission and result times in µs, mandatory reads that had to wait |
+| 212–215 | Object cleanup phase, current family, slowest completed phase and family packed as four bytes in 212. The next three words give the fixed class code (slowest on completion), elapsed object reset ms and slowest completed object ms |
+| 216–219 | Current renderer step, step age in ms, slowest completed renderer step, duration in ms. A step contains its code in the low byte, one-based compiler worker in the next, then current job state if available |
+
+A scan is attempted once per second for five minutes, then once every two seconds. Waiting categories can overlap. Position changes are a progress hint. Only counts leave the device. The per-frame sampler caps each scan count at 15 before adding it to the window. The query timings can overlap other GPU measurements.
+
+If a quit stalls during object cleanup with no active draw, column 50 of the final 66-field incident sample carries `0x515401`. Columns 51–58 give packed phases and families, fixed class code, reverse ordinal, object count, age, elapsed reset time, slowest completed type and ms. Columns 62–64 give the renderer step including worker state, age in ms and longest completed step duration. The family table and step definitions are in `uwp_teardown.h` and `uwp_quit_progress.h`. The type code comes from the compiled emulator type name. It contains no guest data.
 
 ## Branches
 
@@ -1272,3 +1290,12 @@ The 568-column row keeps its zero-based game code at 523. The following addition
 - When bit 0 of 288 is clear, 289–291 describe VBlank and 292–294 describe audio MIX. Each triple counts full-queue episodes, first PPU removals after a full queue, and peak elapsed microseconds to that removal. Episodes can span windows. Discarding a queue does not count as delivery. Columns 295–297 count startup observations, those with file or save waits and those with network waits. The startup probe samples once a second while frames move for the first five minutes. A wait can be unrelated to the visible scene. Column 298 counts matching audio blocks in repeated eight-block phrases across an input gap.
 - When both low bits are clear, 300–305 give separate peak per-frame microseconds for sampled sampler work, framebuffer setup, query handling, swap waits, cleanup and blits. These intervals can overlap the older stage timers. Columns 307–314 give mixer waits late by at least 2 ms, those late by at least 10 ms, total microseconds late for the first group, protected waits, blocks under MIX pressure, blocks with catch-up limited by consumer pacing, partial write checks and supplied blocks without a ready successor on any written port.
 - With bit 1 set and bit 0 clear, 300–305 carry the first six audio measures instead. With bit 0 set and bit 1 clear, 307–309 carry the VBlank triple, 310–312 carry startup observations, and 313–315 carry phrase matches across gaps and both late wake counts. When both bits are set the original graphics fields are retained.
+
+## Xbox beta 1.4.0.9
+
+- **LittleBigPlanet audio.** Short gaps across multiple polling ports can use audio already queued for playback. The mixer preserves written silence, live samples and movie timing, and leaves a minimum reserve. After a long scheduling delay, it limits how long it waits for a missing event-driven stream.
+- **inFamous.** Corrects cubemap directions that could distort the sky. Repeated draws in the same render pass can skip a redundant lookup. When the mixer repeatedly wakes late, a temporary priority change helps it return from sleep on time.
+- **LittleBigPlanet 3.** Checks every required piece of a visibility query before collecting a result. Expensive query waits can trigger an earlier submission at a safe render boundary. Forced reads preserve actual visibility results.
+- **Quit Game.** Idle Vulkan workers recheck shutdown on a timer. Cache saving receives the stop request before the compiler joins. Diagnostics identify the cleanup step and worker during slow exits.
+- **Paired reports.** Adds source, mixer, Xbox output, loading, cubemap and visibility timings. Detailed interval logs stay on the console. Loading observations continue beyond the first five minutes.
+- Update in place and keep existing settings, saves and caches. Console testing is needed to confirm the impact on audio, level loading, sky rendering and exit time.

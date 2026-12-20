@@ -9,6 +9,81 @@
 int main()
 {
 	{
+		namespace probe = uwp_loading_probe;
+		probe::begin(100);
+		probe::instant next{};
+		assert(probe::due(300100,next) && !probe::due(302099,next) && probe::due(302100,next));
+		uwp_guest_progress::sample w{};
+		w.ppu_sync = w.ppu_wait = w.spu_wait = w.ppu_file = 1;
+		w.motion = uwp_guest_progress::ppu_changed;
+		probe::publish(w);
+		probe::busy();
+		assert((probe::take_detail() == probe::detail{1,1,0,0,0,0,0,1,1,1,1,0,0,0,1,0}));
+		assert((probe::take() == probe::sample{1,1,0}));
+		for (unsigned i = 0; i < 1300; ++i) probe::publish(w);
+		assert((probe::take() == probe::sample{1023,1023,0}));
+		assert((probe::take_detail() == probe::detail{15,15,0,0,0,0,0,15,15,0,15,0,0,0,15,0}));
+	}
+	{
+		namespace quit = uwp_quit_progress;
+		namespace obj = uwp_teardown;
+		quit::clear();
+		quit::mark(quit::device_idle, 0, 10);
+		quit::mark(quit::workers, 4, 25);
+		quit::worker worker{3};
+		worker.set(quit::compiling);
+		auto status = quit::read(51);
+		assert(status.since_ms == 26 && status.peak_ms == 15);
+		assert(status.position == (quit::workers | (4u << 8) | (quit::compiling << 16)));
+		{
+			obj::scope watch;
+			auto* active = obj::scope::claim(7);
+			assert(active && !obj::scope::claim(4));
+			active->mark(obj::destroying, 3, "named_thread<cell_audio_thread>");
+			const auto o = obj::read();
+			assert(o.family == 1 && o.total == 7 && o.ordinal == 3);
+			uwp_diagnostics::site_sample sites{};
+			sites[16] = 9 << 4;
+			sites[32] = 2;
+			quit::annotate(sites, o, status);
+			assert(sites[23] == quit::incident_tag && sites[25] == o.type && sites[32] == 2 && sites[35] == status.position);
+			const auto body = uwp_diagnostics::encode(uwp_diagnostics::event::interrupted, std::string(32, 'a'),
+				"1.4.0.9", 0, 0, uwp_diagnostics::detector{}, &sites);
+			assert(uwp_diagnostics::valid(body));
+			uwp_diagnostics::site_sample draw{};
+			draw[26] = 1;
+			quit::annotate(draw, o, status);
+			assert(!draw[23] && draw[26] == 1);
+			active->mark(obj::storage);
+		}
+		assert(obj::read().phase == obj::done);
+		quit::mark(quit::complete, 0, 125);
+		status = quit::read(300);
+		assert(status.peak_ms == 100 && (status.peak_position >> 8) == 4 && !status.since_ms);
+		uwp_gameplay::counters c{};
+		c.rsx.graphics.queries = {2,1,0,2034,124,1};
+		c.rsx.graphics.sky = {3,2,1,2};
+		c.source_detail = {800,12,9,0};
+		c.mixer_detail = {401,5,0,8};
+		c.guest_detail[1] = 2;
+		c.guest_detail[4] = 178;
+		uwp_window_detail::totals t{};
+		t.add(c);
+		t.add(c);
+		uwp_gameplay::row row{};
+		row[189] = 13;
+		t.write(row, obj::read(), status);
+		assert(row[220] == t.tag && row[189] == 13 && row[190] == 1024 && row[191] == 255 && row[194] == 6);
+		assert(row[198] == 1600 && row[205] == 16 && row[209] == 4068 && row[219] == 100);
+		row = {};
+		row[219] = 4;
+		const auto original = row;
+		t.write(row, obj::read(), status);
+		assert(row == original);
+		quit::clear();
+		assert(obj::read().phase == obj::idle && !quit::read().position);
+	}
+	{
 		uwp_writer_timing::tracker writer;
 		using uwp_writer_timing::take;
 		using readings = uwp_writer_timing::sample;
@@ -92,7 +167,7 @@ int main()
 		c.frame(40'000, 0, 0, v, 720);
 		const auto checkpoint = c.checkpoint(nullptr, true).value();
 		assert(c.checkpoint(nullptr, true).value() == checkpoint);
-		assert(checkpoint[220] == obs::timeline::schema && checkpoint[221] == 1 && checkpoint[229] == 1 && checkpoint[230] == 67'000);
+		assert(checkpoint[220] == uwp_window_detail::totals::tag && checkpoint[221] == 1 && checkpoint[229] == 1 && checkpoint[230] == 67'000);
 		assert(checkpoint[231] == 12 && checkpoint[232] == 1 && checkpoint[233] == 12010 && checkpoint[234] == 90 && checkpoint[235] == 2000);
 		assert(checkpoint[237] == 2 && checkpoint[238] == 1 && checkpoint[239] == 120 && checkpoint[240] == 80 && checkpoint[241] == 120);
 		const auto flags = obs::mix_wait | obs::vblank_wait | obs::audible_lost | obs::sync | obs::graphics | obs::read_slow;

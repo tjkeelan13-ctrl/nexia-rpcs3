@@ -802,6 +802,10 @@ bool VKGSRender::bind_texture_env()
 
 		if (view) [[likely]]
 		{
+#ifdef RPCS3_UWP
+			if (sampler_state->image_type == rsx::texture_dimension_extended::texture_dimension_cubemap) [[unlikely]]
+				res()->texture_cache.uwp_reflections.cube_binding(true);
+#endif
 			m_program->bind_uniform({ *view, *fs_sampler_handles[i] },
 				vk::glsl::binding_set_index_fragment,
 				m_fs_binding_table->ftex_location[i]);
@@ -831,6 +835,10 @@ bool VKGSRender::bind_texture_env()
 		else
 		{
 			const VkImageViewType view_type = vk::get_view_type(m_ctx->program.fragment_program.get_texture_dimension(i));
+#ifdef RPCS3_UWP
+			if (view_type == VK_IMAGE_VIEW_TYPE_CUBE)
+				res()->texture_cache.uwp_reflections.cube_binding(false);
+#endif
 			const VkDescriptorImageInfoEx desc = { *vk::null_image_view(*m_current_command_buffer, view_type), vk::null_sampler() };
 			m_program->bind_uniform(desc,
 				vk::glsl::binding_set_index_fragment,
@@ -1230,11 +1238,10 @@ void VKGSRender::emit_geometry(u32 sub_index)
 #ifdef RPCS3_UWP
 	const u64 recording = m_current_command_buffer->uwp_recording_id;
 #endif
-	vk::renderpass_op(*m_current_command_buffer, [&](const vk::command_buffer& cmd, VkRenderPass pass, VkFramebuffer fbo)
+	const auto check_pass = [&](const vk::command_buffer& cmd, VkRenderPass pass, VkFramebuffer fbo)
 	{
 		if (get_render_pass() == pass && m_draw_fbo->value == fbo)
 		{
-			// Nothing to do
 			return;
 		}
 
@@ -1248,7 +1255,19 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		m_current_command_buffer->flags |= vk::command_buffer::cb_reload_dynamic_state;
 
 		pass_changed = true;
-	});
+	};
+
+#ifdef RPCS3_UWP
+	const u64 revision = uwp_draw::pass_revision.load(std::memory_order_relaxed);
+	if (!m_uwp_last_pass.matches(revision, recording, get_render_pass(), m_draw_fbo->value))
+	{
+		vk::renderpass_op(*m_current_command_buffer, check_pass);
+		if (!pass_changed)
+			m_uwp_last_pass = {revision, recording, get_render_pass(), m_draw_fbo->value};
+	}
+#else
+	vk::renderpass_op(*m_current_command_buffer, check_pass);
+#endif
 
 	const bool programmable_blend = !!(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING);
 	if (programmable_blend)

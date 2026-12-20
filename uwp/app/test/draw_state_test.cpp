@@ -18,6 +18,25 @@ struct depth_state
 	struct face { std::uint8_t func_ref{}; } front, back;
 };
 
+static void test_pass_hint()
+{
+	int pass{}, fbo{}, other{};
+	uwp_draw::pass_hint<const int*, const int*> hint;
+	auto matches = [&](unsigned id, const int* rp, const int* target)
+	{
+		return hint.matches(uwp_draw::pass_revision.load(std::memory_order_relaxed), id, rp, target);
+	};
+	assert(!matches(1, &pass, &fbo));
+	hint = {uwp_draw::pass_revision.load(), 1, &pass, &fbo};
+	assert(matches(1, &pass, &fbo));
+	assert(!matches(0, &pass, &fbo) && !matches(2, &pass, &fbo));
+	assert(!matches(1, &other, &fbo) && !matches(1, &pass, &other));
+	uwp_draw::pass_revision.fetch_add(1, std::memory_order_relaxed);
+	assert(!matches(1, &pass, &fbo)); // Same recording, interrupted pass.
+	hint = {uwp_draw::pass_revision.load(), 2, nullptr, nullptr};
+	assert(!matches(2, nullptr, nullptr));
+}
+
 static void test_index_binding()
 {
 	uwp_draw::index_binding<const int*> binding;
@@ -664,6 +683,7 @@ int main()
 		frame.dense_splits = 1;
 		assert(!batch.ready(frame, 2, 1));
 	}
+	test_pass_hint();
 	test_index_binding();
 	test_index_ranges();
 	test_indexed_span();

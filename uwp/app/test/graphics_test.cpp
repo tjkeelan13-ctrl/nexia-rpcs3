@@ -1225,6 +1225,83 @@ static void test_sampler_checks()
 	reject([](auto&) {}, false);
 }
 
+static void test_visibility_reports()
+{
+	using namespace uwp_graphics;
+	struct pool
+	{
+		std::array<word, 3> count{};
+		unsigned ready{}, reads{};
+		bool check_query_status(unsigned i) const { return i < ready; }
+		word get_query_result(unsigned i)
+		{
+			assert(i < ready);
+			++reads;
+			return count[i];
+		}
+	} q;
+	const std::array<word, 3> ids{0,1,2};
+	word result = 0, later = 0, blocked = 0;
+	bool precise = false;
+	const auto probe = [&] { return probe_queries(ids, q, precise, result, later); };
+	assert(!probe() && !later && !q.reads);
+	q.ready = 1;
+	assert(!probe() && later == 1 && q.reads == 1 && !result);
+	q.ready = 2;
+	q.count[1] = 4;
+	assert(probe() && result == 4 && q.reads == 3); // no need to wait for the third part
+	precise = true;
+	result = 0;
+	assert(!probe() && !result && later == 2);
+	unsigned waits = 0, pauses = 0;
+	const auto wait = [&] { ++waits; return true; };
+	const auto pause = [&](unsigned step)
+	{
+		++pauses;
+		if (step == 2) q.ready = 3;
+	};
+	q.count[2] = 7;
+	assert(resolve_queries(probe, wait, pause, [] { return false; }, blocked));
+	assert(waits == 1 && pauses == 3 && blocked == 1 && result == 11);
+	result = 0;
+	q.count = {};
+	assert(resolve_queries(probe, wait, pause, [] { return false; }, blocked));
+	assert(!result && waits == 1 && pauses == 3 && blocked == 1);
+	q.ready = 0;
+	assert(!resolve_queries(probe, [] { return false; }, pause, [] { return false; }, blocked));
+	assert(!resolve_queries(probe, wait, pause, [] { return true; }, blocked));
+	assert(!result && waits == 2 && pauses == 3 && blocked == 3);
+
+	scheduler s;
+	const auto record = [&](word draws, us duration, word pending, bool enabled)
+	{
+		s.current.draws = draws;
+		s.current.query_us = duration;
+		s.current.queries[5] = pending;
+		s.next_frame(enabled, false);
+		s.pending = 16;
+	};
+	record(388, 995'476, 0, true);
+	assert(!s.query_candidate());
+	record(388, 995'476, 1, false);
+	assert(!s.query_candidate());
+	record(388, 19'999, 1, true);
+	assert(!s.query_candidate());
+	record(388, 995'476, 1, true);
+	s.pending = 15;
+	assert(!s.at_query_boundary());
+	s.pending = 16;
+	s.current.batches = 2;
+	assert(!s.at_query_boundary());
+	s.current.batches = 1;
+	assert(s.at_query_boundary() && s.current.batches == 2 && s.current.queries[2] == 1 && !s.pending);
+	assert(s.current.target_splits == 1);
+	record(44, 20'000, 1, true);
+	assert(s.at_query_boundary());
+	s.pending = 16;
+	assert(!s.at_query_boundary() && s.current.batches == 1);
+}
+
 static void test_stage_timing()
 {
 	using namespace uwp_graphics;
@@ -1514,8 +1591,54 @@ static void test_upload_boundaries()
 	}
 }
 
+static void test_cube_directions()
+{
+	struct scale3 { float width, height, depth; };
+	uwp_rsx::reflection_sampling r;
+	for (const auto serial : {"BCUS98119", "BCES00609", "NPUA80480"})
+	{
+		r.begin(serial, true, 100);
+		assert(!r.enabled && r.sky_enabled && !r.hud.enabled);
+		assert(!r.copy_color(true, 1, 1, 4, 0, 0, 1280, 720));
+		for (unsigned i = 0; i < 4; ++i)
+		{
+			// Normalized, unnormalized, absent pitch, packed pitch mismatch.
+			scale3 s = i == 2 ? scale3{1,0,0} : i == 3 ? scale3{2,1,1} : scale3{1,1,1};
+			r.cube_direction(s, i == 1, 256, 256);
+			for (unsigned face = 0; face < 6; ++face)
+			{
+				std::array<float, 3> direction{.625f, .75f, -.875f};
+				direction[face / 2] = face % 2 ? -1.f : 1.f;
+				const std::array<float, 3> sampled{direction[0] * s.width, direction[1] * s.height, direction[2] * s.depth};
+				assert(sampled == direction);
+			}
+		}
+		r.cube_binding(true);
+		r.cube_binding(false);
+		r.cube_binding(true);
+		assert((r.take_sky() == std::array<std::uint32_t, 4>{4,3,1,2}));
+		assert((r.take_sky() == std::array<std::uint32_t, 4>{}));
+	}
+	for (const auto serial : {"BCUS98125", "BCUS98372", "BCUS98362", "NPUA70046", ""})
+	{
+		r.begin(serial, true, 100);
+		assert(!r.sky_enabled);
+		scale3 s{1,1,1};
+		r.cube_direction(s, true, 256, 256);
+		assert(s.width == 1.f / 256 && s.height == 1.f / 256 && s.depth == 1.f);
+		r.cube_binding(false);
+		assert((r.take_sky() == std::array<std::uint32_t, 4>{}));
+	}
+	r.begin("BCUS98148", true, 100);
+	scale3 s{1,0,0};
+	r.cube_direction(s, true, 256, 256);
+	assert(r.enabled && !r.sky_enabled && r.cubes == 1 && r.unnormalized == 1);
+	assert(s.width == 1.f && s.height == 1.f && s.depth == 1.f);
+}
+
 int main()
 {
+	test_cube_directions();
 	{
 		using scheduler = uwp_graphics::scheduler;
 		scheduler s;
@@ -1544,6 +1667,7 @@ int main()
 		s.next_frame(false, true);
 		assert(!s.active() && !s.stream_ready());
 	}
+	test_visibility_reports();
 	test_stage_timing();
 	test_costly_stream();
 	test_upload_boundaries();

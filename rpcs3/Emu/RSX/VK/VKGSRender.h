@@ -111,6 +111,7 @@ private:
 #ifdef RPCS3_UWP
 	uwp_draw::dynamic_state<VkPipeline> m_uwp_draw_state;
 	uwp_draw::index_binding<VkBuffer> m_uwp_index_binding;
+	uwp_draw::pass_hint<VkRenderPass, VkFramebuffer> m_uwp_last_pass;
 	uwp_draw::geometry_batch m_uwp_geometry;
 	uwp_graphics::sampler_checks m_uwp_sampler_checks;
 	uwp_graphics::scheduler m_uwp_graphics;

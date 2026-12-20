@@ -1,9 +1,11 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <string_view>
 #include "uwp_compile_work.h"
+#include "uwp_spu_defaults.h"
 
 namespace uwp_rsx
 {
@@ -229,8 +231,8 @@ namespace uwp_rsx
 		}
 	};
 
-	// Owned by one texture cache. Only opt in the verified title ID and the
-	// single-sample, native-resolution fallback. No changes to saved settings.
+	// Owned by one texture cache. Keep the single-sample glass path
+	// separate from the direction-only correction on inFamous.
 	struct reflection_sampling
 	{
 		sample_pair pair{};
@@ -239,13 +241,58 @@ namespace uwp_rsx
 		std::uint32_t color_aliases{};
 		bool enabled{};
 		std::uint32_t feedback{}, expanded{}, cubes{}, unnormalized{}, direct{}, stale{};
+		bool sky_enabled{};
+		// RSX producer only. Hand the counters to the presentation worker
+		// in the same immutable snapshot as the rest of the frame.
+		std::array<std::uint32_t, 4> sky{};
 
 		void begin(std::string_view title, bool single_sample, unsigned scale)
 		{
 			*this = {};
 			enabled = title == "BCUS98148" && single_sample && scale == 100;
+			sky_enabled = uwp_spu::is_infamous(title);
 			hud.enabled = hud_streams::supports(title);
 			hud.queue_only = title == "BCUS98372";
+		}
+
+		// A cube sampler chooses a face by comparing the magnitudes of
+		// all three coordinates. The 2D pitch fallback can collapse Y/Z,
+		// and dividing X/Y by face size alone biases the result toward Z.
+		// This changes only the direction transform, never the image layout.
+		template<typename Scale>
+		void cube_direction(Scale& scale, bool is_unnormalized, unsigned width, unsigned height)
+		{
+			if (enabled)
+			{
+				++cubes;
+				unnormalized += is_unnormalized;
+			}
+			else
+			{
+				// Preserve the old fallback for other titles. The caller
+				// has validated the texture dimensions.
+				if (is_unnormalized)
+				{
+					scale.width /= width;
+					scale.height /= height;
+				}
+				if (!sky_enabled) return;
+				++sky[0];
+				sky[1] += scale.width != 1.f || scale.height != 1.f || scale.depth != 1.f;
+			}
+			scale = {1.f, 1.f, 1.f};
+		}
+
+		void cube_binding(bool valid)
+		{
+			if (sky_enabled) ++sky[valid ? 3 : 2];
+		}
+
+		std::array<std::uint32_t, 4> take_sky()
+		{
+			const auto result = sky;
+			sky = {};
+			return result;
 		}
 
 		// Only replace the expanded copy for a complete, read-only color

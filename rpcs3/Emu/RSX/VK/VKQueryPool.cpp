@@ -168,6 +168,11 @@ namespace vk
 
 	bool query_pool_manager::check_query_status(u32 index)
 	{
+#ifdef RPCS3_UWP
+		// A split report can be probed several times. Reuse the resolved
+		// prefix until free_query releases the slot and clears this bit.
+		if (query_slot_status[index].ready) return true;
+#endif
 		return poke_query(query_slot_status[index], index, result_flags);
 	}
 

@@ -102,6 +102,49 @@ namespace uwp_graphics
 	// for overlapping command recording with execution. Never wait on this hint.
 	inline std::atomic<bool> slow_readback{};
 
+	// A guest ZPASS count may span several separately submitted Vulkan
+	// queries. A ready first zero does not make the other pieces ready.
+	// Never enter get_query_result's wait loop on an opportunistic poll.
+	// Publish the sum only once, after all required pieces are available.
+	template<class Indices, class Pool>
+	bool probe_queries(const Indices& ids, Pool& pool, bool precise, word& result, word& later)
+	{
+		word sum = result;
+		bool first = true;
+		for (const auto index : ids)
+		{
+			if (!pool.check_query_status(index))
+			{
+				if (!first) ++later;
+				return false;
+			}
+			// The status call populated the pool slot on this RSX thread.
+			sum += pool.get_query_result(index);
+			if (!precise && sum) break;
+			first = false;
+		}
+		result = sum;
+		return true;
+	}
+
+	// A forced report still needs the exact result. Dozen publishes
+	// availability on the queue fence just after the submission's own
+	// fence. Allow for that ordering without spinning on the driver.
+	template<class Probe, class Wait, class Pause, class Cancelled>
+	bool resolve_queries(Probe probe, Wait wait, Pause pause, Cancelled cancelled, word& blocked)
+	{
+		if (probe()) return true;
+		++blocked;
+		if (!wait()) return false;
+		unsigned steps = 0;
+		while (!probe())
+		{
+			if (cancelled()) return false;
+			pause(steps++);
+		}
+		return true;
+	}
+
 	struct frame
 	{
 		word scale = 100, used_mib{}, budget_mib{}, draws{}, batches{};
@@ -133,6 +176,10 @@ namespace uwp_graphics
 		// Producer-only, disjoint within this group. The legacy profiler
 		// has separate boundaries and may overlap these measurements.
 		us sampler_us{}, framebuffer_us{}, query_us{}, swap_wait_us{}, cleanup_us{}, blit_us{};
+		// Reads, later-piece deferrals, early launches, submit/publication
+		// time, result acquisition time (both in us), forced waits.
+		std::array<word, 6> queries{};
+		std::array<word, 4> sky{}; // cube requests, corrections, null and valid fragment bindings
 
 		us timed_us() const
 		{
@@ -234,6 +281,7 @@ namespace uwp_graphics
 		us previous_submit{}, previous_idle{};
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
 		word costly_frames{};
+		bool query_pressure{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
 		// with otherwise fast frames. Only arm on a late, busy stream. A
 		// sign-in pause, a FIFO stall or a reset idle counter cannot arm it.
@@ -331,6 +379,7 @@ namespace uwp_graphics
 			// work on the producer, never from a long flip or FIFO wait alone.
 			short_stream = enabled && current.draws >= 32 && current.draws < 384 &&
 				current.texture_us >= 20'000 && current.host_upload_bytes >= mixed_upload;
+			query_pressure = enabled && current.query_us >= 20'000 && current.queries[5] && current.draws >= 32;
 			current = {};
 			submitted();
 			if (!enabled) remaining = stream_frames = costly_frames = 0;
@@ -340,6 +389,25 @@ namespace uwp_graphics
 		}
 
 		bool active() const { return remaining && current.batches < 2; }
+
+		// A delayed host visibility read can end a frame with a fast
+		// presentation fence. Send the completed query before the next
+		// pass can append more work to its submission. Use one existing
+		// target-change slot and only work from this recording.
+		bool query_candidate() const
+		{
+			return query_pressure && pending >= 16 && current.batches < 2 && !current.queries[2];
+		}
+
+		bool at_query_boundary()
+		{
+			if (!query_candidate()) return false;
+			++current.queries[2];
+			++current.target_splits;
+			++current.batches;
+			submitted();
+			return true;
+		}
 
 		// Only credit copies on this primary list, never an async chain
 		// or a GPU-resident source. Scheduling happens outside the lock.

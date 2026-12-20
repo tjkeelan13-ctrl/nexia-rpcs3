@@ -180,7 +180,10 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 		const auto submit_time = get_system_time();
 		m_uwp_graphics.current.scale = RSX(m_ctx)->resolution_scaling_config.scale_percent;
 		if (const auto resources = res())
+		{
 			resources->texture_cache.uwp_dma.collect(m_uwp_graphics.current);
+			m_uwp_graphics.current.sky = resources->texture_cache.uwp_reflections.take_sky();
+		}
 		const u64 idle = RSX(m_ctx)->performance_counters.idle_time.load();
 		if (m_uwp_graphics.current.host_upload_bytes >= (16u << 20) ||
 			(m_uwp_graphics.previous_submit && submit_time > m_uwp_graphics.previous_submit + 100'000))

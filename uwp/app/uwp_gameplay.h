@@ -8,7 +8,7 @@
 #include "uwp_guest_trace.h"
 #include "uwp_pacing.h"
 #include "uwp_queue_trace.h"
-#include "uwp_loading_probe.h"
+#include "uwp_window_detail.h"
 #include <array>
 #include <algorithm>
 #include <cstdint>
@@ -82,6 +82,8 @@ namespace uwp_gameplay
 		std::array<word, 9> audio_health{};
 		uwp_writer_timing::sample writer_detail{};
 		uwp_device_timing::sample device_detail{};
+		uwp_loading_probe::detail guest_detail{};
+		uwp_window_detail::quartet source_detail{}, mixer_detail{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -153,6 +155,14 @@ namespace uwp_gameplay
 		wide incomplete_us{};
 		bool supplied_quiet{};
 		uwp_audio_observations::timeline audio{};
+		uwp_window_detail::totals diagnostics{};
+
+		void automatic(row& out) const
+		{
+			audio.automatic(out);
+			const auto quit = uwp_teardown::read();
+			diagnostics.write(out, quit, quit.phase ? uwp_quit_progress::read() : uwp_quit_progress::progress{});
+		}
 		uwp_queue_trace::sample events{};
 		uwp_loading_probe::sample loading_waits{};
 		std::array<word, 9> audio_health{};
@@ -524,6 +534,7 @@ namespace uwp_gameplay
 			data[523] = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
 			time += us;
 			audio.add(time, us, prev, now);
+			diagnostics.add(now);
 			measure_progress(prev, now);
 			sample_scene(us, prev, now);
 			sample_audio(us, prev, now);
@@ -827,7 +838,7 @@ namespace uwp_gameplay
 			if (current.time < (reason == 4 ? 1'000u : 5'000'000u) || current.data[1] < (reason == 4 ? 1u : 2u)) return;
 			ready = current.summarize(reason);
 			ready_audio = current.audio;
-			if (!testing) ready_audio.automatic(*ready);
+			if (!testing) current.automatic(*ready);
 			uwp_rsx::check_input_progress(*ready, last_complete);
 			last_complete = *ready;
 			// A new boot can clear the flags before the uploader takes this window.
@@ -919,7 +930,7 @@ namespace uwp_gameplay
 			if (current.time < (allow_short ? 1'000u : 5'000'000u) || current.data[1] < (allow_short ? 1u : 2u)) return {};
 			if (context) *context = uwp_diagnostics::flags.load() & uwp_diagnostics::certificate_mask;
 			auto snapshot = current.summarize(4);
-			if (!testing) current.audio.automatic(snapshot);
+			if (!testing) current.automatic(snapshot);
 			uwp_rsx::check_input_progress(snapshot, last_complete);
 			return snapshot;
 		}

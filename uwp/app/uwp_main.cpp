@@ -42,6 +42,7 @@
 #include "uwp_spu_images.h"
 #include "uwp_audio.h"
 #include "uwp_recovery.h"
+#include "uwp_source_timing.h"
 #include "uwp_pacing.h"
 #include "uwp_yield.h"
 #include "uwp_localized.h"
@@ -1961,21 +1962,51 @@ namespace
 	// on the shell's emulator loop and skip a busy ID table without waiting.
 	void sample_loading_waits(u64 now, u32 epoch)
 	{
-		static uwp_loading_probe::instant next{};
-		if (!uwp_diagnostics::paired() || !uwp_loading_probe::due(now, next)) return;
-		uwp_guest_progress::sample blocked{};
+		static uwp_loading_probe::instant next{}, previous{};
+		static uwp_guest_progress::observer guest;
+		static u32 last_epoch{}, scans{};
+		if (!uwp_diagnostics::paired()) return;
+		if (epoch != last_epoch)
+		{
+			last_epoch = epoch;
+			next = previous = scans = 0;
+		}
+		if (!uwp_loading_probe::due(now, next)) return;
+		const auto live = [epoch]
+		{
+			return epoch == uwp_guest_progress::generation.load() && !uwp_diagnostics::paused.load() &&
+				!uwp_diagnostics::suspended.load() && uwp_diagnostics::shutdown_step.load() == uwp_diagnostics::exit_step::running;
+		};
+		if (!live()) return;
+		// Saved program counters are sampled as in the stall observer. Compare
+		// only adjacent scans and publish the movement bits, never the values.
+		if (now < previous || now - previous > 4'000) scans = 0;
+		previous = now;
+		guest.begin(++scans);
 		{
 			std::shared_lock lock(id_manager::g_mutex, std::try_to_lock);
-			if (!lock) return;
-			idm::select<named_thread<ppu_thread>>([&](u32, ppu_thread& ppu)
+			if (!lock)
+			{
+				scans = 0;
+				if (live()) uwp_loading_probe::busy();
+				return;
+			}
+			idm::select<named_thread<ppu_thread>>([&](u32 id, ppu_thread& ppu)
 			{
 				const auto flags = +ppu.state;
-				if (is_stopped(flags) || !(flags & cpu_flag::wait) || (flags & (cpu_flag::pause + cpu_flag::suspend))) return;
-				if (const char* f = atomic_storage<const char*>::load(ppu.current_function))
-					uwp_loading_probe::observe(blocked, f);
+				if (is_stopped(flags) || (flags & (cpu_flag::pause + cpu_flag::suspend))) return;
+				const bool waiting = !!(flags & cpu_flag::wait);
+				const char* f = waiting ? atomic_storage<const char*>::load(ppu.current_function) : nullptr;
+				guest.ppu(id, atomic_storage<u32>::load(ppu.cia), waiting, f && !uwp_loading_probe::np_call(f) ? f : nullptr);
+			}, std::false_type{});
+			idm::select<named_thread<spu_thread>>([&](u32 id, spu_thread& spu)
+			{
+				const auto flags = +spu.state;
+				if (is_stopped(flags) || (flags & (cpu_flag::pause + cpu_flag::suspend))) return;
+				guest.spu(id, atomic_storage<u32>::load(spu.pc), !!(flags & cpu_flag::wait));
 			}, std::false_type{});
 		}
-		if (epoch == uwp_guest_progress::generation.load()) uwp_loading_probe::publish(blocked);
+		if (live()) uwp_loading_probe::publish(guest.result());
 	}
 
 	// Keep the first 20 detailed samples local. Continue the numeric observations
@@ -1988,7 +2019,8 @@ namespace
 		static u32 reports{}, last_epoch{};
 		const u32 epoch = uwp_guest_progress::generation.load();
 
-		if (Emu.IsStopped(true) || !Emu.IsRunning() || uwp_diagnostics::paused.load() || uwp_diagnostics::suspended.load())
+		if (Emu.IsStopped(true) || !Emu.IsRunning() || uwp_diagnostics::paused.load() || uwp_diagnostics::suspended.load() ||
+			uwp_diagnostics::shutdown_step.load() != uwp_diagnostics::exit_step::running)
 		{
 			if (reports) uwp_guest_progress::publish(epoch, {});
 			last_change = 0;
@@ -2004,7 +2036,7 @@ namespace
 		}
 
 		const u64 now = uwp_diagnostics::millis();
-		if (serial && serial != last_serial && last_change && now - last_change < 1000 && epoch == last_epoch)
+		if (serial && serial != last_serial && last_change && epoch == last_epoch)
 			sample_loading_waits(now, epoch);
 		if (serial != last_serial || !last_change || epoch != last_epoch)
 		{
@@ -2973,6 +3005,9 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 				constexpr auto order = std::memory_order_relaxed;
 				counts.writer_detail = uwp_writer_timing::take();
 				counts.device_detail = uwp_device_timing::take();
+				counts.guest_detail = uwp_loading_probe::take_detail();
+				counts.source_detail = uwp_source_timing::take();
+				counts.mixer_detail = uwp_recovery::take_mixer_detail();
 				counts.loading = {uwp_diagnostics::millis(),
 					uwp_work::scene_ready_us.exchange(0, order), uwp_work::scene_promotions.load(order),
 					uwp_work::pair_conflicts.load(order), uwp_work::pair_duplicates.load(order),

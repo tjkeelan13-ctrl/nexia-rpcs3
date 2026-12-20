@@ -3336,16 +3336,6 @@ namespace rsx
 				break;
 			case rsx::texture_dimension_extended::texture_dimension_cubemap:
 				attributes.depth = 6;
-#ifdef RPCS3_UWP
-				if (uwp_reflections.enabled)
-				{
-					// Cubemap coordinates are directions. Pitch normalization and
-					// per-axis texel scaling must not rotate them toward one face.
-					scale = { 1.f, 1.f, 1.f };
-					++uwp_reflections.cubes;
-					if (is_unnormalized) ++uwp_reflections.unnormalized;
-				}
-#endif
 				subsurface_count = 1;
 				tex_size = static_cast<u32>(get_texture_size(tex));
 				required_surface_height = tex_size / attributes.pitch;                                   //<- Cubemap mipmaps are laid inline with their respective faces.
@@ -3370,20 +3360,19 @@ namespace rsx
 				return {};
 			}
 
+#ifdef RPCS3_UWP
+			if (extended_dimension == rsx::texture_dimension_extended::texture_dimension_cubemap)
+			{
+				uwp_reflections.cube_direction(scale, is_unnormalized, decoded_width, attributes.height);
+			}
+			else
+#endif
 			if (is_unnormalized)
 			{
 				switch (extended_dimension)
 				{
 				case rsx::texture_dimension_extended::texture_dimension_cubemap:
-#ifdef RPCS3_UWP
-					if (uwp_reflections.enabled) break;
-					// Preserve the existing fallback for other games.
-					scale.width /= decoded_width;
-					scale.height /= attributes.height;
-					break;
-#else
 					fmt::throw_exception("Unnormalized cubemap textures are not supported");
-#endif
 				case rsx::texture_dimension_extended::texture_dimension_3d:
 					scale.depth /= attributes.depth;
 					[[ fallthrough ]];

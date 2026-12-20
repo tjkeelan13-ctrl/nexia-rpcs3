@@ -125,6 +125,7 @@ namespace vk
 
 		void operator()();
 #ifdef RPCS3_UWP
+		void set_worker_index(unsigned i) { m_worker_index.store(i, std::memory_order_release); }
 		static void clear_draw_queue();
 #endif
 
@@ -252,6 +253,7 @@ namespace vk
 #ifdef RPCS3_UWP
 		static uwp_work::draw_queue<pipe_compiler_job> s_draws;
 		uwp_work::pipeline_load m_load;
+		std::atomic<unsigned> m_worker_index{~0u};
 		friend pipe_compiler* get_pipe_compiler(uwp_rsx::pipeline_burst*);
 		friend bool can_predict_draw();
 #endif

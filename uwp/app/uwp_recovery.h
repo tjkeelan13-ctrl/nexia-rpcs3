@@ -1,6 +1,7 @@
 #pragma once
 #include "uwp_lbp_online.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cmath>
@@ -35,6 +36,17 @@ namespace uwp_recovery
 	}
 
 	using us = std::uint64_t;
+	enum mixer_metric : unsigned { priority_waits, priority_late, priority_errors, covered_multi };
+	inline std::array<std::atomic<std::uint32_t>, 4> mixer_detail{};
+	inline std::array<std::uint32_t, 4> take_mixer_detail()
+	{
+		std::array<std::uint32_t, 4> out{};
+		for (unsigned i = 0; i < out.size(); ++i)
+			if (mixer_detail[i].load(std::memory_order_relaxed))
+				out[i] = mixer_detail[i].exchange(0, std::memory_order_relaxed);
+		return out;
+	}
+
 	// Allocate once. Adjust the *playable* target without resizing a
 	// live device buffer or discarding samples when latency comes down.
 	constexpr us emergency_capacity(us base) { return std::max<us>(base, 180'000); }
@@ -84,14 +96,78 @@ namespace uwp_recovery
 	// after a spurious wake. The normal park remains the fallback.
 	struct mixer_wake
 	{
-		us protect_until{};
+		us protect_until{}, park_until{};
+		us hazard{}, hazard_until{};
+		bool priority_failed{};
 		bool urgent(us now, us queued) const
 		{
 			return queued < 35'000 || (now < protect_until && protect_until - now <= 250'000);
 		}
 		void observe(us now, us slip)
 		{
-			if (slip >= 2'000) protect_until = now + 250'000;
+			if (slip < 2'000) return;
+			if (slip >= 10'000)
+			{
+				hazard = std::min<us>(100'000, now < hazard_until ? std::max(hazard, slip) : slip);
+				hazard_until = now + 500'000;
+			}
+			// Repeated misses despite monitor protection can mean runnable
+			// workers are competing for the same time slice as the mixer.
+			if (now < protect_until && protect_until - now <= 250'000) park_until = now + 250'000;
+			protect_until = now + 250'000;
+		}
+
+		// An event-driven writer may need the next MIX. For half a
+		// second after a long wake, leave room for one more such delay
+		// above the writer guard's two callbacks and a block. A changing
+		// tag or another supplied port retains its full opportunity.
+		us event_deadline(us now, us queued, unsigned active, unsigned missing) const
+		{
+			if (!active || active != missing || now >= hazard_until || hazard_until - now > 500'000) return 0;
+			const auto reserve = hazard + 26'000;
+			return queued > reserve ? now + queued - reserve : now;
+		}
+
+		// A protected monitor can keep a logical CPU occupied for the
+		// entire period. On repeated overruns relinquish it for the bulk
+		// of the wait, at one higher scheduler priority on return. Leave
+		// writer probes and short waits alone. Always restore before the
+		// next tag read, MIX, callback, pause or abort check.
+		template<typename Priority, typename Clock, typename Park, typename Monitor>
+		us scheduled_wait(us deadline, us margin, bool hardware, bool protect,
+			Priority priority, Clock now, Park park, Monitor monitor)
+		{
+			if (protect && margin && park_until && !priority_failed)
+			{
+				const us current = now();
+				if (current < park_until && park_until - current <= 250'000 &&
+					deadline > current && deadline - current > margin + 1'650)
+				{
+					if (priority(true))
+					{
+						struct restore
+						{
+							Priority& set;
+							bool& failed;
+							~restore()
+							{
+								if (!set(false))
+								{
+									failed = true;
+									mixer_detail[priority_errors].fetch_add(1, std::memory_order_relaxed);
+								}
+							}
+						} guard{priority, priority_failed};
+						const us slip = wait_until(deadline, margin, hardware, now, park, monitor);
+						mixer_detail[priority_waits].fetch_add(1, std::memory_order_relaxed);
+						if (slip >= 2'000) mixer_detail[priority_late].fetch_add(1, std::memory_order_relaxed);
+						return slip;
+					}
+					priority_failed = true;
+					mixer_detail[priority_errors].fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+			return wait(deadline, margin, hardware, protect, now, park, monitor);
 		}
 
 		template<typename Clock, typename Park, typename Monitor>
@@ -278,6 +354,63 @@ namespace uwp_recovery
 	{
 		return !ahead && queued >= 65'000 ? std::max(tick, proposed) : proposed;
 	}
+
+	// A game can poll multiple read indices in lockstep without a media
+	// decoder or MIX listener. When all those writers stop simultaneously
+	// the old media path appended a fresh silent block for every empty
+	// slot. Borrow at most one short burst from *already queued* sound.
+	// Continue to consume and publish every guest index at normal cadence.
+	struct polling_gap
+	{
+		static constexpr us floor = 32'000, slots = 8;
+		unsigned ports{}, stable{}, span{};
+		us credit{}, horizon{};
+		bool covered{};
+
+		// Preserve room for the burst when an established group goes
+		// missing. Do not extend any existing deadline, even after a
+		// spurious wake. With a shallow queue keep the usual writer policy.
+		us deadline(us now, us queued, us tick, unsigned active, unsigned missing, unsigned ahead) const
+		{
+			if (active != ports || stable < slots || active != missing || ahead || credit || queued < 65'000) return 0;
+			const us reserve = floor + slots * tick + 5'000;
+			return now + (queued > reserve + 1'500 ? queued - reserve : 1'500);
+		}
+
+		// Called exactly once per commit, after reading or rechecking the
+		// guest samples. A supplied zero, partial mix, changed set of
+		// writers or movie cannot open or continue a bridge. Refill only
+		// from fully supplied audio with complete lookahead, at most 1/12
+		// of a period at a time and never more than was borrowed.
+		us commit(unsigned active, unsigned missing, unsigned sound, unsigned ahead,
+			bool pressure, us queued, us tick)
+		{
+			if (ports != active) { *this = {}; ports = active; }
+			covered = false;
+			if (!active || !(active & (active - 1)) || !tick) return 0;
+			if (missing == active && !sound && !pressure && (span || (stable >= slots && !ahead)) &&
+				span < slots && credit + tick <= slots * tick && queued >= floor + tick)
+			{
+				covered = true;
+				++span;
+				credit += tick;
+				stable = 0;
+				mixer_detail[covered_multi].fetch_add(1, std::memory_order_relaxed);
+				return 0;
+			}
+			span = 0;
+			stable = !missing && (sound & active) ? std::min(stable + 1, unsigned(slots)) : 0;
+			// The pre-gap reading can be just after a 10 ms drain while
+			// the return is just before one. Comparing those raw depths
+			// loses up to a whole callback per successive interruption.
+			if (!credit) { horizon = queued + 10'000; return 0; }
+			if (queued >= horizon) { credit = 0; return 0; }
+			if (!stable || pressure || (ahead & active) != active) return 0;
+			const auto refund = std::min({credit, tick / 12, horizon - queued});
+			credit -= refund;
+			return refund;
+		}
+	};
 
 	// Recover missed mixer time gradually, only as long as real blocks
 	// arrive and the output queue has space. Each advance still corresponds

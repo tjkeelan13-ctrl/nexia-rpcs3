@@ -1,7 +1,146 @@
 #include "uwp_recovery.h"
+#include "uwp_continuity.h"
 #include <cassert>
 int main()
 {
+	{
+		using namespace uwp_recovery;
+		mixer_wake w;
+		us now = 1'000'000, parked{}, monitored{}, promotions{}, restores{};
+		bool raised{};
+		const auto priority = [&](bool up)
+		{
+			assert(up != raised);
+			raised = up;
+			++(up ? promotions : restores);
+			return true;
+		};
+		const auto clock = [&]{ return now; };
+		const auto park = [&](us n){ assert(raised); parked += n; now += n; };
+		const auto monitor = [&](us n){ monitored += n; now += n; };
+		const auto test = [&] { return w.scheduled_wait(now + 5333, 250, true, true, priority, clock, park, monitor); };
+		w.observe(now, 13'000);
+		assert(!test() && !promotions && !parked && monitored == 5083);
+		w.observe(now, 2'000);
+		assert(!w.scheduled_wait(now + 500, 0, true, true, priority, clock, park, monitor));
+		assert(!promotions);
+		assert(!test() && promotions == 1 && restores == 1 && !raised);
+		assert(parked == 4433 && monitored == 5083 + 500 + 650);
+		// A late park never repeats the wait or leaks its priority.
+		assert(w.scheduled_wait(now + 5333, 250, true, true, priority, clock,
+			[&](us n){ park(n); now += 15'000; }, monitor) == 14'100);
+		assert(promotions == 2 && restores == 2 && !raised);
+		// A short signaled park restores before the next outer loop.
+		assert(!w.scheduled_wait(now + 5333, 250, true, true, priority, clock, [](us){}, monitor));
+		assert(promotions == 3 && restores == 3 && !raised);
+		auto denied = w;
+		assert(!denied.scheduled_wait(now + 5333, 250, true, true,
+			[](bool){ return false; }, clock, park, monitor));
+		assert(denied.priority_failed);
+		assert(!denied.scheduled_wait(now + 5333, 250, true, true, priority, clock, park, monitor));
+		assert(promotions == 3);
+		now = w.park_until;
+		assert(!test() && promotions == 3);
+		auto counts = take_mixer_detail();
+		assert(counts[priority_waits] == 3 && counts[priority_late] == 1 && counts[priority_errors] == 1);
+		assert(!take_mixer_detail()[priority_waits]);
+		assert(w.event_deadline(now, 100'000, 3, 3) == now + 61'000);
+		assert(!w.event_deadline(now, 100'000, 3, 2));
+		w.observe(now, 92'000);
+		assert(w.event_deadline(now, 135'000, 3, 3) == now + 17'000);
+		assert(w.event_deadline(now, 115'000, 3, 3) == now);
+		assert(!w.event_deadline(now + 500'000, 115'000, 3, 3));
+	}
+	{
+		using namespace uwp_recovery;
+		constexpr us tick = 5333;
+		polling_gap g;
+		// A second open port alone is not evidence of previous audio.
+		for (unsigned i = 0; i < 100; ++i) g.commit(3, 0, 0, 3, false, 87'000, tick);
+		g.commit(3, 3, 0, 0, false, 87'000, tick);
+		assert(!g.covered);
+		for (unsigned i = 0; i < 8; ++i) g.commit(3, 0, 1, 3, false, 87'000, tick);
+		assert(g.deadline(10'000, 87'000, tick, 3, 3, 0) == 17'336);
+		assert(!g.deadline(10'000, 87'000, tick, 3, 2, 0));
+		assert(!g.deadline(10'000, 64'999, tick, 3, 3, 0));
+		for (unsigned reason = 0; reason < 7; ++reason)
+		{
+			auto guarded = g;
+			guarded.commit(reason == 0 ? 1 : 3, reason == 1 ? 2 : reason == 2 ? 0 : 3,
+				reason == 6, reason == 3 ? 1 : 0, reason == 4, reason == 5 ? 37'332 : 87'000, tick);
+			assert(!guarded.covered && !guarded.credit);
+		}
+		// The read index still advances 8 times. At the observed LBP1
+		// depth no silent PCM is appended and the callback floor holds.
+		for (unsigned i = 0; i < 8; ++i)
+		{
+			g.commit(3, 3, 0, 0, false, 80'000 - i * tick, tick);
+			assert(g.covered);
+		}
+		assert(g.credit == tick * 8);
+		auto longer = g;
+		for (unsigned i = 0; i < 100; ++i)
+		{
+			longer.commit(3, 3, 0, 0, false, 87'000, tick);
+			assert(!longer.covered);
+		}
+		assert(!g.commit(3, 0, 1, 1, false, 40'000, tick));
+		assert(!g.commit(3, 0, 1, 3, true, 40'000, tick));
+		assert(!g.commit(3, 0, 0, 3, false, 40'000, tick));
+		us refunded = 0;
+		for (unsigned i = 0; i < 100; ++i)
+		{
+			const auto amount = g.commit(3, 0, 1, 3, false, 40'000 + refunded, tick);
+			assert(amount <= tick / 12 && !g.covered);
+			refunded += amount;
+		}
+		assert(refunded == 8 * tick && !g.credit);
+		assert(take_mixer_detail()[covered_multi] == 8);
+	}
+	{
+		using namespace uwp_recovery;
+		// Sweep the phase of the 480-frame device drain across successive
+		// 8-slot holes. The game publishes both successors between holes.
+		// Model only queued frames, with no additional scheduler delay.
+		for (us phase = 100; phase <= 10'000; phase += 100)
+		{
+			media_clock clock;
+			polling_gap group;
+			uwp_continuity::writer_guard guard;
+			uwp_continuity::counters stats;
+			us now = 1'000'000, last = now, callback = now + phase;
+			us samples = 90 * 48;
+			const auto depth = [&]{ return samples * 1000 / 48; };
+			const auto advance = [&](us delay)
+			{
+				now += delay;
+				while (callback <= now)
+				{
+					assert(samples >= 480);
+					samples -= 480;
+					callback += 10'000;
+				}
+				assert(depth() >= 32'000);
+			};
+			for (unsigned i = 0; i < 1500; ++i)
+			{
+				const bool empty = i % 200 >= 100 && i % 200 < 108;
+				const unsigned holes = empty ? 3 : 0, ready = empty ? 0 : 3, sound = empty ? 0 : 1;
+				assert(clock.select(now, 2, 0, 0));
+				advance(clock.period(last, 256, 48'000, depth(), 180'000, !empty, !empty));
+				while (guard.check(now, depth(), 3, holes, ready, false, true, stats, true,
+					group.deadline(now, depth(), 5333, 3, holes, ready))) advance(500);
+				clock.due -= group.commit(3, holes, sound, ready, false, depth(), 5333);
+				guard.finish(now, 3, holes, sound, stats, ready);
+				clock.finish(holes, !empty);
+				last = now;
+				assert(group.covered == empty);
+				if (!group.covered) samples += 256;
+			}
+			assert(!group.credit && depth() <= 100'000);
+			assert(take_mixer_detail()[covered_multi] == 7 * 8);
+		}
+	}
 	{
 		using namespace uwp_recovery;
 		assert(polling_period(4445, 5333, 65'000, false) == 5333);
