@@ -182,6 +182,7 @@ void XAudio2Backend::SuspendPlayback()
 	std::lock_guard lock(m_cb_mutex);
 	if (!m_source_voice || !m_playing) return;
 
+	m_timing.reset();
 	// Stop preserves the current sample cursor and all submitted slots.
 	// OnBufferEnd still owns each slot until playback actually finishes.
 	m_playing = false;
@@ -207,6 +208,7 @@ void XAudio2Backend::CloseUnlocked()
 #ifdef RPCS3_UWP
 		m_voice_suspended = false;
 		m_slots.reset();
+		m_timing.reset();
 		m_edges = {};
 #endif
 		m_source_voice = nullptr;
@@ -255,6 +257,7 @@ void XAudio2Backend::Pause()
 		m_playing = false;
 		m_last_sample.fill(0);
 #ifdef RPCS3_UWP
+		m_timing.reset();
 		m_edges = {};
 #endif
 	}
@@ -436,6 +439,8 @@ void XAudio2Backend::OnVoiceProcessingPassStart(UINT32 BytesRequired) noexcept
 	std::unique_lock lock(m_cb_mutex, std::defer_lock);
 #ifdef RPCS3_UWP
 	if (!BytesRequired || m_reset_req.observe()) return;
+	const auto entry = uwp_device_timing::now();
+	uwp_device_timing::requests.fetch_add(1, std::memory_order_relaxed);
 	if (!lock.try_lock_for(std::chrono::microseconds{50}))
 	{
 		// This may be a control transition rather than a dropout. Report
@@ -481,13 +486,16 @@ void XAudio2Backend::OnVoiceProcessingPassStart(UINT32 BytesRequired) noexcept
 		buffer.AudioBytes = BytesRequired;
 		buffer.pAudioData = data;
 		buffer.pContext = &m_slots.taken[index];
+		m_timing.sending(index, uwp_device_timing::now());
 		if (FAILED(m_source_voice->SubmitSourceBuffer(&buffer)))
 		{
+			m_timing.failed(index);
 			uwp_audio::slot_pool::release(buffer.pContext);
 			++uwp_audio::totals.rejected;
 		}
 		else
 		{
+			m_timing.sent(entry, uwp_device_timing::now(), requested, get_sampling_rate());
 			m_edges.meter = measure;
 			level.publish(uwp_continuity::totals);
 			uwp_audio::totals.output(requested, supplied, get_sampling_rate());

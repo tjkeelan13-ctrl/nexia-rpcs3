@@ -252,6 +252,29 @@ For each beta, keep a baseline for smooth play too. Match the game, workload, se
 
 When the monitor wakes late, the incident history retains its last active observation before the gap. It also preserves the highest sampled memory reading when the timestamps allow. Check the waits on both sides of the gap. A recorded wait indicates activity at that instant. A period when the monitor itself could not sample leaves the intervening work unknown.
 
+### Audio timing on the development branch
+
+The paired gameplay summary and automatic checkpoints keep the 568-column format and the existing size limit. Read the zero-based columns below **only when 220 equals `0x415501`**. Other rows keep the earlier six five-second bins at 220–243, including manual 30-second tests and their checkpoints. A checkpoint and its completed window can describe the same events.
+
+| Column | Measurement |
+| --- | --- |
+| 221–224 | Mixer slots where a previously audible port is now missing, then subsets with all started ports missing, a mixer wake at least 2 ms late, or an RSX signal pending |
+| 225–226 | Missing slots near ring wrap and under MIX queue pressure, including continued gaps |
+| 227–229 | Starts after an unsuccessful writer hold, returns on the same port at the next index after such a hold, and audible returns after exactly eight missing slots regardless of hold |
+| 230 | Longest time to a same-port audible return in µs, measured from the hold opening when applicable or the first missing commit otherwise |
+| 231–232 | Successful XAudio2 submissions and callback intervals exceeding the previous buffer's duration by over 2 ms |
+| 233–235 | Peak µs between successful callback starts, from entry through a successful submit, and from the submit call to OnBufferStart |
+| 236 | SubmitSourceBuffer failures |
+| 237–238 | Frame intervals with audio evidence and the subset over 50 ms |
+| 239–241 | First frame observing game signal, accepted output, and at least 1 ms of nonquiet output respectively. Times are rounded up to ms from the start of each window. Zero means unobserved |
+| 242–243 | End offset in ms and flag mask of the highest-priority interval. See `uwp_audio_observations::flag` |
+
+An onset counts once per slot, even if multiple ports stop together. Eight 256-sample slots at 48 kHz span about 43 ms of game audio. Hold time, scheduling and buffering can change wall-clock timing. A stop, restart or supplied silent slot ends an episode without crediting a return. A return may fall in a later window.
+
+The local RPCS3 log includes one `Audio timing v1` summary and up to eight `Audio interval v1` entries per completed window, covering the first, highest-priority and six most recent distinct intervals. The monitor also writes `Audio frame gap v1` deltas on its existing stall and recovery schedule, even if the game has stopped presenting frames. Compare requests, accepted duration, missing duration, quiet duration and guest activity over each interval. Logs use counts and timestamps only. The detailed lines stay on the console.
+
+Quiet output may be intentional, and music can mask missing dialogue. An idle flag requires 100 ms of mixer activity without accepted output. The quiet flag requires game signal during 100 ms of quiet output, extended to 500 ms before the first nonquiet output in each window to allow for initial buffering. A late callback may have queued audio in reserve. OnBufferStart measures voice processing, which precedes physical playback. Independently sampled counters can land on adjacent frames. Timing overlap alone cannot establish a cause.
+
 ## Branches
 
 - `main` is the base for console-tested changes.

@@ -2971,6 +2971,8 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 			if (uwp_diagnostics::paired())
 			{
 				constexpr auto order = std::memory_order_relaxed;
+				counts.writer_detail = uwp_writer_timing::take();
+				counts.device_detail = uwp_device_timing::take();
 				counts.loading = {uwp_diagnostics::millis(),
 					uwp_work::scene_ready_us.exchange(0, order), uwp_work::scene_promotions.load(order),
 					uwp_work::pair_conflicts.load(order), uwp_work::pair_duplicates.load(order),

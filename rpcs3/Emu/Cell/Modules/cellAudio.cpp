@@ -24,6 +24,7 @@
 #include "uwp/app/uwp_guest_trace.h"
 #include "uwp/app/uwp_recovery.h"
 #include "uwp/app/uwp_queue_trace.h"
+#include "uwp/app/uwp_writer_timing.h"
 #endif
 #include "util/video_provider.h"
 
@@ -1141,6 +1142,8 @@ void cell_audio_thread::operator()()
 	uwp_recovery::block_clock mixer_clock;
 	uwp_recovery::media_clock media;
 	uwp_continuity::writer_guard writers;
+	static_assert(AUDIO_PORT_COUNT == uwp_writer_timing::tracker::ports);
+	uwp_writer_timing::tracker writer_timing;
 	uwp_audio::partial_write_guard partial_write;
 	uwp_audio::output_admission output_gate;
 	uwp_audio::mix_comparison repeats;
@@ -1155,20 +1158,27 @@ void cell_audio_thread::operator()()
 		repeats.observe(audible_mix, cfg.audio_buffer_length, missing ? 0 : m_uwp_started_mask, uwp_audio::totals);
 		if (m_uwp_polling) uwp_pacing::record(uwp_pacing::poll_blocks);
 		if (writers.held && writers.short_probe) uwp_pacing::record(uwp_pacing::short_holds);
+		const bool pending = missing && uwp_pacing::signal_pending();
 		if (missing && !sound)
 		{
 			uwp_pacing::record(uwp_pacing::starved);
-			if (uwp_pacing::signal_pending()) uwp_pacing::record(uwp_pacing::starved_wait);
+			if (pending) uwp_pacing::record(uwp_pacing::starved_wait);
 		}
 		if (!missing && !sound) uwp_pacing::record(uwp_pacing::quiet_writes);
 		if (sound & previous_missing) uwp_pacing::record(uwp_pacing::late_releases);
 		previous_missing = missing;
 		if (!missing && uwp_pacing::demand_driven(uwp_pacing::session_assist.load(std::memory_order_relaxed)))
 			uwp_pacing::update_audio(0, false);
-		uwp_continuity::local_ports.push(m_uwp_started_mask, missing, sound, std::exchange(restarted, 0u));
+		const auto starts = std::exchange(restarted, 0u);
+		uwp_continuity::local_ports.push(m_uwp_started_mask, missing, sound, starts);
 		// Use the actual commit time for host recovery bookkeeping.
 		// The guest block timestamp remains unchanged.
-		writers.finish(get_system_time(), m_uwp_open_mask, missing, sound, uwp_continuity::totals, m_uwp_ahead);
+		const auto held = writers.held ? writers.watched : 0u;
+		const auto opened = writers.opened;
+		const auto commit_time = get_system_time();
+		writers.finish(commit_time, m_uwp_open_mask, missing, sound, uwp_continuity::totals, m_uwp_ahead);
+		writer_timing.commit(commit_time, m_uwp_started_mask, starts, missing, sound,
+			held, opened, m_uwp_near_wrap, m_uwp_queue_pressure != 0, pending);
 	};
 	atomic_t<u32, 128> idle_line{0};
 	const bool timed_idle = utils::has_um_wait();
@@ -1182,6 +1192,7 @@ void cell_audio_thread::operator()()
 		if (slip >= 2'000)
 		{
 			wake.observe(get_system_time(), slip);
+			writer_timing.delayed = true;
 			++uwp_audio::totals.late_wakes;
 			if (slip >= 10'000) ++uwp_audio::totals.very_late_wakes;
 			uwp_audio::totals.wake_loss.fetch_add(static_cast<u32>(std::min<u64>(slip, 60'000'000)), std::memory_order_relaxed);
@@ -1344,6 +1355,7 @@ void cell_audio_thread::operator()()
 					mixer_clock = {};
 					media = {};
 					writers = {};
+					writer_timing.reset();
 					partial_write = {};
 					output_gate = {};
 					repeats.reset();
@@ -1620,6 +1632,7 @@ void cell_audio_thread::operator()()
 				blanks = {};
 				mixer_clock = {};
 				writers = {};
+				writer_timing.reset();
 				partial_write = {};
 				repeats.reset();
 				previous_missing = 0;

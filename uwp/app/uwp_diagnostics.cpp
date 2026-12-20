@@ -427,18 +427,48 @@ namespace uwp_diagnostics
 			return true;
 		}
 
+		// No logging on the mixer, callback or present thread. Keep the
+		// detailed intervals local. Only the existing numeric report goes
+		// to the inbox, through the normal paired reporting path.
+		void log_audio(const uwp_audio_observations::timeline& a, const uwp_gameplay::row& row)
+		{
+			const auto& w = a.writer;
+			const auto& d = a.device;
+			incident_log.always()("Audio timing v1 end_ms=%u window_ms=%u frames=%u intervals=%u slow=%u io=%u gfx=%u sync=%u "
+				"first_source_ms=%u first_submit_ms=%u first_output_ms=%u lost=%u all=%u late=%u pending=%u wrap=%u pressure=%u "
+				"failed_hold=%u next=%u eight=%u return_us=%u submits=%u late_calls=%u interval_us=%u callback_us=%u queue_start_us=%u rejected=%u",
+				row[257], row[0], a.frames, a.count, a.slow, a.with_io, a.with_gfx, a.with_sync,
+				a.first_source_ms, a.first_submit_ms, a.first_output_ms, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9],
+				d[0], d[1], d[2], d[3], d[4], d[5]);
+			a.visit([](const uwp_audio_observations::incident& e)
+			{
+				incident_log.always()("Audio interval v1 at_ms=%u frame=%u us=%u previous_us=%u flags=%u empty=%u partial=%u inserted=%u "
+					"mixed=%u primary=%u other=%u lost=%u wake_us=%u hold_us=%u recovered=%u next=%u eight=%u return_us=%u wrap=%u "
+					"blocked=%u mix_wait_us=%u vblank_us=%u demand_us=%u short_us=%u quiet_us=%u submits=%u late_calls=%u "
+					"interval_us=%u callback_us=%u queue_start_us=%u queue_avg_us=%u queue_samples=%u gap_loops=%u media=%u "
+					"pcm_taken=%u pcm_empty=%u pcm_errors=%u pictures=%u sync_us=%u read_us=%u skipped=%u shaders=%u spu=%u texture_us=%u",
+					e.at_ms, e.frame, e.frame_us, e.previous_us, e.flags, e.empty, e.partial, e.injected,
+					e.mixed, e.primary, e.other, e.entry_count, e.wake_us, e.hold_us, e.recovered, e.next_index, e.gap_returns, e.peak_return_us, e.wraps,
+					e.blocked, e.mix_wait_us, e.vblank_us, e.demand_us, e.shortage_us, e.quiet_us, e.submissions, e.late_calls,
+					e.callback_interval_us, e.callback_us, e.start_us, e.queue_us, e.queue_samples, e.loop_count, e.media_ticks,
+					e.pcm_taken, e.pcm_empty, e.pcm_errors, e.pictures, e.sync_us, e.read_us, e.skipped, e.queued_shaders, e.active_spu, e.texture_us);
+			});
+		}
+
 		// Caller holds queue_mutex. The last window must reach the disk
 		// queue before a clean exit clears its checkpoint.
 		void queue_gameplay_locked(progress memory)
 		{
 			if (!enabled) return;
 			number context = 0;
-			auto pending = uwp_gameplay::reports.take(&context);
+			uwp_audio_observations::timeline audio{};
+			auto pending = uwp_gameplay::reports.take(&context, &audio);
 			if (!pending) return;
 			(*pending)[7] = memory.used_mib;
 			(*pending)[8] = memory.limit_mib;
 			if (save_gameplay_locked(encode_gameplay(random_id(), RPCS3_XBOX_VERSION, *pending, context)))
 				fs::remove_file(folder + "active-gameplay.txt");
+			log_audio(audio, *pending);
 		}
 
 		void queue_gameplay(progress memory)
@@ -799,6 +829,7 @@ namespace uwp_diagnostics
 			number seen = 0, base = 0, built = 0, loaded = 0, last_write = 0, last_gameplay = 0;
 			bool tracking = false, held = false;
 			poll_activity baseline{};
+			uwp_audio_observations::gap_sample audio_base{};
 			site_sample sites{};
 			auto start = clock_type::now();
 			detector d;
@@ -897,9 +928,22 @@ namespace uwp_diagnostics
 					startup_snapshot();
 					// A confirmed Quit can itself stall while the emulator is
 					// paused. Continue sampling that transition, never suspension.
+					const auto prior = reports.w.start;
 					const auto row = reports.tick(current, base + current.frame - reports.frame_base,
 						suspended || ((hold || held) && !quitting), flags.load());
-					if (!row.empty()) save_automatic(uwp_trace_upload::format::gap_v1, row);
+					if (!row.empty())
+					{
+						const auto now = uwp_audio_observations::gap_sample::read();
+						const auto a = now.since(audio_base);
+						audio_base = now;
+						save_automatic(uwp_trace_upload::format::gap_v1, row);
+						incident_log.always()("Audio frame gap v1 episode=%u interval_ms=%u requests=%u demand_us=%u short_us=%u "
+							"quiet_us=%u mixed=%u empty=%u partial=%u primary=%u other=%u inserted=%u full=%u late=%u pcm=%u rejected=%u",
+							reports.episode, uwp_audio_observations::change(reports.w.start, prior), a.requests,
+							static_cast<number>(a.demand), static_cast<number>(a.missing), a.quiet, a.mixed, a.empty,
+							a.partial, a.primary, a.other, a.inserted, a.full, a.late, a.pcm, a.failed);
+					}
+					else if (first || reports.w.start != prior) audio_base = uwp_audio_observations::gap_sample::read();
 				}
 				const bool changed = held != hold;
 				held = hold;

@@ -9,6 +9,173 @@
 int main()
 {
 	{
+		uwp_writer_timing::tracker writer;
+		using uwp_writer_timing::take;
+		using readings = uwp_writer_timing::sample;
+		take();
+		// A missing start alone does not interrupt audio. A later gap
+		// in both voices counts once, even across a sampling boundary.
+		writer.commit(1, 3, 3, 3, 0, 0, 0, false, false, false);
+		writer.commit(2, 3, 0, 0, 3, 0, 0, false, false, false);
+		writer.delayed = true;
+		writer.commit(25'000, 3, 0, 3, 0, 1, 1'000, false, false, true);
+		assert((take() == readings{1,1,1,1,0,0,1,0,0,0}));
+		for (unsigned i = 1; i < 8; ++i)
+			writer.commit(25'000 + i * 5'333, 3, 0, 3, 0, 0, 0, true, i < 3, false);
+		writer.commit(67'666, 3, 0, 0, 3, 0, 0, false, false, false);
+		assert((take() == readings{0,0,0,0,7,2,0,0,1,66'666}));
+		// A silent supplied slot on the original port ends its gap
+		// even when another port produces sound on the next index.
+		writer.commit(80'000, 3, 0, 1, 2, 1, 70'000, false, true, false);
+		writer.commit(85'000, 3, 0, 0, 2, 0, 0, false, false, false);
+		writer.commit(90'000, 3, 0, 0, 3, 0, 0, false, false, false);
+		assert((take() == readings{1,0,0,0,0,1,1,0,0,0}));
+		writer.commit(120'000, 3, 0, 1, 2, 1, 96'000, false, false, false);
+		writer.commit(125'000, 3, 0, 0, 1, 0, 0, false, false, false);
+		assert((take() == readings{1,0,0,0,0,0,1,1,0,29'000}));
+		writer.commit(130'000, 1, 0, 1, 0, 1, 128'000, false, false, false);
+		writer.commit(140'000, 1, 1, 0, 1, 0, 0, false, false, false);
+		assert((take() == readings{1,1,0,0,0,0,1,0,0,0}));
+		writer.reset();
+		writer.commit(141'000, 1, 0, 1, 0, 0, 0, false, false, false);
+		assert(take() == readings{});
+	}
+	{
+		using namespace uwp_device_timing;
+		std::array<std::atomic<bool>, 4> slots{};
+		voice<4> v;
+		v.sent(100, 112, 480, 48000);
+		v.sending(0, 500);
+		v.started(&slots[0], slots, 1200);
+		v.started(&slots[0], slots, 3500);
+		v.sent(12100, 12128, 240, 48000);
+		v.sent(19101, 19120, 220, 44100);
+		v.sending(2, 19120);
+		v.failed(2);
+		v.started(&slots[2], slots, 1000000);
+		assert((take() == sample{3,1,12000,28,700,1}));
+		assert(take() == sample{});
+		v.sending(0, 50'000);
+		v.reset();
+		v.started(&slots[0], slots, 15'000'000);
+		v.sent(1010000, 1010005, 480, 48000);
+		assert((take() == sample{1,0,0,5,0,0}));
+	}
+	{
+		using namespace uwp_gameplay;
+		namespace obs = uwp_audio_observations;
+		collector c;
+		c.begin(42, 1000);
+		counters v{};
+		v.rsx.graphics.scale = 100;
+		v.writer_detail[0] = 99; // discard the pre-session baseline
+		c.frame(0, 0, 0, v, 720);
+		v.writer_detail = {1,1,0,1,1,1,1,0,0,0};
+		v.device_detail = {8,1,12010,50,2000,0};
+		v.requested = 80'000;
+		v.sound[uwp_continuity::device_quiet_us] = 80'000;
+		v.empty = 8;
+		v.events = {1,1,75'000,1,1,70'000};
+		v.rsx.detail.semaphore = 20'000;
+		v.rsx.detail.longest_read = 21'000;
+		v.pipelines = 2;
+		v.loading.now = 1080;
+		c.frame(80'000, 0, 0, v, 720);
+		v.writer_detail = {0,0,0,0,0,0,0,0,1,67'000};
+		v.device_detail = {4,0,10'000,90,1600,0};
+		v.events = {};
+		v.rsx.detail.longest_read = 0;
+		v.requested += 40'000;
+		v.mixed = 7;
+		v.primary_sound = 7;
+		v.loading.now = 1120;
+		c.frame(40'000, 0, 0, v, 720);
+		const auto checkpoint = c.checkpoint(nullptr, true).value();
+		assert(c.checkpoint(nullptr, true).value() == checkpoint);
+		assert(checkpoint[220] == obs::timeline::schema && checkpoint[221] == 1 && checkpoint[229] == 1 && checkpoint[230] == 67'000);
+		assert(checkpoint[231] == 12 && checkpoint[232] == 1 && checkpoint[233] == 12010 && checkpoint[234] == 90 && checkpoint[235] == 2000);
+		assert(checkpoint[237] == 2 && checkpoint[238] == 1 && checkpoint[239] == 120 && checkpoint[240] == 80 && checkpoint[241] == 120);
+		const auto flags = obs::mix_wait | obs::vblank_wait | obs::audible_lost | obs::sync | obs::graphics | obs::read_slow;
+		assert(checkpoint[242] == 80 && (checkpoint[243] & flags) == flags);
+		assert(uwp_diagnostics::valid(uwp_diagnostics::encode_gameplay(std::string(32, 'a'), "1.4.0.9", checkpoint)));
+		c.boundary(true);
+		obs::timeline t{};
+		assert(c.take(nullptr, &t).value() == checkpoint && !c.take());
+		assert(t.with_sync == 1 && t.with_io == 1 && t.with_gfx == 1);
+		assert((t.last[1].flags & obs::returned) && t.last[1].previous_us == 80'000);
+		assert(t.last[1].gap_returns == 1 && t.last[1].peak_return_us == 67'000);
+
+		// Preserve the manual five-second bins on both checkpoints and completion.
+		c.begin();
+		c.start_test();
+		v = {};
+		c.frame(0, 0, 0, v, 720);
+		for (unsigned i = 1; i <= 600; ++i)
+		{
+			++v.empty;
+			c.frame(50'000, 0, 0, v, 720);
+			if (i == 100) assert(c.checkpoint().value()[220] == 100);
+		}
+		const auto trial = c.take().value();
+		assert(trial[29] == 5 && trial[220] == 100 && trial[240] == 100);
+	}
+	{
+		using namespace uwp_gameplay;
+		namespace obs = uwp_audio_observations;
+		counters prev{}, now{};
+		obs::timeline t{};
+		now.sound[uwp_continuity::device_quiet_us] = 120'000;
+		now.requested = 120'000;
+		t.add(120'000, 120'000, prev, now);
+		assert(t.count == 0 && !t.first_output_ms);
+		prev = now;
+		now.primary_sound = 20;
+		now.mixed = 20;
+		now.requested += 110'000;
+		now.sound[uwp_continuity::device_quiet_us] += 110'000;
+		t.add(230'000, 110'000, prev, now);
+		assert(t.count == 0); // normal startup reserve can still be silent
+		prev = now;
+		now.primary_sound += 75;
+		now.mixed += 75;
+		now.requested += 400'000;
+		now.sound[uwp_continuity::device_quiet_us] += 400'000;
+		t.add(630'000, 400'000, prev, now);
+		assert(t.first.flags & obs::output_quiet);
+		prev = now;
+		now.mixed += 25;
+		t.add(755'000, 125'000, prev, now);
+		assert(t.last[1].flags & obs::output_idle);
+		prev = now;
+		now.requested += 30'000;
+		t.add(785'000, 30'000, prev, now);
+		prev = now;
+		now.primary_sound += 20;
+		now.requested += 100'000;
+		now.sound[uwp_continuity::device_quiet_us] += 100'000;
+		t.add(885'000, 100'000, prev, now);
+		assert(t.count == 3 && (t.last[2].flags & obs::output_quiet));
+		t = {};
+		for (unsigned i = 1; i <= 17; ++i)
+		{
+			prev = now;
+			++now.empty;
+			if (i == 3) now.missing += 2400;
+			t.add(i * 400, 400, prev, now);
+		}
+		std::array<unsigned,8> frames{};
+		unsigned seen = 0;
+		t.visit([&](const obs::incident& e) { assert(seen < frames.size()); frames[seen++] = e.frame; });
+		assert((frames == std::array<unsigned,8>{1,3,12,13,14,15,16,17}));
+		auto a = obs::gap_sample::read(), b = a;
+		b.requests += 21;
+		b.demand += 210'000;
+		b.full += 37;
+		b.inserted += 40;
+		const auto d = b.since(a);
+		assert(d.requests == 21 && d.demand == 210'000 && d.full == 37 && d.inserted == 40 && !d.missing);
+	}
+	{
 		using namespace uwp_gameplay;
 		uwp_queue_trace::pending q{};
 		{

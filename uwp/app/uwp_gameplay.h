@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_audio.h"
+#include "uwp_audio_observations.h"
 #include "uwp_diagnostics.h"
 #include "uwp_graphics.h"
 #include "uwp_graphics_report.h"
@@ -22,7 +23,7 @@ namespace uwp_gameplay
 	inline constexpr unsigned scheduling = series + 6 * 4;
 	inline constexpr unsigned scene = scheduling + uwp_pacing::measure_count;
 	using row = std::array<word, scene + 312>;
-	static_assert(scheduling == 244 && scene == 256 && row{}.size() == 568);
+	static_assert(series == 220 && scheduling == 244 && scene == 256 && row{}.size() == 568);
 	inline constexpr unsigned compatible_width = 365;
 	static_assert(11 * compatible_width + 80 <= 4096); // Guaranteed fallback even with all uint32 at maximum width.
 
@@ -79,6 +80,8 @@ namespace uwp_gameplay
 		uwp_queue_trace::sample events{};
 		uwp_loading_probe::sample loading_waits{};
 		std::array<word, 9> audio_health{};
+		uwp_writer_timing::sample writer_detail{};
+		uwp_device_timing::sample device_detail{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -149,6 +152,7 @@ namespace uwp_gameplay
 		word streak{};
 		wide incomplete_us{};
 		bool supplied_quiet{};
+		uwp_audio_observations::timeline audio{};
 		uwp_queue_trace::sample events{};
 		uwp_loading_probe::sample loading_waits{};
 		std::array<word, 9> audio_health{};
@@ -519,6 +523,7 @@ namespace uwp_gameplay
 			// The monitor may serialize this window after the next boot.
 			data[523] = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
 			time += us;
+			audio.add(time, us, prev, now);
 			measure_progress(prev, now);
 			sample_scene(us, prev, now);
 			sample_audio(us, prev, now);
@@ -810,6 +815,7 @@ namespace uwp_gameplay
 		window current{};
 		counters previous{};
 		std::optional<row> ready;
+		uwp_audio_observations::timeline ready_audio{};
 		row last_complete{};
 		word ready_context{}, session{};
 		wide boot_ms{};
@@ -820,6 +826,8 @@ namespace uwp_gameplay
 			// A clean stop right after a pause may cover just a handful of frames.
 			if (current.time < (reason == 4 ? 1'000u : 5'000'000u) || current.data[1] < (reason == 4 ? 1u : 2u)) return;
 			ready = current.summarize(reason);
+			ready_audio = current.audio;
+			if (!testing) ready_audio.automatic(*ready);
 			uwp_rsx::check_input_progress(*ready, last_complete);
 			last_complete = *ready;
 			// A new boot can clear the flags before the uploader takes this window.
@@ -833,6 +841,8 @@ namespace uwp_gameplay
 		{
 			std::lock_guard guard(lock);
 			uwp_queue_trace::take();
+			uwp_writer_timing::take();
+			uwp_device_timing::take();
 			session = id;
 			boot_ms = now_ms;
 			last_complete = {};
@@ -883,6 +893,7 @@ namespace uwp_gameplay
 			std::lock_guard guard(lock);
 			if (end || current.time >= 30'000'000) finish(end ? 4 : 3);
 			current.supplied_quiet = false;
+			current.audio.idle_us = current.audio.quiet_us = current.audio.prior_us = 0;
 			started = false;
 		}
 
@@ -908,15 +919,17 @@ namespace uwp_gameplay
 			if (current.time < (allow_short ? 1'000u : 5'000'000u) || current.data[1] < (allow_short ? 1u : 2u)) return {};
 			if (context) *context = uwp_diagnostics::flags.load() & uwp_diagnostics::certificate_mask;
 			auto snapshot = current.summarize(4);
+			if (!testing) current.audio.automatic(snapshot);
 			uwp_rsx::check_input_progress(snapshot, last_complete);
 			return snapshot;
 		}
 
-		std::optional<row> take(word* context = nullptr)
+		std::optional<row> take(word* context = nullptr, uwp_audio_observations::timeline* audio = nullptr)
 		{
 			std::lock_guard guard(lock);
 			auto out = ready;
 			if (context) *context = out ? ready_context : 0;
+			if (audio && out) *audio = ready_audio;
 			ready.reset();
 			return out;
 		}

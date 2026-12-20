@@ -3,6 +3,9 @@
 // float path. Stub only the surrounding audio device and optional services.
 #include "Utilities/simple_ringbuf.h"
 #include "uwp/app/uwp_audio.h"
+#if __has_include("uwp/app/uwp_device_timing.h")
+#include "uwp/app/uwp_device_timing.h"
+#endif
 #include "uwp/app/uwp_recovery.h"
 #include <cassert>
 #include <functional>
@@ -172,6 +175,9 @@ struct XAudio2Backend
 	FakeVoice voice;
 	FakeVoice *m_source_voice = &voice;
 	uwp_audio::slot_pool m_slots;
+#if __has_include("uwp/app/uwp_device_timing.h")
+	uwp_device_timing::voice<uwp_audio::slot_pool::count> m_timing;
+#endif
 	uwp_audio::edges m_edges;
 	std::timed_mutex m_cb_mutex;
 	struct
