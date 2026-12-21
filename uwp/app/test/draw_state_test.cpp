@@ -895,6 +895,116 @@ static void test_mixed_clause()
 	}
 }
 
+static void test_streaming_geometry()
+{
+	using scheduler = uwp_graphics::scheduler;
+	using action = scheduler::clause_action;
+	using type = scheduler::upload_type;
+	using uwp_draw::geometry_batch;
+	scheduler s;
+	s.observe_submission(1000, 0);
+	const auto complete = [](scheduler& x, unsigned elapsed, unsigned idle, unsigned draws = 9600)
+	{
+		x.current.draws = x.current.geometry_draws = draws;
+		x.observe_submission(x.previous_submit + elapsed, x.previous_idle + idle);
+		x.next_frame(true, false);
+	};
+	const auto check = [](scheduler x, unsigned n, bool open = true, unsigned recording = 17)
+	{
+		geometry_batch batch;
+		batch.recording = recording;
+		batch.draws = n;
+		batch.units = n * 128u;
+		x.pending = x.current.draws = x.current.geometry_draws = n;
+		return x.after_clause(batch, 17, [open] { return open; });
+	};
+	complete(s, 37'000, 900);
+	assert(check(s, 2048) == action::none);
+	complete(s, 34'000, 0);
+	assert(!s.active() && !s.remaining && !s.busy_frames);
+	assert(check(s, 2047) == action::none);
+	assert(check(s, 2048) == action::pressure);
+	assert(check(s, 2048, false) == action::none);
+	assert(check(s, 2048, true, 16) == action::none);
+	assert(check(s, 8192) == action::dense);
+	auto second = s;
+	second.current.dense_splits = 1;
+	assert(check(second, 3199) == action::none);
+	assert(check(second, 3200) == action::none);
+	// Leave the second slot for a burst in the latter part of the pass.
+	geometry_batch next{};
+	next.recording = 17;
+	next.draws = 4500;
+	next.units = 700000;
+	second.pending = next.draws;
+	second.current.geometry_draws = second.current.draws = 6000;
+	const auto select = [&] { return second.after_clause(next, 17, [] { return true; }); };
+	assert(select() == action::none);
+	second.uploaded(17, 636864, type::plain);
+	assert(select() == action::lead);
+	second.submitted();
+	second.pending = next.draws;
+	second.current.geometry_draws = second.current.draws = 8192;
+	assert(select() == action::pressure);
+	second.current.dense_splits = 2;
+	assert(check(second, 8192) == action::none);
+	for (auto elapsed : {33'999u, 125'001u})
+	{
+		auto other = s;
+		complete(other, elapsed, 0);
+		assert(!other.dense_pressure && check(other, 2048) == action::none);
+	}
+	auto other = s;
+	complete(other, 36'000, 3'600);
+	assert(!other.dense_pressure);
+	other = s;
+	complete(other, 36'000, 0, 8191);
+	assert(!other.dense_pressure);
+	other = s;
+	other.observe_submission(s.previous_submit + 35'000, 0);
+	assert(!other.dense_pressure);
+	other = s;
+	other.next_frame(false, true);
+	assert(!other.dense_pressure && !other.dense_frames);
+
+	// First upload after sustained geometry, before a stream history
+	// exists. A reused recording ID alone cannot authorize a split.
+	s.uploaded(17, (512u << 10) - 1, type::plain);
+	assert(check(s, 256) == action::none);
+	s.uploaded(17, 1, type::plain);
+	assert(check(s, 255) == action::none);
+	assert(check(s, 256) == action::lead && check(s, 256, false) == action::lead);
+	assert(check(s, 256, true, 18) == action::none);
+	s.uploaded(18, 3'618'760, type::swap);
+	assert(check(s, 256) == action::none);
+	s.uploaded(17, 3'618'760, type::swap);
+	assert(check(s, 256) == action::lead && !s.upload_ready(true));
+	assert(!s.current.batches && !s.current.dense_splits);
+	s.current.stream_leads = 1;
+	assert(check(s, 256) == action::none);
+	s.next_frame(true, false);
+	assert(!s.current.stream_leads && !s.upload_bytes);
+
+	// Texture-heavy short passes never need 4096 geometry draws.
+	s = {};
+	s.current.texture_us = 22'000;
+	s.current.host_upload_bytes = 11'059'200;
+	complete(s, 54'000, 21'000, 330);
+	s.uploaded(17, 3'686'400, type::swap);
+	s.current.texture_bind_us = 7'999;
+	assert(check(s, 96) == action::none);
+	s.current.texture_bind_us++;
+	assert(check(s, 95) == action::none && check(s, 96) == action::lead);
+	s.current.dense_splits = 2;
+	assert(check(s, 96) == action::none);
+	s.current.dense_splits = 0;
+	s.current.texture_bind_us = 0;
+	s.costly_frames = 2;
+	assert(check(s, 96) == action::lead && check(s, 96, false) == action::upload);
+	s.submitted();
+	assert(check(s, 256) == action::none);
+}
+
 int main()
 {
 	{
@@ -922,6 +1032,7 @@ int main()
 	test_expansion<std::uint32_t>();
 	test_geometry();
 	test_mixed_clause();
+	test_streaming_geometry();
 	test_boundaries();
 	test_values();
 	test_reloads();

@@ -230,6 +230,19 @@
                   <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="16">Resume game</TextBlock>
                 </Grid>
               </Button>
+              <Button x:Name="PauseSavedData" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE74E;" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Center"/>
+                  <StackPanel Grid.Column="1">
+                    <TextBlock VerticalAlignment="Center" FontSize="16">Saved Data Utility (PS3)</TextBlock>
+                    <TextBlock x:Name="PauseSavedDataDetail" FontSize="13" Opacity="0.84" TextWrapping="Wrap" Text="Save now, load a state or back up game saves"/>
+                  </StackPanel>
+                </Grid>
+              </Button>
               <Button x:Name="PauseProfiles" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
                 <Grid>
                   <Grid.ColumnDefinitions>
@@ -300,28 +313,6 @@
                   <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="16">Take a screenshot</TextBlock>
                 </Grid>
               </Button>
-              <Button x:Name="PauseSaveState" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
-                <Grid>
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE74E;" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Center"/>
-                  <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="16">Save state</TextBlock>
-                </Grid>
-              </Button>
-              <Button x:Name="PauseLoadState" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
-                <Grid>
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE81C;" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Center"/>
-                  <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="16">Load a save state</TextBlock>
-                </Grid>
-              </Button>
               <Button x:Name="PauseSettings" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
                 <Grid>
                   <Grid.ColumnDefinitions>
@@ -343,6 +334,43 @@
                   </Grid.ColumnDefinitions>
                   <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE71A;" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Center"/>
                   <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="16">Stop game</TextBlock>
+                </Grid>
+              </Button>
+            </StackPanel>
+            <StackPanel x:Name="PauseSaves" Visibility="Collapsed">
+              <Button x:Name="PauseSaveState" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                  </Grid.ColumnDefinitions>
+                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE74E;" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="16">Save game now (Save State)</TextBlock>
+                </Grid>
+              </Button>
+              <Button x:Name="PauseLoadState" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                  </Grid.ColumnDefinitions>
+                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE81C;" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="16">Load a save state</TextBlock>
+                </Grid>
+              </Button>
+              <Button x:Name="PauseBackup" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Margin="0,0,0,6" Padding="14,12,14,12">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8B7;" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Center"/>
+                  <StackPanel Grid.Column="1">
+                    <TextBlock VerticalAlignment="Center" FontSize="16">Back up PS3 save data</TextBlock>
+                    <TextBlock x:Name="PauseBackupDetail" FontSize="13" Opacity="0.84" TextWrapping="Wrap" Text="Copy the last progress saved by the game."/>
+                  </StackPanel>
                 </Grid>
               </Button>
             </StackPanel>

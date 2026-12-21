@@ -6,6 +6,114 @@ int main()
 	{
 		using namespace uwp_recovery;
 		auto& detail = uwp_protected_park::audio_detail;
+		assert(detail.recovery16(true) == 0);
+		constexpr us tick = 5333;
+		group_guard g;
+		for (unsigned i = 0; i < 7; ++i)
+			g.finish(3, 0, 1, false, false);
+		assert(!g.limit(1000, 60'000, tick, 3, 3, false, false, 0));
+		g.finish(3, 0, 1, false, false);
+		assert(g.protect(3, 42'666) && !g.protect(3, 65'000) && !g.protect(7, 23'000));
+		// Do not shrink partial writer holds, decoder time, or a hold
+		// for an unrelated port. Preserve any earlier producer deadline.
+		assert(g.limit(1000, 60'000, tick, 3, 1, false, false, 9000) == 9000);
+		assert(!g.limit(1000, 60'000, tick, 7, 7, false, false, 0));
+		assert(!g.limit(1000, 60'000, tick, 3, 3, true, false, 0));
+		assert(!g.limit(1000, 60'000, tick, 3, 3, false, true, 0));
+		assert(g.limit(1000, 60'000, tick, 3, 3, false, false, 2500) == 2500);
+		assert(g.limit(1000, 60'000, tick, 3, 3, false, false, 0) == 1000 + tick);
+		assert(g.limit(3000, 60'000, tick, 3, 3, false, false, 0) == 1000 + tick);
+		assert(g.limit(3000, 33'000, tick, 3, 3, false, false, 3500) == 3500);
+		assert(g.finish(3, 0, 1, false, true));
+		assert(detail.recovery16(false) == 257);
+		assert(g.limit(2000, 100'000, tick, 3, 3, false, false, 0) == 2000 + tick * 2);
+		assert(g.finish(3, 3, 0, false, true));
+		for (unsigned i = 1; i < 16; ++i)
+		{
+			assert(g.protect(3, 42'666));
+			g.finish(3, 3, 0, false, false);
+		}
+		assert(!g.protect(3, 42'666));
+		assert(detail.recovery16(true) == 258 && !detail.recovery16(false));
+		detail.single_probes = 300;
+		detail.single_rescues = 27;
+		detail.group_probes = 999;
+		detail.group_rescues = 11;
+		assert(detail.recovery16(true) == 0x1bff0bffu);
+	}
+	{
+		// Sweep the 10 ms host callback phase with a whole-group miss.
+		// Compare identical eight-slot holes, including the old hold time,
+		// near the observed polling depth and with a deeper MIX queue.
+		using namespace uwp_recovery;
+		constexpr us tick = 5333;
+		for (bool events : {false, true})
+		for (us phase = 100; phase <= 10'000; phase += 100)
+		for (bool capped : {false, true})
+		{
+			uwp_continuity::writer_guard writers;
+			uwp_continuity::counters stats;
+			polling_gap poll;
+			event_gap event;
+			group_guard group;
+			us now = 1'000'000, callback = now + phase;
+			us samples = (events ? 108 : 62) * 48;
+			const auto depth = [&]{ return samples * 1000 / 48; };
+			const auto advance = [&](us elapsed)
+			{
+				now += elapsed;
+				while (callback <= now)
+				{
+					assert(samples >= 480);
+					samples -= 480;
+					callback += 10'000;
+				}
+			};
+			for (unsigned i = 0; i < 16; ++i)
+			{
+				group.finish(3, 0, 1, events, false);
+				writers.finish(now, 3, 0, 1, stats, 3);
+				if (events) event.commit(3, 0, 1, 3, false, false, depth(), tick, 0);
+				else poll.commit(3, 0, 1, 3, false, depth(), tick);
+			}
+			const auto start = now;
+			unsigned covered = 0;
+			for (unsigned i = 0; i < 8; ++i)
+			{
+				for (;;)
+				{
+					us until = events ? 0 : poll.deadline(now, depth(), tick, 3, 3, 0);
+					if (capped) until = group.limit(now, depth(), tick, 3, 3, events, i != 0, until);
+					if (!writers.check(now, depth(), 3, 3, 0, i != 0, false, stats, !events, until)) break;
+					advance((std::min)(writers.until - now, us{500}));
+				}
+				if (!i && capped) assert(now - start <= 2 * tick);
+				const bool held = group.finish(3, 3, 0, events, writers.held);
+				if (events)
+					event.commit(3, 3, 0, 0, false, i != 0, depth(), tick, 0, 100'000, capped && (held || event.span));
+				else poll.commit(3, 3, 0, 0, false, depth(), tick, i != 0);
+				if (poll.covered || event.covered)
+				{
+					assert(depth() >= 32'000 + tick);
+					++covered;
+				}
+				else samples += 256;
+				writers.finish(now, 3, 3, 0, stats);
+				advance(tick);
+			}
+			if (!capped) assert(!covered);
+			else if (events) assert(covered == 8);
+			else assert(covered >= 3);
+		}
+		take_mixer_detail();
+		auto& detail = uwp_protected_park::audio_detail;
+		detail.recovery16(true);
+		detail.recovery14(true);
+		detail.read(true);
+	}
+	{
+		using namespace uwp_recovery;
+		auto& detail = uwp_protected_park::audio_detail;
 		detail.recovery15(true);
 		constexpr us tick = 5333;
 		steady_refill slow;

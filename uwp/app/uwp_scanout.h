@@ -91,6 +91,28 @@ namespace uwp_rsx
 			return count && bytes <= w * h * 3 && bytes <= (4u << 20);
 		}
 
+		// A single linear host image can go straight into fresh upload
+		// storage. Match exactly the driver's 2- or 4-byte shuffle units.
+		// Keep the full source stride for copy.bufferRowLength. Padding
+		// bytes are never sampled, so leave them out of the CPU copy.
+		template<class Layout, class Options>
+		static bool linear(const Layout& layout, const Options& options, word pitch, word footprint)
+		{
+			if (!options.require_upload || !options.require_swap || options.require_deswizzle ||
+				(options.element_size != 2 && options.element_size != 4) ||
+				options.block_length != 4 / options.element_size || options.deferred_cmds.size() != 1 ||
+				layout.layer || layout.level || layout.border || layout.depth != 1 ||
+				!layout.width_in_texel || !layout.height_in_texel ||
+				layout.width_in_block != layout.width_in_texel || layout.height_in_block != layout.height_in_texel ||
+				layout.pitch_in_block < layout.width_in_block || size{layout.pitch_in_block} * 4 != pitch ||
+				(pitch & 255u) || size{pitch} * layout.height_in_texel != footprint ||
+				size{layout.width_in_texel} * layout.height_in_texel * 4 < (512u << 10) ||
+				footprint > (4u << 20)) return false;
+			const auto [src, length] = layout.data.raw();
+			const auto& transfer = options.deferred_cmds.front();
+			return src && src == transfer.src && transfer.length == footprint && length >= footprint;
+		}
+
 		// Copy raw guest words, preserving float payloads and channel order.
 		// Each row ends at its last texel. Do not read alignment padding.
 		template<unsigned Unit>
@@ -126,6 +148,8 @@ namespace uwp_rsx
 		std::atomic<word> flags{}, encodes{}, decodes{};
 		std::atomic<word> partial_loads{}, full_loads{}, aliases{};
 		std::atomic<std::uint64_t> saved_bytes{};
+		std::atomic<word> linear_loads{}, other_loads{};
+		std::atomic<std::uint64_t> upload_us{}, temporary_us{};
 
 		void begin(bool enabled)
 		{
@@ -133,6 +157,8 @@ namespace uwp_rsx
 			encodes = decodes = 0;
 			partial_loads = full_loads = aliases = 0;
 			saved_bytes = 0;
+			linear_loads = other_loads = 0;
+			upload_us = temporary_us = 0;
 			if (enabled) flags = active;
 		}
 
@@ -147,6 +173,16 @@ namespace uwp_rsx
 			const auto limited = [](std::uint64_t n) { return n < 65535 ? static_cast<word>(n) : 65535u; };
 			return {limited(partial_loads.load(order)) | (limited(full_loads.load(order)) << 16),
 				limited(saved_bytes.load(order) >> 20) | (limited(aliases.load(order)) << 16)};
+		}
+
+		// Per-launch, like the tile counts above. Upload work may be
+		// nested within temporary texture work. These times may overlap.
+		std::array<word, 2> detail16() const
+		{
+			constexpr auto order = std::memory_order_relaxed;
+			const auto limited = [](std::uint64_t n) { return n < 65535 ? static_cast<word>(n) : 65535u; };
+			return {limited(linear_loads.load(order)) | (limited(other_loads.load(order)) << 16),
+				limited(upload_us.load(order) / 1000) | (limited(temporary_us.load(order) / 1000) << 16)};
 		}
 
 		void encode(word rows, bool partial, bool pitch_matches)

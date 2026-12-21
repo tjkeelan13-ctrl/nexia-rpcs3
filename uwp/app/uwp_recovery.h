@@ -385,6 +385,64 @@ namespace uwp_recovery
 		}
 	};
 
+	// Waiting on the first missing slot can itself stall an index-driven
+	// group or delay its next MIX. A typical ~62 ms queue is just under
+	// the old 65 ms polling threshold. A 40 ms wait there spends almost
+	// all of the audio that could have covered a late ring of writes.
+	struct group_guard
+	{
+		unsigned ports{}, stable{}, recent{};
+		us until{};
+		bool driven{};
+
+		// Reserve three callbacks and up to eight periods. Give a late
+		// writer one period to finish if the full reserve is unavailable,
+		// two at most. A tighter deadline always wins, including on retry.
+		us limit(us now, us queued, us tick, unsigned active, unsigned missing,
+			bool events, bool unsafe, us existing)
+		{
+			if (active != ports || missing != active || driven != events || stable < 8 ||
+				unsafe || !tick || queued <= 32'000) return existing;
+			const us reserve = 32'000 + 8 * tick;
+			const us budget = queued > reserve ? (std::clamp)(queued - reserve, tick, 2 * tick) : tick;
+			const us end = now + (std::min)(queued - 32'000, budget);
+			if (!until && (!existing || existing > end)) until = end;
+			if (until && existing && existing < until) until = existing;
+			return until ? until : existing;
+		}
+
+		bool finish(unsigned active, unsigned missing, unsigned sound, bool events, bool held)
+		{
+			if (!active || !(active & (active - 1))) { *this = {}; return false; }
+			if (ports != active || driven != events)
+			{
+				*this = {};
+				ports = active;
+				driven = events;
+			}
+			const bool capped = until && held;
+			if (capped)
+			{
+				uwp_protected_park::audio_detail.group_probes.fetch_add(1, std::memory_order_relaxed);
+				if (sound & active)
+					uwp_protected_park::audio_detail.group_rescues.fetch_add(1, std::memory_order_relaxed);
+			}
+			until = 0;
+			stable = !missing && (sound & active) ? (std::min)(stable + 1, 8u) : 0;
+			if (stable == 8) recent = 16;
+			else if (recent) --recent;
+			return capped;
+		}
+
+		// A newly empty slot used to disable the elevated wake even when
+		// the previous eight slots had carried sound. Protect at most two
+		// rings of scheduled sleeps, never the actual mixing or a probe.
+		bool protect(unsigned active, us queued) const
+		{
+			return active == ports && recent && queued < 65'000;
+		}
+	};
+
 	// A stalled MIX consumer can miss an entire ring before its writes
 	// become visible again. Keep issuing every event. Cover only the
 	// leading part of a confirmed whole-group stall with queued PCM.
@@ -396,13 +454,16 @@ namespace uwp_recovery
 		bool covered{};
 
 		void commit(unsigned active, unsigned missing, unsigned sound, unsigned ahead,
-			bool blocked, bool wrapping, us depth, us tick, us hazard, us base = 0)
+			bool blocked, bool wrapping, us depth, us tick, us hazard, us base = 0, bool loading = false)
 		{
 			if (active != ports) { *this = {}; ports = active; }
 			covered = false;
 			if (!active || !(active & (active - 1)) || !tick) { *this = {}; return; }
-			const bool open = stable >= 8 && !restore && blocked && !wrapping && !ahead;
-			if (missing == active && !sound && (span || open) && span < 4 &&
+			// An expired LBP group hold also confirms a stall without a
+			// pending graphics signal. Use at most one full ring on LBP,
+			// rechecking the callback floor and late-wake margin each time.
+			const bool open = stable >= 8 && !restore && (blocked || loading) && !wrapping && !ahead;
+			if (missing == active && !sound && (span || open) && span < (loading ? 8u : 4u) &&
 				depth >= std::max(40'000 + tick, 26'000 + hazard) + tick)
 			{
 				// A depth sampled just before a callback can exceed the

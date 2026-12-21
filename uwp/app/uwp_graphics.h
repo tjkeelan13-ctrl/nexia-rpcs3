@@ -230,6 +230,7 @@ namespace uwp_graphics
 		word indexed_single{}, expanded_fans{}, quad_draws{}, reused_index{}, pipeline_skips{}, pipeline_binds{}, ranges_peak{}, descriptor_changes{};
 		word layout_checks{}, layout_reuses{};
 		word layout_relocations{}, clean_bind_reuses{};
+		word stream_leads{}, stream_dense{};
 		std::array<word, 10> primitives{};
 		word joined_strips{}, strip_cuts{}, cut_strips{}, host_restart_draws{};
 		word postponed{}, late_links{};
@@ -378,7 +379,7 @@ namespace uwp_graphics
 		word remaining{}, pending{};
 		us previous_submit{}, previous_idle{};
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
-		word costly_frames{};
+		word costly_frames{}, dense_pressure{};
 		bool query_pressure{}, previous_prefix{};
 		word lead_frames{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
@@ -394,6 +395,14 @@ namespace uwp_graphics
 			const us elapsed = now > previous_submit ? now - previous_submit : 0;
 			const bool busy = previous_submit && elapsed >= 43'000 && elapsed <= 125'000 &&
 				idle >= previous_idle && idle - previous_idle < elapsed / 3 && current.draws >= 384;
+			// A producer narrowly missing 30 Hz can leave thousands of draws
+			// on the CPU even with a short display fence. Only adjust geometry
+			// spacing after two active, dense frames. Keep the ordinary target
+			// and upload budgets independent of this earlier threshold.
+			const bool saturated = previous_submit && elapsed >= 34'000 && elapsed <= 125'000 &&
+				idle >= previous_idle && idle - previous_idle < elapsed / 10 &&
+				current.geometry_draws >= 8192 && current.draws >= 4096;
+			dense_pressure = saturated ? (dense_pressure ? 2u : 1u) : 0;
 			const bool streaming = previous_submit && elapsed >= 43'000 && elapsed <= 500'000 &&
 				idle >= previous_idle && idle - previous_idle < elapsed / 3 &&
 				current.draws >= 384 && current.host_upload_bytes >= stream_bytes;
@@ -402,8 +411,8 @@ namespace uwp_graphics
 			else if (stream_frames) --stream_frames;
 			// Short scenes can upload several full-size images before
 			// drawing. Require consecutive late, busy submissions with
-			// measured texture cost. This hint only permits an upload at
-			// an already closed pass, never general target-change kicks.
+			// measured texture cost. This can advance a completed geometry
+			// submission, never a general target-change kick.
 			const bool costly = previous_submit && elapsed >= 43'000 && idle >= previous_idle &&
 				idle - previous_idle < elapsed / 3 && current.draws >= 32 &&
 				current.texture_us >= 20'000 && current.host_upload_bytes >= mixed_upload;
@@ -485,7 +494,7 @@ namespace uwp_graphics
 			else if (lead_frames) --lead_frames;
 			current = {};
 			submitted();
-			if (!enabled) remaining = stream_frames = costly_frames = 0;
+			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = 0;
 			else if (late) remaining = 8;
 			else if ((busy_frames >= 2 || stream_frames) && remaining < 3) remaining = 3;
 			else if (remaining) --remaining;
@@ -616,18 +625,44 @@ namespace uwp_graphics
 				(pending || (allow_transfer_only && !current.transfer_only_splits));
 		}
 
-		// Uploads can use a closed pass only. An upload hint must not
-		// hide an independently eligible geometry split in an open pass.
-		enum class clause_action { none, upload, dense };
+		// A 3 MiB upload can arrive mid-scene, below the usual first
+		// mixed threshold. Advance one existing geometry slot for that
+		// recording. Never split on upload bytes alone. The shorter path
+		// requires either two costly submissions or a fresh binding
+		// stall during a repeated stream.
+		bool streamed_geometry(std::uint64_t recording, word draws) const
+		{
+			if (current.stream_leads || current.dense_splits >= 2 || upload_recording != recording ||
+				upload_bytes < (512u << 10)) return false;
+			if (upload_bytes >= stream_bytes && pending >= 96 && draws >= 96 &&
+				(costly_frames >= 2 || ((previous_stream || short_stream) && current.texture_bind_us >= 8'000)))
+				return true;
+			return pending >= 256 && draws >= 256 &&
+				((dense_frames >= 2 && previous_draws >= 8192) || current.draws >= 4096);
+		}
+
+		// Only the upload action can send transfer-only work. The other
+		// actions use the same guarded post-clause geometry path.
+		enum class clause_action { none, upload, dense, lead, pressure };
 		template<typename Geometry, typename PassOpen>
 		clause_action after_clause(const Geometry& batch, std::uint64_t recording, PassOpen pass_open) const
 		{
 			if (!pending || batch.feedback || !batch.same_recording(recording)) return clause_action::none;
 			const bool upload = upload_ready(true);
-			const bool dense = batch.ready(current, dense_frames, remaining, previous_draws);
-			if (!upload && !dense) return clause_action::none;
-			if (pass_open()) return dense ? clause_action::dense : clause_action::none;
-			return upload ? clause_action::upload : clause_action::none;
+			// Preserve the second slot for a late stream. In a dense but
+			// otherwise smooth pass the original first submission could
+			// have picked up new assets as late as draw 8192.
+			const bool pressure = !remaining && dense_pressure >= 2 && current.dense_splits < 2 &&
+				(!current.dense_splits || current.geometry_draws >= 8192);
+			const bool dense = batch.ready(current, dense_frames, remaining || pressure, previous_draws);
+			const bool lead = streamed_geometry(recording, batch.draws);
+			if (!upload && !dense && !lead) return clause_action::none;
+			const bool open = pass_open();
+			if (!open && upload) return clause_action::upload;
+			if (open && dense && (!pressure || batch.ready(current, dense_frames, 0, previous_draws)))
+				return clause_action::dense;
+			if (lead) return clause_action::lead;
+			return open && dense ? clause_action::pressure : clause_action::none;
 		}
 
 		// A scene transition can upload several MiB between passes while

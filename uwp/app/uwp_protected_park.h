@@ -62,6 +62,19 @@ namespace uwp_protected_park
 
 		std::atomic<word> steady_us{}, phrase_matches{};
 
+		std::atomic<word> group_probes{}, group_rescues{}, single_probes{}, single_rescues{};
+
+		word recovery16(bool consume)
+		{
+			const auto get = [consume](auto& value)
+			{
+				const auto n = consume ? value.exchange(0, std::memory_order_relaxed) : value.load(std::memory_order_relaxed);
+				return (std::min)(n, 255u);
+			};
+			return get(group_probes) | (get(group_rescues) << 8) |
+				(get(single_probes) << 16) | (get(single_rescues) << 24);
+		}
+
 		word recovery15(bool consume)
 		{
 			const auto get = [consume](auto& value)

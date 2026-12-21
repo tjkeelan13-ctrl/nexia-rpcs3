@@ -241,6 +241,8 @@ namespace uwp_frontend
 	void open_trophies();
 	void open_profiles();
 	void open_friends(); // RPCN friends and requests (needs an account)
+	void open_savedata();
+	bool take_snapshot_load();
 	void save_state();   // saves and goes on playing (or quits, with the Suspend setting)
 	bool has_save_states();
 	void open_load_state();

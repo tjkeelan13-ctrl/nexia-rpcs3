@@ -18,6 +18,9 @@
 #include "uwp_couch.h"
 #include "uwp_input.h"
 #include "uwp_profile_store.h"
+#include "uwp_savedata.h"
+#include "uwp_manual_save.h"
+#include <cstring>
 #include "uwp_recovery.h"
 #include "uwp_pacing.h"
 #include "uwp_output.h"
@@ -1358,6 +1361,138 @@ namespace uwp_frontend
 			return {{}, root + "home/", fs::get_parent_dir(root) + "/nexia-players-v1"};
 		}
 
+		// Native PS3 data belongs to a specific local user. Stage copies on
+		// the same drive, outside the guest's live savedata directory.
+		bool g_loading_snapshot = false; // UI thread
+		struct savedata_disk : profile_disk
+		{
+			u64 snapshot = uwp_manual_save::generation.load();
+
+			bool rename_dir(const std::string& from, const std::string& to) const
+			{
+				return !(snapshot & 1u) && snapshot == uwp_manual_save::generation.load() &&
+					profile_disk::rename_dir(from, to);
+			}
+
+			std::optional<std::vector<uwp_savedata::file>> files(const std::string& path) const
+			{
+				const fs::dir dir(path);
+				if (!dir) return {};
+				std::vector<uwp_savedata::file> out;
+				for (const auto& item : dir)
+				{
+					if (item.name == "." || item.name == "..") continue;
+					if (!uwp_savedata::valid_name(item.name, false) || item.is_directory) return {};
+					fs::stat_t stat{};
+					if (!fs::get_stat(path + "/" + item.name, stat) || stat.is_symlink || stat.is_directory) return {};
+					out.push_back({item.name, stat.size, stat.mtime});
+				}
+				return out;
+			}
+
+			bool valid_sfo(const std::string& path, const std::string& folder) const
+			{
+				const auto meta = psf::load_object(path + "/PARAM.SFO");
+				return psf::get_string(meta, "SAVEDATA_DIRECTORY") == folder;
+			}
+
+			bool copy_checked(const std::string& src, const std::string& dst, const uwp_savedata::file& info) const
+			{
+				fs::stat_t stat{};
+				if (!fs::get_stat(src, stat) || stat.is_symlink || stat.is_directory ||
+					stat.size != info.size || stat.mtime != info.modified) return false;
+				fs::file input(src, fs::read + fs::isfile);
+				const auto has_size = [&](const fs::file& f)
+				{
+					LARGE_INTEGER bytes{};
+					return f && GetFileSizeEx(f.get_handle(), &bytes) && bytes.QuadPart >= 0 &&
+						static_cast<u64>(bytes.QuadPart) == info.size;
+				};
+				// Read synchronously at a known offset. Unplugging a USB drive
+				// during verification must not invoke the core's fatal I/O path.
+				const auto read_at = [](const fs::file& f, u64 offset, u8* out, usz n)
+				{
+					OVERLAPPED io{};
+					io.Offset = static_cast<DWORD>(offset);
+					io.OffsetHigh = static_cast<DWORD>(offset >> 32);
+					DWORD got{};
+					return ReadFile(f.get_handle(), out, static_cast<DWORD>(n), &got, &io) && got == n;
+				};
+				if (!has_size(input)) return false;
+				constexpr usz chunk = 128 * 1024;
+				std::vector<u8> a(chunk), b(chunk);
+				{
+					fs::file output(dst, fs::write_new);
+					if (!output) return false;
+					for (u64 left = info.size; left;)
+					{
+						const usz n = static_cast<usz>((std::min<u64>)(left, chunk));
+						if (!read_at(input, info.size - left, a.data(), n) ||
+							!uwp_storage::write_all(output, a.data(), n)) return false;
+						left -= n;
+					}
+					if (!FlushFileBuffers(output.get_handle())) return false;
+				}
+				{
+					fs::file verify(dst, fs::read + fs::isfile);
+					if (!has_size(verify)) return false;
+					for (u64 left = info.size; left;)
+					{
+						const usz n = static_cast<usz>((std::min<u64>)(left, chunk));
+						if (!read_at(input, info.size - left, a.data(), n) ||
+							!read_at(verify, info.size - left, b.data(), n) ||
+							std::memcmp(a.data(), b.data(), n)) return false;
+						left -= n;
+					}
+				}
+				fs::utime(dst, stat.atime, stat.mtime);
+				return has_size(input);
+			}
+		};
+
+		using native_store = uwp_savedata::store<savedata_disk>;
+
+		std::optional<native_store> native_saves(u32 user, bool create)
+		{
+			const auto name = uwp_profiles::folder(user);
+			if (name.empty()) return {};
+			const auto disk = profiles();
+			const std::string root = fs::get_parent_dir(rpcs3::utils::get_hdd0_dir());
+			const auto profile = disk.path(user);
+			const std::string archive = root + "/nexia-saves";
+			if (root.empty() || !disk.disk.plain_dir(root) || !disk.disk.plain_dir(fs::get_parent_dir(disk.home)) ||
+				!disk.disk.plain_dir(disk.home.substr(0, disk.home.size() - 1)) ||
+				!disk.disk.plain_dir(profile.substr(0, profile.size() - 1)) ||
+				!disk.disk.plain_dir(profile + "savedata") || !disk.disk.read(profile + "localusername", 64))
+				return {};
+			for (const auto& dir : {archive, archive + "/" + name})
+			{
+				if (disk.disk.absent(dir))
+				{
+					if (!create) break;
+					if (!disk.disk.mkdir(dir)) return {};
+				}
+				if (!disk.disk.plain_dir(dir)) return {};
+			}
+			return native_store{{}, profile + "savedata/", archive + "/" + name + "/"};
+		}
+
+		std::string save_stamp(s64 stamp, u64 bytes)
+		{
+			std::string text;
+			if (stamp > 0 && stamp < 253402300800ll)
+			{
+				using namespace std::chrono;
+				const sys_seconds instant{seconds{stamp}};
+				const auto day_start = floor<days>(instant);
+				const year_month_day date{day_start};
+				const hh_mm_ss clock{instant - day_start};
+				text = fmt::format("%04d-%02u-%02u   %02u:%02u UTC    ", int(date.year()), unsigned(date.month()),
+					unsigned(date.day()), u32(clock.hours().count()), u32(clock.minutes().count()));
+			}
+			return text + std::to_string(bytes / 1024 + !!(bytes % 1024)) + " KiB";
+		}
+
 		// The save owner stays fixed from here through Restart, Save state
 		// and the last background save. Only a fresh boot reads a new P1.
 		bool begin_profile()
@@ -2243,26 +2378,43 @@ namespace uwp_frontend
 		{
 			auto menu = std::make_unique<list_menu>();
 			menu->title = "Load a save state";
-			menu->header = []() { return std::string("The game starts again from where the state was saved. Progress since then is lost."); };
-			menu->build = []()
+			menu->header = [] { return std::string("Resume a snapshot for this game and profile. PS3 saves are managed separately."); };
+			auto items = std::make_shared<std::vector<menu_item>>();
+			for (u32 i = 1; i <= 4 && boot_current_game_savestate(true, i); ++i)
 			{
-				std::vector<menu_item> items;
-				for (u32 i = 1; i <= 4 && boot_current_game_savestate(true, i); i++)
+				const auto path = get_savestate_file(Emu.GetTitleID(), Emu.GetBoot(), i);
+				fs::stat_t info{};
+				if (!fs::get_stat(path, info) || info.is_directory || info.is_symlink) continue;
+				const auto stamp = save_stamp(info.mtime, info.size);
+				items->push_back({i == 1 ? std::string("Newest save state") : fmt::format("Save state %u", i), stamp, [i, path, stamp, info]
 				{
-					items.push_back({i == 1 ? std::string("Newest save state") : fmt::format("Save state %u (older)", i), "A to load it.", [i]()
+					show_modal("Load this save state?", stamp + "\n\nProgress made since this snapshot will be lost.", "Load", [i, path, info]
 					{
-						if (g_ui)
-							g_ui->menu.reset();
-						g_paused_by_menu = false;
-						g_host.run_on_main([i]()
+						if (!g_in_game || !Emu.IsPaused()) return;
+						g_host.run_on_main([i, path, info]
 						{
-							ui_log.notice("UI: loading save state %u from the pause menu", i);
-							boot_current_game_savestate(false, i);
+							fs::stat_t current{};
+							if (!g_in_game || !Emu.IsPaused() || !boot_current_game_savestate(true, i) ||
+								get_savestate_file(Emu.GetTitleID(), Emu.GetBoot(), i) != path ||
+								!fs::get_stat(path, current) || current.is_symlink || current.is_directory ||
+								current.size != info.size || current.mtime != info.mtime || !is_savestate_compatible(path))
+							{
+								post_modal("Cannot load state", "This snapshot changed or is incompatible with this build. The game is still paused.");
+								return;
+							}
+							post_ui([] { g_loading_snapshot = true; });
+							if (!boot_current_game_savestate(false, i))
+							{
+								post_modal("Load failed", "Nexia could not restart from the selected snapshot.");
+								if (Emu.IsPaused()) set_paused(false);
+							}
 						});
-					}});
-				}
-				return items;
-			};
+					});
+					g_ui->dialog->cancel_first = true;
+				}});
+			}
+			items->push_back({"Back", {}, [] { screen_close(); }});
+			menu->build = [items] { return *items; };
 			g_ui->menu = std::move(menu);
 			g_ui->dirty = true;
 		}
@@ -2580,6 +2732,143 @@ namespace uwp_frontend
 			g_ui->dirty = true;
 		}
 
+		bool g_native_busy = false; // UI thread
+		bool g_native_restore = false;
+		void show_native_saves(u32 user, bool backups, bool paused);
+
+		void select_save_profile()
+		{
+			if (!can_reset_profile()) return;
+			const auto data = std::make_shared<uwp_profiles::catalog>(profiles().scan());
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Saved Data Utility (PS3)";
+			menu->header = [] { return std::string("Choose a profile to back up or restore its PS3 saves. Each profile has separate copies."); };
+			menu->back = [] { show_profiles(); };
+			menu->build = [data]
+			{
+				std::vector<menu_item> items;
+				for (const auto& [user, info] : data->users)
+				{
+					const u32 owner = user;
+					items.push_back({info.name, fmt::format("User %s    %u save folders", uwp_profiles::folder(owner), info.saves),
+						[owner] { show_native_saves(owner, false, false); }});
+				}
+				items.push_back({"Back to profiles", {}, [] { show_profiles(); }});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		bool native_ready(u32 user, bool paused)
+		{
+			return !g_native_busy && !g_rpcn_busy && !g_installing && g_host.no_storage.empty() &&
+				(paused ? g_in_game && Emu.IsPaused() && user == uwp_profiles::active.load() : can_reset_profile());
+		}
+
+		void copy_native_save(u32 user, bool paused, const uwp_savedata::entry& item)
+		{
+			if (!native_ready(user, paused) || (paused && item.slot) || (uwp_manual_save::generation.load() & 1u))
+			{
+				show_modal("Saved data busy", "Finish saving in the game, then open Saved Data Utility again.");
+				return;
+			}
+			if (g_installing.exchange(true)) return;
+			g_native_busy = true;
+			g_native_restore = item.slot != 0;
+			std::thread([user, paused, item]
+			{
+				uwp_savedata::result result{false, 0, "Check the profile, available storage and game drive."};
+				auto store = native_saves(user, true);
+				if (store && (!paused ? !g_in_game && Emu.IsStopped(true) :
+					g_in_game && Emu.IsPaused() && user == uwp_profiles::active.load()))
+				{
+					store->disk.snapshot = uwp_manual_save::generation.load();
+					if (!(store->disk.snapshot & 1u))
+						result = item.slot ? store->restore(item.folder, item.slot) : store->backup(item.folder);
+				}
+				post_ui([user, paused, item, result]
+				{
+					g_native_busy = false;
+					g_installing = false;
+					if (!g_ui) return;
+					if (native_ready(user, paused) && g_ui->menu)
+						show_native_saves(user, !item.slot && !paused && result.success, paused);
+					if (!result.success)
+						show_modal("Saved Data Utility", result.error);
+					else if (item.slot)
+						show_modal("PS3 save restored", item.folder + " was restored from backup " + std::to_string(item.slot) + "." +
+							(result.slot ? " Your previous save is in backup " + std::to_string(result.slot) + "." : ""));
+					else
+						show_modal("Backup verified", item.folder + " was copied to backup " + std::to_string(result.slot) +
+							". Restore it after quitting the game under Settings > Profiles > Saved Data Utility.");
+				});
+			}).detach();
+		}
+
+		void show_native_saves(u32 user, bool backups, bool paused)
+		{
+			if (!native_ready(user, paused) || (uwp_manual_save::generation.load() & 1u))
+			{
+				show_modal("Saved data busy", "Wait until the game finishes saving or loading, then reopen this menu.");
+				return;
+			}
+			const auto store = native_saves(user, false);
+			if (!store)
+			{
+				show_modal("Saved data unavailable", "Check the selected profile and game drive.");
+				return;
+			}
+
+			// Never rescan the USB drive from the per-frame menu builder.
+			auto saves = backups ? store->list_backups() : store->list_saves();
+			const auto id = paused ? Emu.GetTitleID() : std::string{};
+			if (!id.empty())
+				std::stable_partition(saves.begin(), saves.end(), [&](const auto& e) { return e.folder.starts_with(id); });
+			auto items = std::make_shared<std::vector<menu_item>>();
+			if (!paused)
+				items->push_back({backups ? "View PS3 saves" : "Restore a backup",
+					backups ? "Return to this profile's live saves." : "Choose a local copy. Your current save will be kept in a new slot.",
+					[user, backups] { show_native_saves(user, !backups, false); }});
+			for (const auto& item : saves)
+			{
+				const auto path = item.slot ? store->archive + item.folder + "/" + std::to_string(item.slot) : store->live + item.folder;
+				const auto meta = psf::load_object(path + "/PARAM.SFO");
+				auto name = std::string(psf::get_string(meta, "TITLE"));
+				if (name.empty() || name.size() > 128 || std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32; }))
+					name = item.folder;
+				if (item.slot) name += "    Backup " + std::to_string(item.slot);
+				const auto line = item.folder + "    " + save_stamp(item.modified, item.bytes);
+				items->push_back({name, line, [user, item, name, line, paused]
+				{
+					if (item.slot && paused) return;
+					const std::string text = name + "\n" + line + "\n\n" + (item.slot ?
+						"Restore this backup for user " + uwp_profiles::folder(user) + "? The existing save will move to a new backup first." :
+						"Make a verified copy of the last PS3 save written by this game? Progress since then is only captured by Save game now.");
+					show_modal(item.slot ? "Restore PS3 save?" : "Back up PS3 save?", text, item.slot ? "Restore" : "Back up",
+						[user, paused, item] { copy_native_save(user, paused, item); });
+					if (item.slot) g_ui->dialog->cancel_first = true;
+				}});
+			}
+			auto menu = std::make_unique<list_menu>();
+			menu->title = backups ? "Restore a PS3 save" : "Back up a PS3 save";
+			std::string header = "User " + uwp_profiles::folder(user) + "    ";
+			if (saves.empty()) header += backups ? "No backups found for this profile." : "No completed PS3 saves found for this profile.";
+			else header += backups ? "Choose a backup to restore. Dates show when the game saved." :
+				"Choose a save to copy. The game controls when progress is written to disk.";
+			menu->header = [header] { return header; };
+			menu->back = [user, backups, paused]
+			{
+				if (paused) screen_close();
+				else if (backups) show_native_saves(user, false, false);
+				else select_save_profile();
+			};
+			items->push_back({"Back", {}, menu->back});
+			menu->build = [items] { return *items; };
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
 		void show_profiles(unsigned edit, bool renaming)
 		{
 			if (!g_host.no_storage.empty() || g_installing || !fs::is_dir(profiles().home))
@@ -2639,6 +2928,8 @@ namespace uwp_frontend
 				}
 				if (!choosing)
 				{
+					if (!g_in_game && !data->users.empty())
+						items.push_back({"Saved Data Utility (PS3)", "Back up or restore a PS3 save for any local profile.", select_save_profile});
 					for (unsigned i = 0; i < data->slots.size(); ++i)
 					{
 						const auto user = data->slots[i];
@@ -5021,7 +5312,19 @@ namespace uwp_frontend
 	job_view get_job()
 	{
 		job_view v;
-		if (g_rpcn_busy)
+		if (uwp_manual_save::state.load() == uwp_manual_save::status::pending)
+		{
+			v.active = true;
+			v.title = "Saving game state";
+			v.detail = "Keep the drive connected while Nexia creates the snapshot.";
+		}
+		else if (g_native_busy)
+		{
+			v.active = true;
+			v.title = g_native_restore ? "Restoring PS3 save" : "Copying PS3 save";
+			v.detail = "Verifying files. Keep the game drive connected.";
+		}
+		else if (g_rpcn_busy)
 		{
 			v.active = true;
 			v.server = true;
@@ -5119,6 +5422,7 @@ namespace uwp_frontend
 
 	void cancel_download()
 	{
+		if (g_native_busy || uwp_manual_save::state.load() == uwp_manual_save::status::pending) return;
 		if (g_installing && g_addon_job)
 		{
 			std::lock_guard lock(g_addon_job->mutex);
@@ -5889,6 +6193,24 @@ namespace uwp_frontend
 		}
 		for (auto& fn : pending)
 			fn();
+		if (!g_ui || g_ui->dialog) return;
+		using status = uwp_manual_save::status;
+		const auto result = uwp_manual_save::take();
+		if (result == status::idle) return;
+		if (result == status::complete)
+		{
+			show_modal("Save state created", "Use Saved Data Utility > Load a save state to return to this point.");
+			return;
+		}
+		if (result != status::storage && g_in_game) set_paused(true);
+		const char* reason = result == status::video_busy ? "A video decoder is active. Try after the cutscene or tutorial ends." :
+			result == status::spu_busy ? "The SPU threads could not pause safely. Try again in a quiet scene." :
+			result == status::game_busy ? "The game is using PS3 save data. Wait until its save or load finishes." :
+			result == status::storage ? "Could not write the snapshot. Check the game drive and free space." :
+			"This game is not ready for a snapshot. Wait until gameplay has started.";
+		show_modal("Save state unavailable", reason);
+		if (result != status::storage && g_in_game)
+			g_ui->dialog->on_cancel = [] { set_paused(false); };
 	}
 
 	std::optional<screen_view> get_screen()
@@ -5907,7 +6229,7 @@ namespace uwp_frontend
 
 	void screen_select(u32 index)
 	{
-		if (!g_ui || !g_ui->menu || g_rpcn_busy || g_addon_job)
+		if (!g_ui || !g_ui->menu || g_rpcn_busy || g_addon_job || g_native_busy)
 			return;
 		const std::vector<menu_item> items = g_ui->menu->build();
 		if (index < items.size() && items[index].on_select)
@@ -5916,7 +6238,7 @@ namespace uwp_frontend
 
 	void screen_back()
 	{
-		if (!g_ui || !g_ui->menu || g_rpcn_busy || g_addon_job) return;
+		if (!g_ui || !g_ui->menu || g_rpcn_busy || g_addon_job || g_native_busy) return;
 		auto back = g_ui->menu->back;
 		if (back) back();
 		else screen_close();
@@ -6099,11 +6421,31 @@ namespace uwp_frontend
 		reload_friends();
 	}
 
+	void open_savedata()
+	{
+		if (g_ui && g_in_game) show_native_saves(uwp_profiles::active.load(), false, true);
+	}
+
+	bool take_snapshot_load()
+	{
+		return std::exchange(g_loading_snapshot, false);
+	}
+
 	void save_state()
 	{
+		if (!uwp_manual_save::begin()) return;
 		g_host.run_on_main([]()
 		{
-			g_paused_by_menu = false;
+			if (!g_in_game || !Emu.IsPaused() || Emu.IsStarting() || Emu.GetTitleID().empty())
+			{
+				uwp_manual_save::finish(uwp_manual_save::status::unavailable);
+				return;
+			}
+			if (uwp_manual_save::generation.load() & 1u)
+			{
+				uwp_manual_save::finish(uwp_manual_save::status::game_busy);
+				return;
+			}
 			const bool suspend = g_cfg.savestate.suspend_emu.get();
 			ui_log.notice("UI: save state from the pause menu (%s)", suspend ? "and quit" : "and go on");
 			// As RPCS3's home menu does it: save, then boot the state again and go on playing.
@@ -6112,7 +6454,9 @@ namespace uwp_frontend
 				Emu.after_kill_callback = []() { Emu.Restart(true, false); };
 				Emu.SetContinuousMode(true);
 			}
-			Emu.Kill(false, true);
+			// The core briefly resumes a paused game to bring SPU threads
+			// to a safe point. Keep game input gated until the attempt ends.
+			Emu.GracefulShutdown(false, true, true, !suspend);
 		});
 	}
 

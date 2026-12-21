@@ -25,6 +25,7 @@
 #include "uwp/app/uwp_gpu_submit.h"
 #include "uwp/app/uwp_ready_draw.h"
 #include "uwp/app/uwp_rsx_inputs.h"
+#include "uwp/app/uwp_scanout.h"
 #include <chrono>
 #include <mutex>
 #include <thread>
@@ -1772,12 +1773,14 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 {
 #ifdef RPCS3_UWP
 	m_uwp_arrays.invalidate();
-	m_uwp_arrays.enabled = ctx && uwp_spu::is_infamous(Emu.GetTitleID());
+	m_uwp_arrays.enabled = ctx && (uwp_spu::is_infamous(Emu.GetTitleID()) || uwp_rsx::is_lbp3(Emu.GetTitleID()));
 	m_uwp_sampler_checks = {};
 	m_uwp_geometry = {};
 	m_uwp_graphics.previous_stream = false;
 	m_uwp_graphics.short_stream = false;
 	m_uwp_graphics.costly_frames = 0;
+	m_uwp_graphics.dense_pressure = 0;
+	m_uwp_graphics.dense_frames = 0;
 	m_uwp_graphics.submitted();
 #endif
 	m_vertex_layout.set_context(ctx);
@@ -2353,7 +2356,7 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 			{
 				uwp_try_submit_uploads(upload_point::after_clause);
 			}
-			else if (next == action::dense && m_current_frame &&
+			else if ((next == action::dense || next == action::lead || next == action::pressure) && m_current_frame &&
 				uwp_pacing::active.load(std::memory_order_relaxed) && !m_flush_requests.pending() &&
 				!m_current_frame->swap_command_buffer && !m_occlusion_query_active && !m_ctx->cond_render.hw_cond_active &&
 				!(m_ctx->program.fragment_program.ctrl & (RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING | RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)) &&
@@ -2363,6 +2366,8 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 				!vk::is_uninterruptible() && !RSX(m_ctx)->capture_current_frame &&
 				!RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested))
 			{
+				if (next == action::lead) m_uwp_graphics.current.stream_leads = 1;
+				if (next == action::pressure) m_uwp_graphics.current.stream_dense = 1;
 				if (m_uwp_geometry.front_loaded(m_uwp_graphics.current, m_uwp_graphics.dense_frames, m_uwp_graphics.remaining))
 					++m_uwp_graphics.current.early_dense;
 				if (m_uwp_graphics.upload_ready()) ++m_uwp_graphics.current.mixed_dense;

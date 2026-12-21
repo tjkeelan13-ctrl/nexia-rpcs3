@@ -44,6 +44,7 @@
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_quit_progress.h"
+#include "uwp/app/uwp_manual_save.h"
 #include "uwp/app/uwp_disc_install.h"
 #include "uwp/app/uwp_scanout.h"
 #endif
@@ -3585,6 +3586,9 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 		{
 			if (m_emu_state_close_pending.exchange(true))
 			{
+#ifdef RPCS3_UWP
+				uwp_manual_save::finish(uwp_manual_save::status::unavailable);
+#endif
 				return;
 			}
 
@@ -3612,6 +3616,9 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 
 				if (!try_lock_spu_threads_in_a_state_compatible_with_savestates(false, &paused_spus))
 				{
+#ifdef RPCS3_UWP
+					uwp_manual_save::finish(uwp_manual_save::status::spu_busy);
+#endif
 					sys_log.error("Failed to savestate: failed to lock SPU threads execution.");
 
 					if (!g_cfg.savestate.compatible_mode)
@@ -3647,6 +3654,9 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 					// Unlock SPUs
 					try_lock_spu_threads_in_a_state_compatible_with_savestates(true);
 
+#ifdef RPCS3_UWP
+					uwp_manual_save::finish(vdec_error ? uwp_manual_save::status::video_busy : uwp_manual_save::status::game_busy);
+#endif
 					savedata_error = !vdec_error; // For now it is implied a savedata error
 
 					if (vdec_error)
@@ -3940,6 +3950,9 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			*verbose_message = stx::make_single<std::string>(text);
 		};
 
+#ifdef RPCS3_UWP
+		const bool manual_save = savestate && uwp_manual_save::state.load() == uwp_manual_save::status::pending;
+#endif
 		while (savestate)
 		{
 			set_progress_message("Creating File");
@@ -4211,6 +4224,23 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 				clean_savestates(m_title_id, m_path, max_files, max_files_size_mb << 20);
 			}
 		}
+
+#ifdef RPCS3_UWP
+		if (manual_save)
+		{
+			const bool saved = savestate && fs::is_file(path);
+			if (!saved)
+			{
+				// A failed manual snapshot must never restart from an old state.
+				CallFromMainThread([this]()
+				{
+					after_kill_callback = nullptr;
+					SetContinuousMode(false);
+				}, nullptr, false);
+			}
+			uwp_manual_save::finish(saved ? uwp_manual_save::status::complete : uwp_manual_save::status::storage);
+		}
+#endif
 
 		// Log additional debug information - do not do it on the main thread due to the concern of halting UI events
 

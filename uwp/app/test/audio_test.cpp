@@ -430,7 +430,9 @@ int main()
 		assert(until == due + tick);
 		assert(!stream.deadline(1, due + tick, tick, 53'000, 0));
 		assert(!stream.deadline(1, due, tick, 65'000, 0));
-		assert(!stream.deadline(1, due, tick, 46'999, 0));
+		assert(stream.deadline(1, due, tick, 46'999, 0) == due + tick / 2);
+		assert(!stream.deadline(1, due, tick, 39'999, 0));
+		assert(!stream.deadline(1, due, tick, 46'999, 10'000));
 		assert(!stream.deadline(1, due, tick, 53'000, 30'000));
 		assert(!stream.deadline(2, due, tick, 53'000, 0));
 		assert(stream.deadline(1, due, tick, 47'000, 0) == due + 1667);
@@ -458,6 +460,82 @@ int main()
 		assert(!writer.repaying && !stream.credit);
 		const auto final = uwp_polling_audio::read_extra();
 		for (unsigned i = 0; i < final.size(); ++i) assert(final[i] - initial[i] == 1);
+	}
+	{
+		using namespace uwp_continuity;
+		// Polling bursts earn time only on actual early commits. Model
+		// the next 10 ms device callback at each 100 us phase, including
+		// one just before a late write becomes visible. Never consume
+		// more than the lead earned or wait through a depleted queue.
+		auto& detail = uwp_protected_park::audio_detail;
+		detail.recovery16(true);
+		constexpr us tick = 5333;
+		us now = 100'000;
+		counters stats;
+		uwp_polling_audio::stream stream;
+		writer_guard ready;
+		for (unsigned i = 0; i < 8; ++i)
+		{
+			const bool early = i >= 4;
+			now += early ? tick / 2 : tick;
+			stream.commit(1, false, true, true, !i, false, early, 60'000, {now, tick});
+			ready.finish(now, 1, 0, 1, stats, 1);
+		}
+		assert(stream.credit == 2 * tick && stream.protect(1));
+		const us due = now + tick;
+		assert(stream.deadline(1, due, tick, 64'000, 0) == due + 2 * tick);
+		assert(stream.deadline(1, due, tick, 64'000, 10'000) == due + tick);
+		assert(stream.deadline(1, due, tick, 55'000, 0) == due + 9667);
+		assert(stream.deadline(1, due, tick, 54'999, 0) == due + tick);
+		auto stale = stream;
+		stale.recent_refills = 4;
+		assert(!stale.deadline(1, due, tick, 46'000, 0));
+		stale.commit(1, false, true, true, false, false, true, 62'000, {now - 1, tick});
+		assert(!stale.credit);
+		unsigned probes = 0, rescues = 0;
+		for (us depth : {44'000, 64'000})
+		{
+			const us end = stream.deadline(1, due, tick, depth, 0);
+			const us arrival = due + (depth == 44'000 ? 1800 : 6300);
+			assert(end > arrival && end <= stream.next);
+			auto conflict = ready;
+			assert(!conflict.check_single(due, depth, 1, 1, 0, false, true, stats, true, end, tick));
+			assert(!conflict.check_single(due, depth, 1, 1, 0, true, false, stats, true, end, tick));
+			assert(!conflict.check_single(due, depth, 1, 1, 1, false, false, stats, true, end, tick));
+			assert(!conflict.check_single(due, depth, 3, 3, 0, false, false, stats, true, end, tick));
+			assert(!conflict.check_single(due, depth, 1, 1, 0, false, false, stats, false, end, tick));
+			for (us phase = 100; phase <= 10'000; phase += 100)
+			{
+				auto w = ready;
+				us t = due;
+				while (t < arrival)
+				{
+					const auto queued = depth - (t >= due + phase ? 10'000 : 0);
+					const auto until = stream.deadline(1, t, tick, queued, 0);
+					if (!w.check_single(t, queued, 1, 1, 0, false, false, stats, true, until, tick)) break;
+					assert(w.until <= end && w.until > t && queued >= 40'000);
+					t = std::min(w.until, t + 500);
+				}
+				const auto drained = ((t - due + 10'000 - phase) / 10'000) * 10'000;
+				assert(t <= end && depth >= 30'000 + drained);
+				const bool returned = t >= arrival;
+				if (depth == 44'000 || t > due + tick)
+				{
+					++probes;
+					rescues += returned;
+				}
+				w.finish(t, 1, !returned, returned, stats);
+				assert(!w.repaying && !w.thin_single && !w.extra_after);
+				auto resumed = stream;
+				resumed.commit(1, !returned, returned, false, true, false, false, depth, {t, tick, true});
+				assert(!resumed.credit);
+			}
+		}
+		const auto packed = detail.recovery16(false);
+		assert(probes > 100 && probes <= 200 && rescues > 100 && rescues < probes);
+		assert(((packed >> 16) & 255u) == probes && (packed >> 24) == rescues);
+		assert(detail.recovery16(true) == packed && !detail.recovery16(false));
+		std::printf("Single polling rechecks recovered %u modeled late slots in %u extended probes.\n", rescues, probes);
 	}
 	{
 		using namespace uwp_continuity;

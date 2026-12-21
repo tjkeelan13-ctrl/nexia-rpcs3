@@ -1,4 +1,6 @@
 #include "uwp_profile_store.h"
+#include "uwp_savedata.h"
+#include "uwp_manual_save.h"
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -50,8 +52,166 @@ struct disk
 	}
 };
 
+struct save_disk : disk
+{
+	bool full{}, change_source{}, fail_publish{}, fail_switch{}, fail_rollback{};
+
+	std::optional<std::vector<uwp_savedata::file>> files(const std::string& dir) const
+	{
+		std::vector<uwp_savedata::file> out;
+		for (const auto& entry : fs::directory_iterator(dir))
+		{
+			if (entry.is_symlink() || !entry.is_regular_file()) return {};
+			out.push_back({entry.path().filename().string(), entry.file_size(),
+				static_cast<std::int64_t>(entry.last_write_time().time_since_epoch().count())});
+		}
+		return out;
+	}
+
+	bool valid_sfo(const std::string& dir, const std::string& folder) const
+	{
+		// The shell checks the SAVEDATA_DIRECTORY value in the real PSF.
+		return read(dir + "/PARAM.SFO", 31) == folder;
+	}
+
+	bool copy_checked(const std::string& src, const std::string& dst, const uwp_savedata::file& info) const
+	{
+		if (full)
+		{
+			write(dst, "partial", false);
+			return false;
+		}
+		if (!fs::copy_file(src, dst)) return false;
+		fs::last_write_time(dst, fs::last_write_time(src));
+		if (change_source && info.name == "PARAM.SFO")
+			write(fs::path(src).parent_path().string() + "/NEW.DAT", "new", false);
+		return read(src, info.size) == read(dst, info.size);
+	}
+
+	bool rename_dir(const std::string& from, const std::string& to) const
+	{
+		if (fail_publish && from.find("/.writing-") != std::string::npos) return false;
+		if (to.ends_with("/savedata/GAME") && (fail_rollback ||
+			(fail_switch && from.find("/.writing-") != std::string::npos))) return false;
+		return disk::rename_dir(from, to);
+	}
+};
+
+static void test_savedata(const std::string& root)
+{
+	uwp_savedata::store<save_disk> data{{}, root + "savedata/", root + "archive/"};
+	const auto save = data.live + "GAME";
+	const auto group = data.archive + "GAME";
+	const auto progress = save + "/PLAY.DAT";
+	const auto read = [&](const std::string& name) { return data.disk.read(name, 256); };
+	fs::create_directories(save);
+	fs::create_directories(data.archive);
+	assert(data.list_saves().empty() && !data.backup("GAME").success);
+	std::ofstream(save + "/PARAM.SFO") << "OTHER";
+	assert(!data.backup("GAME").success && data.list_saves().empty());
+	std::ofstream(save + "/PARAM.SFO") << "GAME";
+	std::ofstream(progress) << "first";
+	std::ofstream(save + "/EMPTY");
+	std::ofstream(save + "/COSTUME.DAT", std::ios::binary).write("abc\0xyz", 7);
+	const auto live = data.list_saves();
+	assert(live.size() == 1 && live[0].folder == "GAME" && !live[0].slot && live[0].bytes == 16);
+	for (const auto& name : {"", "..", "a/b", "a\\b", "a:b", "abc.", ".writing-7", "con", "Lpt1", "bad name"})
+	{
+		assert(!data.backup(name).success && !data.restore(name, 1).success);
+	}
+	assert(!data.restore("GAME", 0).success && !data.restore("GAME", 1).success);
+	assert(!uwp_savedata::number("01") && !uwp_savedata::number("4294967296"));
+	assert(!uwp_savedata::valid_name("nul.DAT", false) && !uwp_savedata::valid_name("..", false));
+	fs::create_directory(save + "/NESTED");
+	assert(!data.backup("GAME").success);
+	fs::remove(save + "/NESTED");
+	fs::create_symlink(progress, save + "/LINK");
+	assert(!data.backup("GAME").success);
+	fs::remove(save + "/LINK");
+	fs::create_directory_symlink(save, data.live + "ALIAS");
+	assert(data.list_saves().size() == 1 && !data.backup("ALIAS").success);
+	fs::remove(data.live + "ALIAS");
+
+	// Fail before publication on a short write or changing source.
+	data.disk.full = true;
+	assert(!data.backup("GAME").success && data.list_backups().empty() && !fs::exists(group + "/.writing-1"));
+	data.disk.full = false;
+	data.disk.change_source = true;
+	assert(!data.backup("GAME").success && data.list_backups().empty());
+	data.disk.change_source = false;
+	fs::remove(save + "/NEW.DAT");
+	data.disk.fail_publish = true;
+	assert(!data.backup("GAME").success && data.list_backups().empty());
+	data.disk.fail_publish = false;
+	assert(read(progress) == "first");
+
+	const auto a = data.backup("GAME");
+	assert(a.success && a.slot == 1 && read(group + "/1/PLAY.DAT") == "first");
+	const auto b = data.list_backups();
+	assert(b.size() == 1 && b[0].slot == 1 && b[0].modified == live[0].modified && b[0].bytes == 16);
+	assert(read(group + "/1/COSTUME.DAT") == std::string("abc\0xyz", 7));
+	assert(read(group + "/1/EMPTY") == "");
+	std::ofstream(progress) << "second";
+	const auto second = data.backup("GAME");
+	assert(second.success && second.slot == 2 && read(group + "/1/PLAY.DAT") == "first");
+	std::ofstream(progress) << "third";
+	data.disk.full = true;
+	assert(!data.restore("GAME", 1).success && read(progress) == "third");
+	data.disk.full = false;
+	data.disk.fail_switch = true;
+	assert(!data.restore("GAME", 1).success && read(progress) == "third");
+	assert(data.list_backups().size() == 2 && !fs::exists(group + "/3"));
+	data.disk.fail_switch = false;
+	const auto restored = data.restore("GAME", 1);
+	assert(restored.success && restored.slot == 3 && read(progress) == "first");
+	assert(read(group + "/3/PLAY.DAT") == "third" && read(group + "/2/PLAY.DAT") == "second");
+	const auto backups = data.list_backups();
+	assert(backups.size() == 3 && backups[0].slot == 3 && backups[2].slot == 1);
+
+	// A failed rollback keeps the old live folder in a numbered slot.
+	// A subsequent restore can recover it even if there is no live save.
+	data.disk.fail_rollback = true;
+	const auto interrupted = data.restore("GAME", 2);
+	assert(!interrupted.success && interrupted.slot == 4 && !fs::exists(save));
+	assert(read(group + "/4/PLAY.DAT") == "first");
+	data.disk.fail_rollback = false;
+	const auto recovered = data.restore("GAME", 4);
+	assert(recovered.success && !recovered.slot && read(progress) == "first");
+	fs::create_directory(group + "/.writing-5");
+	std::ofstream(group + "/.writing-5/PARAM.SFO") << "GAME";
+	assert(data.list_backups().size() == 4 && data.backup("GAME").slot == 6);
+	assert(read(group + "/.writing-5/PARAM.SFO") == "GAME");
+	fs::create_directory_symlink(group + "/1", group + "/7");
+	assert(data.list_backups().size() == 5 && !data.restore("GAME", 7).success);
+	fs::remove(group + "/7");
+	fs::rename(group, group + "-hold");
+	fs::create_directory_symlink(group + "-hold", group);
+	assert(data.list_backups().empty() && !data.restore("GAME", 1).success && !data.backup("GAME").success);
+	assert(read(progress) == "first" && read(group + "-hold/2/PLAY.DAT") == "second");
+}
+
 int main()
 {
+	{
+		using namespace uwp_manual_save;
+		const auto before = generation.load();
+		assert(!(before & 1u));
+		{
+			native_operation op;
+			assert(generation.load() & 1u);
+		}
+		assert(generation.load() == before + 2);
+		for (auto outcome : {status::spu_busy, status::video_busy, status::game_busy, status::storage,
+			status::complete, status::unavailable})
+		{
+			finish(outcome);
+			assert(take() == status::idle);
+			assert(begin() && !begin() && take() == status::idle);
+			finish(outcome);
+			finish(status::complete);
+			assert(!begin() && take() == outcome && take() == status::idle);
+		}
+	}
 	using namespace uwp_profiles;
 	static_assert(valid_name("Player_2-abc") && valid_name("1234567890123456"));
 	static_assert(!valid_name("ab") && !valid_name("a\nb") && !valid_name("../abc") && !valid_name("12345678901234567"));
@@ -71,6 +231,7 @@ int main()
 	const std::string root = (fs::temp_directory_path() / ("nexia-profiles-" + std::to_string(
 		std::chrono::steady_clock::now().time_since_epoch().count()))).string() + "/";
 	assert(fs::create_directory(root));
+	test_savedata(root + "manual/");
 	// Store all sixteen local PS3 accounts without reassigning a single pad.
 	{
 		const store<disk> roster{{}, root + "roster/", root + "pad-map"};

@@ -13,6 +13,68 @@ int main()
 {
 	trophy_test();
 	{
+		using totals = uwp_window_detail::totals;
+		using uwp_gameplay::row;
+		row raw{};
+		constexpr unsigned fields[] = {244,245,246,247,250,251,252,253};
+		for (auto i : fields) raw[i] = 65535;
+		auto test = raw;
+		totals::pack_stream(test, 4, 3, {2,1});
+		assert(test == raw);
+		for (auto layout : {totals::tag, totals::timing_tag})
+		{
+			raw[220] = layout | totals::activity_detail | totals::channels;
+			for (auto i : fields)
+			{
+				auto overflow = raw;
+				++overflow[i];
+				test = overflow;
+				totals::pack_stream(test, 4, 3, {2,1});
+				assert(test == overflow);
+			}
+			test = raw;
+			totals::pack_stream(test, 0, 0, {});
+			assert(test == raw);
+			totals::pack_stream(test, 4, 3, {2,1});
+			assert(test[220] == (raw[220] | totals::stream_detail));
+			for (auto i : fields) if (!(i & 1u)) assert(test[i] == UINT32_MAX);
+			const auto saved = test;
+			totals::pack_stream(test, 8, 7, {6,5});
+			assert(test == saved && test[245] == 4 && test[247] == 3 && test[251] == 2 && test[253] == 1);
+		}
+		auto& audio = uwp_protected_park::audio_detail;
+		auto& tiles = uwp_rsx::scanout.tiles;
+		tiles.begin(true);
+		tiles.linear_loads = 5;
+		tiles.other_loads = 6;
+		tiles.upload_us = 7123;
+		tiles.temporary_us = 8976;
+		audio.group_probes = 300;
+		audio.group_rescues = 9;
+		audio.single_probes = 11;
+		audio.single_rescues = 8;
+		uwp_gameplay::counters c{};
+		c.rsx.graphics.stream_leads = 2;
+		c.rsx.graphics.stream_dense = 3;
+		totals t{};
+		t.add(c);
+		t.add(c);
+		for (bool consume : {false, true})
+		{
+			row r{};
+			r[306] = uwp_rsx::tile_trace::active;
+			r[250] = 7;
+			r[251] = 9;
+			t.write(r, {}, {}, consume);
+			assert(r[220] & totals::stream_detail);
+			assert(r[245] == 0x080b09ff && r[247] == (4 | 6u << 16));
+			assert(r[250] == (7 | 9u << 16) && r[251] == (5 | 6u << 16) && r[253] == (7 | 8u << 16));
+		}
+		assert(!audio.recovery16(false));
+		tiles.begin(false);
+		uwp_window_detail::discard_pending();
+	}
+	{
 		using uwp_gameplay::row;
 		using totals = uwp_window_detail::totals;
 		row raw{};

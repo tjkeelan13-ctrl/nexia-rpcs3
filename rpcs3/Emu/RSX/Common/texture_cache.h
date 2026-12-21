@@ -11,6 +11,7 @@
 
 #ifdef RPCS3_UWP
 #include "Emu/Memory/vm.h"
+#include "Emu/Cell/timers.hpp"
 #include "uwp/app/uwp_cube_cache.h"
 #include "uwp/app/uwp_scanout.h"
 #include "uwp/app/uwp_input_writes.h"
@@ -2488,6 +2489,20 @@ namespace rsx
 
 		image_view_type create_temporary_subresource(commandbuffer_type &cmd, deferred_subresource& desc)
 		{
+#ifdef RPCS3_UWP
+			// Include the cache lookup, synchronization and temporary image
+			// work. Early hits are part of binding cost too.
+			struct temporary_timer
+			{
+				u64 begin;
+				~temporary_timer()
+				{
+					if (!begin) return;
+					const auto end = get_system_time();
+					if (end > begin) uwp_rsx::scanout.tiles.temporary_us.fetch_add(end - begin, std::memory_order_relaxed);
+				}
+			} timer{uwp_rsx::scanout.tiles.lbp3() ? get_system_time() : 0};
+#endif
 			if (!desc.do_not_cache) [[likely]]
 			{
 				const auto desc_key = desc.encoded_properties();

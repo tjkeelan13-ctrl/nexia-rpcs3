@@ -1149,6 +1149,7 @@ void cell_audio_thread::operator()()
 	uwp_recovery::event_gap events;
 	const bool lbp = uwp_lbp::supported(Emu.GetTitleID(), Emu.GetTitle());
 	uwp_recovery::steady_refill steady;
+	uwp_recovery::group_guard group;
 	uwp_audio::phrase_probe phrases;
 	uwp_recovery::mixer_wake wake;
 	uwp_audio::mixer_edges edges;
@@ -1189,6 +1190,7 @@ void cell_audio_thread::operator()()
 			repeats.reset();
 			phrases.reset();
 			steady = {};
+			group = {};
 		}
 		if (lbp && phrases.observe(missing ? nullptr : audible_mix, AUDIO_BUFFER_SAMPLES, cfg.audio_channels, m_uwp_started_mask))
 			uwp_protected_park::audio_detail.phrase_matches.fetch_add(1, std::memory_order_relaxed);
@@ -1219,6 +1221,8 @@ void cell_audio_thread::operator()()
 		single.commit(port, missing != 0, sound != 0, m_uwp_ahead != 0, held != 0,
 			held && writers.adaptive_single, early, port && missing ? ringbuffer->get_enqueued_playtime() : 0,
 			{commit_time, cfg.audio_block_period, held && writers.repaying});
+		const bool capped = lbp && !starts && (event_group(commit_time) || polling_group(commit_time)) &&
+			group.finish(m_uwp_started_mask, missing, sound, !m_uwp_polling, writers.held);
 		bool repaid = false;
 		if (starts || !polling_group(commit_time))
 			polling = {};
@@ -1241,7 +1245,8 @@ void cell_audio_thread::operator()()
 			const auto depth = ringbuffer->get_enqueued_playtime();
 			events.commit(m_uwp_started_mask, missing, sound, m_uwp_ahead,
 				pending || m_uwp_queue_pressure, m_uwp_near_wrap, depth,
-				cfg.audio_block_period, wake.recent_hazard(commit_time), lbp ? cfg.desired_buffer_duration : 0);
+				cfg.audio_block_period, wake.recent_hazard(commit_time), lbp ? cfg.desired_buffer_duration : 0,
+				lbp && (capped || events.span || pending || m_uwp_queue_pressure));
 			if (events.covered) media.refill.defer(cfg.audio_block_period);
 		}
 		if (media.refill.deferred)
@@ -1271,6 +1276,7 @@ void cell_audio_thread::operator()()
 		else
 		{
 			steady = {};
+			group = {};
 		}
 		if (!starts && held && event_budget.until && writers.until == event_budget.until)
 			uwp_protected_park::audio_detail.limited((sound & held) != 0);
@@ -1286,11 +1292,12 @@ void cell_audio_thread::operator()()
 		if (urgent && timed_idle) ++uwp_audio::totals.protected_waits;
 		const auto depth = ringbuffer->get_enqueued_playtime();
 		const auto port = polling_port();
+		const bool recovering = lbp && group.protect(m_uwp_started_mask, depth);
 		const bool preventive = margin && cfg.uwp_lbp_media && m_uwp_started_mask &&
-			uwp_protected_park::eligible(depth, (writers.last_sound() & m_uwp_started_mask) != 0,
+			uwp_protected_park::eligible(depth, recovering || (writers.last_sound() & m_uwp_started_mask) != 0,
 				(m_uwp_started_mask & (m_uwp_started_mask - 1)) != 0,
 				port && (single.protect(port) || wake.recent_hazard(deadline)),
-				m_uwp_queue_pressure != 0);
+				m_uwp_queue_pressure && !recovering);
 		const auto slip = wake.scheduled_wait(deadline, margin, timed_idle, urgent,
 			[](bool raise)
 			{
@@ -1419,6 +1426,7 @@ void cell_audio_thread::operator()()
 			repeats.reset();
 			phrases.reset();
 			steady = {};
+			group = {};
 			uwp_pacing::update_audio(0, false);
 			ringbuffer->suspend_playback();
 			m_audio_should_restart = true;
@@ -1489,6 +1497,7 @@ void cell_audio_thread::operator()()
 					repeats.reset();
 					phrases.reset();
 					steady = {};
+					group = {};
 					for (auto& history : m_uwp_history) history.reset();
 					previous_missing = 0;
 					restarted = 0;
@@ -1782,6 +1791,7 @@ void cell_audio_thread::operator()()
 				repeats.reset();
 				phrases.reset();
 				steady = {};
+				group = {};
 				previous_missing = 0;
 				uwp_pacing::update_audio(0, false);
 				empty_run = quiet_run = partial_run = {};
@@ -1841,7 +1851,7 @@ void cell_audio_thread::operator()()
 				const auto earned = single.deadline(port, now, cfg.audio_block_period, depth, wake.recent_hazard(now));
 				if (writers.check_single(now, depth, m_uwp_open_mask, m_uwp_missing_mask, m_uwp_ahead,
 					m_uwp_queue_pressure || m_uwp_near_wrap, uwp_pacing::signal_pending(),
-					uwp_continuity::totals, single.protect(port), earned))
+					uwp_continuity::totals, single.protect(port), earned, cfg.audio_block_period))
 				{
 					uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_writer, [] { return get_system_time(); });
 					mixer_wait(std::min<u64>(writers.until, now + 500), 0, true);
@@ -1885,6 +1895,9 @@ void cell_audio_thread::operator()()
 					const auto cap = event_budget.observe(now, m_last_period_end, cfg.audio_block_period, true, pending);
 					if (cap && (!until || cap < until)) until = cap;
 				}
+				if (lbp && (event_group(now) || polling_group(now)))
+					until = group.limit(now, depth, cfg.audio_block_period, m_uwp_started_mask, m_uwp_missing_mask,
+						!m_uwp_polling, m_uwp_ahead || m_uwp_queue_pressure || m_uwp_near_wrap, until);
 				if (writers.check(now, depth, m_uwp_open_mask, m_uwp_missing_mask,
 					m_uwp_ahead, m_uwp_queue_pressure || m_uwp_near_wrap,
 					pending, uwp_continuity::totals, m_uwp_polling, until))

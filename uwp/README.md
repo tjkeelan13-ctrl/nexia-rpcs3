@@ -380,6 +380,19 @@ Read column 220 as unsigned. Bit 31 applies to the automatic layouts `0x415600` 
 | 239 and 241 with the LBP3 tile trace | When the low two bits of 288 are clear and bit 5 of 306 is set, 239 counts partial and full background loads for forced 2D atlas requests. Column 241 gives whole MiB of source reads avoided and rejected cached 2D candidates. Each pair is low half first, cumulative from launch, capped at 65,535 per half. More than one candidate can be rejected for a single request. |
 | 239 and 241 otherwise | Per-window counts of layout matches that relocated vertex buffers and draws that reused clean descriptor bindings, respectively. These are full 32-bit counters. Relocations are a subset of the matches in 373 when bit 27 is set. |
 
+#### Automatic timing detail in 1.4.0.16
+
+Decode this extension before checking earlier markers. With mask `0xfffe00`, values `0x417600` and `0x417800` in column 220 mark the following automatic window data. Save columns 245, 247, 251 and 253, then unpack 244, 246, 250 and 252 into adjacent low and high 16-bit values to restore the original measurements. Clear bit 13 of column 220 to recover the previous marker, keeping bit 31 and other flags. All measurements stay in the old layout when any original value exceeds 65,535. The two extensions can occur independently. Manual samples retain their previous layout.
+
+| Column | Meaning |
+| --- | --- |
+| 245 | Four bytes from least to most significant. Shorter group waits, returns with sound during those waits, additional single-writer probes and returns with sound during those probes. Each caps at 255 per window. |
+| 247 | Low and high 16-bit counts of frames submitted earlier for new uploads and for sustained dense geometry, respectively. Counts are per window. |
+| 251 | With the LBP3 tile trace active, low and high 16-bit counts of direct and other large host color uploads. |
+| 253 | With that trace active, low and high 16-bit elapsed milliseconds for those uploads and for temporary texture lookups including hits. Times may overlap. |
+
+Halves saturate at 65,535. Columns 251 and 253 are cumulative from launch when the two low bits of 288 are clear and bit 5 of 306 is set. Compare successive readings from one session. Zero without the trace gives no information about performance. All of these measurements fit in the shorter automatic report.
+
 ## Branches
 
 - `main` is the base for console-tested changes.
@@ -543,6 +556,12 @@ The first window ends after 30 seconds of game frames. Additional windows end af
 Update in place and keep the same storage drive. In 0.1.35.34 and later, open **Settings > Profiles > Rename profile** and choose the original user (00000001) to change its name without moving any data. New names use 3–16 letters A–Z or a–z, digits, hyphens or underscores. To start with separate saves, pick **Player 1 > Create profile**. Each player has a real local PS3 user folder under `dev_hdd0/home`, including their savedata, trophies and licenses. Installing a license uses the selected Player 1. New accounts start empty. Assignments are stored beside dev_hdd0 in `nexia-players-v1`. If the selected owner becomes unavailable, check the drive and select the correct Player 1 before launching.
 
 In any game in the Xbox XAML shell, press **View + Menu > Profiles**. Hold RT to identify each controller. Assign Players 2–4, or choose Guest to remove a binding. Assignments follow the controller slots across launches. A second player pressing Start can highlight their user for the next eight seconds if a game opens the native PS3 user list, offers that user and leaves focus unspecified. Confirm the choice in the game. A slot alone cannot make a game save for a second user.
+
+Open **View + Menu → Saved Data Utility (PS3)** while playing. **Save game now (Save State)** captures the current game for the running profile. The game can advance briefly to reach a safe point and normally restarts from that snapshot. **Load a save state** appears when states exist. Choose a dated entry and confirm. Some games and videos cannot be captured reliably. Continue using in-game saves.
+
+**Back up PS3 save data** makes a verified copy of a completed native save. It cannot force a checkpoint or capture unsaved progress. Folders for the current title ID appear first when they match. The folder ID identifies a save even when titles look identical. Backups live under `nexia-saves/<user>/<folder>/<number>` next to `dev_hdd0`, on the same drive. They protect against overwriting a save. Keep a separate copy for drive failure.
+
+Quit to Games and open **Settings → Profiles → Saved Data Utility (PS3)** to manage any local profile. Select the profile, choose **Restore a backup**, then select and confirm the slot. Nexia moves an existing live save to a new numbered backup first. Completed backups stay available after restore. Only flat PS3 save directories with matching PARAM.SFO metadata and supported file names are listed. Dates show the game's saved file times in UTC.
 
 Games decide when to save. The pause menu counts completed PS3 savedata writes this run. A game may store several saves in one folder or use its own filesystem. Player 1 changes during play apply only after quitting to Games and launching again. Restart keeps the current owner. New users have separate save state directories. The first user's old states stay in place.
 
@@ -1440,3 +1459,12 @@ The 568-column row keeps its zero-based game code at 523. The following addition
 - **Rendering speed.** Busy scenes such as inFamous can reuse vertex layouts when buffers move and skip redundant work when the graphics bindings are still current. Triangle uploads and restarted strips use shorter processing paths. The previous skybox fix remains in place.
 - **Diagnostics.** Automatic reports measure audio recovery, repeated phrases, texture traffic saved, rejected texture matches and renderer reuse. These counters help check which changes apply on the console.
 - **Console checks.** Keep your settings, saves and caches. Load the same LittleBigPlanet level twice and listen through both transitions. Check LBP3 for flickering or stale images and compare the same busy inFamous route with the sky visible.
+
+## Xbox beta 1.4.0.16
+
+- **Saved Data Utility (PS3).** Press View + Menu to save the current game state, load a dated state or back up a completed PS3 save. Nexia explains when a video, an active game save or an SPU prevents a snapshot. Save states can be incompatible with some games.
+- **Native backups.** Quit to Games and open Settings → Profiles → Saved Data Utility to restore a backup. Nexia verifies the copy and preserves any existing save in another slot before restoring. The game controls when progress reaches the native save.
+- **Audio.** Shorter group waits leave more queued sound available during LittleBigPlanet loading stalls. A single late writer, as seen in inFamous, gets another chance to deliver audio when enough time has already been saved. Default buffer sizes and playback rate are unchanged.
+- **LittleBigPlanet 3.** Eligible large color textures can be converted during upload. Simpler temporary images avoid extra CPU allocation. The renderer also reuses compatible vertex layouts and can start work earlier on sustained slow frames.
+- **inFamous.** The renderer can submit fresh graphics work earlier in busy scenes. The earlier skybox fix and image resolution are preserved.
+- **Console checks.** Compare the same LBP3 level and an inFamous route with new scenery. Listen through consecutive level changes in LBP1 and LBP2. Automatic reports count late audio recoveries, transfer paths and early submissions. Stable 30 FPS remains a console test target.

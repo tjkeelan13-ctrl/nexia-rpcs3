@@ -2,6 +2,9 @@
 #include "VKAsyncScheduler.h"
 #include "VKCompute.h"
 #ifdef RPCS3_UWP
+#include "Emu/Cell/timers.hpp"
+#include "Emu/Memory/vm.h"
+#include "uwp/app/uwp_scanout.h"
 #include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_rsx_transfer.h"
 #endif
@@ -1178,6 +1181,9 @@ namespace vk
 		host.valid = schedule::track_upload(uwp_pacing::active.load(std::memory_order_relaxed), &cmd2 == &cmd,
 			dst_image->aspect() == VK_IMAGE_ASPECT_COLOR_BIT && flags == VK_IMAGE_ASPECT_COLOR_BIT,
 			!!(image_setup_flags & source_is_gpu_resident) || !!(image_setup_flags & source_is_userptr), layer_count);
+		auto& trace = uwp_rsx::scanout.tiles;
+		const auto begin_upload = host.valid && trace.lbp3() ? get_system_time() : 0;
+		bool linear_load = false;
 		const bool blocks = host.valid && rsx::is_compressed_host_format(caps, format);
 		const u32 block_bytes = !host.valid ? 0u : (blocks ? rsx::get_format_block_size_in_bytes(format)
 			: vk::get_format_texel_width(dst_image->format()));
@@ -1274,6 +1280,36 @@ namespace vk
 					src_address = uptr(base_addr) - uptr(vm::g_base_addr);
 				}
 
+#ifdef RPCS3_UWP
+				// Repeated linear color uploads otherwise traverse host DMA,
+				// device scratch, a shuffle dispatch and the final image copy.
+				// Fuse the swap into the host copy on the normal frame heap.
+				// No shared DMA memory or pending GPU-visible bytes are reused.
+				if (begin_upload && subresource_layout.size() == 1 && !blocks && !is_swizzled &&
+					!requires_depth_processing && block_bytes == 4 && (image_setup_flags & initialize_image_layout) &&
+					dst_image->type() == VK_IMAGE_TYPE_2D && dst_image->samples() == 1 &&
+					dst_image->current_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+					uwp_rsx::atlas_background::linear(layout, opt, row_pitch, image_linear_size) &&
+					src_address <= UINT32_MAX && data_length - 1 <= UINT32_MAX - src_address &&
+					upload_heap.can_stage_atlas(image_linear_size) &&
+					vm::check_addr(src_address, vm::page_readable, data_length))
+				{
+					const auto src = vm::get_super_ptr(static_cast<u32>(src_address));
+					const auto [offset, mapped] = upload_heap.alloc_and_map<512, u8>(image_linear_size);
+					uwp_rsx::atlas_background plan;
+					plan.count = 1;
+					plan.gaps[0] = {0, 0, layout.width_in_texel, layout.height_in_texel, 0, row_pitch};
+					if (opt.element_size == 2) plan.stage<2>(mapped, src, row_pitch);
+					else plan.stage<4>(mapped, src, row_pitch);
+					upload_heap.unmap();
+					// Retain the original completion label, ownership and
+					// upload scheduling. One ordinary region remains.
+					copy_info.bufferOffset = offset;
+					opt.require_upload = opt.require_swap = false;
+					linear_load = true;
+					continue;
+				}
+#endif
 				auto dma_mapping = vk::map_dma(static_cast<u32>(src_address), static_cast<u32>(data_length));
 
 				ensure(dma_mapping.second->size() >= (dma_mapping.first + data_length));
@@ -1470,6 +1506,14 @@ namespace vk
 			dst_image->queue_release(cmd2, cmd.get_queue_family(), dst_image->current_layout);
 		}
 
+#ifdef RPCS3_UWP
+		if (begin_upload && host.valid && host.bytes >= (512u << 10) && host.levels == subresource_layout.size())
+		{
+			const auto end = get_system_time();
+			(linear_load ? trace.linear_loads : trace.other_loads).fetch_add(1, std::memory_order_relaxed);
+			if (end > begin_upload) trace.upload_us.fetch_add(end - begin_upload, std::memory_order_relaxed);
+		}
+#endif
 		if (auto rsxthr = static_cast<VKGSRender*>(rsx::get_current_render_backend()))
 		{
 #ifdef RPCS3_UWP

@@ -739,6 +739,8 @@ namespace uwp_xaml
 				on_click(L"DlcSearch", [this]() { open_dlc_search(); });
 				on_click(L"JobBackground", [this]() { run_in_background(); });
 				// The rest of RPCS3's home menu: lists open as screens over the pause menu (B goes back to it).
+				on_click(L"PauseSavedData", [this]() { show_pause_page(pause_page::saves); });
+				on_click(L"PauseBackup", [this]() { screen_last = 0; uwp_frontend::open_savedata(); });
 				on_click(L"PauseProfiles", [this]() { screen_last = 0; uwp_frontend::open_profiles(); });
 				on_click(L"PauseTest", [this]()
 				{
@@ -757,7 +759,7 @@ namespace uwp_xaml
 				});
 				on_click(L"PauseSaveState", [this]()
 				{
-					show_dialog({"Save state?", "Saves the whole game as it is now, to load it again later from this menu. The game restarts from the state right away. Save states don't work in every game; the game's own saves are safer.", "Save state", [this]()
+					show_dialog({"Save game now?", "The game may advance briefly while RPCS3 finds a safe point. It normally restarts from the snapshot. Some games cannot resume this way. Keep using in-game saves too.", "Save state", [this]()
 					{
 						pause_open = false;
 						set_visible(pause_layer, false);
@@ -946,7 +948,7 @@ namespace uwp_xaml
 				else if (screen_open && dlc_search_index)
 					request_focus(dlc_search.as<IInspectable>());
 				else if (pause_open)
-					request_focus(find_el<IInspectable>(root, L"PauseResume"));
+					request_focus(find_el<IInspectable>(root, pause_at == pause_page::saves ? L"PauseSaveState" : L"PauseResume"));
 				else if (game_cfg_open)
 					show_pause_page(pause_at, pause_group);
 				else if (menu_visible)
@@ -1477,7 +1479,7 @@ namespace uwp_xaml
 				if (job_visible || (dialog_return_focus && (screen_open || text_open())))
 					focus_top(); // the screen may have been rebuilt meanwhile
 				else if (pause_open)
-					request_focus(find_el<IInspectable>(root, L"PauseResume"));
+					request_focus(find_el<IInspectable>(root, pause_at == pause_page::saves ? L"PauseSaveState" : L"PauseResume"));
 				else if (game_cfg_open && pending_focus)
 				{
 					// The answer rebuilt the page, which picked its focus (the old button is gone).
@@ -1685,7 +1687,7 @@ namespace uwp_xaml
 			// ---- Pause menu ----
 			void open_pause()
 			{
-				if (pause_open || !uwp_frontend::in_game() || loading_shown || error_shown)
+				if (pause_open || job_visible || dialog || !uwp_frontend::in_game() || loading_shown || error_shown)
 					return;
 				uwp_frontend::set_paused(true);
 				pause_open = true;
@@ -1700,7 +1702,7 @@ namespace uwp_xaml
 			}
 
 			// The pause pane's pages: the actions, the settings groups, one group's settings.
-			enum class pause_page { main, groups, group };
+			enum class pause_page { main, saves, groups, group };
 			pause_page pause_at = pause_page::main;
 			std::string pause_group;
 
@@ -1716,10 +1718,20 @@ namespace uwp_xaml
 				pause_at = page;
 				pause_group = std::move(group);
 				set_visible(find_el<IUIElement>(root, L"PauseMain"), page == pause_page::main);
-				set_visible(pause_settings_panel.as<IUIElement>(), page != pause_page::main);
+				set_visible(find_el<IUIElement>(root, L"PauseSaves"), page == pause_page::saves);
+				set_visible(pause_settings_panel.as<IUIElement>(), page == pause_page::groups || page == pause_page::group);
 				const bool rebuild = std::exchange(game_cfg_rebuild, false);
 				if (const auto scroll = pause_scroll_ctl.as<IScrollViewer>(); scroll && !rebuild)
 					scroll->ScrollToVerticalOffset(0);
+
+				if (page == pause_page::saves)
+				{
+					set_text(t_pause_title, "Saved Data Utility (PS3)");
+					set_text(t_pause_subtitle, uwp_profiles::display_name() + "    /    Game saves this run    " +
+						std::to_string(uwp_profiles::writes.load()));
+					request_focus(find_el<IInspectable>(root, L"PauseSaveState"));
+					return;
+				}
 
 				if (page == pause_page::main)
 				{
@@ -1934,6 +1946,11 @@ namespace uwp_xaml
 					show_pause_page(pause_page::groups, pause_group);
 				else if (game_cfg_open)
 					close_game_cfg();
+				else if (pause_open && pause_at == pause_page::saves)
+				{
+					show_pause_page(pause_page::main);
+					request_focus(find_el<IInspectable>(root, L"PauseSavedData"));
+				}
 				else if (pause_open && pause_at == pause_page::group)
 					show_pause_page(pause_page::groups, pause_group);
 				else if (pause_open && pause_at == pause_page::groups)
@@ -2111,6 +2128,14 @@ namespace uwp_xaml
 
 					// Results of RPCN server calls arrive here; they may open a field or a message.
 					uwp_frontend::pump();
+					if (uwp_frontend::take_snapshot_load() && pause_open)
+					{
+						pause_open = false;
+						set_visible(pause_layer, false);
+						uwp_frontend::screen_close();
+						update_gating();
+						pending_focus.reset();
+					}
 					sync_job();
 
 					if (!dialog)

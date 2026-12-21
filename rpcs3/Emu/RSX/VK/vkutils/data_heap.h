@@ -56,6 +56,13 @@ namespace vk
 		template <typename T = void>
 		T* map(usz offset, usz size)
 		{
+#ifdef RPCS3_UWP
+			// An unshadowed heap keeps its coherent mapping across draws.
+			// Never cache the address outside this heap. Growth forcibly
+			// unmaps it, and a shadow must register every dirty range.
+			if (_ptr && !shadow) [[likely]]
+				return reinterpret_cast<T*>(static_cast<u8*>(_ptr) + offset);
+#endif
 			return reinterpret_cast<T*>(map_impl(offset, size));
 		}
 

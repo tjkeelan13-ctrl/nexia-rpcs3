@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <limits>
+#include <utility>
 #include <vector>
 
 struct overlay
@@ -56,6 +57,93 @@ static void check_atlas(unsigned w, unsigned h, unsigned pitch, const std::vecto
 	}
 }
 
+static void test_linear_uploads()
+{
+	using plan = uwp_rsx::atlas_background;
+	using u8 = std::uint8_t;
+	struct image
+	{
+		struct bytes
+		{
+			void* ptr;
+			unsigned size;
+			std::pair<void*, unsigned> raw() const { return {ptr, size}; }
+		} data;
+		unsigned width_in_texel, height_in_texel, width_in_block, height_in_block, pitch_in_block;
+		unsigned depth = 1, level{}, layer{}, border{};
+	};
+	struct command { const void* src; unsigned length; };
+	struct options
+	{
+		int element_size, block_length;
+		bool require_swap, require_deswizzle, require_upload;
+		std::vector<command> deferred_cmds;
+	};
+
+	constexpr unsigned w = 1280, h = 720;
+	for (unsigned pitch : {5120u, 5376u})
+	{
+		const unsigned size = pitch * h;
+		std::vector<u8> input(size), output(size, 193);
+		const image source{{input.data(), size}, w, h, w, h, pitch / 4};
+		for (int unit : {2, 4})
+		{
+			const options request{unit, 4 / unit, true, false, true, {{input.data(), size}}};
+			assert(plan::linear(source, request, pitch, size));
+			plan current;
+			current.count = 1;
+			current.gaps[0] = {0, 0, w, h, 0, pitch};
+			for (unsigned i = 0; i < size; ++i) input[i] = static_cast<u8>(i * 59 + (i >> 10) + unit);
+			if (unit == 2) current.stage<2>(output.data(), input.data(), pitch);
+			else current.stage<4>(output.data(), input.data(), pitch);
+			for (unsigned i = 0; i < size; ++i)
+				assert(output[i] == ((i % pitch < w * 4) ? input[i ^ (unit - 1)] : 193));
+
+			for (unsigned condition = 0; condition < 16; ++condition)
+			{
+				auto src = source;
+				auto copy = request;
+				switch (condition)
+				{
+				case 0: src.border = 1; break;
+				case 1: src.layer = 1; break;
+				case 2: src.level = 1; break;
+				case 3: src.depth = 2; break;
+				case 4: src.data.size--; break;
+				case 5: src.width_in_block--; break;
+				case 6: src.pitch_in_block--; break;
+				case 7: copy.block_length++; break;
+				case 8: copy.element_size = 0; break;
+				case 9: copy.require_deswizzle = true; break;
+				case 10: copy.require_upload = false; break;
+				case 11: copy.require_swap = false; break;
+				case 12: copy.deferred_cmds.clear(); break;
+				case 13: copy.deferred_cmds.front().src = nullptr; break;
+				case 14: copy.deferred_cmds.front().length--; break;
+				case 15: copy.deferred_cmds.push_back({input.data(), size}); break;
+				}
+				assert(!plan::linear(src, copy, pitch, size));
+			}
+			assert(!plan::linear(source, request, pitch, size - 1));
+			assert(!plan::linear(source, request, pitch - 1, size));
+		}
+	}
+
+	uwp_rsx::tile_trace trace;
+	trace.begin(true);
+	trace.linear_loads = 400;
+	trace.other_loads = 700;
+	trace.upload_us = 1999;
+	trace.temporary_us = 523011;
+	const auto detail = trace.detail16();
+	assert(detail[0] == (400u | 700u << 16) && detail[1] == (1u | 523u << 16));
+	trace.linear_loads = trace.other_loads = UINT32_MAX;
+	trace.upload_us = trace.temporary_us = UINT64_MAX;
+	assert(trace.detail16()[0] == UINT32_MAX && trace.detail16()[1] == UINT32_MAX);
+	trace.begin(false);
+	assert(!trace.detail16()[0] && !trace.detail16()[1]);
+}
+
 static void test_atlas()
 {
 	check_atlas(1280, 720, 5120, {{0, 0, 1280, 576}});
@@ -98,6 +186,7 @@ static void test_atlas()
 int main()
 {
 	test_atlas();
+	test_linear_uploads();
 	using stats = uwp_rsx::scanout_stats;
 	static_assert(stats::tiled_default("BCUS98372"));
 	static_assert(!stats::tiled_default("BCUS98148") && !stats::tiled_default(""));

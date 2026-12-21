@@ -515,6 +515,11 @@ namespace vk
 		const auto dst_bpp = vk::get_format_texel_width(dst->format());
 
 		std::unordered_set<decltype(sections_to_transfer.front().src)> processed_input_images;
+#ifdef RPCS3_UWP
+		// Most temporary images have only one source. Track it directly
+		// without allocating a hash table on every copy or refresh.
+		const auto single = sections_to_transfer.size() == 1 ? sections_to_transfer.front().src : nullptr;
+#endif
 
 		// Generates a region to write data to the final destination
 		const auto get_output_region = [&](const copy_region_descriptor& section, s32 in_x, s32 in_y, u32 w, u32 h, vk::image* data_src)
@@ -565,14 +570,21 @@ namespace vk
 			const bool typeless = section.src->aspect() != dst_aspect ||
 				!formats_are_bitcast_compatible(dst, section.src);
 
+#ifdef RPCS3_UWP
+			if (single || !processed_input_images.contains(section.src))
+#else
 			if (!processed_input_images.contains(section.src))
+#endif
 			{
 				// Avoid inserting unnecessary barrier GENERAL->TRANSFER_SRC->GENERAL in active render targets
 				const auto preferred_layout = (section.src->current_layout != VK_IMAGE_LAYOUT_GENERAL) ?
 					VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
 
 				section.src->push_layout(cmd, preferred_layout);
-				processed_input_images.insert(section.src);
+#ifdef RPCS3_UWP
+				if (!single)
+#endif
+					processed_input_images.insert(section.src);
 			}
 
 			auto src_image = section.src;
@@ -687,6 +699,13 @@ namespace vk
 			}
 		}
 
+#ifdef RPCS3_UWP
+		if (single)
+		{
+			single->pop_layout(cmd);
+			return;
+		}
+#endif
 		// Pop unique image layouts here
 		for (auto& image : processed_input_images)
 		{

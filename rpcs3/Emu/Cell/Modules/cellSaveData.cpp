@@ -18,6 +18,7 @@
 #include "cellSaveData.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_profiles.h"
+#include "uwp/app/uwp_manual_save.h"
 #endif
 #include "cellMsgDialog.h"
 
@@ -311,6 +312,9 @@ static error_code select_and_delete(ppu_thread& ppu)
 	{
 		return CELL_SAVEDATA_ERROR_BUSY;
 	}
+#ifdef RPCS3_UWP
+	uwp_manual_save::native_operation save_activity;
+#endif
 
 	const std::string base_dir = vfs::get(fmt::format("/dev_hdd0/home/%08u/savedata/", Emu.GetUsrId()));
 
@@ -769,6 +773,9 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 	{
 		return CELL_SAVEDATA_ERROR_BUSY;
 	}
+#ifdef RPCS3_UWP
+	uwp_manual_save::native_operation save_activity;
+#endif
 
 	// Simulate idle time while data is being sent to VSH
 	const auto lv2_sleep = [](ppu_thread& ppu, usz sleep_time)

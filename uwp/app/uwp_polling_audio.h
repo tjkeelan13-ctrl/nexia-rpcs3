@@ -76,16 +76,21 @@ namespace uwp_polling_audio
 		}
 
 		// One polling writer, no event listener. Let it use only time
-		// already gained by consuming its previous blocks early. Pay back
-		// at most one block, leaving four callbacks plus a block or enough
-		// for another recent scheduler interruption, whichever is greater.
+		// already gained by consuming its previous blocks early. Most
+		// gaps use one period. Two full periods require a measured lead
+		// from a sustained burst and four callbacks plus a block left.
+		// A thinner queue permits only a half-period recheck and only
+		// directly after acceleration. A recent long wake disables both.
 		us deadline(word active, us now, us tick, us queued, us hazard) const
 		{
 			if (!protect(active) || !recent_refills || !credit || next <= now ||
-				queued < 47'000 || queued >= 65'000) return 0;
-			const us floor = (std::max)(40'000 + tick, 26'000 + hazard);
+				queued < 40'000 || queued >= 65'000) return 0;
+			const bool thin_queue = queued < 47'000;
+			if (thin_queue && (hazard || !(recent_refills & 3u))) return 0;
+			const us floor = (std::max)((thin_queue ? 30'000 : 40'000) + tick, 26'000 + hazard);
 			if (queued <= floor) return 0;
-			const us left = (std::min)({next - now, credit, tick, queued - floor});
+			const us limit = thin_queue ? tick / 2 : !hazard && queued >= 55'000 ? 2 * tick : tick;
+			const us left = (std::min)({next - now, credit, limit, queued - floor});
 			return left >= 500 ? now + left : 0;
 		}
 
@@ -139,8 +144,12 @@ namespace uwp_polling_audio
 			recent_refills = ((recent_refills << 1) | word{early}) & 255u;
 			// A late commit spends accumulated lead. Nominal periods and
 			// early tag polls can never earn new credit on their own.
-			credit = run > 1 && recent_refills && !held && time.tick && next > time.now ?
-				(std::min)(next - time.now, early ? time.tick : credit) : 0;
+			// Only accumulate beyond one block when a trained writer
+			// supplied another complete successor after earning the first.
+			const us cap = ahead && protect(active) && credit >= time.tick ? 2 * time.tick : time.tick;
+			credit = run > 1 && recent_refills && !held && time.tick && next > time.now &&
+				next - time.now <= time.tick + credit ?
+				(std::min)(next - time.now, early ? cap : credit) : 0;
 			next = run && time.tick ? time.now + time.tick + credit : 0;
 		}
 	};
