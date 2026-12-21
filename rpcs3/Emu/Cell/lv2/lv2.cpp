@@ -1607,6 +1607,9 @@ bool lv2_obj::sleep_unlocked(cpu_thread& thread, u64 timeout, u64 current_time)
 			{
 				g_to_sleep.erase(it);
 				ppu->start_time = start_time;
+#ifdef RPCS3_UWP
+				ppu->uwp_sleep_stamp.release((start_time << 1) | (timeout != 0));
+#endif
 				on_to_sleep_update();
 				return true;
 			}
@@ -1618,6 +1621,9 @@ bool lv2_obj::sleep_unlocked(cpu_thread& thread, u64 timeout, u64 current_time)
 
 		ppu->raddr = 0; // Clear reservation
 		ppu->start_time = start_time;
+#ifdef RPCS3_UWP
+		ppu->uwp_sleep_stamp.release((start_time << 1) | (timeout != 0));
+#endif
 		ppu->end_time = timeout ? start_time + std::min<u64>(timeout, ~start_time) : u64{umax};
 	}
 	else if (auto spu = thread.try_get<spu_thread>())

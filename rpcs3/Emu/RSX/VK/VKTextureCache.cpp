@@ -304,6 +304,9 @@ namespace vk
 				// Execute
 				const auto job = vk::get_compute_task<vk::cs_tile_memcpy<RSX_detiler_op::encode>>();
 				job->run(cmd, config);
+#ifdef RPCS3_UWP
+				uwp_rsx::scanout.tiles.encode(transfer_height, partial_tile, pitch == tiled_region.tile->pitch);
+#endif
 
 				// Update internal variables
 				result_offset = encode_offset;
@@ -1397,11 +1400,17 @@ namespace vk
 			{
 				// This really shouldn't happen on framebuffer tiled memory
 				rsx_log.error("Tiled decode of mipmapped textures is not supported.");
+#ifdef RPCS3_UWP
+				uwp_rsx::scanout.tiles.decode(height, true);
+#endif
 			}
 			else
 			{
 				const auto bpp = rsx::get_format_block_size_in_bytes(gcm_format);
 				const auto [scratch_buf, linear_data_scratch_offset] = vk::detile_memory_block(cmd, tiled_region, rsx_range, width, height, bpp);
+#ifdef RPCS3_UWP
+				uwp_rsx::scanout.tiles.decode(height, false);
+#endif
 
 				auto subres = subresource_layout.front();
 				// FIXME: !!EVIL!!

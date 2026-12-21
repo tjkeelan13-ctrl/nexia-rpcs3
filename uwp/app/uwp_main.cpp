@@ -1202,7 +1202,7 @@ namespace
 				void log(u64, const logs::message& msg, std::string_view prefix, std::string_view text) override
 				{
 					if (logs::level{msg} == logs::level::error && uwp_diagnostics::paired())
-						uwp_error_classes::errors.record(msg->name ? msg->name : "");
+						uwp_error_classes::errors.record(msg->name ? msg->name : "", text);
 					if (logs::level{msg} == logs::level::fatal && !(msg->name && std::string_view{msg->name} == "PAT"))
 					{
 						uwp_diagnostics::signal_fatal(msg->name ? msg->name : "", text, prefix);
@@ -1967,7 +1967,7 @@ namespace
 
 	// Animated loads can continually reset the stall logger. Sample only
 	// on the shell's emulator loop and skip a busy ID table without waiting.
-	void sample_loading_waits(u64 now, u32 epoch)
+	void sample_loading_waits(u64 now, u32 epoch, uwp_stall_calls::sleep_observer& sleepers)
 	{
 		static uwp_loading_probe::instant next{}, previous{};
 		static uwp_guest_progress::observer guest;
@@ -1998,10 +1998,13 @@ namespace
 				if (live()) uwp_loading_probe::busy();
 				return;
 			}
+			sleepers.baseline(epoch, now);
 			idm::select<named_thread<ppu_thread>>([&](u32 id, ppu_thread& ppu)
 			{
 				const auto flags = +ppu.state;
-				if (is_stopped(flags) || (flags & (cpu_flag::pause + cpu_flag::suspend))) return;
+				if (is_stopped(flags)) return;
+				sleepers.running(id, ppu.uwp_sleep_stamp.load());
+				if (flags & (cpu_flag::pause + cpu_flag::suspend)) return;
 				const bool waiting = !!(flags & cpu_flag::wait);
 				const char* f = waiting ? atomic_storage<const char*>::load(ppu.current_function) : nullptr;
 				guest.ppu(id, atomic_storage<u32>::load(ppu.cia), waiting, f && !uwp_loading_probe::np_call(f) ? f : nullptr);
@@ -2022,6 +2025,7 @@ namespace
 	void report_stall()
 	{
 		static uwp_guest_progress::observer guest;
+		static uwp_stall_calls::sleep_observer sleepers;
 		static u64 last_serial{}, last_change{}, last_sample{};
 		static u32 reports{}, last_epoch{};
 		const u32 epoch = uwp_guest_progress::generation.load();
@@ -2044,7 +2048,7 @@ namespace
 
 		const u64 now = uwp_diagnostics::millis();
 		if (serial && serial != last_serial && last_change && epoch == last_epoch)
-			sample_loading_waits(now, epoch);
+			sample_loading_waits(now, epoch, sleepers);
 		if (serial != last_serial || !last_change || epoch != last_epoch)
 		{
 			if (reports && epoch == last_epoch)
@@ -2066,6 +2070,7 @@ namespace
 
 		last_sample = now;
 		guest.begin(++reports);
+		sleepers.begin(epoch, now, reports);
 		const bool detail = reports <= 20;
 		std::string out;
 		if (detail) out = fmt::format("UWP stall: no new frame for %.0fs (frame %u):", (now - last_change) / 1000.0, serial);
@@ -2083,6 +2088,9 @@ namespace
 					!!(flags & cpu_flag::signal), !!(flags & cpu_flag::memory), is_stopped(flags), call);
 			if (!is_stopped(flags))
 			{
+				sleepers.observe(id, ppu.uwp_sleep_stamp.load(), call,
+					!!(flags & cpu_flag::wait) && !!(flags & cpu_flag::suspend) && !(flags & cpu_flag::signal),
+					id == ppu_thread::id_base);
 				guest.ppu(id, pc, !!(flags & blocked), func);
 				calls |= call;
 			}
@@ -2109,7 +2117,7 @@ namespace
 		if (uwp_diagnostics::paired() && epoch == uwp_guest_progress::generation.load())
 		{
 			uwp_queue_trace::receiver_peak.observe(receiver, now);
-			uwp_stall_calls::gaps.observe(calls, reports == 1, now - last_change);
+			uwp_stall_calls::gaps.observe(calls, reports == 1, now - last_change, sleepers.read());
 		}
 		uwp_diagnostics::rsx_pending = summary.rsx;
 		uwp_guest_progress::publish(epoch, summary);

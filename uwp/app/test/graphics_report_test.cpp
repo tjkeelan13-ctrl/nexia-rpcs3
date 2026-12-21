@@ -103,4 +103,35 @@ int main()
 	r = sample();
 	assert(r[288] == 2 && !r[303] && !r[306] && r[307] == 1 && r[313] == 1280 &&
 		r[314] == 720 && r[315] == 5120 && r[316] == 2561);
+	out.tiles.encode(720, true, false);
+	out.tiles.decode(720, false);
+	assert(!out.tiles.flags && !out.tiles.counts());
+
+	// Explicitly disabled tiling and an enabled setting with no matching
+	// transfers are distinguishable from a missing trace.
+	out.begin("BCUS98362");
+	t.begin("BCUS98362", 0);
+	r = sample();
+	assert(!r[288] && r[306] == 32 && !r[315]);
+	t.begin("BCUS98362", 4);
+	out.tiles.decode(720, true);
+	r = sample();
+	assert(r[288] == 4 && r[306] == 48 && !r[315]);
+	out.tiles.encode(64, false, false);
+	out.tiles.encode(720, true, true);
+	out.tiles.decode(720, false);
+	r = sample();
+	assert(r[306] == 63 && r[315] == 0x10002);
+	assert(!r[305] && !r[307] && !r[314] && r[316] == 2561);
+	out.tiles.encodes = 65536;
+	assert(sample()[315] == 0x1ffff);
+	out.tiles.decodes = UINT32_MAX;
+	assert(sample()[315] == UINT32_MAX);
+	t.begin("BCUS98148", 1);
+	assert(!sample()[306] && !sample()[315]);
+	t.begin("BCUS98372", 2);
+	assert(!sample()[306] && !sample()[315]);
+	out.begin("");
+	t.begin("");
+	assert(!sample()[306] && !sample()[315]);
 }

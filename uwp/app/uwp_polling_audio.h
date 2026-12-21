@@ -54,16 +54,23 @@ namespace uwp_polling_audio
 		// up at double speed the moment its first two blocks arrive.
 		// Restore ordinary refill after four supplied successors. Keep
 		// full refill for a shallow device, a full ring or a new stream.
-		us period(word active, us proposed, us tick, us queued, bool wrap, bool ahead = true) const
+		us period(word active, us proposed, us tick, us queued, bool wrap, bool ahead = true, us hazard = 0) const
 		{
 			if (!lease || port != active || wrap) return proposed;
 			// A returning writer may only deliver two or three slots at
-			// once. Keep its last ready slot at normal cadence after an
-			// early refill, including short bursts. A separate extra hold
-			// still requires four consecutive audible slots. Keep emergency
-			// refill below 47 ms and the ordinary guard above 65 ms.
-			if (!ahead && run && recent_refills && queued >= 47'000 && queued < 65'000)
+			// once. Protect the last ready slot even when it would be
+			// the first accelerated commit in a burst. A separate extra hold
+			// still requires four consecutive audible slots.
+			if (!ahead && run && queued >= 47'000 && queued < 65'000)
 				return (std::max)(proposed, tick);
+			// Even below the extra-hold floor, avoid taking two early
+			// steps in a row through the end of a proven writer's burst.
+			// Spend only the immediately available lead. Never postpone
+			// the normal deadline, slow a ready pair or risk a recent
+			// scheduling interruption. Preserve emergency refill.
+			if (!ahead && !hazard && protect(active) && (recent_refills & 1u) && credit &&
+				queued >= 40'000 && queued < 47'000 && proposed < tick)
+				return proposed + (std::min)({tick - proposed, tick / 6, credit});
 			if (!thin || queued < 100'000) return proposed;
 			return (std::max)(proposed, tick - tick / 6);
 		}

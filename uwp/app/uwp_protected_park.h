@@ -58,6 +58,17 @@ namespace uwp_protected_park
 	{
 		std::atomic<us> deadlines{};
 		std::atomic<word> wrapped{}, refund_us{};
+		std::atomic<word> event_covered{}, softened{};
+
+		word recovery14(bool consume)
+		{
+			const auto count = [consume](auto& value)
+			{
+				const word n = consume ? value.exchange(0, std::memory_order_relaxed) : value.load(std::memory_order_relaxed);
+				return (std::min)(n, 65535u);
+			};
+			return count(event_covered) | (count(softened) << 16);
+		}
 
 		void limited(bool recovered)
 		{

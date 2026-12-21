@@ -342,6 +342,39 @@ namespace uwp_recovery
 		}
 	};
 
+	// A stalled MIX consumer can miss an entire ring before its writes
+	// become visible again. Keep issuing every event. Cover only the
+	// leading part of a confirmed whole-group stall with queued PCM.
+	// No further borrowing until the measured pre-gap depth returns.
+	struct event_gap
+	{
+		unsigned ports{}, stable{}, span{};
+		us restore{};
+		bool covered{};
+
+		void commit(unsigned active, unsigned missing, unsigned sound, unsigned ahead,
+			bool blocked, bool wrapping, us depth, us tick, us hazard)
+		{
+			if (active != ports) { *this = {}; ports = active; }
+			covered = false;
+			if (!active || !(active & (active - 1)) || !tick) { *this = {}; return; }
+			const bool open = stable >= 8 && !restore && blocked && !wrapping && !ahead;
+			if (missing == active && !sound && (span || open) && span < 4 &&
+				depth >= std::max(40'000 + tick, 26'000 + hazard) + tick)
+			{
+				if (!span) restore = depth;
+				++span;
+				covered = true;
+				stable = 0;
+				uwp_protected_park::audio_detail.event_covered.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+			span = 0;
+			stable = !missing && (sound & active) && !blocked ? std::min(stable + 1, 8u) : 0;
+			if (stable >= 8 && depth >= restore) restore = 0;
+		}
+	};
+
 	// During a movie or a multi-port mix the guest must see the same
 	// 256-sample clock as the decoder. Refilling a host queue is not a
 	// reason to consume another guest slot. Carry the fractional part

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_spu_defaults.h"
+#include "uwp_scanout.h"
 #include <atomic>
 #include <array>
 #include <chrono>
@@ -25,11 +26,9 @@ namespace uwp_diagnostics
 			"BCES00141", "BCES00611", "NPEA00241", "BCJS30018", "NPJA00052"};
 		constexpr std::string_view second[] = {"BCUS98245", "BCUS98372", "NPUA80662", "BCES00850",
 			"BCES01086", "BCES01345", "BCES01346", "NPEA00324", "BCJS30058"};
-		constexpr std::string_view third[] = {"BCUS98362", "NPUA81116", "BCES02068", "NPEA00515",
-			"BCJS30095", "NPJA00123"};
 		for (auto id : first) if (serial == id) return 1;
 		for (auto id : second) if (serial == id) return 2;
-		for (auto id : third) if (serial == id) return 3;
+		if (uwp_rsx::is_lbp3(serial)) return 3;
 
 		// Unlisted editions must match the full name and a known suffix.
 		// Exclude Karting, demos, inFamous 2 and Festival of Blood.

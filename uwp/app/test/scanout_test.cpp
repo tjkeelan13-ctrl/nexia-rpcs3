@@ -8,8 +8,22 @@ int main()
 	using stats = uwp_rsx::scanout_stats;
 	static_assert(stats::tiled_default("BCUS98372"));
 	static_assert(!stats::tiled_default("BCUS98148") && !stats::tiled_default(""));
+	static_assert(!stats::tiled_default("BCUS98362X") && !stats::tiled_default("LittleBigPlanet 3"));
+	static_assert(!stats::tiled_default("NPUA80662") && !stats::tiled_default("BCUS98119"));
 	stats report;
+	for (auto title : {"BCUS98362", "NPUA81116", "BCES02068", "NPEA00515", "BCJS30095", "NPJA00123"})
+	{
+		assert(stats::tiled_default(title));
+		report.begin(title);
+		// Main-memory tiling must never switch on local pitch overrides.
+		assert(!report.record(1280, 720, 5120) && !report.enabled);
+		assert(report.tiles.flags == 32 && !report.tiles.counts());
+		report.tiles.encode(720, true, true);
+		report.tiles.decode(720, false);
+		assert(report.tiles.counts() == 0x10001 && report.tiles.flags == 39);
+	}
 	report.begin("BCUS98148");
+	assert(!report.tiles.flags && !report.tiles.counts());
 	assert(!report.record(1280, 720, 5120) && !report.width.load());
 	report.begin("BCUS98372");
 	assert(report.record(1280, 720, 5120));

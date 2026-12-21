@@ -505,4 +505,36 @@ namespace uwp_audio
 			std::memset(last, 0, stride);
 		}
 	};
+
+	// A missing guest block padded by the mixer never reaches the
+	// callback's short-read path. Use the same 1 ms ramp at that boundary
+	// in the mixer's private PCM, before downmix. Keep only one frame.
+	struct mixer_edges
+	{
+		edges ramp{};
+		std::array<float, 8> tail{};
+		bool live{};
+
+		void supplied(float* pcm, unsigned channels, unsigned rate, unsigned frames)
+		{
+			if (!frames || !channels || channels > tail.size()) { *this = {}; return; }
+			ramp.finish<float>(reinterpret_cast<std::uint8_t*>(pcm), reinterpret_cast<std::uint8_t*>(tail.data()),
+				channels, rate, frames, frames);
+			live = false;
+			for (unsigned i = 0; i < channels; ++i)
+			{
+				if (!std::isfinite(tail[i])) tail[i] = 0.f;
+				live |= tail[i] != 0.f;
+			}
+		}
+
+		bool missing(float* pcm, unsigned channels, unsigned rate, unsigned frames)
+		{
+			if (!live || !frames || !channels || channels > tail.size()) return false;
+			ramp.finish<float>(reinterpret_cast<std::uint8_t*>(pcm), reinterpret_cast<std::uint8_t*>(tail.data()),
+				channels, rate, frames, 0);
+			live = false;
+			return true;
+		}
+	};
 }

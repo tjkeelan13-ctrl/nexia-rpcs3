@@ -32,10 +32,12 @@ namespace uwp_window_detail
 	{
 		uwp_protected_park::stats.read(true);
 		uwp_protected_park::audio_detail.read(true);
+		uwp_protected_park::audio_detail.recovery14(true);
 		uwp_queue_trace::receiver_peak.read(true);
 		uwp_read_peak::stats.read(true);
 		uwp_stall_calls::gaps.read(true);
 		uwp_error_classes::errors.read(true);
+		uwp_error_classes::errors.evidence(true);
 		uwp_queue_trace::notified.store(0, std::memory_order_relaxed);
 		uwp_queue_trace::expired.store(0, std::memory_order_relaxed);
 	}
@@ -47,6 +49,9 @@ namespace uwp_window_detail
 		static constexpr word tag = 0x415600;
 		static constexpr word timing_tag = 0x415800;
 		static constexpr word extended = 1u << 24;
+		static constexpr word audio_edges = 1u << 25;
+		static constexpr word sleep_detail = 1u << 26;
+		static constexpr word vertex_layout = 1u << 27;
 
 		// Never replace live audio counters. Retain the existing marker in
 		// the low 24 bits for readers of the earlier timing layout.
@@ -71,7 +76,7 @@ namespace uwp_window_detail
 		uwp_render_cost::counters render{};
 		quartet sky{}, source{}, mixer{}, query_cost{}, polling{};
 		quartet polling_extra{}, sky_detail{}, cube_paths{};
-		std::array<word, 2> cube_checks{}, cube_cache{}, query_tail{};
+		std::array<word, 2> cube_checks{}, cube_cache{}, query_tail{}, layouts{};
 		std::array<word, 6> queries{};
 
 		template<class Dest, class Src>
@@ -139,6 +144,7 @@ namespace uwp_window_detail
 			sum(mixer, c.mixer_detail);
 			sum(queries, c.rsx.graphics.queries);
 			sum(cube_checks, c.rsx.graphics.cube_checks);
+			if (g.layout_checks) sum(layouts, std::array<word, 2>{g.layout_checks, g.layout_reuses});
 			sum(sky_detail, c.rsx.graphics.sky_detail);
 			if (any(g.cube_paths)) sum(cube_paths, g.cube_paths);
 			const auto& cost = c.rsx.graphics.query_cost;
@@ -163,8 +169,10 @@ namespace uwp_window_detail
 			word delay{};
 			const auto io = uwp_read_peak::stats.read(consume, &delay);
 			const auto sound = uwp_protected_park::audio_detail.read(consume);
+			const word edges = uwp_protected_park::audio_detail.recovery14(consume);
 			const auto receiver = uwp_queue_trace::receiver_peak.read(consume);
 			const auto errors = uwp_error_classes::errors.read(consume);
+			const auto network = uwp_error_classes::errors.evidence(consume);
 			const auto count = [consume](auto& n)
 			{
 				return (std::min)(65535u, consume ? n.exchange(0, std::memory_order_relaxed) : n.load(std::memory_order_relaxed));
@@ -200,8 +208,34 @@ namespace uwp_window_detail
 			{
 				return (std::min)(cube_paths[first], 65535u) | ((std::min)(cube_paths[first + 1], 65535u) << 16);
 			};
-			extend(row, {install[0], install[1], (row[220] & 0xfffe00u) == timing_tag ? delay : 0u,
-				receiver, sound[0], sound[1], exit[1] ? uwp_shader_exit::stats.phases() : 0u, paths(0), paths(2)});
+			std::array<word, 9> fields{install[0], install[1], (row[220] & 0xfffe00u) == timing_tag ? delay : 0u,
+				receiver, sound[0], sound[1], exit[1] ? uwp_shader_exit::stats.phases() : 0u, paths(0), paths(2)};
+			word extra = 0;
+			if (!t.phase && edges)
+			{
+				extra |= audio_edges;
+				fields[6] = edges;
+			}
+			// Preserve live cube-path samples. Use a mutually exclusive
+			// pair for the selected stall or this window's layout work.
+			if (!fields[7] && !fields[8])
+			{
+				if (!t.phase && gap.waits.counts)
+				{
+					extra |= sleep_detail;
+					fields[7] = gap.waits.recent_calls;
+					fields[8] = gap.waits.counts;
+				}
+				else if (layouts[0])
+				{
+					extra |= vertex_layout;
+					fields[7] = layouts[0];
+					fields[8] = layouts[1];
+				}
+			}
+			extend(row, fields);
+			if (row[220] & extended) row[220] |= extra;
+			row[220] |= network;
 			const bool idle_queries = !any(queries);
 			const bool sky_window = (row[220] & cubes) != 0;
 			const bool sky_extra = idle_queries && sky_window && (any(sky_detail) || any(cube_cache));

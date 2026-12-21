@@ -42,9 +42,39 @@ namespace uwp_error_classes
 	{
 		std::array<std::atomic<word>, size> bins{};
 
-		void record(std::string_view name)
+		// Recognize only fixed network error classes in emulator error
+		// channels. Dialogs rendered by a game can be invisible here.
+		enum : word { transport = 1u << 28, http_ssl = 1u << 29, handshake = 1u << 30 };
+		std::atomic<word> network_kind{};
+
+		static constexpr word classify_network(std::string_view name, std::string_view text)
 		{
-			bins[category(name)].fetch_add(1, std::memory_order_relaxed);
+			if (name.starts_with("sys_net") || name.starts_with("cellNet")) return transport;
+			if (!name.starts_with("cellHttp") && !name.starts_with("cellSsl")) return 0;
+			const auto token = [text](std::string_view key)
+			{
+				const auto part = [](char c)
+				{
+					return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+				};
+				const auto i = text.find(key);
+				if (i == std::string_view::npos || (i && part(text[i - 1]))) return false;
+				return i + key.size() == text.size() || !part(text[i + key.size()]);
+			};
+			return token("CELL_HTTPS_ERROR_HANDSHAKE") || token("0x80710a06") || token("0x80710A06")
+				? http_ssl | handshake : http_ssl;
+		}
+
+		void record(std::string_view name, std::string_view text = {})
+		{
+			const auto group = category(name);
+			bins[group].fetch_add(1, std::memory_order_relaxed);
+			if (group == network) network_kind.fetch_or(classify_network(name, text), std::memory_order_relaxed);
+		}
+
+		word evidence(bool consume)
+		{
+			return consume ? network_kind.exchange(0, std::memory_order_relaxed) : network_kind.load(std::memory_order_relaxed);
 		}
 
 		std::array<word, 2> read(bool consume)

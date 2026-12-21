@@ -1160,13 +1160,40 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	const rsx::flags32_t vertex_state_mask = rsx::vertex_base_changed | rsx::vertex_arrays_changed;
 	const rsx::flags32_t state_flags = (sub_index == 0) ? rsx::vertex_arrays_changed : draw_call.execute_pipeline_dependencies(m_ctx);
 
+	bool rebase = !!(state_flags & rsx::vertex_base_changed);
 	if (state_flags & rsx::vertex_arrays_changed)
 	{
-		RSX(m_ctx)->draw_processor()->analyse_inputs_interleaved(m_vertex_layout, m_ctx->program.vp_metadata);
+		const auto analyse = [&]
+		{
+			RSX(m_ctx)->draw_processor()->analyse_inputs_interleaved(m_vertex_layout, m_ctx->program.vp_metadata);
+		};
+#ifdef RPCS3_UWP
+		if (m_uwp_arrays.enabled && !sub_index && draw_call.command == rsx::draw_command::indexed &&
+			!draw_call.is_immediate_draw && !draw_call.is_trivial_instanced_draw && draw_call.pass_count() == 1)
+		{
+			const auto& state = *REGS(m_ctx);
+			const auto registers = state.registers.data();
+			auto& stats = m_uwp_graphics.current;
+			++stats.layout_checks;
+			rebase = m_uwp_arrays.prepare(state.vertex_attrib_input_mask(), m_ctx->program.vp_metadata.referenced_inputs_mask,
+				state.frequency_divider_operation_mask(), registers + NV4097_SET_VERTEX_DATA_ARRAY_FORMAT,
+				registers + NV4097_SET_VERTEX_DATA_ARRAY_OFFSET, m_vertex_layout.interleaved_blocks, analyse);
+			stats.layout_reuses += rebase;
+		}
+		else
+#endif
+		{
+#ifdef RPCS3_UWP
+			m_uwp_arrays.invalidate();
+#endif
+			analyse();
+			rebase = false;
+		}
 	}
-	else if (state_flags & rsx::vertex_base_changed)
+
+	if (rebase)
 	{
-		// Rebase vertex bases instead of
+		// Translate guest addresses again even when the layout matched.
 		for (auto& info : m_vertex_layout.interleaved_blocks)
 		{
 			info->vertex_range.second = 0;
@@ -1174,7 +1201,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
 			info->real_offset_address = rsx::get_address(m_ctx, rsx::get_vertex_offset_from_base(vertex_base_offset, info->base_offset), info->memory_location);
 		}
 	}
-	else
+	else if (!(state_flags & rsx::vertex_arrays_changed))
 	{
 		// Discard cached results
 		for (auto& info : m_vertex_layout.interleaved_blocks)

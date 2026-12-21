@@ -59,6 +59,46 @@ namespace
 
 int main()
 {
+	// The callback can receive complete buffers despite a mixer gap.
+	// Test both transitions in the private float mix and ensure real
+	// silence, extra missing blocks and port resets add no samples.
+	for (const unsigned channels : {2u, 6u, 8u})
+	{
+		uwp_audio::mixer_edges mix;
+		std::array<float, 256 * 8> pcm{};
+		const auto missing = [&]{ return mix.missing(pcm.data(), channels, 48000, 256); };
+		const auto supply = [&]{ mix.supplied(pcm.data(), channels, 48000, 256); };
+		assert(!missing());
+		supply();
+		assert(!missing());
+		for (unsigned i = 0; i < pcm.size(); ++i) pcm[i] = i & 1 ? -0.5f : 0.75f;
+		const auto clean = pcm;
+		supply();
+		assert(clean == pcm);
+		pcm.fill(1.f);
+		assert(missing());
+		for (unsigned i = 0; i < 256 * channels; ++i)
+		{
+			const auto frame = i / channels;
+			assert(pcm[i] == (frame < 48 ? clean[i] * (float(47 - frame) / 48) : 0.f));
+		}
+		for (unsigned i = 256 * channels; i < pcm.size(); ++i) assert(pcm[i] == 1.f);
+		assert(!missing());
+		pcm = clean;
+		supply();
+		for (unsigned i = 0; i < pcm.size(); ++i)
+			assert(pcm[i] == clean[i] * (i / channels < 48 ? float(i / channels + 1) / 48 : 1.f));
+		pcm = clean;
+		supply();
+		assert(pcm == clean && missing());
+		mix = {};
+		pcm = clean;
+		supply();
+		assert(pcm == clean);
+		pcm.fill(0.f);
+		supply();
+		assert(!missing());
+	}
 	{
 		using namespace uwp_continuity;
 		writer_guard guard{};
@@ -334,12 +374,29 @@ int main()
 		for (unsigned i = 0; i < 4; ++i) advance(tick, false, false, true, false, 53'000);
 		assert(stream.protect(1));
 		assert(!stream.deadline(1, now + tick, tick, 53'000, 0));
+		// Even the first proposed acceleration after a ring gap can
+		// outrun a trained writer if this is its last ready block.
+		assert(!stream.recent_refills);
+		assert(stream.period(1, 4445, tick, 53'000, false, false) == tick);
+		assert(stream.period(1, 4445, tick, 46'999, false, false) == 4445);
+		assert(stream.period(1, 2666, tick, 53'000, false, true) == 2666);
+		assert(stream.period(1, 4445, tick, 53'000, true, false) == 4445);
 		// Two complete half-speed intervals fund at most one deadline.
 		advance(tick / 2, true, false, true, false, 53'000);
 		advance(tick / 2, true, false, true, false, 53'000);
 		assert(stream.credit == tick);
 		assert(stream.period(1, 4445, tick, 53'000, false, false) == tick);
-		assert(stream.period(1, 4445, tick, 46'999, false, false) == 4445);
+		assert(stream.period(1, 4445, tick, 46'999, false, false) == tick);
+		assert(stream.period(1, 4445, tick, 46'999, false, false, 10'000) == 4445);
+		assert(stream.period(1, 4445, tick, 40'000, false, false) == tick);
+		assert(stream.period(1, 4445, tick, 39'999, false, false) == 4445);
+		assert(stream.period(1, 4445, tick, 40'000, true, false) == 4445);
+		assert(stream.period(1, 2666, tick, 40'000, false, true) == 2666);
+		auto small = stream;
+		small.credit = 123;
+		assert(small.period(1, 4445, tick, 40'000, false, false) == 4568);
+		small.recent_refills = 2;
+		assert(small.period(1, 4445, tick, 40'000, false, false) == 4445);
 		assert(stream.period(1, 2666, tick, 53'000, false, true) == 2666);
 		assert(stream.period(1, 2666, tick, 53'000, true, false) == 2666);
 		const auto due = now + tick;

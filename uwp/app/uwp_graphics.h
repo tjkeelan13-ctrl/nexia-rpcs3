@@ -228,6 +228,7 @@ namespace uwp_graphics
 		word preload_reclaims{}, reclaims{}, unseen_retired{}, new_states{}, new_stages{}, predicted_ready{};
 		word fan_ranges{}, dense_deferrals{}, mixed_dense{};
 		word indexed_single{}, expanded_fans{}, quad_draws{}, reused_index{}, pipeline_skips{}, pipeline_binds{}, ranges_peak{}, descriptor_changes{};
+		word layout_checks{}, layout_reuses{};
 		std::array<word, 10> primitives{};
 		word joined_strips{}, strip_cuts{}, cut_strips{}, host_restart_draws{};
 		word postponed{}, late_links{};

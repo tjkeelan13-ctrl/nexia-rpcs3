@@ -13,6 +13,84 @@ int main()
 {
 	trophy_test();
 	{
+		namespace calls = uwp_stall_calls;
+		using uwp_gameplay::row;
+		using totals = uwp_window_detail::totals;
+		calls::sleep_observer watch;
+		constexpr auto wait = calls::classify("sys_semaphore_wait");
+		constexpr auto poll = calls::classify("sys_net_bnet_poll");
+		constexpr auto queue = calls::classify("sys_event_queue_receive");
+		watch.baseline(2, 1000);
+		watch.running(128, 100);
+		watch.running(129, 201);
+		watch.running(130, 300);
+		for (unsigned n = 1; n <= 3; ++n)
+		{
+			watch.begin(2, 1000 + n * 1000, n);
+			watch.observe(128, 102, wait, true, true); // newly blocked, first slot
+			watch.observe(129, 201, poll, true, false); // pre-existing timed poll
+			watch.observe(130, 300 + 2 * n, queue, true, false); // same call, restarted
+			watch.observe(131, 401, wait, false, false); // signaled
+			watch.observe(132, 0, queue, true, false); // no LV2 sample
+			if (n < 3) assert(!watch.read().counts);
+		}
+		const auto gap = watch.read();
+		assert(gap.recent_calls == wait);
+		assert(gap.counts == (0x80000000u | 2 | 1u << 6 | 1u << 12 | 1u << 18 | 19u << 24));
+		watch.begin(2, 5000, 4);
+		watch.observe(256, 102, wait, true, true); // recycled slot
+		assert(watch.read().counts == 0x80000000u);
+		watch.begin(2, 6000, 5);
+		watch.observe(129, 201, poll, true, false); // missed sample
+		assert(watch.read().counts == 0x80000000u);
+		for (auto epoch : {2u,3u})
+		{
+			watch.baseline(2, 1);
+			watch.running(128, 100);
+			for (unsigned n = 1; n <= 3; ++n)
+			{
+				watch.begin(epoch, (epoch == 2 ? 5000 : 0) + 1000 * n, n);
+				watch.observe(128, 102, wait, true, true);
+			}
+			assert(!watch.read().recent_calls); // stale or different boot
+		}
+		calls::gaps.reset();
+		calls::gaps.observe(wait | poll | queue, true, 56'052, gap);
+		calls::gaps.observe(queue, true, 1000);
+		auto& sound = uwp_protected_park::audio_detail;
+		sound.event_covered = 123;
+		sound.softened = 70000;
+		totals t{};
+		row a{}, b{};
+		t.write(a, {}, {});
+		t.write(b, {}, {}, true);
+		assert(a == b && (a[220] & totals::audio_edges) && (a[220] & totals::sleep_detail));
+		assert(a[371] == 0xffff007bu && a[372] == wait && a[373] == gap.counts);
+		assert(a[214] == 56'052 && a[213] == (wait | poll | queue));
+		assert(!sound.recovery14(false));
+		uwp_gameplay::counters c{};
+		c.rsx.graphics.layout_checks = 11;
+		c.rsx.graphics.layout_reuses = 7;
+		t.add(c);
+		t.add(c);
+		row fresh{};
+		t.write(fresh, {}, {});
+		assert((fresh[220] & totals::vertex_layout) && !(fresh[220] & totals::sleep_detail));
+		assert(fresh[372] == 22 && fresh[373] == 14 && !fresh[371]);
+		row busy{};
+		busy[372] = 10; // preserve original audio fields
+		t.write(busy, {}, {});
+		assert(!(busy[220] & (totals::extended | totals::vertex_layout)) && busy[372] == 10);
+		t.cube_paths = {1,2,3,4};
+		row cubes{};
+		t.write(cubes, {}, {});
+		assert(!(cubes[220] & totals::vertex_layout) && cubes[372] == 131073 && cubes[373] == 262147);
+		sound.event_covered = 5;
+		uwp_window_detail::discard_pending();
+		assert(!sound.recovery14(false));
+		calls::gaps.reset();
+	}
+	{
 		using uwp_gameplay::row;
 		using uwp_window_detail::totals;
 		row full{};
@@ -310,6 +388,21 @@ int main()
 		assert(row[220] == (t.tag | t.cubes) && row[195] == 0xff000003 && row[196] == 0x1ffffff);
 		assert(row[212] == 44 && row[213] == 129 && row[214] == 706 && !row[215]);
 		uwp_spu::reset_startup_report();
+	}
+	{
+		using errors = uwp_error_classes::counts;
+		static_assert(errors::classify_network("cellHttp", "error 0x80710a06.") == (errors::http_ssl | errors::handshake));
+		static_assert(errors::classify_network("cellHttp", "error 0x80710a060") == errors::http_ssl);
+		static_assert(errors::classify_network("cellSsl", "CELL_HTTPS_ERROR_HANDSHAKE_MORE") == errors::http_ssl);
+		static_assert(errors::classify_network("sys_net", "0x80710a06") == errors::transport);
+		static_assert(!errors::classify_network("TTY", "0x80710a06"));
+		uwp_error_classes::errors.record("sys_net");
+		uwp_error_classes::errors.record("cellHttp", "failed (CELL_HTTPS_ERROR_HANDSHAKE)");
+		uwp_window_detail::totals t{};
+		uwp_gameplay::row a{}, b{};
+		t.write(a, {}, {});
+		t.write(b, {}, {}, true);
+		assert(a == b && (b[220] & 0x70000000u) == 0x70000000u && !uwp_error_classes::errors.evidence(false));
 	}
 	{
 		namespace ch = uwp_error_classes;

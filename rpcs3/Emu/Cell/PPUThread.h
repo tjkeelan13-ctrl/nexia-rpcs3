@@ -390,6 +390,11 @@ public:
 	ppu_thread* next_cpu{}; // LV2 sleep queues' node link
 	ppu_thread* next_ppu{}; // LV2 PPU running queue's node link
 	bool ack_suspend = false;
+#ifdef RPCS3_UWP
+	// Local-only mirror of the last LV2 sleep. The observer must never
+	// inspect start_time or end_time outside the scheduler lock.
+	atomic_t<u64> uwp_sleep_stamp{0};
+#endif
 
 	be_t<u64>* get_stack_arg(s32 i, u64 align = alignof(u64));
 	void exec_task();

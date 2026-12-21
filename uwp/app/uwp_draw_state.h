@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <span>
@@ -32,6 +34,82 @@ namespace uwp_draw
 	{
 		return matched && !programmable_blend && recording && recording == current;
 	}
+
+	// Reuse only the grouping of indexed vertex arrays. Offsets and formats
+	// include the memory selector, stride, type, size and frequency. The
+	// current base register and IO mapping are resolved again on every hit.
+	class array_layout
+	{
+		using word = std::uint32_t;
+		std::array<word, 16> formats{}, offsets{};
+		std::array<std::int32_t, 32> attributes{};
+		word mask{}, dividers{};
+		bool can_pack{}, packed{};
+
+	public:
+		bool enabled{};
+
+		void invalidate() { mask = 0; }
+
+		template<typename Analyse, typename Blocks>
+		bool prepare(word inputs, word referenced, word modulo, const word* format, const word* offset,
+			const Blocks& blocks, Analyse analyse)
+		{
+			if (mask && mask == referenced && (inputs & mask) == mask && dividers == modulo &&
+				!std::memcmp(formats.data(), format, sizeof(formats)) &&
+				!std::memcmp(offsets.data(), offset, sizeof(offsets)))
+				return true;
+
+			invalidate();
+			analyse();
+			// Disabled arrays can fall back to live register inputs, which
+			// are independent of the two register files compared above.
+			if (!referenced || (inputs & referenced) != referenced || blocks.empty()) return false;
+			word persistent = 0;
+			can_pack = blocks.size() == 1;
+			for (const auto* block : blocks)
+			for (const auto& attr : block->locations)
+			{
+				persistent |= 1u << attr.index;
+				if (attr.frequency > 1) can_pack = false;
+			}
+			if (persistent != referenced) return false;
+			std::memcpy(formats.data(), format, sizeof(formats));
+			std::memcpy(offsets.data(), offset, sizeof(offsets));
+			mask = referenced;
+			dividers = modulo;
+			packed = false;
+			return false;
+		}
+
+		// For one persistent stream without division or modulo the only
+		// varying attribute field is its current ring window offset. Let
+		// the original RSX encoder build the template in ordinary RAM.
+		template<typename Fill>
+		void write(std::int32_t* dst, word base, Fill fill)
+		{
+			if (!mask || !can_pack)
+			{
+				fill(dst, base);
+				return;
+			}
+			if (!packed)
+			{
+				fill(attributes.data(), 0);
+				packed = true;
+			}
+			for (word refs = mask; refs; refs &= refs - 1)
+			{
+				const auto i = 2 * std::countr_zero(refs);
+				// Low 29 bits hold the local byte offset. Reapply flags
+				// with OR after addition, just like fill_vertex_layout_state.
+				constexpr word low = (1u << 29) - 1;
+				const word position = attributes[i + 1];
+				dst[i] = attributes[i];
+				dst[i + 1] = static_cast<std::int32_t>((position & ~low) | ((position & low) + base));
+			}
+		}
+	};
 
 	// Use the ring base as the bound address and select each draw's slice
 	// with firstIndex. A raw binding must also end the previous run.

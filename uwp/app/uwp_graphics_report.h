@@ -87,6 +87,13 @@ namespace uwp_rsx
 			row[314] = output.height.load(order);
 			row[315] = output.pitch.load(order);
 		}
+		// LBP3 has neither the LBP1 buffer trace nor the LBP2 scanout
+		// profile. Keep the intervening audio and timing columns intact.
+		if (const auto flags = output.tiles.flags.load(order); !(profile & 3u) && (flags & tile_trace::active))
+		{
+			row[306] = flags;
+			row[315] = output.tiles.counts();
+		}
 		row[316] = static_cast<word>(uwp_spu_images::current.load(order)) |
 			(uwp_spu_images::variant.load(order) << 8);
 	}

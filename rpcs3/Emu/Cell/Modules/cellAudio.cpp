@@ -1146,6 +1146,9 @@ void cell_audio_thread::operator()()
 	uwp_recovery::partial_gap blanks;
 	uwp_recovery::block_clock mixer_clock;
 	uwp_recovery::media_clock media;
+	uwp_recovery::event_gap events;
+	uwp_recovery::mixer_wake wake;
+	uwp_audio::mixer_edges edges;
 	uwp_recovery::polling_gap polling;
 	uwp_polling_audio::stream single;
 	const auto polling_port = [&]() -> u32
@@ -1217,8 +1220,19 @@ void cell_audio_thread::operator()()
 			if (refund && media.due > refund) media.due -= refund;
 		}
 		if (starts || !event_group(commit_time))
+		{
 			media.refill = {};
-		else if (media.refill.deferred)
+			events = {};
+		}
+		else
+		{
+			const auto depth = ringbuffer->get_enqueued_playtime();
+			events.commit(m_uwp_started_mask, missing, sound, m_uwp_ahead,
+				pending || m_uwp_queue_pressure, m_uwp_near_wrap, depth,
+				cfg.audio_block_period, wake.recent_hazard(commit_time));
+			if (events.covered) media.refill.defer(cfg.audio_block_period);
+		}
+		if (media.refill.deferred)
 		{
 			// Never run through a pending writer, a full queue, movie
 			// playback or a period already catching up from a late wake.
@@ -1238,7 +1252,6 @@ void cell_audio_thread::operator()()
 	};
 	atomic_t<u32, 128> idle_line{0};
 	const bool timed_idle = utils::has_um_wait();
-	uwp_recovery::mixer_wake wake;
 	const auto mixer_wait = [&](u64 deadline, u64 margin, bool urgent)
 	{
 		if (urgent && timed_idle) ++uwp_audio::totals.protected_waits;
@@ -1433,6 +1446,8 @@ void cell_audio_thread::operator()()
 					wake = {};
 					mixer_clock = {};
 					media = {};
+					events = {};
+					edges = {};
 					event_budget = {};
 					polling = {};
 					single = {};
@@ -1534,6 +1549,8 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 			if (m_uwp_starts_seen)
 			{
+				events = {};
+				edges = {};
 				event_budget = {};
 				polling = {};
 				single = {};
@@ -1620,7 +1637,7 @@ void cell_audio_thread::operator()()
 							enqueued_playtime, (m_uwp_ahead & m_uwp_started_mask) != 0);
 						m_dynamic_period = single.period(polling_port(), m_dynamic_period, cfg.audio_block_period,
 							enqueued_playtime, m_uwp_near_wrap || m_uwp_queue_pressure,
-							(m_uwp_ahead & m_uwp_started_mask) != 0);
+							(m_uwp_ahead & m_uwp_started_mask) != 0, wake.recent_hazard(timestamp));
 					}
 					// A single polling port can also have a late producer.
 					// Use the existing bounded worker hint only for an
@@ -1721,6 +1738,8 @@ void cell_audio_thread::operator()()
 				grace = {};
 				blanks = {};
 				mixer_clock = {};
+				events = {};
+				edges = {};
 				event_budget = {};
 				polling = {};
 				single = {};
@@ -1856,8 +1875,8 @@ void cell_audio_thread::operator()()
 				finish_grace(0, timestamp);
 				++uwp_audio::totals.empty_blocks;
 				// Decoder and event-driven streams retain the media clock.
-				const bool covered = media.active ? polling.covered :
-					grace.bridge(enqueued_playtime, cfg.audio_block_period);
+				const bool covered = media.active ? (polling.covered || events.covered) :
+					grace.bridge(ringbuffer->get_enqueued_playtime(), cfg.audio_block_period);
 				if (covered)
 				{
 					// The next queue observation accounts for the borrowed
@@ -1867,7 +1886,12 @@ void cell_audio_thread::operator()()
 				else
 				{
 					++uwp_audio::totals.inserted;
-					ringbuffer->enqueue_silence();
+					if (edges.missing(ringbuffer->get_current_buffer(), cfg.audio_channels, cfg.audio_sampling_rate, AUDIO_BUFFER_SAMPLES))
+					{
+						uwp_protected_park::audio_detail.softened.fetch_add(1, std::memory_order_relaxed);
+						ringbuffer->enqueue();
+					}
+					else ringbuffer->enqueue_silence();
 				}
 				expect_untouched(untouched);
 				advance(timestamp, cfg.uwp_lbp_media);
@@ -2048,6 +2072,8 @@ void cell_audio_thread::operator()()
 				advance(timestamp, consumed);
 				continue;
 			}
+			if (cfg.uwp_recovery_enabled)
+				edges.supplied(buf, cfg.audio_channels, cfg.audio_sampling_rate, AUDIO_BUFFER_SAMPLES);
 		}
 #endif
 		// Enqueue

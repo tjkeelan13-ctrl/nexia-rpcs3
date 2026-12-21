@@ -18,6 +18,124 @@ struct depth_state
 	struct face { std::uint8_t func_ref{}; } front, back;
 };
 
+static void test_array_layout()
+{
+	using word = std::uint32_t;
+	struct location { unsigned index, frequency; };
+	struct block { std::vector<location> locations; };
+	uwp_draw::array_layout cache;
+	std::array<word, 16> formats{}, offsets{};
+	block a, b;
+	std::vector<block*> blocks;
+	word inputs = 0xffff, refs = 0x8005, modulo = 0, registers = 0, divisor = 1;
+	bool split = false;
+	unsigned analyses = 0, encodes = 0;
+	auto prepare = [&]
+	{
+		return cache.prepare(inputs, refs, modulo, formats.data(), offsets.data(), blocks, [&]
+		{
+			++analyses;
+			blocks.clear();
+			a.locations.clear();
+			b.locations.clear();
+			for (unsigned i = 0; i < 16; ++i)
+				if (refs & inputs & ~registers & (1u << i))
+					(split && i ? b : a).locations.push_back({i, divisor});
+			if (!a.locations.empty()) blocks.push_back(&a);
+			if (!b.locations.empty()) blocks.push_back(&b);
+		});
+	};
+
+	// Match the RSX encoder's two fields, including the storage swap
+	// flag. Leave inactive slots untouched, even for sparse high masks.
+	auto write = [&](word window)
+	{
+		std::array<std::int32_t, 32> expected, actual;
+		expected.fill(-3);
+		actual.fill(-3);
+		auto encode = [&](std::int32_t* data, word base)
+		{
+			for (unsigned i = 0; i < 16; ++i)
+			{
+				if (!(refs & (1u << i))) continue;
+				data[i * 2] = static_cast<std::int32_t>(formats[i]);
+				data[i * 2 + 1] = static_cast<std::int32_t>((1u << 29) | (base + (offsets[i] & 255u)));
+			}
+		};
+		encode(expected.data(), window);
+		cache.write(actual.data(), window, [&](std::int32_t* data, word base)
+		{
+			++encodes;
+			encode(data, base);
+		});
+		assert(expected == actual);
+	};
+
+	for (word i = 0; i < 16; ++i)
+	{
+		formats[i] = 0x12000200u + i;
+		offsets[i] = 0x80004000u + i * 12u;
+	}
+	assert(!prepare());
+	for (word n = 0; n < 12'000; ++n)
+	{
+		assert(prepare());
+		write((n * 2048u) % (64u << 20));
+	}
+	write(UINT32_MAX - 7);
+	write((1u << 29) - 20);
+	assert(analyses == 1 && encodes == 1);
+
+	for (unsigned i = 0; i < 16; ++i)
+	for (unsigned bit = 0; bit < 32; ++bit)
+	{
+		formats[i] ^= 1u << bit;
+		assert(!prepare() && prepare());
+		write(128);
+		offsets[i] ^= 1u << bit;
+		assert(!prepare() && prepare());
+		write(256);
+	}
+	++modulo;
+	assert(!prepare() && prepare());
+	inputs &= ~4u;
+	assert(!prepare() && !prepare());
+	inputs |= 4u;
+	assert(!prepare() && prepare());
+	cache.invalidate(); // Immediate draw, another context or multi-pass draw.
+	registers = 4;
+	assert(!prepare() && !prepare());
+	registers = 0;
+	assert(!prepare() && prepare());
+	cache.invalidate();
+	refs = 0;
+	assert(!prepare() && !prepare());
+
+	// Multiple streams and nontrivial divisors can keep their layout,
+	// but still need the live per-range descriptor calculation.
+	refs = 0xffff;
+	for (unsigned mode = 0; mode < 2; ++mode)
+	{
+		cache.invalidate();
+		divisor = mode ? 1 : 5;
+		split = mode != 0;
+		assert(!prepare() && prepare());
+		const auto before = encodes;
+		write(0);
+		write(1536);
+		assert(encodes == before + 2);
+	}
+
+	cache.invalidate();
+	split = false;
+	for (refs = 1; refs <= 0xffff; ++refs)
+	{
+		assert(!prepare() && prepare());
+		write(0);
+		write(refs * 99u);
+	}
+}
+
 static void test_pass_hint()
 {
 	int pass{}, fbo{}, other{};
@@ -684,6 +802,7 @@ int main()
 		assert(!batch.ready(frame, 2, 1));
 	}
 	test_pass_hint();
+	test_array_layout();
 	test_index_binding();
 	test_index_ranges();
 	test_indexed_span();

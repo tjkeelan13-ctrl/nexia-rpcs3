@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <mutex>
 #include <cstdint>
 #include <string_view>
@@ -52,9 +54,86 @@ namespace uwp_stall_calls
 		return f.empty() ? 1u << 26 : 1u << 27;
 	}
 
+	// Only the shell visits this table. Match the full ID every time.
+	// Equal PCs alone cannot distinguish an unchanged sleep from a
+	// fast loop re-entering the same syscall between observations.
+	struct wait_detail
+	{
+		word recent_calls{}, counts{};
+	};
+
+	class sleep_observer
+	{
+		struct entry
+		{
+			wide stamp{};
+			word id{}, scan{}, call{}, repeats{};
+			bool changed{};
+		};
+		std::array<entry, 128> slots{};
+		word epoch{}, scan{};
+		wide baseline_ms{};
+		word stable{}, recent{}, timed{}, restarted{}, first_call{}, calls{};
+
+	public:
+		void baseline(word generation, wide now)
+		{
+			epoch = generation;
+			baseline_ms = now;
+			slots.fill({});
+		}
+
+		void running(word id, wide stamp)
+		{
+			slots[id % slots.size()] = {stamp, id};
+		}
+
+		void begin(word generation, wide now, word index)
+		{
+			if (index == 1)
+			{
+				if (epoch != generation || !baseline_ms || now - baseline_ms > 4000) slots.fill({});
+				baseline_ms = 0;
+			}
+			scan = index;
+			stable = recent = timed = restarted = first_call = calls = 0;
+		}
+
+		void observe(word id, wide stamp, word call, bool sleeping, bool first_slot)
+		{
+			auto& prev = slots[id % slots.size()];
+			const bool adjacent = id && prev.id == id && prev.scan + 1 == scan;
+			const bool entered = adjacent && prev.stamp != stamp && stamp;
+			const bool parked = stamp && call && sleeping;
+			const bool same = parked && adjacent && !entered && prev.call == call;
+			const word repeats = same ? (std::min)(prev.repeats + 1, 3u) : word{parked};
+			const bool changed = entered || (adjacent && prev.changed);
+			prev = {stamp, id, scan, parked ? call : 0u, repeats, changed};
+			if (entered && scan > 1) ++restarted;
+			if (repeats < 3) return;
+			++stable;
+			if (stamp & 1) ++timed;
+			if (first_slot) first_call = static_cast<word>(std::bit_width(call));
+			if (changed)
+			{
+				++recent;
+				calls |= call;
+			}
+		}
+
+		wait_detail read() const
+		{
+			if (scan < 3) return {};
+			const auto six = [](word n){ return (std::min)(63u, n); };
+			return {calls, (1u << 31) | six(stable) | (six(recent) << 6) | (six(timed) << 12) |
+				(six(restarted) << 18) | (first_call << 24)};
+		}
+	};
+
 	struct sample
 	{
 		word seen{}, common{}, age_ms{};
+		wait_detail waits{};
 	};
 
 	// One shell writer. Only a strictly longer sampled gap displaces the
@@ -73,13 +152,13 @@ namespace uwp_stall_calls
 			windows = 0;
 		}
 
-		void observe(word mask, bool first, wide ms)
+		void observe(word mask, bool first, wide ms, wait_detail waits = {})
 		{
 			seen = first ? mask : seen | mask;
 			common = first ? mask : common & mask;
 			const auto age = static_cast<word>((std::min)(ms, wide{UINT32_MAX}));
 			std::lock_guard lock(gate);
-			if (age > longest.age_ms) longest = {seen, common, age};
+			if (age > longest.age_ms) longest = {seen, common, age, waits};
 		}
 
 		// A long session can outlive the rolling gameplay inbox. Carry

@@ -4,6 +4,53 @@
 int main()
 {
 	{
+		using namespace uwp_recovery;
+		auto& detail = uwp_protected_park::audio_detail;
+		assert(!detail.recovery14(true));
+		constexpr us tick = 5333;
+		event_gap group;
+		for (unsigned i = 0; i < 8; ++i)
+			group.commit(3, 0, 1, 3, false, false, 80'000, tick, 0);
+		const auto saved = group;
+		auto refuses = [=](unsigned ports, unsigned holes, unsigned sound, unsigned ahead,
+			bool blocked, bool wrapping, us depth, us hazard)
+		{
+			auto test = saved;
+			test.commit(ports, holes, sound, ahead, blocked, wrapping, depth, tick, hazard);
+			assert(!test.covered);
+		};
+		refuses(3, 3, 0, 0, false, false, 80'000, 0);
+		refuses(3, 3, 0, 0, true, true, 80'000, 0);
+		refuses(3, 3, 0, 1, true, false, 80'000, 0);
+		refuses(3, 2, 1, 0, true, false, 80'000, 0);
+		refuses(3, 0, 0, 0, true, false, 80'000, 0);
+		refuses(1, 1, 0, 0, true, false, 80'000, 0);
+		refuses(7, 7, 0, 0, true, false, 80'000, 0);
+		refuses(3, 3, 0, 0, true, false, 50'665, 0);
+		refuses(3, 3, 0, 0, true, false, 80'000, 50'000);
+		// An eight-slot hole at 48 kHz. Keep every MIX notification,
+		// cover at most its first four slots and recheck callback depth.
+		for (unsigned i = 0; i < 8; ++i)
+		{
+			group.commit(3, 3, 0, 0, true, i > 0, 80'000 - i * tick, tick, 0);
+			assert(group.covered == (i < 4));
+		}
+		for (unsigned i = 0; i < 8; ++i)
+			group.commit(3, 0, 1, 3, false, false, 60'000, tick, 0);
+		group.commit(3, 3, 0, 0, true, false, 60'000, tick, 0);
+		assert(!group.covered);
+		for (unsigned i = 0; i < 8; ++i)
+			group.commit(3, 0, 1, 3, false, false, 80'000, tick, 0);
+		group.commit(3, 3, 0, 0, true, false, 50'666, tick, 0);
+		assert(group.covered);
+		group.commit(3, 3, 0, 0, true, false, 40'666, tick, 0);
+		assert(!group.covered);
+		detail.softened.fetch_add(2);
+		assert(detail.recovery14(false) == 0x00020005);
+		assert(detail.recovery14(true) == 0x00020005);
+		assert(!detail.recovery14(false));
+	}
+	{
 		using namespace uwp_protected_park;
 		using uwp_recovery::mixer_wake;
 		assert(eligible(61'333, true, true, false, false));
@@ -211,6 +258,55 @@ int main()
 			assert(restore ? !missing : missing != 0);
 		}
 		assert(uwp_protected_park::audio_detail.read(true)[1] == 0xffff0000u);
+	}
+	{
+		using namespace uwp_recovery;
+		// Sweep the 10 ms callback phase with a whole-ring MIX outage.
+		// Every guest index still advances. Once complete pairs resume,
+		// catch up by no more than the exact number of borrowed frames.
+		constexpr us tick = 5333;
+		for (us phase = 100; phase <= 10'000; phase += 100)
+		for (us initial : {57u, 80u})
+		{
+			media_clock clock;
+			event_gap gap;
+			us now = 1'000'000, callback = now + phase, samples = initial * 48;
+			us covered = 0, restored = 0;
+			const auto depth = [&]{ return samples * 1000 / 48; };
+			for (unsigned i = 0; i < 240; ++i)
+			{
+				const bool hole = i >= 32 && i < 40;
+				assert(clock.select(now, 2, 0, 0));
+				const bool paced = pace_consumer(false, hole, hole, !hole, depth());
+				const auto interval = clock.period(now, 256, 48000, depth(), 180'000, !hole, !hole, paced);
+				assert(!hole || interval >= tick);
+				now += interval;
+				while (callback <= now)
+				{
+					assert(samples >= 480);
+					samples -= 480;
+					callback += 10'000;
+				}
+				gap.commit(3, hole ? 3 : 0, hole ? 0 : 1, hole ? 0 : 3,
+					hole, false, depth(), tick, 0);
+				if (gap.covered)
+				{
+					assert(hole && depth() >= 40'000 + 2 * tick);
+					clock.refill.defer(tick);
+					++covered;
+				}
+				const auto refund = clock.refill.commit(!hole && now <= clock.due + 444, depth(), 100'000, tick);
+				assert(refund <= tick / 24);
+				clock.due -= refund;
+				restored += refund;
+				if (!gap.covered) samples += 256;
+				assert(depth() >= 35'000);
+			}
+			assert(covered <= 4 && restored == covered * tick);
+			assert(initial != 80 || covered == 4);
+		}
+		uwp_protected_park::audio_detail.read(true);
+		uwp_protected_park::audio_detail.recovery14(true);
 	}
 	{
 		using namespace uwp_recovery;

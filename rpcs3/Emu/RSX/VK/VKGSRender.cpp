@@ -1771,6 +1771,8 @@ rsx::device_status VKGSRender::check_device_status() const
 void VKGSRender::on_bind_context(rsx::context* ctx)
 {
 #ifdef RPCS3_UWP
+	m_uwp_arrays.invalidate();
+	m_uwp_arrays.enabled = ctx && uwp_spu::is_infamous(Emu.GetTitleID());
 	m_uwp_sampler_checks = {};
 	m_uwp_geometry = {};
 	m_uwp_graphics.previous_stream = false;
@@ -2929,9 +2931,10 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 		u32 fs_texture_base_index;
 		u32 fs_stipple_pattern_offset;
 		u32 reserved;
-		s32 attrib_data[1];
+		s32 attrib_data[32]; // Two words for each of the 16 vertex inputs.
 	};
 #pragma pack(pop)
+	static_assert(sizeof(rsx_prog_vertex_layout_entry_t) == 168);
 
 	// Actual allocation must have been done previously
 	const u32 vs_constant_id_offset = static_cast<u32>(m_xform_constants_dynamic_offset) / 16u;
@@ -3001,14 +3004,17 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 	}
 
 	// Now actually fill in the data
-	RSX(m_ctx)->draw_processor()->fill_vertex_layout_state(
-		m_vertex_layout,
-		m_ctx->program.vp_metadata,
-		vertex_info.first_vertex,
-		vertex_info.allocated_vertex_count,
-		dst->attrib_data,
-		vertex_info.persistent_window_offset,
-		vertex_info.volatile_window_offset);
+	const auto fill = [&](s32* data, u32 offset)
+	{
+		RSX(m_ctx)->draw_processor()->fill_vertex_layout_state(
+			m_vertex_layout, m_ctx->program.vp_metadata, vertex_info.first_vertex,
+			vertex_info.allocated_vertex_count, data, offset, vertex_info.volatile_window_offset);
+	};
+#ifdef RPCS3_UWP
+	m_uwp_arrays.write(dst->attrib_data, vertex_info.persistent_window_offset, fill);
+#else
+	fill(dst->attrib_data, vertex_info.persistent_window_offset);
+#endif
 
 	m_vertex_layout_ring_info.unmap();
 }

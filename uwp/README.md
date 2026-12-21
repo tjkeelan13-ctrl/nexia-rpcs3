@@ -351,6 +351,25 @@ For full 568-column automatic reports with either 0x415600 or 0x415800 in the pr
 | 372 | Compiled cubemap bindings using temporary views and those differing from the shader's expected dimension. |
 | 373 | Interpreter cubemap references and skipped draw clauses with at least one cubemap descriptor. These counters include reflections and other materials. They cannot identify a visible sky defect by themselves. |
 
+#### Automatic timing detail in 1.4.0.14
+
+Read column 220 as an unsigned word. Test the low layout marker with the same `0xfffe00` mask as before. Interpret bits 25–27 only in a full 568-column report with bit 24 set. Missing measurements are unknown. The original audio counters, shader save phases and live cubemap counts take priority.
+
+| Bit of 220 | Meaning when set |
+| --- | --- |
+| 25 | Column 371 holds the number of event-driven missing blocks covered from queued audio and the number of transitions to silence softened by the mixer, low 16 bits first. Each saturates at 65,535. |
+| 26 | Column 372 gives the call mask for PPU threads that entered a new LV2 sleep and then stayed blocked at the same call. Column 373 gives the sleep counts below. This refers to the gap in 212–214, including any replay marker. |
+| 27 | Columns 372 and 373 give the number of eligible indexed draw layout checks and exact matches in the window. Bits 26 and 27 are mutually exclusive. |
+| 28 | The socket or cellNet channel logged an error. |
+| 29 | The HTTP or SSL channel logged an error. |
+| 30 | An HTTP or SSL error included the named HTTPS handshake failure or its exact error code. This may be absent if the game only draws a dialog. No destination, certificate or message text is sent. |
+
+For bit 26, each stable thread must have the same LV2 sleep stamp and call for at least three consecutive observations with wait and suspend set and signal clear. The observer compares the first sample to the last successful moving-frame scan within four seconds, then compares adjacent gap samples. Only a change in the stamp identifies a new sleep. An unchanged background poll is excluded from 372. Repeated polling and fixed waits can share a saved program counter.
+
+Column 373 has four six-bit counts, lowest first, capped at 63. They count stable sleeps, stable sleeps with a new stamp since the baseline, stable sleeps with a timeout, and threads with a new stamp since the previous gap sample. Bits 24–29 give the highest one-based call mask bit of a stable sleeper in the first PPU slot, or zero. Bit 31 marks a complete sample. The first slot need not be the thread producing frames. No thread IDs, timestamps or program counters leave the console from this observation.
+
+With both low profile bits of column 288 clear, bit 5 in 306 marks the LBP3 tile trace. Bit 2 in 288 still reports whether tiling is enabled. Bits 0–4 in 306 indicate a 720-row encode, a 720-row decode, a partial tile, a pitch mismatch and an unsupported mipmapped decode. Column 315 counts recorded encodes and decodes since boot, low 16 bits first, capped at 65,535 each. Check these against the visible image and frame times. The counters alone cannot indicate that a rendering defect was corrected.
+
 ## Branches
 
 - `main` is the base for console-tested changes.
@@ -1395,3 +1414,11 @@ The 568-column row keeps its zero-based game code at 523. The following addition
 - **Quit Game.** With enough free memory, smaller shader cache files can hold new entries without rewriting a large existing file. The overall disk quota and Vulkan pipeline creation behavior are unchanged.
 - **Controllers.** The stock Xbox layout supports six controllers and six concurrent profile slots. For a custom layout, select **Settings → Controllers → Enable unused player slots** and relaunch. LittleBigPlanet 1–3 retain their four-player limit.
 - **Verification.** Update in place and keep the existing settings and caches. Compare the same startup and level twice. Check trophy history, audio during gameplay, time to return to Games, and the inFamous sky. Paired numeric summaries distinguish these steps without uploading names, files, audio or screenshots.
+
+## Xbox beta 1.4.0.14
+
+- **Audio.** When an established event-driven group stops providing sound during a graphics or MIX queue stall, the mixer can cover up to four missing blocks using queued audio. It keeps issuing notifications and waits for the queue to recover before borrowing again. A single polling writer gets more time to finish its last ready slot. The mixer softens abrupt transitions into and out of missing audio with a 1 ms fade.
+- **LittleBigPlanet 3.** Recognized releases now default to handling registered RSX tiles in main memory. An explicit game setting still takes precedence. Tile conversion may increase rendering work. Local display memory and resolution stay unchanged.
+- **inFamous.** Repeated indexed draws can reuse an exact vertex array layout. The renderer still resolves live addresses and fetches current vertex and index data for each draw.
+- **Diagnostics.** Paired reports distinguish newly blocked PPU threads from recurring waits, record tile conversions and layout reuse, and identify audio recovery and reported HTTPS handshake errors. The network flags alone cannot establish why a game stopped producing frames.
+- **Console checks.** Keep the existing saves and caches. Check speech and music in LBP2, the bottom edge of the pod and the previously frozen transition in LBP3, and compare the same busy route in inFamous. Check for missing geometry and audio on the move.
