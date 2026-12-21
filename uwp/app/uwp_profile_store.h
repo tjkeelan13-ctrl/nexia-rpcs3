@@ -48,7 +48,7 @@ namespace uwp_profiles
 		std::optional<bindings> load() const
 		{
 			if (!disk.directory(home)) return {};
-			const auto raw = disk.read(config, 35);
+			const auto raw = disk.read(config, max_binding_bytes);
 			if (!raw && !disk.absent(config)) return {};
 			auto slots = raw ? decode(*raw) : std::optional<bindings>(original);
 			if (!slots) return {};

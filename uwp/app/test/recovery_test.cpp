@@ -115,6 +115,105 @@ int main()
 	}
 	{
 		using namespace uwp_recovery;
+		using uwp_protected_park::audio_detail;
+		constexpr us tick = 5333;
+		audio_detail.read(true);
+		// A normal media period never earns refill time, even with little
+		// queued audio. A later queue-pressure rebase can earn it once.
+		media_clock clock;
+		assert(clock.select(100'000, 2, 0, 0));
+		assert(clock.period(100'000, 256, 48000, 95'000, 180'000, true, true) == tick);
+		assert(!clock.refill.commit(true, 54'000, 100'000, tick));
+		assert(clock.period(135'333, 256, 48000, 65'000, 180'000, false, false, true) == tick);
+		assert(clock.refill.deferred == 30'000);
+		clock.period(135'333, 256, 48000, 65'000, 180'000, false, false, true);
+		assert(clock.refill.deferred == 30'000);
+		auto reserve = clock.refill;
+		for (unsigned i = 0; i < 7; ++i) assert(!reserve.commit(true, 54'000, 100'000, tick));
+		assert(!reserve.commit(false, 54'000, 100'000, tick));
+		for (unsigned i = 0; i < 7; ++i) assert(!reserve.commit(true, 54'000, 100'000, tick));
+		us recovered{};
+		for (unsigned i = 0; i < 500; ++i)
+		{
+			const us step = reserve.commit(true, 54'000 + recovered, 100'000, tick);
+			assert(step <= tick / 24);
+			recovered += step;
+		}
+		assert(recovered == 30'000 && !reserve.deferred);
+		assert(audio_detail.read(true)[1] == (3000u << 16));
+		reserve.defer(240'000);
+		assert(reserve.deferred == 48'000);
+		assert(!reserve.commit(true, 95'000, 100'000, tick) && !reserve.deferred);
+		assert(!clock.select(140'000, 1, 0, 0) && !clock.refill.deferred);
+
+		polling_gap group;
+		for (unsigned i = 0; i < 8; ++i) group.commit(3, 0, 1, 3, false, 90'000, tick);
+		auto initial = group;
+		initial.commit(3, 3, 0, 0, false, 90'000, tick, true);
+		assert(!initial.covered);
+		for (unsigned i = 0; i < 8; ++i)
+		{
+			// Complete a burst even if the old reader slot has been
+			// refilled behind us. Never wait for it or borrow twice.
+			group.commit(3, 3, 0, i == 7 ? 3 : 0, false, 90'000 - tick * i, tick, i != 0);
+			assert(group.covered);
+			auto limited = group;
+			limited.commit(3, 3, 0, 0, false, 37'332, tick, true);
+			assert(!limited.covered);
+			auto blocked = group;
+			blocked.commit(3, 3, 0, 0, true, 90'000, tick, true);
+			assert(!blocked.covered);
+		}
+		group.commit(3, 3, 0, 0, false, 90'000, tick, true);
+		assert(!group.covered && group.credit == 8 * tick);
+		assert(!group.commit(3, 0, 1, 3, false, 65'000, tick, true));
+		assert(take_mixer_detail()[covered_multi] == 8);
+		audio_detail.limited(false);
+		audio_detail.limited(true);
+		const auto detail = audio_detail.read(false);
+		assert(detail[0] == 0x10002u && detail[1] == 7);
+		assert(detail == audio_detail.read(true));
+		const std::array<std::uint32_t, 2> zero{};
+		assert(audio_detail.read(false) == zero);
+	}
+	{
+		using namespace uwp_recovery;
+		// Model two mixer interruptions separated by steady, fully
+		// supplied event-driven playback. The first coincides with a
+		// full MIX queue. Sweep the 10 ms device callback phase.
+		for (us phase = 100; phase <= 10'000; phase += 100)
+		for (bool restore : {false, true})
+		{
+			media_clock clock;
+			us last = 1'000'000, now = last, callback = last + phase;
+			us samples = 100 * 48, missing = 0;
+			const auto depth = [&]{ return samples * 1000 / 48; };
+			for (unsigned i = 0; i < 500; ++i)
+			{
+				const bool full = i >= 80 && i < 88;
+				assert(clock.select(now, 2, 0, 0));
+				const bool paced = pace_consumer(false, full, false, true, depth());
+				const us interval = clock.period(last, 256, 48000, depth(), 180'000, !full, true, paced);
+				if (full) assert(interval >= 5333);
+				if (i == 420) assert(depth() == (restore ? 100'000u : 70'000u));
+				now = last + interval + (i == 79 ? 30'000 : i == 420 ? 80'000 : 0);
+				while (callback <= now)
+				{
+					if (samples < 480) missing += 480 - samples;
+					samples -= std::min(samples, us{480});
+					callback += 10'000;
+				}
+				clock.finish(0, true);
+				if (restore) clock.due -= clock.refill.commit(!full && now <= clock.due + 444, depth(), 100'000, 5333);
+				samples += 256;
+				last = now;
+			}
+			assert(restore ? !missing : missing != 0);
+		}
+		assert(uwp_protected_park::audio_detail.read(true)[1] == 0xffff0000u);
+	}
+	{
+		using namespace uwp_recovery;
 		constexpr us tick = 5333;
 		polling_gap g;
 		// A second open port alone is not evidence of previous audio.

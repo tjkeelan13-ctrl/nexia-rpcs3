@@ -1509,15 +1509,21 @@ error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<
 }
 
 #ifdef RPCS3_UWP
-// Copy the mount class while locked. The mount map can drop its entry
-// before we publish the timing after unlock.
-static uwp_read_peak::mount read_drive(const lv2_fs_mount_info& info)
+// Use the same static mount point for policy, locking and timing.
+// Do not keep a mount map entry across a cursor wait or after unlock.
+static uwp_read_peak::mount read_drive(const lv2_fs_mount_point* info)
 {
 	using uwp_read_peak::mount;
 	return info == &g_mp_sys_dev_bdvd ? mount::bdvd :
 		info == &g_mp_sys_dev_hdd0 ? mount::hdd0 :
 		info == &g_mp_sys_dev_hdd1 ? mount::hdd1 :
 		info == &g_mp_sys_dev_usb ? mount::usb : mount::other;
+}
+
+static uwp_read_peak::access read_access(const lv2_file& file, uwp_read_peak::mount drive, bool positioned)
+{
+	return uwp_read_peak::policy(drive, file.type == lv2_file_type::regular,
+		file.flags == CELL_FS_O_RDONLY, positioned);
 }
 #endif
 
@@ -1569,7 +1575,14 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 		lv2_obj::sleep(ppu);
 	}
 
+#ifdef RPCS3_UWP
+	const auto* volume = file->mp.mp;
+	const auto drive = read_drive(volume);
+	uwp_read_peak::read_lock lock(volume->mutex, file->read_cursor, read_access(*file, drive, false),
+		[]{ return get_system_time(); });
+#else
 	std::unique_lock lock(file->mp->mutex);
+#endif
 
 	if (!file->file)
 	{
@@ -1586,7 +1599,6 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 		? get_guest_system_time() : umax;
 	const u64 read_offset = read_start != umax ? file->file.pos() : 0;
 #ifdef RPCS3_UWP
-	const auto drive = read_drive(file->mp);
 	const u64 io_transfer = get_system_time();
 #endif
 	const u64 read_bytes = file->op_read(buf, nbytes);
@@ -1601,7 +1613,7 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 	const u64 read_end = file->schedule_read(read_bytes, read_start, read_offset);
 	lock.unlock();
 #ifdef RPCS3_UWP
-	uwp_read_peak::stats.observe(io_start, io_transfer, io_end, nbytes, read_bytes, drive, static_cast<u32>(file->type), false);
+	uwp_read_peak::stats.observe(io_start, io_transfer, io_end, nbytes, read_bytes, drive, static_cast<u32>(file->type), false, &lock.delay);
 #endif
 	lv2_file::wait_read(ppu, read_end);
 	ppu.check_state();
@@ -2570,6 +2582,14 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 			lv2_obj::sleep(ppu);
 		}
 
+#ifdef RPCS3_UWP
+		const bool reading_offset = op == 0x8000000a;
+		const auto* volume = file->mp.mp;
+		const auto drive = read_drive(volume);
+		uwp_read_peak::read_lock io_lock(volume->mutex, file->read_cursor,
+			reading_offset ? read_access(*file, drive, true) : uwp_read_peak::access::exclusive,
+			[reading_offset]{ return reading_offset ? get_system_time() : 0; });
+#else
 		std::unique_lock wlock(file->mp->mutex, std::defer_lock);
 		std::shared_lock rlock(file->mp->mutex, std::defer_lock);
 
@@ -2583,6 +2603,7 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 			// Reader lock (not needing exclusivity in this special case because the state should not change)
 			rlock.lock();
 		}
+#endif
 
 		if (!file->file)
 		{
@@ -2612,7 +2633,6 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 			? get_guest_system_time() : umax;
 		const u64 transfer_size = arg->size;
 #ifdef RPCS3_UWP
-		const auto drive = op == 0x8000000a ? read_drive(file->mp) : uwp_read_peak::mount::other;
 		const u64 io_transfer = op == 0x8000000a ? get_system_time() : 0;
 #endif
 		const u64 done_size = op == 0x8000000a
@@ -2632,9 +2652,11 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 		else
 		{
 			const u64 read_end = file->schedule_read(done_size, op_start, op_pos);
-			rlock.unlock();
 #ifdef RPCS3_UWP
-			uwp_read_peak::stats.observe(io_start, io_transfer, io_end, transfer_size, done_size, drive, static_cast<u32>(file->type), true);
+			io_lock.unlock();
+			uwp_read_peak::stats.observe(io_start, io_transfer, io_end, transfer_size, done_size, drive, static_cast<u32>(file->type), true, &io_lock.delay);
+#else
+			rlock.unlock();
 #endif
 			lv2_file::wait_read(ppu, read_end);
 		}

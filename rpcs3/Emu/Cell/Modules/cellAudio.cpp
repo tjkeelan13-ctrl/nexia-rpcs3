@@ -1158,6 +1158,13 @@ void cell_audio_thread::operator()()
 		return media.active && now >= media.through && m_uwp_polling &&
 			m_uwp_started_mask == m_uwp_open_mask && !g_cfg.audio.disable_sampling_skip;
 	};
+	const auto event_group = [&](u64 now)
+	{
+		return media.active && now >= media.through && !m_uwp_polling &&
+			(m_uwp_started_mask & (m_uwp_started_mask - 1)) && m_uwp_started_mask == m_uwp_open_mask &&
+			!g_cfg.audio.disable_sampling_skip;
+	};
+	uwp_continuity::mix_dependency_budget event_budget;
 	uwp_continuity::writer_guard writers;
 	static_assert(AUDIO_PORT_COUNT == uwp_writer_timing::tracker::ports);
 	uwp_writer_timing::tracker writer_timing;
@@ -1204,11 +1211,27 @@ void cell_audio_thread::operator()()
 		else
 		{
 			const auto refund = polling.commit(m_uwp_started_mask, missing, sound, m_uwp_ahead,
-				m_uwp_near_wrap || m_uwp_queue_pressure, ringbuffer->get_enqueued_playtime(), cfg.audio_block_period);
+				m_uwp_queue_pressure != 0, ringbuffer->get_enqueued_playtime(), cfg.audio_block_period, m_uwp_near_wrap);
 			// Only offset the media clock for a block actually borrowed
 			// from this stream. Fractional time and sample rate stay intact.
 			if (refund && media.due > refund) media.due -= refund;
 		}
+		if (starts || !event_group(commit_time))
+			media.refill = {};
+		else if (media.refill.deferred)
+		{
+			// Never run through a pending writer, a full queue, movie
+			// playback or a period already catching up from a late wake.
+			const bool ready = sound && !missing && !m_uwp_queue_pressure && !m_uwp_near_wrap &&
+				(m_uwp_ahead & m_uwp_started_mask) == m_uwp_started_mask &&
+				commit_time <= media.due + cfg.audio_block_period / 12;
+			const auto refund = media.refill.commit(ready, ringbuffer->get_enqueued_playtime(),
+				cfg.desired_buffer_duration, cfg.audio_block_period);
+			if (media.due > refund) media.due -= refund;
+		}
+		if (!starts && held && event_budget.until && writers.until == event_budget.until)
+			uwp_protected_park::audio_detail.limited((sound & held) != 0);
+		event_budget = {};
 		writers.finish(commit_time, m_uwp_open_mask, missing, sound, uwp_continuity::totals, m_uwp_ahead);
 		writer_timing.commit(commit_time, m_uwp_started_mask, starts, missing, sound,
 			held, opened, m_uwp_near_wrap, m_uwp_queue_pressure != 0, pending);
@@ -1410,6 +1433,7 @@ void cell_audio_thread::operator()()
 					wake = {};
 					mixer_clock = {};
 					media = {};
+					event_budget = {};
 					polling = {};
 					single = {};
 					writers = {};
@@ -1510,6 +1534,7 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 			if (m_uwp_starts_seen)
 			{
+				event_budget = {};
 				polling = {};
 				single = {};
 				restarted |= m_uwp_starts_seen;
@@ -1696,6 +1721,7 @@ void cell_audio_thread::operator()()
 				grace = {};
 				blanks = {};
 				mixer_clock = {};
+				event_budget = {};
 				polling = {};
 				single = {};
 				writers = {};
@@ -1792,13 +1818,22 @@ void cell_audio_thread::operator()()
 			{
 				const auto now = get_system_time();
 				const auto depth = ringbuffer->get_enqueued_playtime();
-				const auto until = !m_uwp_polling ?
+				auto until = !m_uwp_polling ?
 					wake.event_deadline(now, depth, m_uwp_open_mask, m_uwp_missing_mask) :
 					polling_group(now) ? polling.deadline(now, depth, cfg.audio_block_period,
 						m_uwp_started_mask, m_uwp_missing_mask, m_uwp_ahead) : 0;
+				const bool pending = uwp_pacing::signal_pending();
+				// The blocked producer can need this very MIX notification.
+				// Bound only a completely empty event-driven group during
+				// an RSX dependency. Keep shorter reserve limits in effect.
+				if (event_group(now) && m_uwp_missing_mask == m_uwp_open_mask && !m_uwp_ahead)
+				{
+					const auto cap = event_budget.observe(now, m_last_period_end, cfg.audio_block_period, true, pending);
+					if (cap && (!until || cap < until)) until = cap;
+				}
 				if (writers.check(now, depth, m_uwp_open_mask, m_uwp_missing_mask,
 					m_uwp_ahead, m_uwp_queue_pressure || m_uwp_near_wrap,
-					uwp_pacing::signal_pending(), uwp_continuity::totals, m_uwp_polling, until))
+					pending, uwp_continuity::totals, m_uwp_polling, until))
 				{
 					grace.waiting |= writers.protect;
 					grace.guarded |= writers.protect;

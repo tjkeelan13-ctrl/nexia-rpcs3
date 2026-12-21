@@ -7,7 +7,10 @@
 
 namespace uwp_couch
 {
-	constexpr unsigned ports = 4;
+	// The UWP implementation enumerates Windows.Gaming.Input pads directly.
+	// XInput only supplies button/rumble structures, not the device limit.
+	constexpr unsigned legacy_ports = 4;
+	constexpr unsigned ports = 6;
 	inline std::atomic<bool> classic_sticks{false};
 
 	// Apply to the stock XInput curves, including profiles written by older
@@ -100,6 +103,8 @@ namespace uwp_couch
 	template <class Slots, class Packets, class Times>
 	bool swap_slots(Slots& slots, Packets& packet, Times& timestamp, unsigned a, unsigned b)
 	{
+		static_assert(std::tuple_size_v<Slots> == ports && std::tuple_size_v<Packets> == ports &&
+			std::tuple_size_v<Times> == ports);
 		if (a >= ports || b >= ports || a == b || !slots[b] || (a && !slots[a])) return false;
 		std::swap(slots[a], slots[b]);
 		timestamp[a] = timestamp[b] = 0;

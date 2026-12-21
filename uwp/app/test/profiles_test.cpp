@@ -59,6 +59,15 @@ int main()
 	assert(folder(2) == "00000002" && folder(100'000'000).empty());
 	assert(!decode("NX1") && !decode(encode({0,1,2,3})) && !decode(encode({1,2,1,0})));
 	assert(!decode(encode(original) + "0") && !decode(encode(original).replace(30, 1, "-")));
+	constexpr bindings six{1, 2, 3, 4, 5, 6};
+	const std::string legacy = "NX100000001000000020000000300000004";
+	assert((decode(legacy) == bindings{1, 2, 3, 4, 0, 0}));
+	assert(encode(*decode(legacy)) == legacy);
+	const auto extended = encode(six);
+	assert(extended.size() == max_binding_bytes && extended.starts_with("NX2") && decode(extended) == six);
+	assert(!decode(legacy + "0000000500000006") && !decode(extended.substr(0, 35)));
+	assert(!decode(extended.substr(0, 50)) && !decode(extended + "0"));
+	assert(!decode(encode({1, 2, 3, 4, 5, 1})) && !decode(encode({1, 2, 3, 4, 5, 5})));
 	const std::string root = (fs::temp_directory_path() / ("nexia-profiles-" + std::to_string(
 		std::chrono::steady_clock::now().time_since_epoch().count()))).string() + "/";
 	assert(fs::create_directory(root));
@@ -77,9 +86,28 @@ int main()
 		assert(roster.scan().users.size() == limit && roster.scan().name(2) == "Friend2");
 		assert(roster.disk.read(roster.path(2) + "savedata/keep", 64) == "session");
 		assert((roster.load() == bindings{1, limit, 3, 4}));
-		assert(!assign(assigned, 4, 5));
+		assert(!assign(assigned, 6, 5));
 		assert(assign(assigned, 1, 2) && roster.save(assigned));
 		assert((roster.load() == bindings{1, 2, 3, 4}));
+		assert(roster.disk.read(roster.config, 35) == legacy);
+		assert(assign(assigned, 4, 5) && assign(assigned, 5, 6) && roster.save(assigned));
+		assert(roster.load() == six && roster.disk.read(roster.config, max_binding_bytes) == extended);
+		uwp_profiles::begin(*roster.load());
+		for (unsigned port = 1; port < six.size(); ++port)
+		{
+			start_pressed(port, 100);
+			assert(preferred(0, six, 110) == six[port] && active == 1);
+		}
+		start_pressed(4, 120);
+		start_pressed(5, 121);
+		assert(preferred(0, six, 130) == 0);
+		assert(assign(assigned, 5, 5) && roster.save(assigned));
+		assert((roster.load() == bindings{1, 2, 3, 4, 6, 5}));
+		assert(assign(assigned, 4, 0) && roster.save(assigned));
+		assert((roster.load() == bindings{1, 2, 3, 4, 0, 5}));
+		assert(assign(assigned, 5, 0) && roster.save(assigned));
+		assert(roster.disk.read(roster.config, 35) == legacy);
+		assert(roster.disk.read(roster.path(2) + "savedata/keep", 64) == "session");
 	}
 	const store<disk> users{{}, root + "home/", root + "mapping"};
 	assert(!users.load());
@@ -96,7 +124,7 @@ int main()
 	assert(users.create(users.scan(), "Maya") == 3);
 	assert(!fs::exists(users.path(2) + "localusername"));
 	auto slots = original;
-	assert(!assign(slots, 1, 1) && !assign(slots, 0, 0) && !assign(slots, 4, 3));
+	assert(!assign(slots, 1, 1) && !assign(slots, 0, 0) && !assign(slots, 6, 3));
 	assert(assign(slots, 1, 3) && users.save(slots) && users.load() == slots);
 	assert(users.scan().name(3) == "Maya" && users.scan().name(0) == "Guest");
 	assert(fs::is_directory(users.path(3) + "trophy") && fs::is_directory(users.path(3) + "exdata"));

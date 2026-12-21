@@ -5,6 +5,84 @@
 #include <thread>
 #include <vector>
 
+static void check_read_locks()
+{
+	using namespace uwp_read_peak;
+	using mode = uwp_read_peak::access;
+	static_assert(policy(mount::hdd0, true, true, false) == mode::cursor);
+	static_assert(policy(mount::hdd1, true, true, true) == mode::independent_offset);
+	static_assert(policy(mount::hdd0, true, false, false) == mode::exclusive);
+	static_assert(policy(mount::hdd1, false, true, true) == mode::exclusive);
+	static_assert(policy(mount::hdd1, false, true, false) == mode::exclusive);
+	static_assert(policy(mount::bdvd, true, true, false) == mode::exclusive);
+	static_assert(policy(mount::usb, true, true, true) == mode::positioned);
+
+	std::shared_mutex volume, a, b;
+	const auto clock = []{ return 0u; };
+	{
+		unsigned n = 0;
+		read_lock first(volume, a, mode::cursor, [&]{ return ++n; });
+		assert(first.delay.start == 1 && first.delay.mount_start == 2 && first.delay.acquired == 3);
+		std::thread concurrent([&]
+		{
+			// No mutation or same-descriptor read, even by offset, while
+			// one cursor advances. Another file may make progress.
+			assert(!volume.try_lock() && !a.try_lock() && !a.try_lock_shared());
+			read_lock second(volume, b, mode::cursor, clock);
+			second.unlock();
+		});
+		concurrent.join();
+	}
+	{
+		read_lock first(volume, a, mode::independent_offset, clock);
+		std::thread concurrent([&]
+		{
+			assert(!volume.try_lock() && !a.try_lock());
+			read_lock second(volume, a, mode::independent_offset, clock);
+		});
+		concurrent.join();
+		first.unlock();
+	}
+	{
+		read_lock writer(volume, a, mode::exclusive, clock);
+		std::thread check([&]{ assert(!volume.try_lock_shared()); });
+		check.join();
+	}
+
+	// Model simultaneous cursor readers and an exclusive seek/write.
+	unsigned pos = 0;
+	std::array<std::thread, 4> workers;
+	for (unsigned i = 0; i < workers.size(); ++i)
+		workers[i] = std::thread([&, i]
+		{
+			for (unsigned j = 0; j < 2000; ++j)
+			{
+				read_lock lock(volume, a, i ? mode::cursor : mode::exclusive, clock);
+				++pos;
+			}
+		});
+	for (auto& worker : workers) worker.join();
+	assert(pos == 8000);
+
+	observer reports;
+	// The four stages are scheduled independently. Mount queue time
+	// must not include cursor delay, setup or the actual transfer.
+	word detail = 0;
+	waits queued{200, 3'201, 4'802'473};
+	reports.observe(100, 4'802'480, 4'821'490, 16'384, 16'384, mount::hdd1, 0, false, &queued);
+	const auto peek = reports.read(false, &detail);
+	assert((peek == sample{4'821'390, 4'799'272, 16'384u << 8 | 0x83}));
+	assert(detail == (19u << 16 | 3u));
+	queued.acquired = 1;
+	reports.observe(100, 4'802'480, 9'821'490, 16'384, 16'384, mount::hdd1, 0, false, &queued);
+	assert(reports.read(true, &detail) == peek && detail == (19u << 16 | 3u));
+	assert(reports.read(false, &detail) == sample{} && !detail);
+	queued = waits{0, 80'000'000, 80'000'000};
+	reports.observe(0, 80'000'000, 160'000'000, 32, 31, mount::bdvd, 0, true, &queued);
+	assert((reports.read(true, &detail) == sample{160'000'000, 0, 32u << 8 | 0xe1}));
+	assert(detail == UINT32_MAX);
+}
+
 static void check_peaks()
 {
 	using namespace uwp_read_peak;
@@ -42,6 +120,7 @@ static void check_peaks()
 int main()
 {
 	check_peaks();
+	check_read_locks();
 	using uwp_iso::read_ahead;
 	constexpr std::uint64_t start = (1ull << 35) + 211;
 	constexpr unsigned size = 1 << 20;

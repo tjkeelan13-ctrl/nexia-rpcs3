@@ -37,6 +37,7 @@
 #include "uwp_guest_progress.h"
 #include "uwp_loading_probe.h"
 #include "uwp_stall_calls.h"
+#include "uwp_queue_trace.h"
 #include "uwp_error_classes.h"
 #include "uwp_polling_audio.h"
 #include "uwp_cube_cache.h"
@@ -1281,7 +1282,7 @@ namespace
 			const bool null_audio = fs::is_file(g_local_dir + "null_audio");
 			g_cfg.audio.renderer.set(null_audio ? audio_renderer::null : audio_renderer::xaudio);
 			sys_log.always()("UWP: audio: %s", null_audio ? "null" : "XAudio2");
-			// Controllers 1-4 as PS3 pads 1-4 (written once; the XMB and games read it at boot).
+			// Map the Xbox controllers to the corresponding PS3 ports before boot.
 			uwp_input_default_config();
 			uwp_input_load_script(g_local_dir + "autopress");
 			g_cfg.audio.music.set(music_handler::null);
@@ -2070,15 +2071,20 @@ namespace
 		if (detail) out = fmt::format("UWP stall: no new frame for %.0fs (frame %u):", (now - last_change) / 1000.0, serial);
 		const auto blocked = cpu_flag::wait + cpu_flag::pause + cpu_flag::suspend;
 		u32 calls = 0;
+		auto receiver = uwp_queue_trace::receiver_peak.snapshot();
 		idm::select<named_thread<ppu_thread>>([&](u32 id, ppu_thread& ppu)
 		{
 			const auto flags = +ppu.state;
 			const auto pc = atomic_storage<u32>::load(ppu.cia);
 			const char* func = atomic_storage<const char*>::load(ppu.current_function);
+			const u32 call = !is_stopped(flags) && (flags & blocked) ? uwp_stall_calls::classify(func ? func : "") : 0;
+			if (receiver.id() && id == receiver.id())
+				receiver.match(!!(flags & cpu_flag::wait), !!(flags & cpu_flag::suspend), !!(flags & cpu_flag::pause),
+					!!(flags & cpu_flag::signal), !!(flags & cpu_flag::memory), is_stopped(flags), call);
 			if (!is_stopped(flags))
 			{
 				guest.ppu(id, pc, !!(flags & blocked), func);
-				if (flags & blocked) calls |= uwp_stall_calls::classify(func ? func : "");
+				calls |= call;
 			}
 			if (!detail) return;
 			const char* last = atomic_storage<const char*>::load(ppu.last_function);
@@ -2101,7 +2107,10 @@ namespace
 		}
 		const auto summary = guest.result();
 		if (uwp_diagnostics::paired() && epoch == uwp_guest_progress::generation.load())
+		{
+			uwp_queue_trace::receiver_peak.observe(receiver, now);
 			uwp_stall_calls::gaps.observe(calls, reports == 1, now - last_change);
+		}
 		uwp_diagnostics::rsx_pending = summary.rsx;
 		uwp_guest_progress::publish(epoch, summary);
 		if (!detail) return;

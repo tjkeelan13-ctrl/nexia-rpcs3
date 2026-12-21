@@ -309,12 +309,46 @@ namespace uwp_recovery
 
 	};
 
+	// A full MIX queue deliberately drops catch-up time. That can turn
+	// one stalled consumer into a permanently shallow output ring. Retain
+	// only actual time shed by that path. After a full run of supplied
+	// successors, recover at most 1/24 of a period per *commit*.
+	struct event_refill
+	{
+		us deferred{};
+		unsigned stable{};
+
+		void defer(us lost)
+		{
+			constexpr us limit = 48'000;
+			deferred = std::min(limit, deferred + std::min(lost, limit));
+			stable = 0;
+		}
+
+		us commit(bool ready, us queued, us base, us tick)
+		{
+			if (!deferred) return 0;
+			if (!tick || base <= tick || queued >= base - tick)
+			{
+				*this = {};
+				return 0;
+			}
+			stable = ready ? std::min(stable + 1, 8u) : 0;
+			if (stable < 8) return 0;
+			const auto refund = std::min({deferred, tick / 24, base - tick - queued});
+			deferred -= refund;
+			uwp_protected_park::audio_detail.refund_us.fetch_add(static_cast<std::uint32_t>(refund), std::memory_order_relaxed);
+			return refund;
+		}
+	};
+
 	// During a movie or a multi-port mix the guest must see the same
 	// 256-sample clock as the decoder. Refilling a host queue is not a
 	// reason to consume another guest slot. Carry the fractional part
 	// (5333, 5333, 5334 us at 48 kHz) and charge each index exactly once.
 	struct media_clock
 	{
+		event_refill refill{};
 		us previous{}, due{}, fraction{}, through{};
 		unsigned pictures{}, audio{}, missing{}, repeats{};
 		bool active{};
@@ -328,6 +362,7 @@ namespace uwp_recovery
 			const bool use = ports > 1 || (ports && now < through);
 			if (!use && active)
 			{
+				refill = {};
 				previous = due = fraction = 0;
 				missing = repeats = 0;
 			}
@@ -362,10 +397,15 @@ namespace uwp_recovery
 				// more than one queue of backlog, even after a long pause.
 				if (!due || last < previous || (last > due && last - due > ceiling))
 				{
+					refill = {};
 					due = last;
 					fraction = 0;
 				}
-				if (backpressured && last > due) due = last;
+				if (backpressured && last > due)
+				{
+					refill.defer(last - due);
+					due = last;
+				}
 				previous = last;
 				fraction += numerator;
 				due += fraction / rate;
@@ -417,12 +457,15 @@ namespace uwp_recovery
 		// from fully supplied audio with complete lookahead, at most 1/12
 		// of a period at a time and never more than was borrowed.
 		us commit(unsigned active, unsigned missing, unsigned sound, unsigned ahead,
-			bool pressure, us queued, us tick)
+			bool pressure, us queued, us tick, bool wrapping = false)
 		{
 			if (ports != active) { *this = {}; ports = active; }
 			covered = false;
 			if (!active || !(active & (active - 1)) || !tick) return 0;
-			if (missing == active && !sound && !pressure && (span || (stable >= slots && !ahead)) &&
+			// A late writer often fills the slot just cleared. Keep advancing
+			// every index immediately. An existing bridge can still use its
+			// remaining reserve, but never open one or refill at a wrap.
+			if (missing == active && !sound && !pressure && (span || (stable >= slots && !ahead && !wrapping)) &&
 				span < slots && credit + tick <= slots * tick && queued >= floor + tick)
 			{
 				covered = true;
@@ -430,6 +473,7 @@ namespace uwp_recovery
 				credit += tick;
 				stable = 0;
 				mixer_detail[covered_multi].fetch_add(1, std::memory_order_relaxed);
+				if (wrapping) uwp_protected_park::audio_detail.wrapped.fetch_add(1, std::memory_order_relaxed);
 				return 0;
 			}
 			span = 0;
@@ -439,7 +483,7 @@ namespace uwp_recovery
 			// loses up to a whole callback per successive interruption.
 			if (!credit) { horizon = queued + 10'000; return 0; }
 			if (queued >= horizon) { credit = 0; return 0; }
-			if (!stable || pressure || (ahead & active) != active) return 0;
+			if (!stable || pressure || wrapping || (ahead & active) != active) return 0;
 			const auto refund = std::min({credit, tick / 12, horizon - queued});
 			credit -= refund;
 			return refund;

@@ -391,6 +391,13 @@ int main()
 	assert(!hold.poll(pads, false, 2900));
 	assert(!hold.poll(pads, true, 3000));
 	assert(!hold.poll(pads, true, 4500));
+	static_assert(uwp_couch::ports == 6);
+	pads[1].combo = false;
+	pads[5] = {true, false, true};
+	assert(!hold.poll(pads, true, 5000));
+	assert(!hold.poll(pads, false, 5100));
+	assert(!hold.poll(pads, false, 6099));
+	assert(hold.poll(pads, false, 6100));
 	{
 		uwp_couch::input_gate gate;
 		constexpr unsigned start = 1, select = 2, cross = 4, combo = start | select;
@@ -403,7 +410,7 @@ int main()
 		// An unlocked guest's game shortcut is untouched when only P1 owns pause.
 		assert(gate.filter(2, combo, combo, true, false).buttons == combo);
 		gate.set_menu(true);
-		for (unsigned i = 0; i < 4; ++i)
+		for (unsigned i = 0; i < uwp_couch::ports; ++i)
 			assert(gate.filter(i, cross, combo, false, true).neutral);
 		gate.set_menu(false);
 		assert(gate.filter(0, cross, combo, true, true).neutral);
@@ -415,17 +422,25 @@ int main()
 		assert(gate.filter(1, start, combo, true, true).buttons == start);
 		gate.require_release(0);
 		assert(gate.filter(0, cross, combo, true, true).neutral);
+		assert(gate.filter(5, start, combo, true, true).neutral);
+		assert(gate.filter(5, 0, combo, true, true).neutral);
+		assert(gate.filter(5, start, combo, true, true).buttons == start);
 		assert(gate.filter(4, cross, combo, true, true).neutral);
+		assert(gate.filter(4, 0, combo, true, true).neutral);
+		assert(gate.filter(4, cross, combo, true, true).buttons == cross);
+		assert(gate.filter(6, 0, combo, true, true).neutral);
 	}
-	std::array<unsigned, 4> slots{10, 20, 0, 40}, packets{1,2,3,4}, times{5,6,7,8};
+	std::array<unsigned, uwp_couch::ports> slots{10, 20, 0, 40, 50, 60}, packets{1,2,3,4,5,6}, times{5,6,7,8,9,10};
 	assert(!uwp_couch::swap_slots(slots, packets, times, 0, 2));
-	assert(!uwp_couch::swap_slots(slots, packets, times, 0, 4));
+	assert(!uwp_couch::swap_slots(slots, packets, times, 0, 6));
 	assert(uwp_couch::swap_slots(slots, packets, times, 0, 1));
 	assert(slots[0] == 20 && slots[1] == 10 && slots[3] == 40);
 	assert(times[0] == 0 && times[1] == 0 && packets[0] == 2 && packets[1] == 3);
 	assert(!uwp_couch::swap_slots(slots, packets, times, 2, 3));
 	assert(!uwp_couch::swap_slots(slots, packets, times, 3, 3));
-	assert(!uwp_couch::swap_slots(slots, packets, times, 4, 0));
+	assert(!uwp_couch::swap_slots(slots, packets, times, 6, 0));
+	assert(uwp_couch::swap_slots(slots, packets, times, 4, 5));
+	assert(slots[4] == 60 && slots[5] == 50 && !times[4] && !times[5] && packets[4] == 6 && packets[5] == 7);
 	assert(uwp_couch::swap_slots(slots, packets, times, 1, 3));
 	assert(slots[0] == 20 && slots[1] == 40 && slots[3] == 10);
 	assert(times[3] == 0 && times[2] == 7 && packets[0] == 2 && packets[1] == 4 && packets[3] == 5);

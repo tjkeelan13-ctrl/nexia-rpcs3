@@ -57,10 +57,12 @@ namespace uwp_polling_audio
 		us period(word active, us proposed, us tick, us queued, bool wrap, bool ahead = true) const
 		{
 			if (!lease || port != active || wrap) return proposed;
-			// The ordinary polling guard already protects the last ready
-			// slot above 65 ms. After an early burst, take this one at
-			// normal speed too. Keep emergency refill below 47 ms.
-			if (!ahead && run >= 4 && recent_refills && queued >= 47'000 && queued < 65'000)
+			// A returning writer may only deliver two or three slots at
+			// once. Keep its last ready slot at normal cadence after an
+			// early refill, including short bursts. A separate extra hold
+			// still requires four consecutive audible slots. Keep emergency
+			// refill below 47 ms and the ordinary guard above 65 ms.
+			if (!ahead && run && recent_refills && queued >= 47'000 && queued < 65'000)
 				return (std::max)(proposed, tick);
 			if (!thin || queued < 100'000) return proposed;
 			return (std::max)(proposed, tick - tick / 6);

@@ -197,6 +197,7 @@ CellError lv2_event_queue::send(lv2_event event, bool* notified_thread, lv2_even
 		}
 
 #ifdef RPCS3_UWP
+		uwp_full.last_receiver = ppu.id;
 		const auto epoch = uwp_guest_trace::current();
 		if (epoch & 1u)
 			ppu.uwp_event_delivery_ticket = uwp_guest_trace::make_ticket(epoch, get_system_time());
@@ -344,6 +345,11 @@ error_code sys_event_queue_destroy(ppu_thread& ppu, u32 equeue_id, s32 mode)
 		}
 
 		lv2_obj::on_id_destroy(queue, queue.key);
+#ifdef RPCS3_UWP
+		// As with drain, wake a parked VBlank sender for revalidation.
+		// A failed destruction leaves the pending observation untouched.
+		queue.uwp_full.discard();
+#endif
 
 		if (!head)
 		{
@@ -475,7 +481,7 @@ error_code sys_event_queue_tryreceive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sy
 
 #ifdef RPCS3_UWP
 	if (count)
-		queue->uwp_full.removed([] { return get_system_time(); });
+		queue->uwp_full.removed([] { return get_system_time(); }, ppu.id);
 #endif
 	lock.unlock();
 	ppu.check_state();
@@ -526,7 +532,7 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 		std::tie(ppu.gpr[4], ppu.gpr[5], ppu.gpr[6], ppu.gpr[7]) = queue.events.front();
 		queue.events.pop_front();
 #ifdef RPCS3_UWP
-		queue.uwp_full.removed([] { return get_system_time(); });
+		queue.uwp_full.removed([] { return get_system_time(); }, ppu.id);
 #endif
 		return {};
 	});

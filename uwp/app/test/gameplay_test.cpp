@@ -13,6 +13,53 @@ int main()
 {
 	trophy_test();
 	{
+		using uwp_gameplay::row;
+		using uwp_window_detail::totals;
+		row full{};
+		full[220] = totals::timing_tag;
+		const std::array<unsigned, 9> fields{1,2,3,4,5,6,7,8,UINT32_MAX};
+		for (unsigned i = 365; i <= 373; ++i)
+		{
+			auto busy = full;
+			busy[i] = 1;
+			const auto original = busy;
+			totals::extend(busy, fields);
+			assert(busy == original);
+		}
+		totals::extend(full, fields);
+		assert(full[220] == (totals::timing_tag | totals::extended));
+		assert(std::equal(fields.begin(), fields.end(), full.begin() + 365));
+
+		uwp_gameplay::collector c;
+		c.begin();
+		const auto id = uwp_trophy::stats.begin(123);
+		uwp_trophy::stats.advance(id, uwp_trophy::phase::install, 150);
+		uwp_trophy::stats.verified(id, {uwp_trophy::result::current, 113}, 188);
+		uwp_trophy::stats.advance(id, uwp_trophy::phase::done, 188);
+		uwp_read_peak::waits queue{100, 4100, 14000};
+		uwp_read_peak::stats.observe(100, 15000, 32100, 16384, 16384, uwp_read_peak::mount::hdd1, 0, false, &queue);
+		auto& audio = uwp_protected_park::audio_detail;
+		audio.limited(true);
+		audio.wrapped.store(3);
+		audio.refund_us.store(200);
+		auto& recv = uwp_queue_trace::receiver_peak;
+		auto key = recv.begin(7, 100);
+		recv.observe(recv.snapshot(), 200);
+		recv.end(key);
+		totals t{};
+		row peek{}, end{}, next{};
+		t.write(peek, {}, {});
+		t.write(end, {}, {}, true);
+		assert(peek == end && end[220] == (totals::timing_tag | totals::extended));
+		assert(end[365] == 38 && end[366] == ((38u << 16) | (113u << 4) | 1u));
+		assert(end[236] == 9900 && (end[238] & 128) && end[367] == ((17u << 16) | 4));
+		assert(end[368] == ((100u << 14) | 1u));
+		assert(end[369] == 65537 && end[370] == ((20u << 16) | 3));
+		t.write(next, {}, {}, true);
+		assert(next[365] == 38 && !next[367] && !next[368] && !next[369] && !next[370]);
+		c.begin();
+	}
+	{
 		using uwp_window_detail::totals;
 		using uwp_gameplay::row;
 		// All nine pairs must survive unsigned packing without losing a bit.
@@ -168,6 +215,33 @@ int main()
 	}
 	{
 		using namespace uwp_queue_trace;
+		// Retain only state and duration. A scan that crossed a drain or
+		// queue replacement cannot attribute a wait to a later consumer.
+		receiver_observer probe;
+		const auto first = probe.begin(0x12345678, UINT32_MAX - 9);
+		auto s = probe.snapshot();
+		assert(s.id() == 0x12345678);
+		s.match(true, true, false, false, false, false, uwp_stall_calls::classify("sceNpTrophyRegisterContext"));
+		probe.observe(s, UINT32_MAX - 10);
+		assert(!probe.read(false));
+		probe.observe(s, 10);
+		const word expected = (20u << 14) | (12u << 8) | 15u;
+		assert(probe.read(false) == expected);
+		const auto second = probe.begin(0x11223344, 100);
+		probe.end(first);
+		assert(probe.snapshot().id() == 0x11223344);
+		probe.observe(s, 300);
+		probe.observe(probe.snapshot(), 103);
+		assert(probe.read(true) == expected && !probe.read(false));
+		probe.observe(probe.snapshot(), 120);
+		assert(probe.read(true) == ((20u << 14) | 1u));
+		probe.end(second);
+		probe.begin(0, 1);
+		probe.observe(probe.snapshot(), 500'000);
+		assert(probe.read(true) == (0x3ffffu << 14));
+	}
+	{
+		using namespace uwp_queue_trace;
 		// A receive before the waiting thread has parked is still a wake.
 		// MIX receives and forced discards never count as VBlank receives.
 		pending q;
@@ -181,14 +255,16 @@ int main()
 		{
 			const source_scope mark{source::vblank};
 			q.full([]{ return 10u; });
-			q.removed([]{ return 20u; });
+			q.removed([]{ return 20u; }, 123);
 			wait_for_blank(ticket);
 			q.full([]{ return 50u; });
+			assert(receiver_peak.snapshot().id() == 123);
 			const auto before = blank_space.ticket();
 			std::thread receiver([&]{ q.discard(); });
 			blank_space.wait(before);
 			receiver.join();
 			assert(before != blank_space.ticket());
+			assert(!receiver_peak.snapshot().ticket);
 		}
 		const auto events = take();
 		assert(events[0] == 2 && events[1] == 1 && events[2] == 10);
@@ -320,6 +396,12 @@ int main()
 		row = {};
 		t.write(row, {}, {});
 		assert(row[220] == (t.tag | t.cubes) && row[217] == 65536 && row[206] == 51);
+		t = {};
+		g.cube_paths = {5, 2, 17, 70'000};
+		t.add(b);
+		row = {};
+		t.write(row, {}, {});
+		assert((row[220] & t.extended) && row[372] == ((2u << 16) | 5) && row[373] == 0xffff0011);
 		uwp_spu::reset_startup_report();
 	}
 	{
@@ -1376,6 +1458,11 @@ int main()
 		assert(extended[220] == uwp_window_detail::totals::timing_tag);
 		const auto encoded = encode_gameplay(id, "1.4.0.12", extended);
 		assert(valid(encoded) && std::count(encoded.begin(), encoded.end(), ',') == 567);
+		std::fill(extended.begin() + 365, extended.begin() + 374, 0);
+		uwp_window_detail::totals::extend(extended, {81'119,77,UINT32_MAX,UINT32_MAX,5,6,7,8,9});
+		const auto packet = encode_gameplay(id, "1.4.0.13", extended);
+		assert(valid(packet) && std::count(packet.begin(), packet.end(), ',') == 567);
+		assert(extended[220] == (uwp_window_detail::totals::timing_tag | uwp_window_detail::totals::extended));
 	}
 	auto legacy = body;
 	assert(valid(encode_row(sync)));

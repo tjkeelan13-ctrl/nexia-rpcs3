@@ -283,6 +283,10 @@ struct lv2_file final : lv2_fs_object
 	const lv2_file_type type;
 	atomic_t<u64> reads_total{};
 	atomic_t<u64> writes_total{};
+#ifdef RPCS3_UWP
+	// Host-only and per open file, including all references to that file.
+	mutable shared_mutex read_cursor;
+#endif
 
 	// IO Container
 	u32 ct_id{}, ct_used{};

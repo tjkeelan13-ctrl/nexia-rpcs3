@@ -818,6 +818,10 @@ bool VKGSRender::bind_texture_env()
 				reflections.cube_binding(true);
 				if (reflections.sky_enabled)
 				{
+					auto& paths = m_uwp_graphics.current.cube_paths;
+					paths[0] += !sampler_state->image_handle;
+					paths[1] += m_ctx->program.fragment_program.get_texture_dimension(i) !=
+						rsx::texture_dimension_extended::texture_dimension_cubemap;
 					auto& counts = m_uwp_graphics.current.cube_checks;
 					if (const auto resource = view->image())
 					{
@@ -1090,6 +1094,11 @@ bool VKGSRender::bind_interpreter_texture_env()
 			}
 		}
 
+#ifdef RPCS3_UWP
+		if (sampler_state->image_type == rsx::texture_dimension_extended::texture_dimension_cubemap &&
+			res()->texture_cache.uwp_reflections.sky_enabled)
+			++m_uwp_graphics.current.cube_paths[2];
+#endif
 		if (!view)
 		{
 			// OOM or disabled texture
@@ -1709,6 +1718,20 @@ bool VKGSRender::end_draw()
 	{
 		// Program is not ready, skip drawing this
 #ifdef RPCS3_UWP
+		if (res()->texture_cache.uwp_reflections.sky_enabled)
+		{
+			// Count the clause once, even if it referenced several cubes.
+			for (u32 mask = m_ctx->program.fp_metadata.referenced_textures_mask; mask; mask &= mask - 1)
+			{
+				const auto i = std::countr_zero(mask);
+				const auto* sampler = static_cast<const vk::texture_cache::sampled_image_descriptor*>(m_fs_sampler_descriptors[i].get());
+				if (sampler && sampler->image_type == rsx::texture_dimension_extended::texture_dimension_cubemap)
+				{
+					++m_uwp_graphics.current.cube_paths[3];
+					break;
+				}
+			}
+		}
 		if (g_cfg.video.shadermode != shader_mode::async_recompiler && !m_prog_buffer->last_draw_rejected())
 #endif
 			std::this_thread::yield();

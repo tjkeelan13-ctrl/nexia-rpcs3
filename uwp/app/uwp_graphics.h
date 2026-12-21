@@ -247,6 +247,7 @@ namespace uwp_graphics
 		std::array<word, 4> sky{}; // cube requests, corrections, null and valid fragment bindings
 		std::array<word, 2> cube_checks{}; // unexpected face layout, fewer mips than requested
 		std::array<word, 4> sky_detail{};
+		std::array<word, 4> cube_paths{}; // temporary views, dimension conflicts, interpreter references, skipped clauses
 
 		void finish_query(us elapsed, us fence, us publication, word guest_draws, bool split,
 			std::array<word, 2> tail = {})

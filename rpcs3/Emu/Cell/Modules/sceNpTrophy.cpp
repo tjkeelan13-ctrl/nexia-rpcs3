@@ -720,8 +720,13 @@ error_code sceNpTrophyRegisterContext(ppu_thread& ppu, u32 context, u32 handle, 
 
 #ifdef RPCS3_UWP
 	timing.enter(uwp_trophy::phase::install);
-#endif
+	const auto checked = trp.CheckInstalled(trophyPath);
+	uwp_trophy::stats.verified(timing.id, checked);
+	if (checked.reason == uwp_trophy::result::blocked ||
+		(checked.reason != uwp_trophy::result::current && !trp.Install(trophyPath)))
+#else
 	if (!trp.Install(trophyPath))
+#endif
 	{
 		sceNpTrophy.error("sceNpTrophyRegisterContext(): Failed to install trophy context '%s' (%s)", trophyPath, fs::g_tls_error);
 		on_error();
@@ -735,7 +740,16 @@ error_code sceNpTrophyRegisterContext(ppu_thread& ppu, u32 context, u32 handle, 
 	const std::string trophyUsrPath = trophyPath + "/TROPUSR.DAT";
 	const std::string trophyConfPath = trophyPath + "/TROPCONF.SFM";
 
+#ifdef RPCS3_UWP
+	if (!tropusr->Load(trophyUsrPath, trophyConfPath).success)
+	{
+		ctxt->tropusr.reset();
+		on_error();
+		return SCE_NP_TROPHY_ERROR_BROKEN_DATA;
+	}
+#else
 	ensure(tropusr->Load(trophyUsrPath, trophyConfPath).success);
+#endif
 
 	if (g_cfg.net.psn_status == np_psn_status::psn_rpcn)
 	{

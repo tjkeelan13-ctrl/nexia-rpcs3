@@ -1,5 +1,7 @@
 #pragma once
 
+#include "uwp_couch.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -14,8 +16,9 @@
 namespace uwp_profiles
 {
 	using id = std::uint32_t;
-	using bindings = std::array<id, 4>;
-	constexpr bindings original{1, 0, 0, 0};
+	using bindings = std::array<id, uwp_couch::ports>;
+	constexpr bindings original{1};
+	constexpr unsigned max_binding_bytes = 3 + 8 * uwp_couch::ports;
 	constexpr id limit = 16; // CELL_USERINFO_USER_MAX
 	constexpr id max_id = 99'999'999;
 
@@ -78,16 +81,24 @@ namespace uwp_profiles
 
 	inline std::string encode(const bindings& slots)
 	{
-		std::string text = "NX1";
-		for (id user : slots) text += user ? folder(user) : "00000000";
+		// Keep the legacy file byte-compatible until a fifth or sixth profile
+		// is assigned. Removing both assignments restores compatibility.
+		const bool extended = std::any_of(slots.begin() + uwp_couch::legacy_ports, slots.end(),
+			[](id user) { return user != 0; });
+		const unsigned count = extended ? uwp_couch::ports : uwp_couch::legacy_ports;
+		std::string text = extended ? "NX2" : "NX1";
+		for (unsigned i = 0; i < count; ++i)
+			text += slots[i] ? folder(slots[i]) : "00000000";
 		return text;
 	}
 
 	inline std::optional<bindings> decode(std::string_view text)
 	{
-		if (text.size() != 35 || !text.starts_with("NX1")) return {};
+		const unsigned count = text.starts_with("NX1") ? uwp_couch::legacy_ports :
+			text.starts_with("NX2") ? uwp_couch::ports : 0;
+		if (!count || text.size() != 3 + 8 * count) return {};
 		bindings slots{};
-		for (unsigned i = 0; i < slots.size(); ++i)
+		for (unsigned i = 0; i < count; ++i)
 		{
 			const auto field = text.substr(3 + 8 * i, 8);
 			const id user = parse_id(field);
@@ -117,8 +128,8 @@ namespace uwp_profiles
 		return current_name;
 	}
 
-	inline std::array<std::atomic<id>, 4> guests{};
-	inline std::array<std::atomic<std::uint64_t>, 4> pending_join{};
+	inline std::array<std::atomic<id>, uwp_couch::ports> guests{};
+	inline std::array<std::atomic<std::uint64_t>, uwp_couch::ports> pending_join{};
 	inline std::atomic<id> last_write{}, writes{}, last_read{}, reads{}, last_selected{}, selections{};
 
 	// These are observations of real PS3 calls, not ownership overrides.

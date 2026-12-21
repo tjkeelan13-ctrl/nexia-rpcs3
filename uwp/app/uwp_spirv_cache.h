@@ -40,8 +40,14 @@ namespace uwp_shader
 		using code = std::vector<word>;
 		using digest = std::array<std::uint8_t, 32>;
 		using hash_fn = bool (*)(std::string_view, digest&);
-		static constexpr unsigned max_packs = 4;
 		static constexpr std::size_t max_file = 8u << 20, max_module = 512u << 10, max_count = 2048;
+		// Preserve the four original packs. A warm game can save small
+		// additions without rewriting a nearly full 8 MiB file on exit.
+		// Each incremental pack is independently readable and replaceable.
+		static constexpr std::array<std::size_t, 7> capacity{
+			max_file, max_file, max_file, max_file, 3u << 20, 3u << 20, 2u << 20
+		};
+		static constexpr unsigned max_packs = capacity.size();
 		static constexpr std::uint64_t max_total = 96u << 20, reserve = 256u << 20;
 		static constexpr std::string_view magic = "NSPIRV01";
 		static constexpr std::size_t overhead = magic.size() + 2 * sizeof(digest);
@@ -53,9 +59,15 @@ namespace uwp_shader
 		static constexpr unsigned pack_limit(std::uint64_t available, std::uint64_t reserve_bytes)
 		{
 			if (available < reserve_bytes) return 0;
-			for (unsigned count = max_packs; count; --count)
-				if (available - reserve_bytes >= (count + 1) * max_file) return count;
-			return 0;
+			std::uint64_t needed = max_file;
+			unsigned count = 0;
+			for (const auto bytes : capacity)
+			{
+				needed += bytes;
+				if (available - reserve_bytes < needed) break;
+				++count;
+			}
+			return count;
 		}
 
 		spirv_cache(std::string file, digest build, hash_fn hash, unsigned extra_packs = 0)
@@ -105,7 +117,7 @@ namespace uwp_shader
 		bool restore(std::string_view bytes, unsigned bank = 0)
 		{
 			if (bank >= pack_count || occupied[bank] != overhead) return false;
-			if (bytes.size() <= overhead || bytes.size() > max_file || !bytes.starts_with(magic)) return false;
+			if (bytes.size() <= overhead || bytes.size() > capacity[bank] || !bytes.starts_with(magic)) return false;
 			digest sum{};
 			bytes.remove_suffix(sizeof(sum));
 			if (!sha256(bytes, sum) || std::memcmp(bytes.data() + bytes.size(), sum.data(), sizeof(sum))) return false;
@@ -238,10 +250,10 @@ namespace uwp_shader
 			const auto prior_bank = old == entries.end() ? pack_count : old->second.bank;
 			const auto reclaimed = old == entries.end() ? 0 : prefix + old->second.words->size() * sizeof(word);
 			unsigned bank = 0;
-			if (prior_bank < pack_count && bytes <= max_file - occupied[prior_bank] + reclaimed)
+			if (prior_bank < pack_count && bytes <= capacity[prior_bank] - occupied[prior_bank] + reclaimed)
 				bank = prior_bank;
 			else
-				while (bank < pack_count && bytes > max_file - occupied[bank]) ++bank;
+				while (bank < pack_count && bytes > capacity[bank] - occupied[bank]) ++bank;
 			if (bank == pack_count || (old == entries.end() && entries.size() >= max_count))
 			{
 				++spirv_full;
@@ -288,11 +300,13 @@ namespace uwp_shader
 				base[entry.bank] -= bytes;
 				incoming += bytes;
 			}
-			unsigned target = 0;
-			for (unsigned i = 1; i < pack_count; ++i)
-				if (base[i] < base[target]) target = i;
+			unsigned target = pack_count;
+			for (unsigned i = 0; i < pack_count; ++i)
+				if (incoming <= capacity[i] - base[i] && (target == pack_count || base[i] < base[target]))
+					target = i;
+			if (!incoming || target == pack_count) return 0;
 			const auto replacement = base[target] + incoming;
-			if (!incoming || replacement >= planned || replacement > max_file) return 0;
+			if (replacement >= planned) return 0;
 
 			for (auto& [id, entry] : entries)
 				if (!entry.restored) entry.bank = target;
@@ -352,7 +366,12 @@ namespace uwp_shader
 		};
 		bool additive = true;
 		std::map<key, record> entries;
-		std::array<std::size_t, max_packs> occupied{overhead, overhead, overhead, overhead};
+		std::array<std::size_t, max_packs> occupied = []
+		{
+			std::array<std::size_t, max_packs> sizes{};
+			sizes.fill(overhead);
+			return sizes;
+		}();
 		std::array<bool, max_packs> dirty{};
 
 		void report_size() const

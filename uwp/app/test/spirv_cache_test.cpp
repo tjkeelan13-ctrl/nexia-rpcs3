@@ -107,7 +107,14 @@ namespace
 		static_assert(cache::pack_limit(reserve + cache::max_file * 4, reserve) == 3);
 		static_assert(cache::pack_limit(reserve + cache::max_file * 5 - 1, reserve) == 3);
 		static_assert(cache::pack_limit(reserve + cache::max_file * 5, reserve) == 4);
-		static_assert(cache::pack_limit(~std::uint64_t{}, reserve) == 4);
+		static_assert(cache::pack_limit(reserve + (43u << 20) - 1, reserve) == 4);
+		static_assert(cache::pack_limit(reserve + (43u << 20), reserve) == 5);
+		static_assert(cache::pack_limit(reserve + (46u << 20) - 1, reserve) == 5);
+		static_assert(cache::pack_limit(reserve + (46u << 20), reserve) == 6);
+		static_assert(cache::pack_limit(reserve + (48u << 20) - 1, reserve) == 6);
+		static_assert(cache::pack_limit(reserve + (48u << 20), reserve) == 7);
+		static_assert(cache::pack_limit(~std::uint64_t{}, reserve) == 7);
+		static_assert(cache::max_total == (96u << 20) && cache::reserve == (256u << 20));
 
 		// Synthetic workload sized to fit 299 of 523 distinct modules in
 		// the original pack. No driver is involved in this framing test.
@@ -253,7 +260,7 @@ namespace
 		// Restore the old three full packs unchanged. Only the overflow
 		// bank needs to be written when the reserve admits a fourth pack.
 		{
-			cache next("private", {}, hash, ~0u);
+			cache next("private", {}, hash, 3);
 			assert(next.packs() == 4 && next.filename(3) == "private.extra3");
 			assert(next.restore(primary) && next.restore(extra, 1) && next.restore(last, 2));
 			compiled = 0;
@@ -267,6 +274,51 @@ namespace
 			compiled = 0;
 			for (unsigned i = 3 * per_bank; i < 4 * per_bank; ++i) assert(use(warm, i));
 			assert(!compiled && warm.snapshot(3).empty());
+		}
+		// Three full packs and a partly occupied fourth. With the original
+		// budget a late scene fills that pack and skips six translations.
+		// A larger budget retains all thirty new modules in a small file.
+		{
+			constexpr unsigned start = 3 * per_bank + 70;
+			cache partial("private", {}, hash);
+			for (unsigned i = 3 * per_bank; i < start; ++i) assert(use(partial, i));
+			const auto fourth = partial.snapshot();
+			const auto load = [&](cache& c)
+			{
+				assert(c.restore(primary) && c.restore(extra, 1) && c.restore(last, 2) && c.restore(fourth, 3));
+			};
+			cache legacy("private", {}, hash, 3);
+			load(legacy);
+			for (unsigned i = start; i < start + 30; ++i) assert(use(legacy, i) == (i < 4 * per_bank));
+			const auto old_write = legacy.snapshot(3).size();
+			cache updated("private", {}, hash, ~0u);
+			load(updated);
+			assert(updated.packs() == 7 && updated.filename(4) == "private.extra4");
+			assert(!updated.restore(primary, 4));
+			for (unsigned i = start; i < start + 30; ++i) assert(use(updated, i));
+			const auto before_write = updated.snapshot(3).size() + updated.snapshot(4).size();
+			const auto avoided = updated.consolidate_additions();
+			assert(avoided == fourth.size() && !updated.pending(3) && updated.pending(4));
+			const auto delta = updated.snapshot(4);
+			assert(delta.size() + avoided == before_write && delta.size() < old_write / 3);
+			assert(delta.size() > cache::capacity[6] && delta.size() <= cache::capacity[4]);
+			cache warm("private", {}, hash, 6);
+			load(warm);
+			assert(!warm.restore(delta, 6) && !warm.restore(delta, 7));
+			assert(warm.restore(delta, 4));
+			compiled = 0;
+			for (unsigned i = 0; i < start + 30; ++i) assert(use(warm, i));
+			assert(!compiled && !warm.consolidate_additions());
+			for (unsigned bank = 0; bank < warm.packs(); ++bank) assert(!warm.pending(bank));
+			// Check the individual ceilings and unchanged first four files.
+			for (unsigned i = start + 30; i < 4 * per_bank + 93; ++i) assert(use(warm, i));
+			assert(!use(warm, 4 * per_bank + 93));
+			for (unsigned i = 4; i < 7; ++i)
+			{
+				const auto bytes = warm.snapshot(i).size();
+				assert(bytes && bytes <= cache::capacity[i]);
+			}
+			assert(spirv_bytes <= (40u << 20));
 		}
 	}
 
@@ -347,8 +399,12 @@ namespace
 		assert(stats.read()[1] == (complete | memory_stop | snapshot_failed | 4u << 24 | 0xffffffu));
 		stats.publish({~wide{}, ~wide{}, 99, 0}, ~wide{});
 		assert(stats.read()[0] == 0xffffffffu && stats.read()[1] == 0x87ffffffu);
+		stats.publish({0, 1024, 1, 0, 61, 9, 22685}, 22755);
+		assert(stats.phases() == (61u | (9u << 10) | (2836u << 20)));
+		stats.publish({0, 0, 0, 0, ~wide{}, ~wide{}, ~wide{}}, ~wide{});
+		assert(stats.phases() == ~word{});
 		stats.reset();
-		assert(!stats.read()[0] && !stats.read()[1]);
+		assert(!stats.read()[0] && !stats.read()[1] && !stats.phases());
 	}
 
 	void changed_vertex_source()

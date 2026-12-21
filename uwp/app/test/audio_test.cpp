@@ -320,6 +320,17 @@ int main()
 		for (unsigned i = 0; i < 8; ++i) advance(tick / 2, true, false, true, false, 53'000);
 		assert(!stream.deadline(1, now + tick, tick, 53'000, 0));
 		for (unsigned i = 0; i < 8; ++i) advance(tick, false, true, false, false, 44'000);
+		auto burst = stream;
+		for (unsigned i = 1; i < 4; ++i)
+		{
+			burst.commit(1, false, true, true, false, false, true, 53'000, {now + i * 2666, tick});
+			assert(!burst.protect(1));
+			assert(burst.period(1, 4445, tick, 53'000, false, false) == tick);
+			assert(burst.period(1, 4445, tick, 46'999, false, false) == 4445);
+			assert(burst.period(1, 4445, tick, 53'000, false, true) == 4445);
+			assert(burst.period(1, 4445, tick, 53'000, true, false) == 4445);
+			assert(!burst.deadline(1, now + i * 2666 + tick, tick, 53'000, 0));
+		}
 		for (unsigned i = 0; i < 4; ++i) advance(tick, false, false, true, false, 53'000);
 		assert(stream.protect(1));
 		assert(!stream.deadline(1, now + tick, tick, 53'000, 0));

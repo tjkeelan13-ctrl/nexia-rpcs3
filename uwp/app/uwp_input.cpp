@@ -2,7 +2,7 @@
 //
 // RPCS3's XInput pad handler does the button mapping, deadzones and rumble; on UWP it
 // calls the XInput-shaped functions below instead of xinput1_x.dll (see uwp_input.h).
-// Controllers keep the slot (XInput Pad #1-4) they got when they first appeared.
+// Controllers keep their PS3 port when other controllers connect or leave.
 
 #include "stdafx.h"
 #include "uwp_input.h"
@@ -23,6 +23,7 @@
 
 #include <array>
 #include <cmath>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <vector>
@@ -147,11 +148,11 @@ namespace
 		std::mutex mutex;
 		IGamepadStatics* statics = nullptr;
 		bool init_done = false;
-		std::array<IGamepad*, XUSER_MAX_COUNT> slots{};
-		std::array<DWORD, XUSER_MAX_COUNT> packet{};
-		std::array<bool, XUSER_MAX_COUNT> join_down{};
+		std::array<IGamepad*, uwp_couch::ports> slots{};
+		std::array<DWORD, uwp_couch::ports> packet{};
+		std::array<bool, uwp_couch::ports> join_down{};
 		uwp_couch::input_gate gate;
-		std::array<UINT64, XUSER_MAX_COUNT> last_timestamp{};
+		std::array<UINT64, uwp_couch::ports> last_timestamp{};
 		u64 last_refresh = 0;
 
 		// Matches the controller list to the slots, at most every 250 ms. Caller holds the mutex.
@@ -193,6 +194,7 @@ namespace
 			}
 
 			std::array<IGamepad*, 8> current{};
+			static_assert(uwp_couch::ports <= current.size());
 			const UINT32 n = std::min<UINT32>(count, static_cast<UINT32>(current.size()));
 			// A transient enumeration failure is not a real disconnect. Keep
 			// stable assignments until the next complete snapshot.
@@ -616,7 +618,6 @@ void uwp_input_attach_view()
 
 uwp_couch::pads uwp_couch::read()
 {
-	static_assert(ports == XUSER_MAX_COUNT);
 	auto& state = get_gamepads();
 	std::lock_guard lock(state.mutex);
 	state.refresh();
@@ -644,62 +645,79 @@ bool uwp_couch::swap_controllers(unsigned a, unsigned b)
 	return true;
 }
 
+static void bind_default_pad(cfg_player& player, xinput_pad_handler& xinput, unsigned port)
+{
+	player.handler.set(pad_handler::xinput);
+	player.device.from_string(fmt::format("XInput Pad #%u", port + 1));
+	player.buddy_device.from_string("");
+	xinput.init_config(&player.config);
+}
+
 // Explicit repair for older single-pad profiles. Preserve existing assignments
 // and any custom mappings, including a slot already claimed by another player.
 unsigned uwp_couch::enable_missing()
 {
-	if (!g_cfg_input.load("", g_cfg_input_configs.default_config))
+	// The pause menu may be open. Don't replace the running game's bindings.
+	auto config = std::make_unique<cfg_input>();
+	if (!config->load("", g_cfg_input_configs.default_config, true))
 		return 0;
 
 	xinput_pad_handler xinput;
 	unsigned added = 0;
 	for (unsigned i = 1; i < ports; ++i)
 	{
-		auto& player = *g_cfg_input.player[i];
+		auto& player = *config->player[i];
 		if (player.handler != pad_handler::null)
 			continue;
 		const auto device = fmt::format("XInput Pad #%u", i + 1);
 		bool taken = false;
-		for (const auto* other : g_cfg_input.player)
-			if (other->handler == pad_handler::xinput && other->device.to_string() == device)
+		for (const auto* other : config->player)
+			if (other->handler == pad_handler::xinput &&
+				(other->device.to_string() == device || other->buddy_device.to_string() == device))
 				taken = true;
 		if (taken)
 			continue;
-		player.handler.set(pad_handler::xinput);
-		player.device.from_string(device);
-		player.buddy_device.from_string("");
-		xinput.init_config(&player.config);
+		bind_default_pad(player, xinput, i);
 		++added;
 	}
 	if (added)
-		g_cfg_input.save("", g_cfg_input_configs.default_config);
+		config->save("", g_cfg_input_configs.default_config);
 	return added;
 }
 
 void uwp_input_default_config()
 {
 	const std::string path = rpcs3::utils::get_input_config_dir() + g_cfg_input_configs.default_config + ".yml";
+	static_assert(uwp_couch::ports <= g_cfg_input.player.size());
 
 	// Earlier builds wrote the file with every button binding empty (the XInput handler's
 	// defaults were never applied) or with every pad on Null, so the XMB got no input. Rewrite those.
 	if (fs::is_file(path))
 	{
-		g_cfg_input.load("", g_cfg_input_configs.default_config);
-		if (!g_cfg_input.player[0]->config.cross.to_string().empty())
+		if (!g_cfg_input.load("", g_cfg_input_configs.default_config, true))
 			return;
-		uwp_input_log.warning("Input config has no button bindings, rewriting it: %s", path);
+		if (!g_cfg_input.player[0]->config.cross.to_string().empty())
+		{
+			// Only migrate an exact copy of the stock four-pad configuration.
+			// Custom layouts can opt in via Controllers > Enable unused player slots.
+			for (unsigned i = uwp_couch::legacy_ports; i < uwp_couch::ports; ++i)
+				if (g_cfg_input.player[i]->handler != pad_handler::null) return;
+			auto stock = std::make_unique<cfg_input>();
+			stock->from_default();
+			xinput_pad_handler xinput;
+			for (unsigned i = 0; i < uwp_couch::legacy_ports; ++i)
+				bind_default_pad(*stock->player[i], xinput, i);
+			fs::file before{path};
+			if (!before || before.to_string() != stock->to_string()) return;
+		}
+		else
+			uwp_input_log.warning("Input config has no button bindings, rewriting it: %s", path);
 	}
 
 	g_cfg_input.from_default();
 	xinput_pad_handler xinput;
-	for (u32 i = 0; i < XUSER_MAX_COUNT; i++)
-	{
-		g_cfg_input.player[i]->handler.set(pad_handler::xinput);
-		g_cfg_input.player[i]->device.from_string(fmt::format("XInput Pad #%u", i + 1));
-		g_cfg_input.player[i]->buddy_device.from_string("");
-		// Standard XInput mapping (A = Cross, ...); PS = Guide or View + Menu (Guide is the console's).
-		xinput.init_config(&g_cfg_input.player[i]->config);
-	}
+	for (unsigned i = 0; i < uwp_couch::ports; ++i)
+		bind_default_pad(*g_cfg_input.player[i], xinput, i);
 	g_cfg_input.save("", g_cfg_input_configs.default_config);
-	uwp_input_log.notice("Wrote default input config with controllers 1-4: %s", path);
+	uwp_input_log.notice("Wrote default input config with %u controllers: %s", uwp_couch::ports, path);
 }

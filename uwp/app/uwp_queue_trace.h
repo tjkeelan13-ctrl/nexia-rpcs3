@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -51,6 +52,71 @@ namespace uwp_queue_trace
 		(woke ? notified : expired).fetch_add(1, std::memory_order_relaxed);
 	}
 
+	// The PPU last given an event on a full VBlank queue is a useful
+	// candidate, not necessarily the next consumer. No thread pointers or
+	// additional locks. A later full queue supersedes an earlier observation.
+	struct receiver_observer
+	{
+		std::atomic<wide> live{};
+		std::atomic<word> peak{};
+
+		static word milliseconds() noexcept
+		{
+			using namespace std::chrono;
+			return static_cast<word>(duration_cast<std::chrono::milliseconds>(steady_clock::now().time_since_epoch()).count());
+		}
+
+		wide begin(word id, word now = milliseconds()) noexcept
+		{
+			const wide ticket = (wide{now} << 32) | id;
+			live.store(ticket, std::memory_order_relaxed);
+			return ticket;
+		}
+
+		void end(wide ticket) noexcept
+		{
+			if (ticket) live.compare_exchange_strong(ticket, 0, std::memory_order_relaxed);
+		}
+
+		// The ID stays in process. Publish only the sampled age in ms,
+		// highest one-based bit of the waiting call mask, and state bits.
+		struct scan
+		{
+			wide ticket;
+			word state{};
+			word id() const noexcept { return static_cast<word>(ticket); }
+			void match(bool waiting, bool suspended, bool paused, bool signaled,
+				bool memory, bool stopped, word calls) noexcept
+			{
+				state = 2u | (word{waiting} << 2) | (word{suspended} << 3) |
+					(word{paused} << 4) | (word{signaled} << 5) | (word{memory} << 6) |
+					(word{stopped} << 7) | (static_cast<word>(std::bit_width(calls)) << 8);
+			}
+		};
+
+		scan snapshot() const noexcept { return {live.load(std::memory_order_relaxed)}; }
+
+		void observe(scan sample, wide now) noexcept
+		{
+			if (!sample.ticket || sample.ticket != live.load(std::memory_order_relaxed)) return;
+			const word age = static_cast<word>(now) - static_cast<word>(sample.ticket >> 32);
+			// The queue may have filled after the shell sampled its clock.
+			if (!age || age > INT32_MAX) return;
+			const word value = ((age > 0x3ffffu ? 0x3ffffu : age) << 14) |
+				sample.state | word{sample.id() != 0};
+			auto old = peak.load(std::memory_order_relaxed);
+			while ((old >> 14) < (value >> 14) &&
+				!peak.compare_exchange_weak(old, value, std::memory_order_relaxed)) {}
+		}
+
+		word read(bool consume) noexcept
+		{
+			return consume ? peak.exchange(0, std::memory_order_relaxed) : peak.load(std::memory_order_relaxed);
+		}
+	};
+
+	inline receiver_observer receiver_peak;
+
 	// Classify only the producer's send. Do not infer the event type from
 	// a queue name, payload, user-supplied key or emulated address.
 	class source_scope
@@ -92,10 +158,22 @@ namespace uwp_queue_trace
 	struct pending
 	{
 		std::array<wide, 2> since{};
+		wide watch{};
+		word last_receiver{};
+
+		~pending() { receiver_peak.end(watch); }
+
+		void release_blank()
+		{
+			receiver_peak.end(watch);
+			watch = 0;
+			blank_space.signal();
+		}
 
 		void discard()
 		{
-			if (since[0]) blank_space.signal();
+			if (since[0]) release_blank();
+			last_receiver = 0;
 			since = {};
 		}
 
@@ -106,15 +184,17 @@ namespace uwp_queue_trace
 			const auto index = static_cast<unsigned>(active);
 			if (since[index]) return;
 			since[index] = now() + 1; // A zero clock value is valid.
+			if (!index) watch = receiver_peak.begin(last_receiver);
 			detail::counts[index].started.fetch_add(1, std::memory_order_relaxed);
 		}
 
 		template <typename Clock>
-		void removed(Clock now) noexcept
+		void removed(Clock now, word id = 0) noexcept
 		{
+			last_receiver = id;
 			if (!(since[0] | since[1])) return;
 			const wide end = now();
-			if (since[0]) blank_space.signal();
+			if (since[0]) release_blank();
 			for (unsigned i = 0; i < since.size(); ++i)
 			{
 				if (!since[i]) continue;

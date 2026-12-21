@@ -20,7 +20,7 @@ void uwp_input_attach_view();
 // Re-enable only after a fresh neutral reading per controller.
 void uwp_input_menu_capture(bool open);
 
-// Writes an input config with the first four controllers on players 1-4 if none exists yet.
+// Seed the default pad layout on first use and extend the original stock layout.
 void uwp_input_default_config();
 
 // Scripted button presses on controller 1 for remote test runs: reads LocalState/autopress.

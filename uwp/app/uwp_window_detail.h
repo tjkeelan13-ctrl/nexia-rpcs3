@@ -31,6 +31,8 @@ namespace uwp_window_detail
 	inline void discard_pending()
 	{
 		uwp_protected_park::stats.read(true);
+		uwp_protected_park::audio_detail.read(true);
+		uwp_queue_trace::receiver_peak.read(true);
 		uwp_read_peak::stats.read(true);
 		uwp_stall_calls::gaps.read(true);
 		uwp_error_classes::errors.read(true);
@@ -44,6 +46,22 @@ namespace uwp_window_detail
 		// physical ports 3-7. Never remove a real port or manual bin.
 		static constexpr word tag = 0x415600;
 		static constexpr word timing_tag = 0x415800;
+		static constexpr word extended = 1u << 24;
+
+		// Never replace live audio counters. Retain the existing marker in
+		// the low 24 bits for readers of the earlier timing layout.
+		template<class Row>
+		static void extend(Row& row, const std::array<word, 9>& fields)
+		{
+			if constexpr (std::tuple_size_v<Row> >= 374)
+			{
+				const auto layout = row[220] & 0xfffe00u;
+				if ((layout != timing_tag && layout != tag) || !any(fields)) return;
+				if (std::any_of(row.begin() + 365, row.begin() + 374, [](word n){ return n != 0; })) return;
+				std::copy(fields.begin(), fields.end(), row.begin() + 365);
+				row[220] |= extended;
+			}
+		}
 		enum profile : word
 		{
 			cubes = 1, exiting = 2, stalled = 4, boot_in_query = 8, channels = 16,
@@ -52,7 +70,7 @@ namespace uwp_window_detail
 		uwp_loading_probe::detail guest{};
 		uwp_render_cost::counters render{};
 		quartet sky{}, source{}, mixer{}, query_cost{}, polling{};
-		quartet polling_extra{}, sky_detail{};
+		quartet polling_extra{}, sky_detail{}, cube_paths{};
 		std::array<word, 2> cube_checks{}, cube_cache{}, query_tail{};
 		std::array<word, 6> queries{};
 
@@ -122,6 +140,7 @@ namespace uwp_window_detail
 			sum(queries, c.rsx.graphics.queries);
 			sum(cube_checks, c.rsx.graphics.cube_checks);
 			sum(sky_detail, c.rsx.graphics.sky_detail);
+			if (any(g.cube_paths)) sum(cube_paths, g.cube_paths);
 			const auto& cost = c.rsx.graphics.query_cost;
 			for (unsigned i = 0; i < 2; ++i)
 				query_cost[i] = static_cast<word>((std::min)(wide{UINT32_MAX}, wide{query_cost[i]} + cost[i]));
@@ -141,7 +160,10 @@ namespace uwp_window_detail
 			bool replay = false;
 			const auto gap = uwp_stall_calls::gaps.read(consume, &replay);
 			const auto park = uwp_protected_park::stats.read(consume);
-			const auto io = uwp_read_peak::stats.read(consume);
+			word delay{};
+			const auto io = uwp_read_peak::stats.read(consume, &delay);
+			const auto sound = uwp_protected_park::audio_detail.read(consume);
+			const auto receiver = uwp_queue_trace::receiver_peak.read(consume);
 			const auto errors = uwp_error_classes::errors.read(consume);
 			const auto count = [consume](auto& n)
 			{
@@ -170,7 +192,16 @@ namespace uwp_window_detail
 			}
 			else std::copy(source.begin(), source.end(), row.begin() + 198);
 			std::copy(mixer.begin(), mixer.end(), row.begin() + 202);
-			pack_timing(row, {park, t.phase ? uwp_shader_exit::stats.read() : uwp_trophy::stats.read(), render.read(), io});
+			std::array<word, 2> install{};
+			const auto trophy = uwp_trophy::stats.read(uwp_trophy::now_ms(), &install);
+			const auto exit = t.phase ? uwp_shader_exit::stats.read() : std::array<word, 2>{};
+			pack_timing(row, {park, t.phase ? exit : trophy, render.read(), io});
+			const auto paths = [&](unsigned first)
+			{
+				return (std::min)(cube_paths[first], 65535u) | ((std::min)(cube_paths[first + 1], 65535u) << 16);
+			};
+			extend(row, {install[0], install[1], (row[220] & 0xfffe00u) == timing_tag ? delay : 0u,
+				receiver, sound[0], sound[1], exit[1] ? uwp_shader_exit::stats.phases() : 0u, paths(0), paths(2)});
 			const bool idle_queries = !any(queries);
 			const bool sky_window = (row[220] & cubes) != 0;
 			const bool sky_extra = idle_queries && sky_window && (any(sky_detail) || any(cube_cache));

@@ -2332,9 +2332,9 @@ namespace uwp_frontend
 			menu->header = []()
 			{
 				const auto pads = uwp_couch::read();
-				std::string line = "Hold RT on one pad to identify it. With default bindings, each slot controls the matching PS3 player.\n\n";
+				std::string line = "Hold RT to identify a controller. Each game sets its player limit.\n\n";
 				for (unsigned i = 0; i < pads.size(); ++i)
-					fmt::append(line, "%sP%u  %s", i ? "      " : "", i + 1, !pads[i].connected ? "Off" : pads[i].identify ? "RT held" : "Ready");
+					fmt::append(line, "%sP%u %s", i ? "   " : "", i + 1, !pads[i].connected ? "Off" : pads[i].identify ? "RT" : "Ready");
 				return line;
 			};
 			menu->build = []()
@@ -2357,7 +2357,7 @@ namespace uwp_frontend
 							g_ui->dirty = true;
 						}});
 				}
-				items.push_back({"Enable unused player slots", "For older profiles. Fill empty slots 2 to 4 in the default profile.", []()
+				items.push_back({"Enable unused player slots", "Fill empty slots 2 to 6 in the default controller profile for the next launch.", []()
 				{
 					const auto added = uwp_couch::enable_missing();
 					show_modal("Controllers", added ? fmt::format("Enabled %u additional player slots.", added) :
@@ -2374,9 +2374,9 @@ namespace uwp_frontend
 		std::string pad_status()
 		{
 			const auto pads = uwp_couch::read();
-			std::string line = "Hold RT to identify a pad.   ";
+			std::string line = "Hold RT to identify.   ";
 			for (unsigned i = 0; i < pads.size(); ++i)
-				fmt::append(line, "P%u %s    ", i + 1, !pads[i].connected ? "Off" : pads[i].identify ? "RT" : "Ready");
+				fmt::append(line, "P%u %s   ", i + 1, !pads[i].connected ? "Off" : pads[i].identify ? "RT" : "Ready");
 			return line;
 		}
 
@@ -2461,7 +2461,7 @@ namespace uwp_frontend
 							// An extra user has no controller until selected from a player slot.
 							// Never rewrite assignments or change the current save owner here.
 							show_profiles();
-							show_modal("Profile created", name + " is saved. Choose Player 1 to 4 and select Use " + name + " when they want to play.");
+							show_modal("Profile created", name + " is saved. Choose Player 1 to 6 and select Use " + name + " when they want to play.");
 						}
 						return;
 					}
@@ -2619,7 +2619,7 @@ namespace uwp_frontend
 						line += "\nQuit to Games and relaunch to change Player 1. Restart keeps this user.";
 				}
 				else
-					line = fmt::format("%u of %u profiles saved    4 players at once. Select a player to switch. Player 1 owns normal saves.", data->users.size(), uwp_profiles::limit);
+					line = fmt::format("%u of %u profiles saved. Up to 6 players in supported games. Player 1 owns normal saves.", data->users.size(), uwp_profiles::limit);
 				return line + "\n" + pad_status();
 			};
 			menu->build = [data, edit, choosing, renaming]()
@@ -2856,7 +2856,7 @@ namespace uwp_frontend
 		std::vector<setting_item> make_settings()
 		{
 			return {
-				{"Profiles", nullptr, {}, "Keep up to 16 saved profiles and play with up to four at a time.", [] { show_profiles(); }, [] { return std::string("16 profiles / 4 players"); }},
+				{"Profiles", nullptr, {}, "Keep 16 profiles and assign up to six players. Each game sets its own limit.", [] { show_profiles(); }, [] { return std::string("16 profiles / 6 slots"); }},
 				{"Nexia updates", nullptr, {}, "Check Xbox releases or scan a QR code for the update.", open_updates,
 					[] { return "v" + uwp_update::app_version(); }},
 				local_choice("Game frame pacing", uwp_pacing::standard, "lbp_standard_pacing", "Low latency", "Standard",

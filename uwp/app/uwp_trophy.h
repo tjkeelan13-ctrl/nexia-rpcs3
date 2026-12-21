@@ -1,5 +1,6 @@
 #pragma once
 
+#include "uwp_trophy_files.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -36,6 +37,8 @@ namespace uwp_trophy
 		std::mutex gate;
 		wide generation{}, since{}, elapsed[3]{};
 		word count{}, peak{};
+		verification files{};
+		wide check_ms{};
 		phase stage{};
 		bool failed{};
 
@@ -54,6 +57,8 @@ namespace uwp_trophy
 			elapsed[0] = elapsed[1] = elapsed[2] = 0;
 			count = (std::min)(count + 1, 15u);
 			peak = 0;
+			files = {};
+			check_ms = 0;
 			stage = phase::opening;
 			failed = false;
 			return ++generation;
@@ -80,15 +85,30 @@ namespace uwp_trophy
 			if (generation == id) peak = (std::max)(peak, queued);
 		}
 
-		std::array<word, 2> read(wide now = now_ms())
+		void verified(wide id, verification value, wide now = now_ms())
 		{
 			std::lock_guard lock(gate);
+			if (generation != id || failed || stage != phase::install) return;
+			files = value;
+			check_ms = now >= since ? now - since : 0;
+		}
+
+		std::array<word, 2> read(wide now = now_ms(), std::array<word, 2>* detail = nullptr)
+		{
+			std::lock_guard lock(gate);
+			if (detail) *detail = {};
 			if (stage == phase::idle) return {};
-			const auto ms = [&](unsigned i)
+			const auto ms = [&](unsigned i, wide limit = 65535)
 			{
 				const bool live = !failed && stage != phase::done && bucket() == i && now >= since;
-				return static_cast<word>((std::min)(elapsed[i] + (live ? now - since : 0), wide{65535}));
+				return static_cast<word>((std::min)(elapsed[i] + (live ? now - since : 0), limit));
 			};
+			if (detail && (files.reason != result::unchecked || ms(0) == 65535))
+			{
+				(*detail)[0] = ms(0, UINT32_MAX);
+				(*detail)[1] = static_cast<word>(files.reason) | ((std::min)(files.matched, 4095u) << 4)
+					| (static_cast<word>((std::min)(check_ms, wide{65535})) << 16);
+			}
 			return {ms(0) | (ms(1) << 16), ms(2) | ((std::min)(peak, 255u) << 16)
 				| (static_cast<word>(stage) << 24) | (word{failed} << 27) | (count << 28)};
 		}

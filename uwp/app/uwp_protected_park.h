@@ -51,4 +51,33 @@ namespace uwp_protected_park
 		}
 	};
 	inline observations stats;
+
+	// Keep the deadline count and the successful subset in one exchange.
+	// Refill is measured in mixer time, not audio device playback time.
+	struct recovery_observations
+	{
+		std::atomic<us> deadlines{};
+		std::atomic<word> wrapped{}, refund_us{};
+
+		void limited(bool recovered)
+		{
+			deadlines.fetch_add(1 + (us{recovered} << 32), std::memory_order_relaxed);
+		}
+
+		std::array<word, 2> read(bool consume)
+		{
+			const auto get = [consume](auto& value)
+			{
+				return consume ? value.exchange(0, std::memory_order_relaxed) : value.load(std::memory_order_relaxed);
+			};
+			const auto pack = [](word low, word high)
+			{
+				return (std::min)(low, 65535u) | ((std::min)(high, 65535u) << 16);
+			};
+			const us counts = get(deadlines);
+			return {pack(static_cast<word>(counts), static_cast<word>(counts >> 32)),
+				pack(get(wrapped), get(refund_us) / 10)};
+		}
+	};
+	inline recovery_observations audio_detail;
 }

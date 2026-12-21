@@ -12,7 +12,7 @@ PC, and is installed through the Xbox Device Portal.
 | --- | --- |
 | PS3 XMB (firmware 4.93) | Boots from the Games tab ("PS3 System Menu (XMB)") in ~20 s warm, steady 60 fps with PPU LLVM |
 | Network and XMB web browser | Works; network is "Connected" by default, browser opens (lazily committed 256 MB `sys_vm` mapping) |
-| Controller, audio | Windows.Gaming.Input pads 1-4, XAudio2 |
+| Controller, audio | Windows.Gaming.Input pads 1–6, XAudio2 |
 | Portal 2 (BLES01222) | Playable, ~28 fps in big rooms, no compile stalls; bound by the game's PPU main thread |
 | Minecraft PlayStation 3 Edition | Playable, ~57 fps (PS3 network off for it automatically) |
 | Jetpack Joyride Deluxe | Runs, locked 60 fps |
@@ -119,7 +119,7 @@ Download and extract the **NexiaRPCS3-Xbox-Beta** artifact from a successful [Xb
 
 ## Using the menu
 
-Profiles are separate from controller slots. In **Settings → Profiles**, use **Create profile** to add a user, then pick a player slot to assign them. You can store up to 16 profiles and use four at a time. After quitting a game, **Reset profile saves** keeps a backup. **Delete data** permanently clears the selected profile's native saves across all games after confirmation and leaves the profile itself in place.
+Profiles are separate from controller slots. In **Settings → Profiles**, use **Create profile** to add a user, then pick a player slot to assign them. Keep up to 16 saved profiles and assign up to six at a time. Each game sets its own player limit. Players 5 and 6 start as guests. Set them both back to Guest before using an older version that reads four slots. After quitting a game, **Reset profile saves** keeps a backup. **Delete data** permanently clears the selected profile's native saves across all games after confirmation and leaves the profile itself in place.
 
 - **Games**: the XMB, game folders and `.iso` files in `LocalState/games/`, games installed into the
   emulated HDD, and folders/ISOs in `GAMES/`, `PS3ISO/` or the root of a USB drive. Encrypted
@@ -333,6 +333,24 @@ When `(row[220] & 0xfffe00) == 0x415800` the low nine flags retain their 1.4.0.1
 
 With bit 1 of the marker clear, 224 shows other registration ms in bits 0–15, peak pending callbacks in 16–23, stage in 24–26 (idle, opening, header, install, user data, sync, callbacks, done), failure or abort in bit 27 and registrations in bits 28–31. The latest registration can repeat across windows. With bit 1 set, 224 holds the total SPIR-V save pass in ms in bits 0–23 and completed file count in 24–26. Bits 27–30 flag path or space checks, write failure, low memory and snapshot failure. Bit 31 indicates a published result. A missing sample is unknown. The local log separates snapshot, space check and commit times and distinguishes background and final driver cache saves.
 
+#### Automatic timing detail in 1.4.0.13
+
+In the 0x415800 timing layout, bit 7 of column 238 indicates that 236 now measures just mount lock acquisition in µs. Column 232 still gives the whole host read time. Keep the earlier interpretation when bit 7 is clear.
+
+For full 568-column automatic reports with either 0x415600 or 0x415800 in the previous layout check, bit 24 of column 220 marks the extra fields below. These fields appear only when the original counters in 365–373 are all zero. Treat missing fields as unknown. Manual trials and live upper audio ports take priority. Unless noted, pairs are unsigned 16-bit values, low half first, saturated at 65,535.
+
+| Column | Meaning |
+| --- | --- |
+| 365 | Full 32-bit elapsed ms of trophy verification and installation combined. The original timing in 222 still saturates at 65,535 ms. |
+| 366 | Low four bits give verification status. Codes 0–7 mean unchecked, identical, absent, different file set or sizes, different content, read failure, unsupported entry and blocked. Bits 4–15 count files matched so far. High half gives verification ms. Launch values can repeat across windows. |
+| 367 | With the read marker above, ms waiting on the file cursor and ms in the transfer including guest copies. Scheduling may affect all three intervals. |
+| 368 | Sample of the longest full VBlank queue. Bits 14–31 give age in ms. Bits 8–13 give the highest one-based call group bit for the previous recipient if waiting. Low bits 0–7 mean recipient known, found, waiting, suspended, paused, signaled, memory wait and stopped. The previous recipient may differ from the next reader. No ID is uploaded. |
+| 369 | Multiport holds limited by a pending graphics dependency and those with sound returning on a watched port in the same slot. |
+| 370 | Polling gaps covered after a slot refill and catch-up time used in units of 10 µs. |
+| 371 | On shader cache save, low 10 bits give snapshot ms, next 10 quota-check ms and high 12 commit time rounded up in 8 ms units. |
+| 372 | Compiled cubemap bindings using temporary views and those differing from the shader's expected dimension. |
+| 373 | Interpreter cubemap references and skipped draw clauses with at least one cubemap descriptor. These counters include reflections and other materials. They cannot identify a visible sky defect by themselves. |
+
 ## Branches
 
 - `main` is the base for console-tested changes.
@@ -364,7 +382,7 @@ In a game, open the pause menu with **View + Menu**. It shows frame arrivals at 
 
 SPU workers now keep at most one job waiting behind the active job so the profiler can reprioritize other blocks. The video scaler reuses its alpha plane. This build brings over RPCS3 changes for [video buffer validation](https://github.com/RPCS3/rpcs3/commit/1df616a952cafdb6d89813b0deb5cec5abff0614), [PAMF thread ownership](https://github.com/RPCS3/rpcs3/commit/13f4e0d760ddef6b0a920e36fce2282e434ec3a7), [ZCULL synchronization](https://github.com/RPCS3/rpcs3/commit/4ccbf5801cad9844d460d7b5ba35dfa6abfb4ce4), [depth format selection](https://github.com/RPCS3/rpcs3/commit/26c0f450b42c28a9fe745fdfe8ff4246543a36c5) and [Vulkan compiler shutdown](https://github.com/RPCS3/rpcs3/commit/df2dd9c3de730bb9a4044873ab94e6ca0b7de196).
 
-Connect the pads, then open **Settings > Controllers**. Hold RT on each pad to identify its slot. Choose a connected pad to swap with P1 during this session. The default profile maps up to four pads. If an older profile has empty slots, use **Enable unused player slots**. The **Only P1 can open pause** switch restricts the shortcut. Use the game's local join prompt. Multiplayer support depends on the title.
+Connect the pads, then open **Settings > Controllers**. Hold RT on each pad to identify its slot. Choose a connected pad to swap with P1 during this session. The default profile maps up to six pads. If an older profile has empty slots, use **Enable unused player slots**. The **Only P1 can open pause** switch restricts the shortcut. Use the game's local join prompt. Multiplayer support depends on the title.
 
 These are experimental Xbox changes. Verify the menu twice, intro playback and two-player controls on hardware before treating them as stable.
 
@@ -380,7 +398,7 @@ After exiting a game, the cache menu shows the last successful game SPU setup ti
 
 ### Stick response
 
-**Settings > Controllers > Stick response** toggles **Responsive** and **Classic** for the stock Xbox stick curves on all four slots. Responsive holds the center steady through 7% of left travel and 8% of right travel. It reaches a 13% output at 14% and 16% respectively. The radial curve keeps full travel and adds no smoothing delay. Custom deadzones and anti-deadzones are preserved. The mode stays on the Xbox across launches. Use Classic for the original response.
+**Settings > Controllers > Stick response** toggles **Responsive** and **Classic** for the stock Xbox stick curves on all six slots. Responsive holds the center steady through 7% of left travel and 8% of right travel. It reaches a 13% output at 14% and 16% respectively. The radial curve keeps full travel and adds no smoothing delay. Custom deadzones and anti-deadzones are preserved. The mode stays on the Xbox across launches. Use Classic for the original response.
 
 ### Upstream changes
 
@@ -1368,3 +1386,12 @@ The 568-column row keeps its zero-based game code at 523. The following addition
 - **Quit Game.** New shader translations can share a smaller cache file when this reduces writes. Existing entries stay in place.
 - **Diagnostics.** Paired reports now distinguish mixer wake delays, trophy phases, slow file reads, texture binding, visibility waits and cache writes. The local log also records compiler verification and shader preload time.
 - Update in place and keep existing saves, settings and caches. Console testing is still needed for loading time, audio continuity and the inFamous sky.
+
+## Xbox beta 1.4.0.13
+
+- **Loading.** Nexia compares extracted trophy data with the selected language and current pack before installing. An exact match skips rewriting the entire directory. A changed pack still installs with the unlock database preserved. Recreatable PNG files no longer force a separate disk flush per icon.
+- **File reads.** Independent read-only files on the emulated hard drive can load together. Sequential reads on the same handle keep their position protected.
+- **Audio.** The mixer limits waits when a graphics event may depend on the next audio notification. It can gradually refill the output queue after the game resumes supplying complete blocks. Polling streams keep a reserve through late slot refills.
+- **Quit Game.** With enough free memory, smaller shader cache files can hold new entries without rewriting a large existing file. The overall disk quota and Vulkan pipeline creation behavior are unchanged.
+- **Controllers.** The stock Xbox layout supports six controllers and six concurrent profile slots. For a custom layout, select **Settings → Controllers → Enable unused player slots** and relaunch. LittleBigPlanet 1–3 retain their four-player limit.
+- **Verification.** Update in place and keep the existing settings and caches. Compare the same startup and level twice. Check trophy history, audio during gameplay, time to return to Games, and the inFamous sky. Paired numeric summaries distinguish these steps without uploading names, files, audio or screenshots.

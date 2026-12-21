@@ -77,7 +77,7 @@ namespace uwp_shader
 			if (!fs::get_stat(file, stat)) continue;
 			if (stat.is_directory || stat.is_symlink) continue;
 			fs::file input{file};
-			if (input && stat.size > spirv_cache::overhead && stat.size <= spirv_cache::max_file)
+			if (input && stat.size > spirv_cache::overhead && stat.size <= spirv_cache::capacity[bank])
 			{
 				std::string bytes(static_cast<usz>(stat.size), 0);
 				DWORD read = 0;
@@ -120,19 +120,23 @@ namespace uwp_shader
 			}
 			const auto start = clock::now();
 			const auto bytes = session->snapshot(bank);
+			const auto packed = clock::now();
+			result.snapshot_ms += ms(packed - start);
 			if (bytes.empty())
 			{
 				rsx_log.warning("UWP: SPIR-V snapshot unavailable");
 				result.failures |= uwp_shader_exit::snapshot_failed;
 				continue;
 			}
-			const auto packed = clock::now();
 			const auto file = session->filename(bank);
 			fs::device_stat st{};
 			const bool allowed = fs::create_path(dir) && !fs::is_symlink(dir) && !fs::is_symlink(file) && fs::statfs(dir, st) &&
 				spirv_cache::fits(bytes.size(), fs::get_dir_size(dir, 4096), st.avail_free);
 			const auto checked = clock::now();
 			const bool saved = allowed && replace_cache_file(file, bytes.data(), bytes.size());
+			const auto committed = clock::now();
+			result.quota_ms += ms(checked - packed);
+			result.commit_ms += ms(committed - checked);
 			if (saved)
 			{
 				result.saved_bytes += bytes.size();
@@ -140,7 +144,7 @@ namespace uwp_shader
 			}
 			else result.failures |= allowed ? uwp_shader_exit::write_failed : uwp_shader_exit::blocked;
 			rsx_log.notice("UWP: SPIR-V pack %u bytes, %u ms snapshot, %u ms quota, %u ms commit, %s",
-				bytes.size(), ms(packed - start), ms(checked - packed), ms(clock::now() - checked),
+				bytes.size(), ms(packed - start), ms(checked - packed), ms(committed - checked),
 				!allowed ? "blocked" : saved ? "saved" : "failed");
 		}
 		uwp_shader_exit::stats.publish(result, ms(clock::now() - begin));
