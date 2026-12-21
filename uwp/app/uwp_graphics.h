@@ -181,6 +181,16 @@ namespace uwp_graphics
 		word geometry{}, ordinal{};
 		bool lead{}, expedited{};
 
+		// The query closed at the end of the very first submission and
+		// the CPU asked almost immediately. There was no later work to
+		// trim, only a long prefix to start before the next query.
+		static bool blocked_prefix(const std::array<word, 2>& tail)
+		{
+			const word first_closed = (1u << 31) | (1u << 24);
+			return (tail[0] & ~4095u) == first_closed && (tail[0] & 4095u) >= 192 &&
+				tail[1] <= 4'000;
+		}
+
 		std::array<word, 2> describe(std::uint64_t id, word at_close, us read) const
 		{
 			if (!id || id != recording || read < started) return {0, UINT32_MAX};
@@ -232,7 +242,8 @@ namespace uwp_graphics
 		std::array<word, 4> query_cost{};
 		std::array<word, 2> query_tail{};
 		word primary_lists{};
-		bool first_report_late{}, query_lead{}, expediting{};
+		bool first_report_late{}, blocked_prefix{}, query_lead{}, entry_lead{}, expediting{};
+		us texture_bind_us{};
 		std::array<word, 4> sky{}; // cube requests, corrections, null and valid fragment bindings
 		std::array<word, 2> cube_checks{}; // unexpected face layout, fewer mips than requested
 		std::array<word, 4> sky_detail{};
@@ -252,7 +263,10 @@ namespace uwp_graphics
 			// result publication or a genuinely large query.
 			if (queries[0] == 1 && fence >= 50'000 && draws >= 192 &&
 				guest_draws && guest_draws <= 64 && !split)
+			{
 				first_report_late = true;
+				blocked_prefix = query_dispatch::blocked_prefix(tail);
+			}
 			if (elapsed <= query_cost[2]) return;
 			query_tail = tail;
 			query_cost[2] = static_cast<word>((std::min)(elapsed, us{UINT32_MAX}));
@@ -362,7 +376,7 @@ namespace uwp_graphics
 		us previous_submit{}, previous_idle{};
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
 		word costly_frames{};
-		bool query_pressure{};
+		bool query_pressure{}, previous_prefix{};
 		word lead_frames{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
 		// with otherwise fast frames. Only arm on a late, busy stream. A
@@ -462,6 +476,7 @@ namespace uwp_graphics
 			short_stream = enabled && current.draws >= 32 && current.draws < 384 &&
 				current.texture_us >= 20'000 && current.host_upload_bytes >= mixed_upload;
 			query_pressure = enabled && current.query_us >= 20'000 && current.queries[5] && current.draws >= 32;
+			previous_prefix = query_pressure && current.blocked_prefix;
 			if (!enabled || current.draws < 96 || !current.queries[0]) lead_frames = 0;
 			else if (current.first_report_late) lead_frames = 2;
 			else if (lead_frames) --lead_frames;
@@ -501,6 +516,21 @@ namespace uwp_graphics
 			++current.target_splits;
 			++current.batches;
 			submitted();
+			return true;
+		}
+
+		// No target change this time. Use the first slot only on a
+		// repeat of the measured long recording, for exactly one frame.
+		bool entry_candidate(word geometry) const
+		{
+			return previous_prefix && lead_candidate() && !current.primary_lists &&
+				!current.dense_splits && pending >= 192 && geometry >= 192;
+		}
+
+		bool at_query_entry(word geometry)
+		{
+			if (!entry_candidate(geometry) || !at_query_lead()) return false;
+			current.entry_lead = true;
 			return true;
 		}
 

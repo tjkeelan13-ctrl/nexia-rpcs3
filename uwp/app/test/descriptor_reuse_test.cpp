@@ -5,6 +5,85 @@
 #include <limits>
 #include <variant>
 
+namespace draw_inputs
+{
+	struct resource
+	{
+		unsigned value{}, id{}, current_layout{};
+		unsigned uid() const { return id; }
+	};
+	struct view
+	{
+		unsigned value;
+		resource* target;
+		resource* image() const { return target; }
+	};
+	struct texture
+	{
+		unsigned imageView{}, sampler{}, resourceId{}, imageLayout{};
+		static inline unsigned builds{};
+		texture() = default;
+		texture(const view& v, const resource& s)
+			: imageView(v.value), sampler(s.value), resourceId(v.image()->uid()), imageLayout(v.image()->current_layout)
+		{
+			++builds;
+		}
+	};
+	struct stream
+	{
+		unsigned resourceId{}, view{};
+		static inline unsigned builds{};
+		explicit stream(const resource& r) : resourceId(r.uid()), view(r.value) { ++builds; }
+	};
+	struct buffer
+	{
+		unsigned resourceId, buffer, offset, range;
+	};
+	struct table
+	{
+		std::array<std::variant<texture, stream, buffer>, 3> m_descriptor_slots{};
+		unsigned writes{};
+		void notify_descriptor_slot_updated(unsigned i, const auto& data)
+		{
+			m_descriptor_slots[i] = data;
+			++writes;
+		}
+	};
+
+	void test()
+	{
+		table current, overlay;
+		resource image{1, 2, 3}, sampler{4}, attributes{5, 6};
+		view sampled{7, &image};
+		buffer constants{8, 9, 10, 11};
+		const auto bind = [&](table& set)
+		{
+			uwp_descriptors::bind_image<texture>(set, 0, sampled, sampler);
+			uwp_descriptors::bind_view<stream>(set, 1, attributes);
+			uwp_descriptors::bind_buffer(set, 2, constants);
+		};
+		for (unsigned i = 0; i < 10'000; ++i) bind(current);
+		assert(current.writes == 3 && texture::builds == 1 && stream::builds == 1);
+		bind(overlay);
+		assert(overlay.writes == 3);
+		for (auto* field : {&image.id, &image.current_layout, &sampled.value, &sampler.value,
+			&attributes.id, &attributes.value, &constants.resourceId, &constants.buffer, &constants.offset, &constants.range})
+		{
+			const auto before = current.writes;
+			++*field;
+			bind(current);
+			bind(current);
+			assert(current.writes == before + 1);
+		}
+		// The caller can replace the slot without changing the next draw.
+		current.m_descriptor_slots[0] = constants;
+		current.m_descriptor_slots[1] = texture{};
+		current.m_descriptor_slots[2] = texture{};
+		bind(current);
+		assert(current.writes == 16 && texture::builds == 7 && stream::builds == 5);
+	}
+}
+
 static void test_immediate_writes()
 {
 	struct image { unsigned handle; };
@@ -53,6 +132,7 @@ static void test_immediate_writes()
 
 int main()
 {
+	draw_inputs::test();
 	test_immediate_writes();
 	using namespace uwp_descriptors;
 	static_assert(!immediate(0, 0));

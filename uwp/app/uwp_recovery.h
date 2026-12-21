@@ -1,5 +1,6 @@
 #pragma once
 #include "uwp_lbp_online.h"
+#include "uwp_protected_park.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -98,6 +99,8 @@ namespace uwp_recovery
 	{
 		us protect_until{}, park_until{};
 		us hazard{}, hazard_until{};
+		us next_preventive{};
+		uwp_protected_park::path last_wait{};
 		bool priority_failed{};
 		bool urgent(us now, us queued) const
 		{
@@ -142,36 +145,60 @@ namespace uwp_recovery
 		// next tag read, MIX, callback, pause or abort check.
 		template<typename Priority, typename Clock, typename Park, typename Monitor>
 		us scheduled_wait(us deadline, us margin, bool hardware, bool protect,
-			Priority priority, Clock now, Park park, Monitor monitor)
+			Priority priority, Clock now, Park park, Monitor monitor, bool preventive = false)
 		{
-			if (protect && margin && park_until && !priority_failed)
+			using uwp_protected_park::path;
+			last_wait = margin ? path::ordinary : path::probe;
+			if (margin && !priority_failed && (preventive || (protect && park_until)))
 			{
 				const us current = now();
-				if (current < park_until && park_until - current <= 250'000 &&
+				const bool reactive = protect && current < park_until && park_until - current <= 250'000;
+				if ((reactive || (preventive && current >= next_preventive)) &&
 					deadline > current && deadline - current > margin + 1'650)
 				{
-					if (priority(true))
+					struct restore
 					{
-						struct restore
+						Priority& set;
+						bool& failed;
+						~restore()
 						{
-							Priority& set;
-							bool& failed;
-							~restore()
+							if (!set(false))
 							{
-								if (!set(false))
-								{
-									failed = true;
-									mixer_detail[priority_errors].fetch_add(1, std::memory_order_relaxed);
-								}
+								failed = true;
+								mixer_detail[priority_errors].fetch_add(1, std::memory_order_relaxed);
 							}
-						} guard{priority, priority_failed};
+						}
+					};
+					const auto raise = [&]
+					{
+						if (priority(true)) return true;
+						priority_failed = true;
+						mixer_detail[priority_errors].fetch_add(1, std::memory_order_relaxed);
+						return false;
+					};
+					if (!reactive)
+					{
+						// Protect only the blocking sleep. Return to normal
+						// before the hardware tail, even on an early signal.
+						// Bound repeated promotions on spurious wakes.
+						return wait_until(deadline, margin, hardware, now, [&](us delay)
+						{
+							if (delay < 1'000 || !raise()) return park(delay);
+							restore guard{priority, priority_failed};
+							next_preventive = current + 2'500;
+							last_wait = path::preventive;
+							park(delay);
+						}, monitor);
+					}
+					if (raise())
+					{
+						restore guard{priority, priority_failed};
+						last_wait = path::reactive;
 						const us slip = wait_until(deadline, margin, hardware, now, park, monitor);
 						mixer_detail[priority_waits].fetch_add(1, std::memory_order_relaxed);
 						if (slip >= 2'000) mixer_detail[priority_late].fetch_add(1, std::memory_order_relaxed);
 						return slip;
 					}
-					priority_failed = true;
-					mixer_detail[priority_errors].fetch_add(1, std::memory_order_relaxed);
 				}
 			}
 			return wait(deadline, margin, hardware, protect, now, park, monitor);

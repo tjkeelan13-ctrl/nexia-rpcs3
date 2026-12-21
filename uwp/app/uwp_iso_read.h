@@ -18,7 +18,7 @@ namespace uwp_iso
 		std::mutex mutex;
 		const offset_t length;
 		offset_t first{}, next{};
-		unsigned valid{};
+		unsigned valid{}, stride{};
 
 	public:
 		explicit read_ahead(offset_t size) : length(size) {}
@@ -35,6 +35,7 @@ namespace uwp_iso
 
 			const bool adjacent = next && offset == next;
 			next = offset + count;
+			if (!adjacent || stride != count) stride = 0;
 			if (count <= valid && offset >= first && offset - first <= valid - count)
 			{
 				std::memcpy(out, bytes.data() + (offset - first), count);
@@ -42,7 +43,12 @@ namespace uwp_iso
 			}
 			if (!adjacent) return false;
 
-			const unsigned target = std::clamp(count * 8, 4096u, capacity);
+			// Grow only after a complete window of adjacent same-sized
+			// requests. Short bursts and directory probes keep their original
+			// budget. Reuse the same buffer and issue just one host request.
+			unsigned target = std::clamp(count * 8, 4096u, capacity);
+			if (stride >= 2048 && offset >= first && offset - first == valid)
+				target = (std::min)(capacity, valid * 2);
 			const auto amount = static_cast<unsigned>((std::min)(length - offset, offset_t{target}));
 			if (amount == count) return false;
 			valid = 0;
@@ -53,6 +59,7 @@ namespace uwp_iso
 			}
 			first = offset;
 			valid = amount;
+			stride = count;
 			std::memcpy(out, bytes.data(), count);
 			return true;
 		}

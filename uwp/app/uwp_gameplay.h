@@ -859,6 +859,8 @@ namespace uwp_gameplay
 			std::lock_guard guard(lock);
 			uwp_queue_trace::take();
 			uwp_window_detail::discard_pending();
+			uwp_trophy::stats.reset();
+			uwp_shader_exit::stats.reset();
 			uwp_stall_calls::gaps.reset();
 			uwp_writer_timing::take();
 			uwp_device_timing::take();

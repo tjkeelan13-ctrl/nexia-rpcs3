@@ -12,6 +12,7 @@
 #include <cstring>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace uwp_spu
@@ -263,6 +264,27 @@ namespace uwp_spu
 			return true;
 		}
 	};
+
+	// After DSE, a single returning block cannot contain a loop. Without
+	// PHIs its SSA uses run strictly forward. If every chain ends at a
+	// store, an observable tail call or the return, ADCE has no dead chain
+	// or control flow to remove. Reject anything else, including self-loops.
+	template <typename Function, typename ObservableTail>
+	bool complete_straight_line(const Function& function, ObservableTail observable_tail)
+	{
+		if (function.size() != 1) return false;
+		const auto& block = function.front();
+		using instruction = std::remove_cvref_t<decltype(block.back())>;
+		if (block.empty() || block.back().getOpcode() != instruction::Ret) return false;
+		for (const auto& value : block)
+		{
+			const auto op = value.getOpcode();
+			if (op == instruction::PHI) return false;
+			if (value.use_empty() && op != instruction::Store && op != instruction::Ret && !observable_tail(value))
+				return false;
+		}
+		return true;
+	}
 
 	// The two store passes can only erase a store in the presence of
 	// another writer to that register, or sink a store from a block with

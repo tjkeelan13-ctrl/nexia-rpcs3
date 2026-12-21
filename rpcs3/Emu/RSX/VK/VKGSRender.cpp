@@ -3598,6 +3598,23 @@ void VKGSRender::begin_occlusion_query(rsx::reports::occlusion_query_info* query
 {
 	ensure(!m_occlusion_query_active);
 
+#ifdef RPCS3_UWP
+	// A short report at the end of a long pass can miss the ordinary
+	// framebuffer-change opportunity. Submit only its completed prefix
+	// before opening the guest query. The query itself stays in one list.
+	if (m_uwp_graphics.entry_candidate(m_uwp_geometry.draws) && m_ctx && !m_ctx->in_begin_end &&
+		query->active && !query->owned && !query->num_draws &&
+		!(m_ctx->program.fragment_program.ctrl & (RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING | RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)) &&
+		uwp_can_submit_query(true) && RSX(m_ctx)->is_current_thread())
+	{
+		std::unique_lock lock(m_flush_queue_mutex, std::try_to_lock);
+		if (lock && uwp_can_submit_query(true) && m_uwp_graphics.at_query_entry(m_uwp_geometry.draws))
+		{
+			flush_command_queue();
+		}
+	}
+#endif
+
 	query->result = 0;
 	//query->sync_timestamp = get_system_time();
 	m_active_query_info = query;

@@ -128,7 +128,7 @@ namespace uwp_shader
 				std::memcpy(words.data(), bytes.data(), size);
 				bytes.remove_prefix(size);
 				if (!sane(id.second, words) ||
-					!fresh.emplace(id, record{std::make_shared<const code>(std::move(words)), bank}).second) return false;
+					!fresh.emplace(id, record{std::make_shared<const code>(std::move(words)), bank, true}).second) return false;
 			}
 			// A run on an older build may have put a spill entry into the
 			// primary pack. Keep the primary copy. Each pack is authenticated
@@ -191,6 +191,7 @@ namespace uwp_shader
 					{
 						const auto bank = it->second.bank;
 						occupied[bank] -= prefix + hit->size() * sizeof(word);
+						if (it->second.restored) additive = false;
 						entries.erase(it);
 						dirty[bank] = true;
 						report_size();
@@ -253,6 +254,7 @@ namespace uwp_shader
 			if (old != entries.end())
 			{
 				occupied[prior_bank] -= reclaimed;
+				if (old->second.restored) additive = false;
 				entries.erase(old);
 				dirty[prior_bank] = true;
 			}
@@ -261,6 +263,51 @@ namespace uwp_shader
 			++spirv_added;
 			dirty[bank] = true;
 			return true;
+		}
+
+		// Only after the workers have joined. First-fit keeps admission and
+		// memory use unchanged during play, but filling tiny holes can dirty
+		// several multi-MiB files with just a few KiB of new translations.
+		// If all additions fit in one smaller pack, write only that pack.
+		// Never relocate a restored module or suppress a repair/migration.
+		std::size_t consolidate_additions()
+		{
+			std::lock_guard lock(mutex);
+			if (!additive || pack_count == 1) return 0;
+			std::size_t planned = 0;
+			for (unsigned i = 0; i < pack_count; ++i)
+				if (dirty[i]) planned += occupied[i];
+			if (!planned) return 0;
+
+			auto base = occupied;
+			std::size_t incoming = 0;
+			for (const auto& [id, entry] : entries)
+			{
+				if (entry.restored) continue;
+				const auto bytes = prefix + entry.words->size() * sizeof(word);
+				base[entry.bank] -= bytes;
+				incoming += bytes;
+			}
+			unsigned target = 0;
+			for (unsigned i = 1; i < pack_count; ++i)
+				if (base[i] < base[target]) target = i;
+			const auto replacement = base[target] + incoming;
+			if (!incoming || replacement >= planned || replacement > max_file) return 0;
+
+			for (auto& [id, entry] : entries)
+				if (!entry.restored) entry.bank = target;
+			occupied = base;
+			occupied[target] = replacement;
+			dirty.fill(false);
+			dirty[target] = true;
+			report_size();
+			return planned - replacement;
+		}
+
+		bool pending(unsigned bank)
+		{
+			std::lock_guard lock(mutex);
+			return bank < pack_count && dirty[bank] && occupied[bank] > overhead;
 		}
 
 		// Snapshot once, only if new data arrived. A full cache never
@@ -301,7 +348,9 @@ namespace uwp_shader
 		{
 			std::shared_ptr<const code> words;
 			unsigned bank;
+			bool restored = false;
 		};
+		bool additive = true;
 		std::map<key, record> entries;
 		std::array<std::size_t, max_packs> occupied{overhead, overhead, overhead, overhead};
 		std::array<bool, max_packs> dirty{};

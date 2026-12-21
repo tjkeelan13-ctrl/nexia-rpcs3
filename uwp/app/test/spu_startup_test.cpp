@@ -16,6 +16,31 @@ namespace
 	static_assert(!is_infamous("BCUS98125") && !is_infamous("NPUA80657") && !is_infamous("NPUA70046"));
 	static_assert(!is_infamous("BCUS98148") && !is_infamous("BCUS98372"));
 
+	void replay_cleanup()
+	{
+		struct inst
+		{
+			enum code { Ret, Store, PHI, Add, Branch, Tail, Call, Pure, Intrinsic } op;
+			bool used = false;
+			code getOpcode() const { return op; }
+			bool use_empty() const { return !used; }
+		};
+		using block = std::vector<inst>;
+		const auto eligible = [](const std::vector<block>& function)
+		{
+			return complete_straight_line(function, [](const inst& i) { return i.op == inst::Tail; });
+		};
+		const block ret{{inst::Ret}};
+		assert(!eligible({}) && !eligible({{}}) && !eligible({ret, ret}));
+		assert(eligible({ret}));
+		assert(eligible({{{inst::Add, true}, {inst::Store}, {inst::Tail}, {inst::Ret}}}));
+		assert(eligible({{{inst::Add, true}, {inst::Ret}}}));
+		assert(!eligible({{{inst::Branch}}}));
+		assert(!eligible({{{inst::PHI, true}, {inst::Ret}}}));
+		for (auto op : {inst::Add, inst::Pure, inst::Intrinsic, inst::Call})
+			assert(!eligible({{{inst::Add, true}, {op}, {inst::Ret}}}));
+	}
+
 	void live_dispatch_buffers()
 	{
 		using words = std::vector<std::uint32_t>;
@@ -210,9 +235,10 @@ namespace
 			worker = std::thread([&] {
 				timing.note_backend(true, 31, 500);
 				timing.note_backend(true, 32, 1500);
-				timing.note_replay({1000, 2000, 4000, 6000});
+				timing.note_replay({1000, 2000, 4000, 6000}, 9, 4, 130);
 			});
 		for (auto& worker : emitters) worker.join();
+		assert(timing.replay_functions == 54 && timing.straight_functions == 24 && timing.verify_us == 780);
 		report.record_replay(timing.replay_us);
 		report.record_backend(timing.timer_misses, timing.short_misses, 129, 2, timing.backend_us);
 		publish_startup_report(id, report);
@@ -255,6 +281,7 @@ namespace
 
 int main()
 {
+	replay_cleanup();
 	std::thread also(live_dispatch_buffers);
 	live_dispatch_buffers();
 	also.join();

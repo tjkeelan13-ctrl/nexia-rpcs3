@@ -7,9 +7,90 @@
 #include <cassert>
 #include <cstdio>
 #include <thread>
+#include "trophy_test.h"
 
 int main()
 {
+	trophy_test();
+	{
+		using uwp_window_detail::totals;
+		using uwp_gameplay::row;
+		// All nine pairs must survive unsigned packing without losing a bit.
+		const uwp_window_detail::timing timing{{1,2}, {3,4}, {5,6}, {7,8,UINT32_MAX}};
+		constexpr unsigned low[]  = {202,204,221,223,225,227,229,231,237};
+		constexpr unsigned high[] = {203,205,222,224,226,228,236,232,238};
+		row before{};
+		before[220] = totals::tag | 0x1ffu;
+		for (unsigned i = 0; i < 9; ++i)
+		{
+			before[low[i]] = 65535 - i;
+			before[high[i]] = 65527 + i;
+		}
+		auto r = before;
+		totals::pack_timing(r, timing);
+		assert(r[220] == (totals::timing_tag | 0x1ffu));
+		assert(r[203] == 1 && r[205] == 2 && r[222] == 3 && r[224] == 4 && r[226] == 5 && r[228] == 6);
+		assert(r[232] == 7 && r[236] == 8 && r[238] == UINT32_MAX);
+		for (unsigned i = 0; i < 9; ++i)
+		{
+			assert((r[low[i]] & 65535u) == before[low[i]] && (r[low[i]] >> 16) == before[high[i]]);
+			for (auto field : {low[i],high[i]})
+			{
+				auto overflow = before;
+				overflow[field] = 65536;
+				auto original = overflow;
+				totals::pack_timing(overflow, timing);
+				assert(overflow == original);
+			}
+		}
+		// A checkpoint should match the final sample. A launch measurement
+		// survives a window but never a new game. Busy upper ports win.
+		uwp_gameplay::collector c;
+		c.begin();
+		const auto id = uwp_trophy::stats.begin(1);
+		uwp_trophy::stats.advance(id, uwp_trophy::phase::install, 20);
+		uwp_trophy::stats.advance(id, uwp_trophy::phase::done, 40);
+		const auto record = []{
+			uwp_read_peak::stats.observe(100, 300, 50'100, 4096, 4096, uwp_read_peak::mount::bdvd, 0, false);
+			uwp_protected_park::stats.record(uwp_protected_park::path::preventive, 25'000, 30'000);
+		};
+		record();
+		totals t{};
+		row peek{}, end{}, next{};
+		t.write(peek, {}, {});
+		t.write(end, {}, {}, true);
+		assert(end == peek && end[220] == totals::timing_tag);
+		assert(end[203] == 65537 && end[205] == ((2500u << 16) | 0x8000 | 300));
+		assert(end[222] == 20 && (end[224] & 65535u) == 19);
+		assert(end[232] == 50'000 && end[236] == 200 && end[238] == (4096u << 8 | 1));
+		t.write(next, {}, {}, true);
+		assert(next[222] == 20 && !next[203] && !next[232]);
+		uwp_shader_exit::stats.publish({1025, 16000, 1, 0}, 144);
+		uwp_gameplay::counters counters{};
+		auto& graphics = counters.rsx.graphics;
+		graphics.host_upload_bytes = 3u << 20;
+		graphics.texture_bind_us = 923;
+		graphics.query_lead = graphics.entry_lead = true;
+		t.add(counters);
+		row shutdown{};
+		uwp_teardown::sample state{};
+		state.phase = uwp_teardown::done;
+		t.write(shutdown, state, {}, true);
+		assert(shutdown[220] == (totals::timing_tag | totals::exiting));
+		assert(shutdown[222] == 0x100002 && shutdown[224] == 0x81000090);
+		assert(shutdown[226] == 923 && shutdown[228] == ((1u << 10) | (1u << 20)));
+		t = {};
+		c.begin();
+		assert(uwp_shader_exit::stats.read()[1] == 0);
+		record();
+		row busy{};
+		busy[190] = 17;
+		t.write(busy, {}, {}, true);
+		assert(busy[190] == 17 && !busy[220] && !busy[232]);
+		next = {};
+		t.write(next, {}, {});
+		assert(next[220] == totals::tag);
+	}
 	{
 		namespace probe = uwp_loading_probe;
 		probe::begin(100);
@@ -1288,6 +1369,14 @@ int main()
 	}
 	const auto encode_row = [&](row values) { return encode_gameplay(id, "0.1.35.50", values); };
 	const auto body = encode_row(*data);
+	{
+		auto extended = *data;
+		extended[220] = uwp_window_detail::totals::tag;
+		uwp_window_detail::totals::pack_timing(extended, {{0,UINT32_MAX}, {1,2}, {3,4}, {5,6,7}});
+		assert(extended[220] == uwp_window_detail::totals::timing_tag);
+		const auto encoded = encode_gameplay(id, "1.4.0.12", extended);
+		assert(valid(encoded) && std::count(encoded.begin(), encoded.end(), ',') == 567);
+	}
 	auto legacy = body;
 	assert(valid(encode_row(sync)));
 	assert(sync[317] == 2 && !sync[319]);

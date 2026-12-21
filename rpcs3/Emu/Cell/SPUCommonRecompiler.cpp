@@ -1608,6 +1608,8 @@ void spu_cache::initialize(bool build_existing_cache)
 		report.record_replay(objects.replay_us);
 		spu_log.always()("UWP SPU replay worker ms: translation %llu, optimization and verification %llu, object key %llu, JIT including backend %llu",
 			objects.replay_us[0] / 1000, objects.replay_us[1] / 1000, objects.replay_us[2] / 1000, objects.replay_us[3] / 1000);
+		spu_log.always()("UWP SPU replay optimization: %llu of %llu functions already live and straight-line, %llu worker ms in verification",
+			objects.straight_functions, objects.replay_functions, objects.verify_us / 1000);
 		spu_log.always()("UWP SPU object details: %u misses with inline timers, %u short misses, %u byte-cap skips, %u oversized, %u backend worker ms",
 			objects.timer_misses, objects.short_misses, objects.byte_skips, objects.oversize, report.backend_ms);
 		spu_log.always()("UWP SPU phases (ms): setup/read %u, dedup/order %u, interpreter %u, pack %u (%u waiting), compile %u, dispatch %u (%u prefixes), save %u",

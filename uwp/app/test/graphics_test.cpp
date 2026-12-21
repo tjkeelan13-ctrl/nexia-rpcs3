@@ -2,6 +2,7 @@
 #include "uwp_spu_images.h"
 #include "uwp_depth_clip.h"
 #include "uwp_graphics.h"
+#include "uwp_render_cost.h"
 #include "uwp_pipeline_store.h"
 #include "uwp_rsx_transfer.h"
 #include "uwp_rsx_protection.h"
@@ -1407,6 +1408,63 @@ static void test_visibility_reports()
 	lead.next_frame(true, false);
 	lead.pending = 96;
 	assert(!lead.lead_candidate());
+
+	// Reproduce a two-draw visibility read after a 211-draw prefix.
+	const auto stalled = [](std::array<word, 2> tail, bool enabled = true)
+	{
+		scheduler state;
+		auto& f = state.current;
+		f.draws = 342;
+		f.queries[0] = f.queries[5] = 1;
+		f.query_us = 313'348;
+		f.finish_query(f.query_us, 313'340, 8, 2, false, tail);
+		state.next_frame(enabled, false);
+		state.pending = 192;
+		return state;
+	};
+	const auto observed = query_dispatch{7,100,211,1,false,false}.describe(7,211,2'020);
+	auto entry = stalled(observed);
+	assert(entry.entry_candidate(192) && !entry.at_query_entry(191));
+	assert(!stalled(observed, false).entry_candidate(211));
+	assert(!stalled({0,UINT32_MAX}).entry_candidate(211));
+	for (const auto flag : {1u << 12, 1u << 24, 1u << 29, 1u << 30, 1u << 31})
+		assert(!stalled({observed[0] ^ flag, observed[1]}).entry_candidate(211));
+	assert(!stalled({observed[0],4'001}).entry_candidate(211));
+	assert(!stalled({(observed[0] & ~4095u) | 191,1}).entry_candidate(211));
+	entry.current.primary_lists = 1;
+	assert(!entry.at_query_entry(211));
+	entry.current.primary_lists = 0;
+	entry.pending = 191;
+	assert(!entry.at_query_entry(211));
+	entry.pending = 192;
+	entry.upload_bytes = scheduler::mixed_upload;
+	assert(!entry.at_query_entry(211));
+	entry.upload_bytes = 0;
+	assert(entry.at_query_entry(211));
+	assert(entry.current.entry_lead && entry.current.query_lead && !entry.pending);
+	entry.pending = 192;
+	assert(!entry.at_query_entry(211));
+	assert(entry.at_query_boundary() && !entry.at_query_boundary() && entry.current.batches == 2);
+	entry.current.draws = 342;
+	entry.current.queries[0] = 1;
+	entry.next_frame(true, false);
+	entry.pending = 192;
+	assert(entry.lead_candidate() && !entry.entry_candidate(211));
+
+	uwp_render_cost::counters costs;
+	const std::array<word, 2> empty{};
+	costs.record((3u << 20) - 1, 123, false, false, false);
+	assert(costs.read() == empty);
+	costs.record(3u << 20, 123, true, true, true);
+	costs.record(0, 999, false, true, false);
+	const auto measured = costs.read();
+	assert(measured[0] == 123 && measured[1] == (1u | 2u << 10 | 1u << 20));
+	assert(costs.read() == measured);
+	costs = {};
+	assert(costs.read() == empty);
+	for (unsigned i = 0; i < 1100; ++i)
+		costs.record(4u << 20, UINT64_MAX, true, true, true);
+	assert((costs.read() == std::array<word, 2>{UINT32_MAX, 0x3fffffffu}));
 
 	query_dispatch stamp{9,80,374,3,true,false};
 	const auto tail = stamp.describe(9,361,1'080);

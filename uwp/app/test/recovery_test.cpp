@@ -4,6 +4,68 @@
 int main()
 {
 	{
+		using namespace uwp_protected_park;
+		using uwp_recovery::mixer_wake;
+		assert(eligible(61'333, true, true, false, false));
+		assert(eligible(59'303, true, true, false, false));
+		assert(!eligible(100'000, true, true, false, false));
+		assert(!eligible(50'000, false, true, true, false));
+		assert(!eligible(50'000, true, true, false, true));
+		assert(!eligible(50'000, true, false, false, false));
+		assert(eligible(50'000, true, false, true, false));
+
+		us now = 100'000;
+		bool raised = false;
+		unsigned promotions{}, restores{};
+		const auto priority = [&](bool up)
+		{
+			assert(up != raised);
+			raised = up;
+			++(up ? promotions : restores);
+			return true;
+		};
+		const auto clock = [&]{ return now; };
+		const auto monitor = [&](us n){ assert(!raised); now += n; };
+		const auto sleep = [&](us n){ assert(raised); now += n; };
+		const auto normal = [&](us n){ assert(!raised); now += n; };
+		mixer_wake w;
+		// First vulnerable wait can be protected, before any overrun.
+		assert(!w.scheduled_wait(now + 5333, 250, true, false, priority, clock, sleep, monitor, true));
+		assert(now == 105'083 && promotions == 1 && restores == 1 && !raised && w.last_wait == path::preventive);
+		assert(!w.scheduled_wait(now + 500, 0, true, true, priority, clock, normal, monitor, true));
+		assert(w.last_wait == path::probe);
+		assert(!w.scheduled_wait(now + 1900, 250, true, false, priority, clock, normal, monitor, true));
+		assert(w.last_wait == path::ordinary && promotions == 1);
+		// A signaled sleep cannot cause back-to-back priority changes.
+		assert(!w.scheduled_wait(now + 5333, 250, true, false, priority, clock,
+			[&](us){ assert(raised); }, monitor, true));
+		assert(!w.scheduled_wait(now + 5333, 250, true, false, priority, clock, normal, monitor, true));
+		assert(promotions == 2 && restores == 2 && !raised && w.last_wait == path::ordinary);
+		assert(w.scheduled_wait(now + 5333, 250, false, false, priority, clock,
+			[&](us n){ sleep(n); now += 87'306; }, monitor, true) == 87'056);
+		assert(promotions == 3 && restores == 3 && !raised && w.last_wait == path::preventive);
+		// Failure reverts to ordinary scheduling, including future sleeps.
+		assert(!w.scheduled_wait(now + 5333, 250, true, false,
+			[](bool){ return false; }, clock, normal, monitor, true));
+		assert(w.priority_failed && w.last_wait == path::ordinary);
+		assert(!w.scheduled_wait(now + 5333, 250, true, false, priority, clock, normal, monitor, true));
+		assert(promotions == 3);
+		assert(uwp_recovery::take_mixer_detail()[uwp_recovery::priority_errors] == 1);
+
+		observations counters;
+		counters.record(path::preventive, 1'999, 30'000);
+		counters.record(path::preventive, 2'000, 41'000);
+		counters.record(path::probe, 87'056, 59'303);
+		counters.record(path::reactive, 5'000, 71'000);
+		const auto snapshot = counters.read(false);
+		assert(snapshot[0] == 0x10002 && snapshot[1] == ((8705u << 16) | (3u << 14) | 593u));
+		assert(snapshot == counters.read(true));
+		assert(!counters.read(false)[0] && !counters.read(false)[1]);
+		for (unsigned i = 0; i < 65536; ++i) counters.record(path::preventive, UINT64_MAX, UINT64_MAX);
+		const auto saturated = counters.read(true);
+		assert(saturated[0] == UINT32_MAX && saturated[1] == 0xffffbfff);
+	}
+	{
 		using namespace uwp_recovery;
 		mixer_wake w;
 		us now = 1'000'000, parked{}, monitored{}, promotions{}, restores{};

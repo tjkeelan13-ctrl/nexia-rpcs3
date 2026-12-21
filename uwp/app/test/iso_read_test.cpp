@@ -1,11 +1,47 @@
 #include "uwp_iso_read.h"
+#include "uwp_read_peak.h"
 #include <array>
 #include <cassert>
 #include <thread>
 #include <vector>
 
+static void check_peaks()
+{
+	using namespace uwp_read_peak;
+	observer reports;
+	reports.observe(100, 101, 20'099, 1024, 1024, mount::hdd0, 0, false);
+	reports.observe(100, 99, 20'100, 1024, 1024, mount::hdd0, 0, false);
+	reports.observe(100, 20'101, 20'100, 1024, 1024, mount::hdd0, 0, false);
+	reports.observe(100, 101, 20'100, 0, 0, mount::hdd0, 0, false);
+	assert(reports.read(false) == sample{});
+	reports.observe(100, 109, 20'100, 2048, 2048, mount::bdvd, 0, false);
+	assert((reports.read(false) == sample{20'000, 9, (2048u << 8) | 1u}));
+	reports.observe(100, 19'001, 21'000, UINT64_MAX, 2048, mount::hdd1, 2, true);
+	reports.observe(100, 101, 21'000, 1, 0, mount::usb, 0, false);
+	assert((reports.read(true) == sample{20'900, 18'901, 0xffffff73u}));
+	assert(reports.read(true) == sample{});
+	reports.observe(0, UINT64_MAX, UINT64_MAX, 512, 512, mount::usb, 1, true);
+	assert((reports.read(true) == sample{UINT32_MAX, UINT32_MAX, (512u << 8) | 44u}));
+
+	std::array<std::thread, 4> workers;
+	for (word i = 0; i < workers.size(); ++i)
+		workers[i] = std::thread([&, i]
+		{
+			for (word j = 1; j <= 200; ++j)
+			{
+				const word n = 200 * i + j;
+				reports.observe(0, n, 20'000 + n, n, n, mount::hdd0, 0, false);
+				const auto peak = reports.read(false);
+				assert(peak[0] == peak[1] + 20'000 && (peak[2] >> 8) == peak[1]);
+			}
+		});
+	for (auto& worker : workers) worker.join();
+	assert((reports.read(true) == sample{20'800, 800, (800u << 8) | 2u}));
+}
+
 int main()
 {
+	check_peaks();
 	using uwp_iso::read_ahead;
 	constexpr std::uint64_t start = (1ull << 35) + 211;
 	constexpr unsigned size = 1 << 20;
@@ -29,8 +65,8 @@ int main()
 		assert(result.front() == 0xa5 && result[count + 1] == 0xa5);
 	};
 
-	// Sequential 4 KiB requests should need a single initial direct read
-	// followed by at most 32 speculative requests for the entire MiB.
+	// 4 KiB requests need one exact read, one 32 KiB window and 16
+	// further windows (the last bounded by EOF), down from 33 calls.
 	unsigned calls = 0;
 	std::array<unsigned char, 4096> block{};
 	for (unsigned pos = 0; pos < size; pos += block.size())
@@ -48,7 +84,35 @@ int main()
 		}
 		assert(!std::memcmp(block.data(), source.data() + pos, block.size()));
 	}
-	assert(calls == 33);
+	assert(calls == 18);
+
+	// Step up only on complete fixed-stride sector runs. Starting a new
+	// stream, jumping into an old window or shrinking to directory-sized
+	// requests should all retain the original small first window.
+	read_ahead sectors(start + size);
+	const auto probe = [&](unsigned offset, unsigned count, unsigned expected)
+	{
+		unsigned fetched = 0;
+		const bool hit = sectors.serve(start + offset, block.data(), count, [&](void* out, unsigned amount)
+		{
+			fetched = amount;
+			assert(amount <= size - offset);
+			std::memcpy(out, source.data() + offset, amount);
+			return true;
+		});
+		assert(fetched == expected);
+		if (hit) assert(!std::memcmp(block.data(), source.data() + offset, count));
+		return hit;
+	};
+	assert(!probe(0, 2048, 0));
+	for (unsigned i = 1; i <= 25; ++i)
+		assert(probe(i * 2048, 2048, i == 1 ? 16384 : i == 9 ? 32768 : i == 25 ? 65536 : 0));
+	assert(!probe(100 * 2048, 2048, 0));
+	assert(probe(101 * 2048, 2048, 16384));
+	assert(probe(108 * 2048, 2048, 0));
+	assert(probe(109 * 2048, 2048, 16384));
+	assert(probe(117 * 2048 - 32, 32, 0));
+	assert(probe(117 * 2048, 32, 4096));
 
 	// No reuse across a file switch, implausible offset, EOF or large transfer.
 	read_ahead replacement(start + size);

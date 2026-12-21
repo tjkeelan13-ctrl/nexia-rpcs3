@@ -307,7 +307,12 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 		llvm::PassBuilder pb;
 		llvm::FunctionPassManager fpm;
 
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+		std::unique_ptr<llvm::FunctionPassManager> cleanup;
+		explicit optimization_passes(bool split)
+#else
 		optimization_passes()
+#endif
 		{
 			using namespace llvm;
 			// Register all the basic analyses with the managers.
@@ -322,8 +327,15 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 			fpm.addPass(SimplifyCFGPass());
 			fpm.addPass(InstCombinePass());
 			fpm.addPass(DSEPass());
-			fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
-			fpm.addPass(ADCEPass());
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+			// Keep the usual single pipeline on live, debug and non-archive workers.
+			if (split) cleanup = std::make_unique<FunctionPassManager>();
+			auto& tail = cleanup ? *cleanup : fpm;
+#else
+			auto& tail = fpm;
+#endif
+			tail.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
+			tail.addPass(ADCEPass());
 		}
 	};
 
@@ -4415,7 +4427,13 @@ public:
 		// Keep registration and the pass pipeline private to a startup worker.
 		// All per-module results must be gone before LLVM frees the IR.
 #ifdef RPCS3_UWP
+#ifdef ARCH_X64
+		if (!m_cached_passes) m_cached_passes = std::make_unique<optimization_passes>(archive != nullptr);
+		const auto replay_functions = m_functions.size();
+		std::size_t straight_functions = 0;
+#else
 		if (!m_cached_passes) m_cached_passes = std::make_unique<optimization_passes>();
+#endif
 		auto& passes = *m_cached_passes;
 #else
 		optimization_passes passes;
@@ -4433,6 +4451,22 @@ public:
 				lower_spu_dynamic_inserts(*f);
 #endif
 			passes.fpm.run(*f, passes.fam);
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+			if (passes.cleanup)
+			{
+				const auto observable_tail = [](const llvm::Instruction& value)
+				{
+					const auto* call = llvm::dyn_cast<llvm::CallInst>(&value);
+					if (!call || !call->isTailCall() || !call->mayWriteToMemory()) return false;
+					const auto* callee = call->getCalledFunction();
+					return callee && !callee->isIntrinsic();
+				};
+				if (archive && uwp_spu::complete_straight_line(*f, observable_tail))
+					++straight_functions;
+				else
+					passes.cleanup->run(*f, passes.fam);
+			}
+#endif
 		}
 #ifdef RPCS3_UWP
 		if (m_cached_passes)
@@ -4478,6 +4512,9 @@ public:
 		std::string verify_log;
 		raw_string_ostream verify_out(verify_log);
 
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+		const auto verify_start = archive ? replay_clock::now() : replay_clock::time_point{};
+#endif
 		if (verifyModule(*_module, &verify_out))
 		{
 			if (function_log.empty())
@@ -4612,7 +4649,8 @@ public:
 				return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
 			};
 			archive->note_replay({us(transforms_start - replay_start), us(key_start - transforms_start),
-				us(object_start - key_start), us(replay_clock::now() - object_start)});
+				us(object_start - key_start), us(replay_clock::now() - object_start)},
+				replay_functions, straight_functions, us(key_start - verify_start));
 		}
 #endif
 		// Install unconditionally, possibly replacing existing one from spu_fast

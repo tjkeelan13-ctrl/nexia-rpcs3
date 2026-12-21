@@ -83,9 +83,17 @@ namespace uwp_spu
 		// misses is already included in the last (object) interval.
 		std::array<std::uint64_t, 4> replay_us{};
 
-		void note_replay(const std::array<std::uint64_t, 4>& elapsed)
+		// Subset of the optimization interval. Reuse the per-module lock,
+		// never take it or read the clock for each function in a module.
+		std::uint64_t replay_functions{}, straight_functions{}, verify_us{};
+
+		void note_replay(const std::array<std::uint64_t, 4>& elapsed,
+			std::size_t functions, std::size_t straight, std::uint64_t verification)
 		{
 			std::lock_guard lock(mutex);
+			replay_functions += functions;
+			straight_functions += straight;
+			verify_us += verification;
 			for (unsigned i = 0; i < replay_us.size(); ++i) replay_us[i] += elapsed[i];
 		}
 

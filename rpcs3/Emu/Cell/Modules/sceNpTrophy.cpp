@@ -1,4 +1,8 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_trophy.h"
+#endif
 #include "Emu/emu_callbacks.h"
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -596,6 +600,10 @@ error_code sceNpTrophyRegisterContext(ppu_thread& ppu, u32 context, u32 handle, 
 		}
 	};
 
+#ifdef RPCS3_UWP
+	uwp_trophy::registration timing;
+	const u32 game = uwp_diagnostics::identify_game(Emu.GetTitleID(), Emu.GetTitle());
+#endif
 	// open trophy pack file
 	std::string trp_path = vfs::get(Emu.GetDir() + "TROPDIR/" + ctxt->trp_name + "/TROPHY.TRP");
 	fs::file stream(trp_path);
@@ -666,6 +674,9 @@ error_code sceNpTrophyRegisterContext(ppu_thread& ppu, u32 context, u32 handle, 
 		return SCE_NP_TROPHY_ERROR_UNKNOWN_HANDLE;
 	}
 
+#ifdef RPCS3_UWP
+	timing.enter(uwp_trophy::phase::header);
+#endif
 	TRPLoader trp(stream);
 	if (!trp.LoadHeader())
 	{
@@ -707,6 +718,9 @@ error_code sceNpTrophyRegisterContext(ppu_thread& ppu, u32 context, u32 handle, 
 		}
 	}
 
+#ifdef RPCS3_UWP
+	timing.enter(uwp_trophy::phase::install);
+#endif
 	if (!trp.Install(trophyPath))
 	{
 		sceNpTrophy.error("sceNpTrophyRegisterContext(): Failed to install trophy context '%s' (%s)", trophyPath, fs::g_tls_error);
@@ -714,6 +728,9 @@ error_code sceNpTrophyRegisterContext(ppu_thread& ppu, u32 context, u32 handle, 
 		return SCE_NP_TROPHY_ERROR_ILLEGAL_UPDATE;
 	}
 
+#ifdef RPCS3_UWP
+	timing.enter(uwp_trophy::phase::user);
+#endif
 	const auto& tropusr = ctxt->tropusr = std::make_unique<TROPUSRLoader>();
 	const std::string trophyUsrPath = trophyPath + "/TROPUSR.DAT";
 	const std::string trophyConfPath = trophyPath + "/TROPCONF.SFM";
@@ -722,6 +739,9 @@ error_code sceNpTrophyRegisterContext(ppu_thread& ppu, u32 context, u32 handle, 
 
 	if (g_cfg.net.psn_status == np_psn_status::psn_rpcn)
 	{
+#ifdef RPCS3_UWP
+		timing.enter(uwp_trophy::phase::sync);
+#endif
 		const SceNpCommunicationId ctx_comm_id = ctxt->comm_id;
 		const u32 trophy_count = tropusr->GetTrophiesCount();
 
@@ -761,6 +781,9 @@ error_code sceNpTrophyRegisterContext(ppu_thread& ppu, u32 context, u32 handle, 
 		lock2.unlock();
 	}
 
+#ifdef RPCS3_UWP
+	timing.enter(uwp_trophy::phase::callbacks);
+#endif
 	lv2_obj::sleep(ppu);
 	{
 		const s32 progress_cb_count = ::narrow<s32>(tropusr->GetTrophiesCount()) - 1;
@@ -789,7 +812,12 @@ error_code sceNpTrophyRegisterContext(ppu_thread& ppu, u32 context, u32 handle, 
 				for (s32 completed = 0; completed <= status.second; completed++)
 				{
 					// One status max per cellSysutilCheckCallback call
+#ifdef RPCS3_UWP
+					const u32 pending = ++*queued;
+					timing.queued(pending);
+#else
 					*queued += 1;
+#endif
 
 					sysutil_register_cb([statusCb, status, context, completed, arg, queued](ppu_thread& cb_ppu) -> s32
 					{
@@ -808,7 +836,12 @@ error_code sceNpTrophyRegisterContext(ppu_thread& ppu, u32 context, u32 handle, 
 
 					// Minimum register trophy time 2 seconds globally.
 					const u64 until_min = current + (2'000'000 / total_events);
+#ifdef RPCS3_UWP
+					const u64 until_max = until_min + uwp_trophy::grace_us(game, pending,
+						status.first == SCE_NP_TROPHY_STATUS_PROCESSING_COMPLETE);
+#else
 					const u64 until_max = until_min + 50'000;
+#endif
 
 					// If too much time passes just send the rest of the events anyway
 					for (u32 old_value = *queued; current < (old_value ? until_max : until_min);
@@ -833,6 +866,9 @@ error_code sceNpTrophyRegisterContext(ppu_thread& ppu, u32 context, u32 handle, 
 		}
 	}
 
+#ifdef RPCS3_UWP
+	timing.enter(uwp_trophy::phase::done);
+#endif
 	return CELL_OK;
 }
 

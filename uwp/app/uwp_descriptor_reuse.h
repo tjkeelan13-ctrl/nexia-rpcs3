@@ -6,10 +6,45 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <variant>
 #include <vector>
 
 namespace uwp_descriptors
 {
+	// Test the live slot, including its resource ID, before constructing
+	// a Vulkan descriptor. An overlay, another program or a pool reset
+	// must never inherit a decision about a previously bound set. These
+	// checks do not replace command-level pipeline or descriptor binds.
+	template<typename Descriptor, typename Table, typename View, typename Sampler>
+	inline void bind_image(Table& table, unsigned slot, const View& view, const Sampler& sampler)
+	{
+		const auto* bound = std::get_if<Descriptor>(&table.m_descriptor_slots[slot]);
+		if (bound && bound->imageView == view.value && bound->sampler == sampler.value)
+		{
+			const auto* image = view.image();
+			if (bound->resourceId == image->uid() && bound->imageLayout == image->current_layout)
+				return;
+		}
+		table.notify_descriptor_slot_updated(slot, Descriptor{view, sampler});
+	}
+
+	template<typename Descriptor, typename Table, typename View>
+	inline void bind_view(Table& table, unsigned slot, const View& view)
+	{
+		const auto* bound = std::get_if<Descriptor>(&table.m_descriptor_slots[slot]);
+		if (bound && bound->resourceId == view.uid() && bound->view == view.value) return;
+		table.notify_descriptor_slot_updated(slot, Descriptor{view});
+	}
+
+	template<typename Table, typename Descriptor>
+	inline void bind_buffer(Table& table, unsigned slot, const Descriptor& data)
+	{
+		const auto* bound = std::get_if<Descriptor>(&table.m_descriptor_slots[slot]);
+		if (bound && bound->resourceId == data.resourceId && bound->buffer == data.buffer &&
+			bound->offset == data.offset && bound->range == data.range) return;
+		table.notify_descriptor_slot_updated(slot, data);
+	}
+
 	// Only fixed, non-array graphics layouts qualify. Each normal commit can
 	// append at most one descriptor per binding to any staging array. Flush
 	// at the threshold and allow a whole extra commit without reallocating

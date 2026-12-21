@@ -2,6 +2,7 @@
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_compile_work.h"
 #include "uwp/app/uwp_diagnostics.h"
+#include <chrono>
 #include <mutex>
 #include <cstdio>
 #endif
@@ -19,6 +20,7 @@
 #include "Emu/system_utils.hpp"
 #include "Utilities/File.h"
 #include "uwp/app/uwp_spirv_cache.h"
+#include "uwp/app/uwp_shader_exit.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -67,6 +69,7 @@ namespace uwp_shader
 		unsigned packs = 1;
 		while (packs < limit && !fs::is_symlink(spirv_cache::pack_path(path, packs))) ++packs;
 		auto cache = std::make_shared<spirv_cache>(path, abi, shader_digest, packs - 1);
+		const auto start = std::chrono::steady_clock::now();
 		for (unsigned bank = 0; bank < cache->packs(); ++bank)
 		{
 			const auto file = cache->filename(bank);
@@ -83,6 +86,8 @@ namespace uwp_shader
 			}
 			else ++spirv_invalid;
 		}
+		rsx_log.notice("UWP: SPIR-V restored %u bytes in %u ms", spirv_bytes.load(),
+			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
 		std::lock_guard lock(session_lock);
 		active_spirv = cache;
 		return cache;
@@ -97,18 +102,48 @@ namespace uwp_shader
 		}
 		rsx_log.notice("UWP: SPIR-V capacity skips %u, rejected %u, duplicates %u, packed bytes %u",
 			spirv_full.load(), spirv_rejected.load(), spirv_duplicate.load(), spirv_bytes.load());
+		using clock = std::chrono::steady_clock;
+		const auto ms = [](auto duration) { return std::chrono::duration_cast<std::chrono::milliseconds>(duration).count(); };
+		const auto begin = clock::now();
+		uwp_shader_exit::summary result{};
+		result.avoided_bytes = session->consolidate_additions();
+		rsx_log.notice("UWP: SPIR-V avoided %u planned bytes", result.avoided_bytes);
 		const auto dir = fs::get_parent_dir(session->path);
 		for (unsigned bank = 0; bank < session->packs(); ++bank)
 		{
-			if (!shader_pack_limit()) return;
+			if (!session->pending(bank)) continue;
+			if (!shader_pack_limit())
+			{
+				rsx_log.notice("UWP: SPIR-V snapshot blocked by memory");
+				result.failures |= uwp_shader_exit::memory_stop;
+				break;
+			}
+			const auto start = clock::now();
 			const auto bytes = session->snapshot(bank);
-			if (bytes.empty()) continue;
+			if (bytes.empty())
+			{
+				rsx_log.warning("UWP: SPIR-V snapshot unavailable");
+				result.failures |= uwp_shader_exit::snapshot_failed;
+				continue;
+			}
+			const auto packed = clock::now();
 			const auto file = session->filename(bank);
 			fs::device_stat st{};
-			if (fs::create_path(dir) && !fs::is_symlink(dir) && !fs::is_symlink(file) && fs::statfs(dir, st) &&
-				spirv_cache::fits(bytes.size(), fs::get_dir_size(dir, 4096), st.avail_free))
-				replace_cache_file(file, bytes.data(), bytes.size());
+			const bool allowed = fs::create_path(dir) && !fs::is_symlink(dir) && !fs::is_symlink(file) && fs::statfs(dir, st) &&
+				spirv_cache::fits(bytes.size(), fs::get_dir_size(dir, 4096), st.avail_free);
+			const auto checked = clock::now();
+			const bool saved = allowed && replace_cache_file(file, bytes.data(), bytes.size());
+			if (saved)
+			{
+				result.saved_bytes += bytes.size();
+				++result.saved_banks;
+			}
+			else result.failures |= allowed ? uwp_shader_exit::write_failed : uwp_shader_exit::blocked;
+			rsx_log.notice("UWP: SPIR-V pack %u bytes, %u ms snapshot, %u ms quota, %u ms commit, %s",
+				bytes.size(), ms(packed - start), ms(checked - packed), ms(clock::now() - checked),
+				!allowed ? "blocked" : saved ? "saved" : "failed");
 		}
+		uwp_shader_exit::stats.publish(result, ms(clock::now() - begin));
 	}
 }
 
@@ -623,6 +658,7 @@ namespace vk
 			m_sets[set_id].notify_descriptor_slot_updated(binding_point, image_descriptor);
 		}
 
+#ifndef RPCS3_UWP
 		void program::bind_uniform(const VkDescriptorBufferInfoEx &buffer_descriptor, u32 set_id, u32 binding_point)
 		{
 			if (m_sets[set_id].m_descriptor_slots[binding_point] == buffer_descriptor)
@@ -632,6 +668,7 @@ namespace vk
 
 			m_sets[set_id].notify_descriptor_slot_updated(binding_point, buffer_descriptor);
 		}
+#endif
 
 		void program::bind_uniform(const VkDescriptorBufferViewEx& buffer_view, u32 set_id, u32 binding_point)
 		{

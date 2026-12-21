@@ -40,7 +40,10 @@ int main()
 	assert(identity(spu_14010_pack, glsl_90, "next") != old);
 	assert(identity(spu_14011_timer, spu_90, "next") == old);
 	assert(identity(spu_14011_timer, glsl_90, "next") != old);
-	for (const auto reviewed : {spu_92_admission, spu_94_dispatch, spu_1406_startup, spu_14010_pack, spu_14011_timer})
+	assert(identity(spu_14012_cleanup, spu_90, "next") == old);
+	assert(identity(spu_14012_cleanup, glsl_90, "next") != old);
+	for (const auto reviewed : {spu_92_admission, spu_94_dispatch, spu_1406_startup, spu_14010_pack,
+		spu_14011_timer, spu_14012_cleanup})
 	{
 		auto altered = std::string(reviewed);
 		altered.back() = altered.back() == 'f' ? 'e' : 'f';
@@ -59,10 +62,12 @@ int main()
 	uwp_spu::object_pack before, after;
 	before.insert(key(old, "module"), "object");
 	assert(after.load(before.save(hash_bytes), hash_bytes));
-	const auto spu = identity(spu_14011_timer, spu_90, "next");
+	const auto spu = identity(spu_14012_cleanup, spu_90, "next");
 	// Even with the same object ABI a literal pointer cannot match the
 	// external symbol, and different clock calibrations must miss.
 	const auto timer = key(spu, "load i64, ptr @spu_timebase_offset; udiv i64 %tsc, 3800000000");
+	assert(timer == key(identity(spu_14011_timer, spu_90, "previous"),
+		"load i64, ptr @spu_timebase_offset; udiv i64 %tsc, 3800000000"));
 	assert(timer != key(old, "load i64, ptr inttoptr (i64 1234 to ptr); udiv i64 %tsc, 3800000000"));
 	assert(timer != key(spu, "load i64, ptr @spu_timebase_offset; udiv i64 %tsc, 3799999000"));
 	assert(after.lookup(key(spu, "module")) == "object");

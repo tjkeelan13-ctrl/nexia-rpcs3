@@ -410,7 +410,9 @@ namespace rsx
 			if (!entry_count)
 				return;
 
+#ifndef RPCS3_UWP
 			root.rewind();
+#endif
 
 			// Progress dialog
 			std::unique_ptr<shader_loading_dialog> fallback_dlg;
@@ -435,11 +437,16 @@ namespace rsx
 			unpacked_type unpacked;
 			uint nb_workers = g_cfg.video.renderer == video_renderer::vulkan ? utils::get_thread_count() : 1;
 
+#ifdef RPCS3_UWP
+			const auto read_start = steady_clock::now();
+#endif
 			load_shaders(nb_workers, unpacked, directory_path, entries, entry_count, dlg);
 
 			// Account for any invalid entries
 			entry_count = unpacked.size();
 #ifdef RPCS3_UWP
+			rsx_log.notice("UWP: shader preload %u descriptors, %u link candidates in %u ms",
+				entries.size(), entry_count, std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - read_start).count());
 			// Stage-only records have no second pass. Avoid a zero progress range.
 			if (!entry_count)
 			{
@@ -447,10 +454,13 @@ namespace rsx
 				return;
 			}
 			dlg->set_limit(1, entry_count);
+			const auto link_start = steady_clock::now();
 #endif
 
 			compile_shaders(nb_workers, unpacked, entry_count, dlg, skip_after, std::forward<Args>(args)...);
 #ifdef RPCS3_UWP
+			rsx_log.notice("UWP: shader link pass %u ms",
+				std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - link_start).count());
 			if constexpr (requires { m_storage.predictions(); })
 			{
 				auto& plan = m_storage.predictions();

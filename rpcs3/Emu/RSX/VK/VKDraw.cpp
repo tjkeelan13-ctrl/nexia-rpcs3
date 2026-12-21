@@ -835,10 +835,13 @@ bool VKGSRender::bind_texture_env()
 					}
 				}
 			}
-#endif
+			m_program->bind_draw_image(*view, *fs_sampler_handles[i],
+				vk::glsl::binding_set_index_fragment, m_fs_binding_table->ftex_location[i]);
+#else
 			m_program->bind_uniform({ *view, *fs_sampler_handles[i] },
 				vk::glsl::binding_set_index_fragment,
 				m_fs_binding_table->ftex_location[i]);
+#endif
 
 			if (m_ctx->program.fragment_program.texture_state.redirected_textures & (1 << i))
 			{
@@ -928,9 +931,14 @@ bool VKGSRender::bind_texture_env()
 
 		validate_image_layout_for_read_access(*m_current_command_buffer, image_ptr, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, sampler_state);
 
+#ifdef RPCS3_UWP
+		m_program->bind_draw_image(*image_ptr, *vs_sampler_handles[i],
+			vk::glsl::binding_set_index_vertex, m_vs_binding_table->vtex_location[i]);
+#else
 		m_program->bind_uniform({ *image_ptr, *vs_sampler_handles[i] },
 			vk::glsl::binding_set_index_vertex,
 			m_vs_binding_table->vtex_location[i]);
+#endif
 	}
 
 	if (m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)
@@ -1233,8 +1241,10 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		m_current_command_buffer->flags |= (vk::command_buffer::cb_has_occlusion_task | vk::command_buffer::cb_has_open_query);
 	}
 
+#ifndef RPCS3_UWP
 	VkDescriptorBufferViewEx persistent_buffer = m_persistent_attribute_storage ? *m_persistent_attribute_storage : *null_buffer_view;
 	VkDescriptorBufferViewEx volatile_buffer = m_volatile_attribute_storage ? *m_volatile_attribute_storage : *null_buffer_view;
+#endif
 	bool update_descriptors = false;
 
 	if (m_current_draw.subdraw_id == 0)
@@ -1254,8 +1264,15 @@ void VKGSRender::emit_geometry(u32 sub_index)
 
 	if (update_descriptors)
 	{
+#ifdef RPCS3_UWP
+		m_program->bind_draw_view(m_persistent_attribute_storage ? *m_persistent_attribute_storage : *null_buffer_view,
+			m_vs_binding_table->vertex_buffers_location);
+		m_program->bind_draw_view(m_volatile_attribute_storage ? *m_volatile_attribute_storage : *null_buffer_view,
+			m_vs_binding_table->vertex_buffers_location + 1);
+#else
 		m_program->bind_uniform(persistent_buffer, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location);
 		m_program->bind_uniform(volatile_buffer, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 1);
+#endif
 	}
 
 	const bool first_draw = !m_current_draw.subdraw_id++;
@@ -1782,7 +1799,14 @@ bool VKGSRender::end_draw()
 	}
 
 	res()->texture_cache.release_uncached_temporary_subresources();
-	m_ctx->stats.textures_upload_time += m_profiler.duration();
+	const auto binding_elapsed = m_profiler.duration();
+	m_ctx->stats.textures_upload_time += binding_elapsed;
+#ifdef RPCS3_UWP
+	// Reuse the profiler sample. Separate binding and temporary copies
+	// from the rest of the texture stage without another clock read.
+	if (binding_elapsed > 0)
+		m_uwp_graphics.current.texture_bind_us += static_cast<u64>(binding_elapsed);
+#endif
 
 	u32 sub_index = 0;               // RSX subdraw ID
 	m_current_draw.subdraw_id = 0;   // Host subdraw ID. Invalid RSX subdraws do not increment this value

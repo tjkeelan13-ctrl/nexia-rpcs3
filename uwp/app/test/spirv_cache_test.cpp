@@ -1,4 +1,5 @@
 #include "uwp_spirv_cache.h"
+#include "uwp_shader_exit.h"
 #include <cassert>
 #include <thread>
 
@@ -269,6 +270,87 @@ namespace
 		}
 	}
 
+	void small_additions()
+	{
+		// A small level transition used to rewrite both the almost-full
+		// primary and the next bank. Keep the exact same keys and modules.
+		const auto use = [](cache& pack, unsigned first, unsigned count, bool warm)
+		{
+			for (unsigned i = first; i < first + count; ++i)
+			{
+				code words;
+				assert(pack.resolve(4, std::to_string(i), words, [&]
+				{
+					assert(!warm);
+					words = module(4);
+					words.resize(16000, 0x00010000);
+					words[2] = i;
+					return true;
+				}, [&] { return words.size() == 16000 && words[2] == i; }));
+			}
+		};
+		cache primary("private", {}, hash), secondary("private", {}, hash);
+		use(primary, 0, 129, false);
+		use(secondary, 129, 32, false);
+		const auto a = primary.snapshot(), b = secondary.snapshot();
+		cache updated("private", {}, hash, 3);
+		assert(updated.restore(a) && updated.restore(b, 1));
+		assert(!updated.consolidate_additions());
+		use(updated, 161, 3, false);
+		assert(updated.pending(0) && updated.pending(1) && !updated.pending(2));
+		const auto before = updated.snapshot().size() + updated.snapshot(1).size();
+		const auto avoided = updated.consolidate_additions();
+		assert(avoided > (9u << 20));
+		assert(!updated.pending(0) && !updated.pending(1) && updated.pending(2) && !updated.pending(4));
+		assert(updated.snapshot().empty() && updated.snapshot(1).empty());
+		const auto delta = updated.snapshot(2);
+		assert(delta.size() + avoided == before && delta.size() == cache::overhead + 3 * (64000 + cache::prefix));
+		assert(!updated.consolidate_additions());
+		cache warm("private", {}, hash, 2);
+		assert(warm.restore(a) && warm.restore(b, 1) && warm.restore(delta, 2));
+		use(warm, 0, 164, true);
+		assert(!warm.pending(0) && !warm.pending(1) && !warm.pending(2));
+		// No unused bank this time. Only rewrite the smallest one.
+		use(warm, 164, 2, false);
+		assert(warm.consolidate_additions() && warm.pending(2) && !warm.pending(0) && !warm.pending(1));
+		cache next("private", {}, hash, 2);
+		assert(next.restore(a) && next.restore(b, 1) && next.restore(warm.snapshot(2), 2));
+		use(next, 0, 166, true);
+		// More than one file's worth of additions keeps the original layout.
+		cache burst("private", {}, hash, 2);
+		assert(burst.restore(a));
+		use(burst, 129, 136, false);
+		assert(!burst.consolidate_additions() && burst.pending(0) && burst.pending(1) && burst.pending(2));
+		// A repair must invalidate the previous payload on disk too.
+		cache repair("private", {}, hash, 1);
+		assert(repair.restore(a));
+		code words;
+		unsigned calls = 0;
+		assert(repair.resolve(4, "0", words, [&] { words = module(4); return true; },
+			[&] { return ++calls == 2; }));
+		assert(!repair.consolidate_additions() && repair.pending(0) && !repair.pending(1));
+	}
+
+	void exit_summary()
+	{
+		using namespace uwp_shader_exit;
+		stats.reset();
+		assert(!stats.read()[0] && !stats.read()[1]);
+		stats.publish({}, 0);
+		assert(!stats.read()[0] && stats.read()[1] == complete);
+		stats.publish({9u << 20, 152884, 1, blocked | write_failed}, 1657);
+		const auto saved = stats.read();
+		assert((saved[0] & 65535) == 9216 && (saved[0] >> 16) == 150);
+		assert(saved[1] == (complete | blocked | write_failed | 1u << 24 | 1657));
+		stats.publish({1, 32u << 20, 4, memory_stop | snapshot_failed}, 0x1000000);
+		assert(stats.read()[0] == 0x80000001u);
+		assert(stats.read()[1] == (complete | memory_stop | snapshot_failed | 4u << 24 | 0xffffffu));
+		stats.publish({~wide{}, ~wide{}, 99, 0}, ~wide{});
+		assert(stats.read()[0] == 0xffffffffu && stats.read()[1] == 0x87ffffffu);
+		stats.reset();
+		assert(!stats.read()[0] && !stats.read()[1]);
+	}
+
 	void changed_vertex_source()
 	{
 		cache pack("private", {}, hash);
@@ -295,6 +377,10 @@ namespace
 		assert(next.resolve(0, after, words, miss, [&]{ return words[2] == 42; }));
 		assert(!next.resolve(0, before, words, miss, ok));
 		assert(next.resolve(4, before, words, miss, ok) && next.resolve(0, "unrelated", words, miss, ok));
+		cache migrated("private", {}, hash, 1);
+		assert(migrated.restore(original));
+		assert(migrated.resolve(0, after, words, translate, ok));
+		assert(!migrated.consolidate_additions() && migrated.pending(0) && !migrated.pending(1));
 	}
 
 	void shared_rejection_and_duplicate()
@@ -385,6 +471,8 @@ int main()
 	malformed();
 	spill();
 	third_pack();
+	small_additions();
+	exit_summary();
 	changed_vertex_source();
 	shared_rejection_and_duplicate();
 	concurrent();

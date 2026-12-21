@@ -321,8 +321,9 @@ namespace vk
 			session.saved = count;
 			const auto end = get_system_time();
 			const auto log = end - start >= 1'000'000 ? &rsx_log.warning : &rsx_log.notice;
-			(*log)("UWP: saved the pipeline cache (%u KB, %u pipelines made this session) in %.0f ms (%.0f ms getting it, %.0f ms checking it, %.0f ms writing it, %.0f ms committing it) on %s",
-				committed_kb, count, (end - start) / 1000., (got - start) / 1000., (checked - got) / 1000., (wrote - checked) / 1000., (end - wrote) / 1000., local ? "LocalState" : "cache drive");
+			(*log)("UWP: saved the pipeline cache (%u KB, %u pipelines made this session) in %.0f ms (%.0f ms getting it, %.0f ms checking it, %.0f ms writing it, %.0f ms committing it) on %s [%s]",
+				committed_kb, count, (end - start) / 1000., (got - start) / 1000., (checked - got) / 1000., (wrote - checked) / 1000., (end - wrote) / 1000.,
+				local ? "LocalState" : "cache drive", background ? "background" : "final");
 		}
 		else if (pacing.deferred)
 			uwp_diagnostics::save_delays.fetch_add(1, std::memory_order_relaxed);

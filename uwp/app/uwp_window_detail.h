@@ -6,6 +6,11 @@
 #include "uwp_spu_startup_report.h"
 #include "uwp_stall_calls.h"
 #include "uwp_error_classes.h"
+#include "uwp_protected_park.h"
+#include "uwp_read_peak.h"
+#include "uwp_render_cost.h"
+#include "uwp_shader_exit.h"
+#include "uwp_trophy.h"
 #include <algorithm>
 #include <array>
 
@@ -15,8 +20,18 @@ namespace uwp_window_detail
 	using wide = std::uint64_t;
 	using quartet = std::array<word, 4>;
 
+	// Per-window peaks have a single reader. Checkpoints only peek.
+	// Trophy registration is a launch measurement, retained until begin().
+	struct timing
+	{
+		std::array<word, 2> park{}, launch_or_exit{}, render{};
+		std::array<word, 3> io{};
+	};
+
 	inline void discard_pending()
 	{
+		uwp_protected_park::stats.read(true);
+		uwp_read_peak::stats.read(true);
 		uwp_stall_calls::gaps.read(true);
 		uwp_error_classes::errors.read(true);
 		uwp_queue_trace::notified.store(0, std::memory_order_relaxed);
@@ -28,12 +43,14 @@ namespace uwp_window_detail
 		// A tagged optional extension in a window with no activity on
 		// physical ports 3-7. Never remove a real port or manual bin.
 		static constexpr word tag = 0x415600;
+		static constexpr word timing_tag = 0x415800;
 		enum profile : word
 		{
 			cubes = 1, exiting = 2, stalled = 4, boot_in_query = 8, channels = 16,
 			poll_detail = 32, graphics_detail = 64, prior_stall = 128, boot_cost = 256
 		};
 		uwp_loading_probe::detail guest{};
+		uwp_render_cost::counters render{};
 		quartet sky{}, source{}, mixer{}, query_cost{}, polling{};
 		quartet polling_extra{}, sky_detail{};
 		std::array<word, 2> cube_checks{}, cube_cache{}, query_tail{};
@@ -67,9 +84,37 @@ namespace uwp_window_detail
 			return std::any_of(fields.begin(), fields.end(), [](word n){ return n != 0; });
 		}
 
+		// Preserve every measured count. Pack only automatic windows where
+		// all nine pairs fit, leaving the original layout on overflow.
+		template<class Row>
+		static void pack_timing(Row& row, const timing& sample)
+		{
+			if (!any(sample.park) && !any(sample.launch_or_exit) && !any(sample.render) && !any(sample.io)) return;
+			constexpr unsigned pairs[][2] = {
+				{202,203}, {204,205}, {221,222}, {223,224}, {225,226},
+				{227,228}, {229,236}, {231,232}, {237,238}
+			};
+			for (const auto& [a,b] : pairs)
+				if ((row[a] | row[b]) > 65535u) return;
+			for (const auto& [a,b] : pairs)
+				row[a] |= row[b] << 16;
+			row[220] = timing_tag | (row[220] & 0x1ffu);
+			row[203] = sample.park[0];
+			row[205] = sample.park[1];
+			row[222] = sample.launch_or_exit[0];
+			row[224] = sample.launch_or_exit[1];
+			row[226] = sample.render[0];
+			row[228] = sample.render[1];
+			row[232] = sample.io[0];
+			row[236] = sample.io[1];
+			row[238] = sample.io[2];
+		}
+
 		template<class Counters>
 		void add(const Counters& c)
 		{
+			const auto& g = c.rsx.graphics;
+			render.record(g.host_upload_bytes, g.texture_bind_us, g.first_report_late, g.query_lead, g.entry_lead);
 			sum(guest, c.guest_detail);
 			sum(sky, c.rsx.graphics.sky);
 			sum(source, c.source_detail);
@@ -95,6 +140,8 @@ namespace uwp_window_detail
 			// interval. A finished manual or full-port window discards them.
 			bool replay = false;
 			const auto gap = uwp_stall_calls::gaps.read(consume, &replay);
+			const auto park = uwp_protected_park::stats.read(consume);
+			const auto io = uwp_read_peak::stats.read(consume);
 			const auto errors = uwp_error_classes::errors.read(consume);
 			const auto count = [consume](auto& n)
 			{
@@ -123,6 +170,7 @@ namespace uwp_window_detail
 			}
 			else std::copy(source.begin(), source.end(), row.begin() + 198);
 			std::copy(mixer.begin(), mixer.end(), row.begin() + 202);
+			pack_timing(row, {park, t.phase ? uwp_shader_exit::stats.read() : uwp_trophy::stats.read(), render.read(), io});
 			const bool idle_queries = !any(queries);
 			const bool sky_window = (row[220] & cubes) != 0;
 			const bool sky_extra = idle_queries && sky_window && (any(sky_detail) || any(cube_cache));

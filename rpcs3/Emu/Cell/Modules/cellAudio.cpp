@@ -1219,6 +1219,13 @@ void cell_audio_thread::operator()()
 	const auto mixer_wait = [&](u64 deadline, u64 margin, bool urgent)
 	{
 		if (urgent && timed_idle) ++uwp_audio::totals.protected_waits;
+		const auto depth = ringbuffer->get_enqueued_playtime();
+		const auto port = polling_port();
+		const bool preventive = margin && cfg.uwp_lbp_media && m_uwp_started_mask &&
+			uwp_protected_park::eligible(depth, (writers.last_sound() & m_uwp_started_mask) != 0,
+				(m_uwp_started_mask & (m_uwp_started_mask - 1)) != 0,
+				port && (single.protect(port) || wake.recent_hazard(deadline)),
+				m_uwp_queue_pressure != 0);
 		const auto slip = wake.scheduled_wait(deadline, margin, timed_idle, urgent,
 			[](bool raise)
 			{
@@ -1234,7 +1241,8 @@ void cell_audio_thread::operator()()
 				return false;
 			},
 			[] { return get_system_time(); }, [](u64 delay) { thread_ctrl::wait_for(delay); },
-			[&](u64 delay) { utils::spin_on_cacheline_once(idle_line, 0u, delay); });
+			[&](u64 delay) { utils::spin_on_cacheline_once(idle_line, 0u, delay); }, preventive);
+		uwp_protected_park::stats.record(wake.last_wait, slip, depth);
 		if (slip >= 2'000)
 		{
 			// With little reserve left after a callback-sized slip, don't

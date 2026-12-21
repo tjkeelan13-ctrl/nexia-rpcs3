@@ -315,6 +315,24 @@ For this release, test `(row[220] & 0xfffe00) == 0x415600` and decode the previo
 - **Bit 8** uses 209–210 for aggregate SPU worker time in 4 ms units. The low and high halves of 209 cover IR preparation and optimization. Those of 210 cover key generation and object compilation, lookup and linking. The last interval overlaps backend time. Startup values may repeat across reports.
 - On shutdown, steps 24 and 25 separate shader compiler and interpreter cleanup from pipeline map release. At primary pool release or renderer completion, the low byte of 216 keeps the step. Bits 8–17 give the primary slot high-water mark, 18–27 the deepest pending queue, and 28–31 the number of times all 512 slots were occupied, capped at 15.
 
+#### Automatic timing detail in 1.4.0.12
+
+When `(row[220] & 0xfffe00) == 0x415800` the low nine flags retain their 1.4.0.11 meanings. Decode the pairs below before using any of the old counters. Each pair keeps both original values in the **first** column, low 16 bits first. The **second** column carries the new measurement. A window without new measurements or with a source count above 65,535 retains the earlier layout. As before, active upper ports and manual trials have priority. Checkpoints leave pending observations intact.
+
+| Original columns | New measurement in second column |
+| --- | --- |
+| 202, 203 | Preventive mixer sleeps and those at least 2 ms late, low and high halves |
+| 204, 205 | Worst wake delay of at least 2 ms. Bits 16–31 count 10 µs units. Bits 0–13 give queue depth before that wait in 100 µs units. Bits 14–15 identify ordinary, reactive, preventive or short probe waits, respectively |
+| 221, 222 | Trophy installation and callback pacing in ms, low and high halves. On shutdown this changes to planned shader pack rewrites avoided and successful writes in KiB, rounded up |
+| 223, 224 | Trophy registration status or shutdown shader cache status, detailed below |
+| 225, 226 | Texture binding and temporary resource work in µs on frames uploading at least 3 MiB. Compare with 532 |
+| 227, 228 | Three saturated 10-bit counts, low first. Short first visibility reports delayed at least 50 ms behind heavy work, submissions ahead of a query, and the subset launched at query entry |
+| 231, 232 | Total µs for the longest completed file read of at least 20 ms |
+| 229, 236 | Time before data transfer for that same read, in µs. Includes prechecks, lock waits and scheduling delays |
+| 237, 238 | That read's guest mount class in bits 0–2 (other, disc, HDD0, HDD1, USB), file type in bits 3–4 (regular, SDATA, EDATA), offset read in bit 5, short read in bit 6 and requested bytes capped to 24 bits in bits 8–31 |
+
+With bit 1 of the marker clear, 224 shows other registration ms in bits 0–15, peak pending callbacks in 16–23, stage in 24–26 (idle, opening, header, install, user data, sync, callbacks, done), failure or abort in bit 27 and registrations in bits 28–31. The latest registration can repeat across windows. With bit 1 set, 224 holds the total SPIR-V save pass in ms in bits 0–23 and completed file count in 24–26. Bits 27–30 flag path or space checks, write failure, low memory and snapshot failure. Bit 31 indicates a published result. A missing sample is unknown. The local log separates snapshot, space check and commit times and distinguishes background and final driver cache saves.
+
 ## Branches
 
 - `main` is the base for console-tested changes.
@@ -1340,3 +1358,13 @@ The 568-column row keeps its zero-based game code at 523. The following addition
 - **Quit Game.** Primary command buffers are allocated in a smaller initial group and reused more closely. All 512 remain available for heavy scenes.
 - **Paired reports.** Added measurements for sky rendering, GPU queries, audio recovery, compiler time and resource cleanup. Long sessions keep the worst sampled stall visible in later reports.
 - Update in place and keep existing settings, caches and saves. The first launch may rebuild affected timer blocks and vertex shaders. Compare the second launch for warm startup time.
+
+## Xbox beta 1.4.0.12
+
+- **Audio.** The mixer can request a priority boost during a long sleep when an audible multiport stream or a struggling polling stream is low on queued sound. It restores priority before the final timing check. Playback speed and the audio buffer target stay the same.
+- **Loading.** LBP2, LBP3 and inFamous spend less time waiting on an existing backlog of trophy notifications. The emulator keeps all callbacks and the minimum pacing. Sustained sequential ISO reads can use more of the existing 64 KiB buffer.
+- **SPU startup.** Warm launches can skip two redundant compiler passes on fully live, straight-line functions. The full verifier and cache compatibility checks stay enabled.
+- **Rendering.** Repeated draws avoid rebuilding unchanged texture and vertex descriptors. After a long GPU wait on a short visibility query, the renderer can submit earlier geometry before the next query. It keeps the original submission budget, resolution and actual query results.
+- **Quit Game.** New shader translations can share a smaller cache file when this reduces writes. Existing entries stay in place.
+- **Diagnostics.** Paired reports now distinguish mixer wake delays, trophy phases, slow file reads, texture binding, visibility waits and cache writes. The local log also records compiler verification and shader preload time.
+- Update in place and keep existing saves, settings and caches. Console testing is still needed for loading time, audio continuity and the inFamous sky.

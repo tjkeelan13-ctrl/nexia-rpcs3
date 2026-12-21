@@ -2,6 +2,7 @@
 #ifdef RPCS3_UWP
 #include "Emu/Memory/vm_var.h"
 #include "uwp/app/uwp_pacing.h"
+#include "uwp/app/uwp_read_peak.h"
 #endif
 #include "sys_sync.h"
 #include "sys_fs.h"
@@ -1507,6 +1508,19 @@ error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<
 	return {CELL_EMFILE, path};
 }
 
+#ifdef RPCS3_UWP
+// Copy the mount class while locked. The mount map can drop its entry
+// before we publish the timing after unlock.
+static uwp_read_peak::mount read_drive(const lv2_fs_mount_info& info)
+{
+	using uwp_read_peak::mount;
+	return info == &g_mp_sys_dev_bdvd ? mount::bdvd :
+		info == &g_mp_sys_dev_hdd0 ? mount::hdd0 :
+		info == &g_mp_sys_dev_hdd1 ? mount::hdd1 :
+		info == &g_mp_sys_dev_usb ? mount::usb : mount::other;
+}
+#endif
+
 error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, vm::ptr<u64> nread)
 {
 	lv2_obj::sleep(ppu);
@@ -1571,9 +1585,14 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 	const u64 read_start = ((g_cfg.vfs.emulate_hdd_speed && (file->mp == &g_mp_sys_dev_hdd0 || file->mp == &g_mp_sys_dev_hdd1)) || (g_cfg.vfs.emulate_bdvd_speed && file->mp == &g_mp_sys_dev_bdvd))
 		? get_guest_system_time() : umax;
 	const u64 read_offset = read_start != umax ? file->file.pos() : 0;
+#ifdef RPCS3_UWP
+	const auto drive = read_drive(file->mp);
+	const u64 io_transfer = get_system_time();
+#endif
 	const u64 read_bytes = file->op_read(buf, nbytes);
 #ifdef RPCS3_UWP
-	reading.complete(get_system_time() - io_start);
+	const u64 io_end = get_system_time();
+	reading.complete(io_end - io_start);
 #endif
 	const bool failure = !read_bytes && file->file.pos() < file->file.size();
 
@@ -1581,6 +1600,9 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 
 	const u64 read_end = file->schedule_read(read_bytes, read_start, read_offset);
 	lock.unlock();
+#ifdef RPCS3_UWP
+	uwp_read_peak::stats.observe(io_start, io_transfer, io_end, nbytes, read_bytes, drive, static_cast<u32>(file->type), false);
+#endif
 	lv2_file::wait_read(ppu, read_end);
 	ppu.check_state();
 
@@ -2588,11 +2610,17 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 
 		const u64 op_start = (op == 0x8000000a && ((g_cfg.vfs.emulate_hdd_speed && (file->mp == &g_mp_sys_dev_hdd0 || file->mp == &g_mp_sys_dev_hdd1)) || (g_cfg.vfs.emulate_bdvd_speed && file->mp == &g_mp_sys_dev_bdvd)))
 			? get_guest_system_time() : umax;
-		const u64 done_size = op == 0x8000000a
-			? file->op_read(arg->buf, arg->size, op_pos)
-			: file->op_write(arg->buf, arg->size);
+		const u64 transfer_size = arg->size;
 #ifdef RPCS3_UWP
-		if (op == 0x8000000a) reading.complete(get_system_time() - io_start);
+		const auto drive = op == 0x8000000a ? read_drive(file->mp) : uwp_read_peak::mount::other;
+		const u64 io_transfer = op == 0x8000000a ? get_system_time() : 0;
+#endif
+		const u64 done_size = op == 0x8000000a
+			? file->op_read(arg->buf, transfer_size, op_pos)
+			: file->op_write(arg->buf, transfer_size);
+#ifdef RPCS3_UWP
+		const u64 io_end = op == 0x8000000a ? get_system_time() : 0;
+		if (op == 0x8000000a) reading.complete(io_end - io_start);
 #endif
 
 		arg->out_size = done_size;
@@ -2605,6 +2633,9 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 		{
 			const u64 read_end = file->schedule_read(done_size, op_start, op_pos);
 			rlock.unlock();
+#ifdef RPCS3_UWP
+			uwp_read_peak::stats.observe(io_start, io_transfer, io_end, transfer_size, done_size, drive, static_cast<u32>(file->type), true);
+#endif
 			lv2_file::wait_read(ppu, read_end);
 		}
 

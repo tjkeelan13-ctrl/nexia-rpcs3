@@ -266,7 +266,22 @@ namespace vk
 			std::pair<u32, u32> get_uniform_location(::glsl::program_domain domain, program_input_type type, std::string_view uniform_name);
 
 			void bind_uniform(const VkDescriptorImageInfoEx& image_descriptor, u32 set_id, u32 binding_point);
+#ifdef RPCS3_UWP
+			void bind_draw_image(const auto& view, const auto& sampler, u32 set_id, u32 binding_point)
+			{
+				uwp_descriptors::bind_image<VkDescriptorImageInfoEx>(m_sets[set_id], binding_point, view, sampler);
+			}
+			void bind_draw_view(const auto& view, u32 binding_point)
+			{
+				uwp_descriptors::bind_view<VkDescriptorBufferViewEx>(m_sets[binding_set_index_vertex], binding_point, view);
+			}
+			void bind_uniform(const VkDescriptorBufferInfoEx& buffer_descriptor, u32 set_id, u32 binding_point)
+			{
+				uwp_descriptors::bind_buffer(m_sets[set_id], binding_point, buffer_descriptor);
+			}
+#else
 			void bind_uniform(const VkDescriptorBufferInfoEx& buffer_descriptor, u32 set_id, u32 binding_point);
+#endif
 			void bind_uniform(const VkDescriptorBufferViewEx& buffer_view, u32 set_id, u32 binding_point);
 
 			void bind_uniform_array(const std::span<const VkDescriptorImageInfoEx>& image_descriptors,u32 set_id, u32 binding_point);
