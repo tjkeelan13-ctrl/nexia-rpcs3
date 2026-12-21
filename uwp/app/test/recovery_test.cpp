@@ -6,6 +6,114 @@ int main()
 	{
 		using namespace uwp_recovery;
 		auto& detail = uwp_protected_park::audio_detail;
+		detail.recovery15(true);
+		constexpr us tick = 5333;
+		steady_refill slow;
+		us owed = 42'664;
+		for (unsigned i = 0; i < 15; ++i) assert(!slow.commit(3, false, true, 55'000, 90'000, tick, owed));
+		const auto trained = slow;
+		for (unsigned reason = 0; reason < 6; ++reason)
+		{
+			auto interrupted = trained;
+			us balance = reason == 4 ? 0 : owed;
+			const auto amount = interrupted.commit(reason == 0 ? 1 : reason == 1 ? 7 : 3, reason == 2,
+				reason != 3, reason == 5 ? 90'000 : 55'000, 90'000, tick, balance);
+			assert(!amount && balance == (reason >= 4 ? 0 : owed));
+			assert(!interrupted.commit(3, false, true, 55'000, 90'000, tick, owed));
+		}
+		assert(slow.commit(3, false, true, 89'995, 90'000, tick, owed) == 5);
+		assert(owed == 42'659);
+		owed = 47;
+		assert(slow.commit(3, false, true, 55'000, 90'000, tick, owed) == 47 && !owed);
+		// A callback can leave the observed pre-gap depth higher than
+		// the clock's own repayment limit. Still require a full stable
+		// run, through that limit, before covering another MIX outage.
+		event_gap event;
+		for (unsigned i = 0; i < 8; ++i) event.commit(3, 0, 1, 0, false, false, 105'000, tick, 0, 100'000);
+		event.commit(3, 3, 0, 0, true, false, 105'000, tick, 0, 100'000);
+		assert(event.covered && event.restore == 100'000 - tick);
+		for (unsigned i = 0; i < 8; ++i) event.commit(3, 0, 1, 0, false, false, 94'666, tick, 0, 100'000);
+		assert(event.restore);
+		event.commit(3, 0, 1, 0, false, false, 94'667, tick, 0, 100'000);
+		assert(!event.restore);
+		detail.recovery14(true);
+		detail.phrase_matches = 3;
+		assert(detail.recovery15(false) == 0x30005u);
+		assert(detail.recovery15(true) == 0x30005u);
+		assert(!detail.recovery15(false));
+		detail.steady_us = UINT32_MAX;
+		detail.phrase_matches = UINT32_MAX;
+		assert(detail.recovery15(true) == UINT32_MAX);
+	}
+	{
+		using namespace uwp_recovery;
+		// A 100 ms output queue before and after two eight-slot holes.
+		// The guest supplies each new block only after the prior index
+		// or MIX notification. No lookahead, even on healthy intervals.
+		constexpr us tick = 5333;
+		for (bool driven : {false, true})
+		for (bool enable : {false, true})
+		for (us phase = 100; phase <= 10'000; phase += 100)
+		{
+			media_clock clock;
+			steady_refill slow;
+			polling_gap poll;
+			event_gap event;
+			us now = 1'000'000, callback = now + phase, samples = 100 * 48;
+			unsigned bridged[2]{};
+			us earned = 0, paid = 0;
+			const auto depth = [&]{ return samples * 1000 / 48; };
+			for (unsigned i = 0; i < 1800; ++i)
+			{
+				const bool hole = (i >= 32 && i < 40) || (i >= 920 && i < 928);
+				assert(clock.select(now, 2, 0, 0));
+				const auto paced = pace_consumer(!driven, hole, hole, false, depth());
+				const auto step = clock.period(now, 256, 48000, depth(), 180'000, !hole, false, paced);
+				assert(step >= tick - tick / 96 && (!hole || step >= tick));
+				now += step;
+				while (callback <= now)
+				{
+					assert(samples >= 480);
+					samples -= 480;
+					callback += 10'000;
+				}
+				if (driven)
+				{
+					event.commit(3, hole ? 3 : 0, hole ? 0 : 1, 0, hole, false, depth(), tick, 0, enable ? 100'000 : 0);
+					if (event.covered) clock.refill.defer(tick);
+					assert(!clock.refill.commit(false, depth(), 100'000, tick));
+				}
+				else assert(!poll.commit(3, hole ? 3 : 0, hole ? 0 : 1, 0, false, depth(), tick));
+				if (enable)
+				{
+					auto& balance = driven ? clock.refill.deferred : poll.credit;
+					const us refund = slow.commit(3, driven, !hole, depth(), driven ? 100'000 : (std::min<us>)(100'000, poll.horizon), tick, balance);
+					assert(refund <= tick / 96 && (!hole || !refund));
+					clock.due -= refund;
+					paid += refund;
+				}
+				if (poll.covered || event.covered)
+				{
+					assert(hole);
+					++bridged[i >= 920];
+					earned += tick;
+				}
+				else samples += 256;
+				assert(paid <= earned && depth() >= 40'000 && depth() < 112'000);
+				clock.finish(hole ? 3 : 0, !hole);
+			}
+			assert(bridged[0] == (driven ? 4u : 8u));
+			assert(bridged[1] == (enable ? bridged[0] : 0u));
+			if (enable) assert(depth() >= 87'000);
+		}
+		uwp_protected_park::audio_detail.recovery15(true);
+		uwp_protected_park::audio_detail.recovery14(true);
+		uwp_protected_park::audio_detail.read(true);
+		take_mixer_detail();
+	}
+	{
+		using namespace uwp_recovery;
+		auto& detail = uwp_protected_park::audio_detail;
 		assert(!detail.recovery14(true));
 		constexpr us tick = 5333;
 		event_gap group;

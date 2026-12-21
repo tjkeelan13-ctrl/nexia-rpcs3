@@ -59,6 +59,32 @@ namespace
 
 int main()
 {
+	{
+		uwp_audio::phrase_probe probe;
+		const auto feed = [&](unsigned key, float gain)
+		{
+			std::array<float, 512> pcm{};
+			for (unsigned i = 0; i < 16; ++i)
+				pcm[32 * i] = key & (1u << (15 - i)) ? gain : -gain;
+			const auto original = pcm;
+			const bool found = probe.observe(pcm.data(), 256, 2, 3);
+			assert(pcm == original);
+			return found;
+		};
+		// Changing gain and holes defeat the bit-exact mixed phrase
+		// counter. This extra hint must leave every sample intact.
+		for (unsigned i = 1; i <= 8; ++i) assert(!feed(i, .75f));
+		for (unsigned i = 0; i < 8; ++i) assert(!probe.observe(nullptr, 256, 2, 3));
+		for (unsigned i = 1; i <= 8; ++i) assert(feed(i, .25f) == (i == 8));
+		probe.reset();
+		for (unsigned i = 1; i <= 8; ++i) assert(!feed(i, .25f));
+		assert(!probe.observe(nullptr, 256, 2, 1));
+		for (unsigned i = 1; i <= 8; ++i) assert(!feed(i, .25f));
+		for (unsigned i = 0; i < 1800; ++i) assert(!feed(9, .45f));
+		for (unsigned i = 1; i <= 8; ++i) assert(!feed(i, .25f));
+		probe.cursor = UINT32_MAX;
+		assert(!feed(2, .35f));
+	}
 	// The callback can receive complete buffers despite a mixer gap.
 	// Test both transitions in the private float mix and ensure real
 	// silence, extra missing blocks and port resets add no samples.

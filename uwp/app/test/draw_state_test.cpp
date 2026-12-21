@@ -22,7 +22,13 @@ static void test_array_layout()
 {
 	using word = std::uint32_t;
 	struct location { unsigned index, frequency; };
-	struct block { std::vector<location> locations; };
+	struct block
+	{
+		std::vector<location> locations;
+		std::uint8_t attribute_stride = 32;
+		word base_offset{};
+		bool single_vertex{};
+	};
 	uwp_draw::array_layout cache;
 	std::array<word, 16> formats{}, offsets{};
 	block a, b;
@@ -63,7 +69,7 @@ static void test_array_layout()
 			}
 		};
 		encode(expected.data(), window);
-		cache.write(actual.data(), window, [&](std::int32_t* data, word base)
+		cache.write(actual.data(), window, 4, [&](std::int32_t* data, word base)
 		{
 			++encodes;
 			encode(data, base);
@@ -89,11 +95,12 @@ static void test_array_layout()
 	for (unsigned i = 0; i < 16; ++i)
 	for (unsigned bit = 0; bit < 32; ++bit)
 	{
+		const bool unused = !(refs & (1u << i));
 		formats[i] ^= 1u << bit;
-		assert(!prepare() && prepare());
+		assert(prepare() == unused && prepare());
 		write(128);
 		offsets[i] ^= 1u << bit;
-		assert(!prepare() && prepare());
+		assert(prepare() == unused && prepare());
 		write(256);
 	}
 	++modulo;
@@ -111,8 +118,8 @@ static void test_array_layout()
 	refs = 0;
 	assert(!prepare() && !prepare());
 
-	// Multiple streams and nontrivial divisors can keep their layout,
-	// but still need the live per-range descriptor calculation.
+	// Ordinary multiple streams can reuse descriptor templates. A
+	// nontrivial divisor still needs the live per-range calculation.
 	refs = 0xffff;
 	for (unsigned mode = 0; mode < 2; ++mode)
 	{
@@ -123,7 +130,7 @@ static void test_array_layout()
 		const auto before = encodes;
 		write(0);
 		write(1536);
-		assert(encodes == before + 2);
+		assert(encodes == before + (split ? 1 : 2));
 	}
 
 	cache.invalidate();
@@ -134,6 +141,108 @@ static void test_array_layout()
 		write(0);
 		write(refs * 99u);
 	}
+}
+
+static void test_moving_layout()
+{
+	using word = std::uint32_t;
+	struct location { unsigned index, frequency; };
+	struct block
+	{
+		std::vector<location> locations;
+		std::uint8_t attribute_stride;
+		word base_offset{};
+		bool single_vertex{};
+		std::pair<word, word> vertex_range{};
+	};
+	uwp_draw::array_layout cache;
+	std::array<word, 16> format{}, offset{};
+	constexpr word mask = 0x8025;
+	offset[0] = 8192 + 12;
+	offset[2] = 8192;
+	offset[5] = 0x80000000u + 512;
+	offset[15] = offset[5] + 8;
+	block a{{{0, 1}, {2, 1}}, 24};
+	block b{{{5, 0}, {15, 0}}, 16};
+	const std::array<block*, 2> blocks{&a, &b};
+	auto prepare = [&]
+	{
+		return cache.prepare(mask, mask, 0, format.data(), offset.data(), blocks, [&]
+		{
+			a.base_offset = offset[2] & 0x7fffffffu;
+			b.base_offset = offset[5] & 0x7fffffffu;
+		});
+	};
+	unsigned encoded = 0;
+	auto draw = [&](word count, word base)
+	{
+		const auto size = cache.prepare_ranges(blocks, 17, count);
+		assert(size == count * (a.attribute_stride + b.attribute_stride));
+		assert(a.vertex_range.first == 17 && a.vertex_range.second == count && a.vertex_range == b.vertex_range);
+		std::array<std::int32_t, 32> expected{}, observed{};
+		auto fill = [&](std::int32_t* data, word at)
+		{
+			for (const auto* stream : blocks)
+			{
+				for (const auto& attr : stream->locations)
+				{
+					auto i = attr.index;
+					data[2 * i] = stream->attribute_stride | (1u << 8);
+					const word pos = (offset[i] & 0x7fffffffu) - stream->base_offset;
+					data[2 * i + 1] = static_cast<std::int32_t>((1u << 29) | (at + pos));
+				}
+				at += count * stream->attribute_stride;
+			}
+		};
+		fill(expected.data(), base);
+		cache.write(observed.data(), base, count, [&](auto* data, word dst){ ++encoded; fill(data, dst); });
+		assert(expected == observed);
+	};
+	assert(!prepare());
+	draw(128, 99);
+	// Independent moves in opposite directions. Ignore unused register 3.
+	offset[0] -= 4096;
+	offset[2] -= 4096;
+	offset[5] += 47;
+	offset[15] += 47;
+	format[3] = offset[3] = 88;
+	assert(prepare() && cache.relocated);
+	assert(a.base_offset == 4096 && b.base_offset == 559);
+	draw(1, 65536);
+	assert(prepare() && !cache.relocated);
+	draw(1u << 20, UINT32_MAX - 3);
+	assert(encoded == 2);
+	// No reuse across a local/main memory transition.
+	offset[5] ^= 0x80000000u;
+	offset[15] ^= 0x80000000u;
+	assert(!prepare() && !cache.relocated);
+	// A changed relative offset must fall back.
+	++offset[0];
+	assert(!prepare());
+	// Distant equal-stride streams can move independently. If they
+	// approach within the potential merge distance, discard the hit.
+	b.attribute_stride = a.attribute_stride;
+	cache.invalidate();
+	assert(!prepare());
+	++offset[5];
+	++offset[15];
+	assert(prepare() && cache.relocated);
+	offset[5] = offset[2] - 24;
+	offset[15] = offset[5] + 8;
+	assert(!prepare());
+	for (auto& item : offset) item += 128;
+	assert(prepare() && cache.relocated);
+	draw(38, 999);
+	// Constant inputs and divided ranges need the actual RSX calculator.
+	a.single_vertex = true;
+	cache.invalidate();
+	assert(!prepare() && !cache.prepare_ranges(blocks, 50, 100));
+	a.single_vertex = false;
+	b.locations[0].frequency = 2;
+	cache.invalidate();
+	assert(!prepare() && !cache.prepare_ranges(blocks, 50, 100));
+	cache.invalidate();
+	assert(!cache.prepare_ranges(blocks, 50, 100));
 }
 
 static void test_pass_hint()
@@ -803,6 +912,7 @@ int main()
 	}
 	test_pass_hint();
 	test_array_layout();
+	test_moving_layout();
 	test_index_binding();
 	test_index_ranges();
 	test_indexed_span();

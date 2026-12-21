@@ -107,6 +107,23 @@ namespace vk
 		// Properties
 		bool is_dirty() const;
 		bool has_shadow() const { return !!shadow; }
+#ifdef RPCS3_UWP
+		// Opportunistic atlas staging must never grow this frame's heap,
+		// consume its reserve or require a shadow-buffer synchronization.
+		bool can_stage_atlas(usz bytes) const
+		{
+			if (!heap || shadow || !bytes || bytes > (4u << 20) || !can_alloc<512>(bytes))
+				return false;
+
+			// The reserve may straddle the end of the ring even when this
+			// allocation does not. Count wasted tail bytes only on a wrap.
+			const usz available = m_get_pos >= m_put_pos ? m_get_pos - m_put_pos : m_size - m_put_pos + m_get_pos;
+			const usz span = utils::align(bytes, 512);
+			const usz start = utils::align(m_put_pos, 512);
+			const usz end = start + span < m_size ? start + span : m_size + span;
+			return end - m_put_pos + m_min_guard_size <= available;
+		}
+#endif
 	};
 
 	extern data_heap* get_upload_heap();

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
 
 namespace uwp_rsx
@@ -16,6 +18,105 @@ namespace uwp_rsx
 		return false;
 	}
 
+	// A forced background load normally transfers the whole guest image
+	// before placing the live surfaces over it. Subtract those rectangles
+	// without changing their order. Limit both CPU work and Vulkan regions.
+	struct atlas_background
+	{
+		using word = std::uint32_t;
+		using size = std::uint64_t;
+		struct rect
+		{
+			word x, y, w, h;
+			word offset{}, stride{};
+		};
+		static constexpr unsigned limit = 12;
+		std::array<rect, limit> gaps{};
+		word count{}, bytes{}, pixels_bytes{}, saved{};
+
+		template<class Sections>
+		bool plan(word w, word h, word pitch, size available, const Sections& sections)
+		{
+			if (!w || !h || w > 4096 || h > 4096 || pitch < w * 4 || (pitch & 3u) ||
+				size{pitch} * (h - 1) + w * 4 > available ||
+				!sections.size() || sections.size() > limit || w * h < 65536) return false;
+
+			count = 1;
+			gaps[0] = {0, 0, w, h};
+			for (const auto& s : sections)
+			{
+				const word x = s.dst_x, y = s.dst_y, width = s.dst_w, height = s.dst_h;
+				if (!width || !height || x >= w || y >= h || width > w - x || height > h - y)
+					return false;
+				std::array<rect, limit> next{};
+				word used = 0;
+				const auto emit = [&](word x0, word y0, word x1, word y1)
+				{
+					if (x0 == x1 || y0 == y1) return true;
+					if (used == limit) return false;
+					next[used++] = {x0, y0, x1 - x0, y1 - y0};
+					return true;
+				};
+				for (word i = 0; i < count; ++i)
+				{
+					const auto& r = gaps[i];
+					const word x1 = r.x + r.w, y1 = r.y + r.h;
+					const word left = x > r.x ? x : r.x, top = y > r.y ? y : r.y;
+					const word right = x + width < x1 ? x + width : x1;
+					const word bottom = y + height < y1 ? y + height : y1;
+					if (left >= right || top >= bottom)
+					{
+						if (!emit(r.x, r.y, x1, y1)) return false;
+						continue;
+					}
+					if (!emit(r.x, r.y, x1, top) || !emit(r.x, bottom, x1, y1) ||
+						!emit(r.x, top, left, bottom) || !emit(right, top, x1, bottom)) return false;
+				}
+				gaps = next;
+				count = used;
+			}
+
+			// D3D12 placed footprints need 512-byte offsets and 256-byte
+			// pitches. Include all that padding in the break-even check.
+			bytes = pixels_bytes = 0;
+			for (word i = 0; i < count; ++i)
+			{
+				auto& r = gaps[i];
+				r.offset = (bytes + 511u) & ~511u;
+				r.stride = (r.w * 4 + 255u) & ~255u;
+				bytes = r.offset + r.h * r.stride;
+				pixels_bytes += r.w * r.h * 4;
+			}
+			saved = w * h * 4 - pixels_bytes;
+			return count && bytes <= w * h * 3 && bytes <= (4u << 20);
+		}
+
+		// Copy raw guest words, preserving float payloads and channel order.
+		// Each row ends at its last texel. Do not read alignment padding.
+		template<unsigned Unit>
+		void stage(std::uint8_t* dst, const std::uint8_t* src, word pitch) const
+		{
+			static_assert(Unit == 2 || Unit == 4);
+			for (word i = 0; i < count; ++i)
+			{
+				const auto& r = gaps[i];
+				for (word y = 0; y < r.h; ++y)
+				{
+					const auto* in = src + size{r.y + y} * pitch + r.x * 4;
+					auto* out = dst + r.offset + y * r.stride;
+					for (word x = 0; x < r.w * 4; x += 4)
+					{
+						word v;
+						std::memcpy(&v, in + x, 4);
+						v = ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+						if constexpr (Unit == 4) v = (v << 16) | (v >> 16);
+						std::memcpy(out + x, &v, 4);
+					}
+				}
+			}
+		}
+	};
+
 	// Count commands recorded for registered main-memory tiles. The
 	// setting alone cannot tell whether any transfers used these paths.
 	struct tile_trace
@@ -23,12 +124,29 @@ namespace uwp_rsx
 		using word = std::uint32_t;
 		static constexpr word active = 32;
 		std::atomic<word> flags{}, encodes{}, decodes{};
+		std::atomic<word> partial_loads{}, full_loads{}, aliases{};
+		std::atomic<std::uint64_t> saved_bytes{};
 
 		void begin(bool enabled)
 		{
 			flags = 0;
 			encodes = decodes = 0;
+			partial_loads = full_loads = aliases = 0;
+			saved_bytes = 0;
 			if (enabled) flags = active;
+		}
+
+		bool lbp3() const
+		{
+			return (flags.load(std::memory_order_relaxed) & active) != 0;
+		}
+
+		std::array<word, 2> detail15() const
+		{
+			constexpr auto order = std::memory_order_relaxed;
+			const auto limited = [](std::uint64_t n) { return n < 65535 ? static_cast<word>(n) : 65535u; };
+			return {limited(partial_loads.load(order)) | (limited(full_loads.load(order)) << 16),
+				limited(saved_bytes.load(order) >> 20) | (limited(aliases.load(order)) << 16)};
 		}
 
 		void encode(word rows, bool partial, bool pitch_matches)

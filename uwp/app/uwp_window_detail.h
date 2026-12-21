@@ -9,6 +9,7 @@
 #include "uwp_protected_park.h"
 #include "uwp_read_peak.h"
 #include "uwp_render_cost.h"
+#include "uwp_scanout.h"
 #include "uwp_shader_exit.h"
 #include "uwp_trophy.h"
 #include <algorithm>
@@ -33,6 +34,7 @@ namespace uwp_window_detail
 		uwp_protected_park::stats.read(true);
 		uwp_protected_park::audio_detail.read(true);
 		uwp_protected_park::audio_detail.recovery14(true);
+		uwp_protected_park::audio_detail.recovery15(true);
 		uwp_queue_trace::receiver_peak.read(true);
 		uwp_read_peak::stats.read(true);
 		uwp_stall_calls::gaps.read(true);
@@ -52,6 +54,26 @@ namespace uwp_window_detail
 		static constexpr word audio_edges = 1u << 25;
 		static constexpr word sleep_detail = 1u << 26;
 		static constexpr word vertex_layout = 1u << 27;
+		static constexpr word activity_detail = 1u << 31;
+
+		// All fields and the tag fit even in the 365-column fallback.
+		// Retain the previous layout if any original would lose precision.
+		template<class Row>
+		static void pack_activity(Row& row, word recovery, std::array<word, 2> graphics)
+		{
+			if (!recovery && !graphics[0] && !graphics[1]) return;
+			const auto layout = row[220] & 0xfffe00u;
+			if ((layout != timing_tag && layout != tag) || (row[220] & activity_detail)) return;
+			constexpr unsigned pairs[][2] = {{233,234}, {235,239}, {240,241}};
+			for (const auto& [a,b] : pairs)
+				if ((row[a] | row[b]) > 65535u) return;
+			for (const auto& [a,b] : pairs)
+				row[a] |= row[b] << 16;
+			row[234] = recovery;
+			row[239] = graphics[0];
+			row[241] = graphics[1];
+			row[220] |= activity_detail;
+		}
 
 		// Never replace live audio counters. Retain the existing marker in
 		// the low 24 bits for readers of the earlier timing layout.
@@ -76,7 +98,7 @@ namespace uwp_window_detail
 		uwp_render_cost::counters render{};
 		quartet sky{}, source{}, mixer{}, query_cost{}, polling{};
 		quartet polling_extra{}, sky_detail{}, cube_paths{};
-		std::array<word, 2> cube_checks{}, cube_cache{}, query_tail{}, layouts{};
+		std::array<word, 2> cube_checks{}, cube_cache{}, query_tail{}, layouts{}, draw_reuse{};
 		std::array<word, 6> queries{};
 
 		template<class Dest, class Src>
@@ -145,6 +167,8 @@ namespace uwp_window_detail
 			sum(queries, c.rsx.graphics.queries);
 			sum(cube_checks, c.rsx.graphics.cube_checks);
 			if (g.layout_checks) sum(layouts, std::array<word, 2>{g.layout_checks, g.layout_reuses});
+			if (g.layout_relocations || g.clean_bind_reuses)
+				sum(draw_reuse, std::array<word, 2>{g.layout_relocations, g.clean_bind_reuses});
 			sum(sky_detail, c.rsx.graphics.sky_detail);
 			if (any(g.cube_paths)) sum(cube_paths, g.cube_paths);
 			const auto& cost = c.rsx.graphics.query_cost;
@@ -170,6 +194,7 @@ namespace uwp_window_detail
 			const auto io = uwp_read_peak::stats.read(consume, &delay);
 			const auto sound = uwp_protected_park::audio_detail.read(consume);
 			const word edges = uwp_protected_park::audio_detail.recovery14(consume);
+			const word recovery = uwp_protected_park::audio_detail.recovery15(consume);
 			const auto receiver = uwp_queue_trace::receiver_peak.read(consume);
 			const auto errors = uwp_error_classes::errors.read(consume);
 			const auto network = uwp_error_classes::errors.evidence(consume);
@@ -236,6 +261,11 @@ namespace uwp_window_detail
 			extend(row, fields);
 			if (row[220] & extended) row[220] |= extra;
 			row[220] |= network;
+			if constexpr (std::tuple_size_v<Row> >= 307)
+			{
+				const bool tiles = !(row[288] & 3u) && (row[306] & uwp_rsx::tile_trace::active);
+				pack_activity(row, recovery, tiles ? uwp_rsx::scanout.tiles.detail15() : draw_reuse);
+			}
 			const bool idle_queries = !any(queries);
 			const bool sky_window = (row[220] & cubes) != 0;
 			const bool sky_extra = idle_queries && sky_window && (any(sky_detail) || any(cube_cache));

@@ -3011,7 +3011,7 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 			vertex_info.allocated_vertex_count, data, offset, vertex_info.volatile_window_offset);
 	};
 #ifdef RPCS3_UWP
-	m_uwp_arrays.write(dst->attrib_data, vertex_info.persistent_window_offset, fill);
+	m_uwp_arrays.write(dst->attrib_data, vertex_info.persistent_window_offset, vertex_info.allocated_vertex_count, fill);
 #else
 	fill(dst->attrib_data, vertex_info.persistent_window_offset);
 #endif

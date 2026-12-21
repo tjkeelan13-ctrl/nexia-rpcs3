@@ -60,6 +60,17 @@ namespace uwp_protected_park
 		std::atomic<word> wrapped{}, refund_us{};
 		std::atomic<word> event_covered{}, softened{};
 
+		std::atomic<word> steady_us{}, phrase_matches{};
+
+		word recovery15(bool consume)
+		{
+			const auto get = [consume](auto& value)
+			{
+				return consume ? value.exchange(0, std::memory_order_relaxed) : value.load(std::memory_order_relaxed);
+			};
+			return (std::min)(get(steady_us) / 10, 65535u) | ((std::min)(get(phrase_matches), 65535u) << 16);
+		}
+
 		word recovery14(bool consume)
 		{
 			const auto count = [consume](auto& value)

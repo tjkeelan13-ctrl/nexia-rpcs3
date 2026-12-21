@@ -1147,6 +1147,9 @@ void cell_audio_thread::operator()()
 	uwp_recovery::block_clock mixer_clock;
 	uwp_recovery::media_clock media;
 	uwp_recovery::event_gap events;
+	const bool lbp = uwp_lbp::supported(Emu.GetTitleID(), Emu.GetTitle());
+	uwp_recovery::steady_refill steady;
+	uwp_audio::phrase_probe phrases;
 	uwp_recovery::mixer_wake wake;
 	uwp_audio::mixer_edges edges;
 	uwp_recovery::polling_gap polling;
@@ -1181,7 +1184,14 @@ void cell_audio_thread::operator()()
 	{
 		if (!cfg.uwp_lbp_media) return;
 		const u32 missing = m_uwp_missing_mask & m_uwp_open_mask;
-		if (restarted) repeats.reset();
+		if (restarted)
+		{
+			repeats.reset();
+			phrases.reset();
+			steady = {};
+		}
+		if (lbp && phrases.observe(missing ? nullptr : audible_mix, AUDIO_BUFFER_SAMPLES, cfg.audio_channels, m_uwp_started_mask))
+			uwp_protected_park::audio_detail.phrase_matches.fetch_add(1, std::memory_order_relaxed);
 		repeats.observe(audible_mix, cfg.audio_buffer_length, missing ? 0 : m_uwp_started_mask, uwp_audio::totals);
 		if (m_uwp_polling) uwp_pacing::record(uwp_pacing::poll_blocks);
 		if (writers.held && writers.short_probe) uwp_pacing::record(uwp_pacing::short_holds);
@@ -1209,6 +1219,7 @@ void cell_audio_thread::operator()()
 		single.commit(port, missing != 0, sound != 0, m_uwp_ahead != 0, held != 0,
 			held && writers.adaptive_single, early, port && missing ? ringbuffer->get_enqueued_playtime() : 0,
 			{commit_time, cfg.audio_block_period, held && writers.repaying});
+		bool repaid = false;
 		if (starts || !polling_group(commit_time))
 			polling = {};
 		else
@@ -1218,6 +1229,7 @@ void cell_audio_thread::operator()()
 			// Only offset the media clock for a block actually borrowed
 			// from this stream. Fractional time and sample rate stay intact.
 			if (refund && media.due > refund) media.due -= refund;
+			repaid = refund != 0;
 		}
 		if (starts || !event_group(commit_time))
 		{
@@ -1229,7 +1241,7 @@ void cell_audio_thread::operator()()
 			const auto depth = ringbuffer->get_enqueued_playtime();
 			events.commit(m_uwp_started_mask, missing, sound, m_uwp_ahead,
 				pending || m_uwp_queue_pressure, m_uwp_near_wrap, depth,
-				cfg.audio_block_period, wake.recent_hazard(commit_time));
+				cfg.audio_block_period, wake.recent_hazard(commit_time), lbp ? cfg.desired_buffer_duration : 0);
 			if (events.covered) media.refill.defer(cfg.audio_block_period);
 		}
 		if (media.refill.deferred)
@@ -1242,6 +1254,23 @@ void cell_audio_thread::operator()()
 			const auto refund = media.refill.commit(ready, ringbuffer->get_enqueued_playtime(),
 				cfg.desired_buffer_duration, cfg.audio_block_period);
 			if (media.due > refund) media.due -= refund;
+			repaid = refund != 0;
+		}
+		if (lbp && !starts && (event_group(commit_time) || polling_group(commit_time)))
+		{
+			const bool driven = !m_uwp_polling;
+			auto& owed = driven ? media.refill.deferred : polling.credit;
+			const bool ready = !repaid && sound && !missing && !held && !m_uwp_queue_pressure &&
+				!m_uwp_near_wrap && commit_time <= media.due + cfg.audio_block_period / 12;
+			const auto refund = steady.commit(m_uwp_started_mask, driven, ready,
+				owed ? ringbuffer->get_enqueued_playtime() : 0,
+				driven ? cfg.desired_buffer_duration : (std::min<u64>)(cfg.desired_buffer_duration, polling.horizon),
+				cfg.audio_block_period, owed);
+			if (media.due > refund) media.due -= refund;
+		}
+		else
+		{
+			steady = {};
 		}
 		if (!starts && held && event_budget.until && writers.until == event_budget.until)
 			uwp_protected_park::audio_detail.limited((sound & held) != 0);
@@ -1388,6 +1417,8 @@ void cell_audio_thread::operator()()
 		if (emu_paused && cfg.uwp_lbp_media && !m_backend_failed && ringbuffer->get_operational_status())
 		{
 			repeats.reset();
+			phrases.reset();
+			steady = {};
 			uwp_pacing::update_audio(0, false);
 			ringbuffer->suspend_playback();
 			m_audio_should_restart = true;
@@ -1456,6 +1487,8 @@ void cell_audio_thread::operator()()
 					partial_write = {};
 					output_gate = {};
 					repeats.reset();
+					phrases.reset();
+					steady = {};
 					for (auto& history : m_uwp_history) history.reset();
 					previous_missing = 0;
 					restarted = 0;
@@ -1747,6 +1780,8 @@ void cell_audio_thread::operator()()
 				writer_timing.reset();
 				partial_write = {};
 				repeats.reset();
+				phrases.reset();
+				steady = {};
 				previous_missing = 0;
 				uwp_pacing::update_audio(0, false);
 				empty_run = quiet_run = partial_run = {};

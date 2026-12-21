@@ -12,6 +12,7 @@
 #ifdef RPCS3_UWP
 #include "Emu/Memory/vm.h"
 #include "uwp/app/uwp_cube_cache.h"
+#include "uwp/app/uwp_scanout.h"
 #include "uwp/app/uwp_input_writes.h"
 #include "uwp/app/uwp_rsx_inputs.h"
 #include "uwp/app/uwp_rsx_transfer.h"
@@ -2501,6 +2502,18 @@ namespace rsx
 						!uwp_cube_cache::same_faces(It->second.first, desc))
 					{
 						uwp_cube_cache::aliases.fetch_add(1, std::memory_order_relaxed);
+						continue;
+					}
+
+					// The same LBP3 address can be assembled from different live
+					// surfaces in one frame. Never dereference a cached source.
+					if (uwp_rsx::scanout.tiles.lbp3() &&
+						(desc.op == deferred_request_command::atlas_gather ||
+						 desc.op == deferred_request_command::blit_image_static ||
+						 desc.op == deferred_request_command::copy_image_static) &&
+						!uwp_cube_cache::same_faces(It->second.first, desc))
+					{
+						uwp_rsx::scanout.tiles.aliases.fetch_add(1, std::memory_order_relaxed);
 						continue;
 					}
 #endif

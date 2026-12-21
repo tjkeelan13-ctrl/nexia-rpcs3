@@ -370,6 +370,16 @@ Column 373 has four six-bit counts, lowest first, capped at 63. They count stabl
 
 With both low profile bits of column 288 clear, bit 5 in 306 marks the LBP3 tile trace. Bit 2 in 288 still reports whether tiling is enabled. Bits 0–4 in 306 indicate a 720-row encode, a 720-row decode, a partial tile, a pitch mismatch and an unsupported mipmapped decode. Column 315 counts recorded encodes and decodes since boot, low 16 bits first, capped at 65,535 each. Check these against the visible image and frame times. The counters alone cannot indicate that a rendering defect was corrected.
 
+#### Automatic timing detail in 1.4.0.15
+
+Read column 220 as unsigned. Bit 31 applies to the automatic layouts `0x415600` and `0x415800` under mask `0xfffe00`. When clear, keep the previous interpretation. When set, first save the new measurements from 234, 239 and 241. Then split each of 233, 235 and 240 into low and high 16-bit halves to reconstruct the original pairs (233, 234), (235, 239) and (240, 241). The writer leaves all six values intact and skips this extension if any original exceeds 65,535. Manual trial bins are unchanged.
+
+| Column | Interpretation with bit 31 set |
+| --- | --- |
+| 234 | Low 16 bits give mixer time restored by the slow refill in 10 µs units. High 16 bits count overlapping matches of changing eight-block phrases, allowing for gain changes. Each half saturates at 65,535. Intentional musical repetition can match too. No samples or signatures are transmitted. |
+| 239 and 241 with the LBP3 tile trace | When the low two bits of 288 are clear and bit 5 of 306 is set, 239 counts partial and full background loads for forced 2D atlas requests. Column 241 gives whole MiB of source reads avoided and rejected cached 2D candidates. Each pair is low half first, cumulative from launch, capped at 65,535 per half. More than one candidate can be rejected for a single request. |
+| 239 and 241 otherwise | Per-window counts of layout matches that relocated vertex buffers and draws that reused clean descriptor bindings, respectively. These are full 32-bit counters. Relocations are a subset of the matches in 373 when bit 27 is set. |
+
 ## Branches
 
 - `main` is the base for console-tested changes.
@@ -1422,3 +1432,11 @@ The 568-column row keeps its zero-based game code at 523. The following addition
 - **inFamous.** Repeated indexed draws can reuse an exact vertex array layout. The renderer still resolves live addresses and fetches current vertex and index data for each draw.
 - **Diagnostics.** Paired reports distinguish newly blocked PPU threads from recurring waits, record tile conversions and layout reuse, and identify audio recovery and reported HTTPS handshake errors. The network flags alone cannot establish why a game stopped producing frames.
 - **Console checks.** Keep the existing saves and caches. Check speech and music in LBP2, the bottom edge of the pod and the previously frozen transition in LBP3, and compare the same busy route in inFamous. Check for missing geometry and audio on the move.
+
+## Xbox beta 1.4.0.15
+
+- **LittleBigPlanet audio.** After a loading stall, groups of writers that supply one block at a time can gradually restore queued audio once they deliver two complete rings. The mixer only restores time already borrowed. A new counter helps distinguish repeating sound from gaps without muting repeated music.
+- **LittleBigPlanet 3 graphics.** Before reusing a temporary 2D texture, the renderer checks that the same surfaces cover the same areas. For eligible large textures it copies just the background pixels that remain visible. Complex layouts and tight upload space keep the full copy path. Resolution stays unchanged.
+- **Rendering speed.** Busy scenes such as inFamous can reuse vertex layouts when buffers move and skip redundant work when the graphics bindings are still current. Triangle uploads and restarted strips use shorter processing paths. The previous skybox fix remains in place.
+- **Diagnostics.** Automatic reports measure audio recovery, repeated phrases, texture traffic saved, rejected texture matches and renderer reuse. These counters help check which changes apply on the console.
+- **Console checks.** Keep your settings, saves and caches. Load the same LittleBigPlanet level twice and listen through both transitions. Check LBP3 for flickering or stale images and compare the same busy inFamous route with the sky visible.

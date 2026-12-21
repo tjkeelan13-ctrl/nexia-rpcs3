@@ -130,8 +130,54 @@ static void test_immediate_writes()
 	assert(prepare(10002)[0].data->offset == 123 && builds == 96);
 }
 
+static void test_clean_draw()
+{
+	struct table
+	{
+		bool m_device, m_any_descriptors_dirty;
+		struct handle
+		{
+			unsigned set;
+			unsigned value() const { return set; }
+		} m_descriptor_set;
+	};
+
+	// Compare against the original bind path for all combinations of
+	// missing, dirty and changed tables, recordings, layouts and pipelines.
+	using state = uwp_descriptors::bound_sets<unsigned, unsigned>;
+	state graphics, compute;
+	const std::array<unsigned, 2> bound{17, 23};
+	compute.update(4, bound);
+	for (unsigned previous = 0; previous <= 2; ++previous)
+	{
+		graphics.update(4, {bound.data(), previous});
+		for (unsigned flags = 0; flags < 2048; ++flags)
+		{
+			const bool open = !(flags & 1);
+			const unsigned pipeline = flags & 2 ? 10 : 9;
+			const unsigned layout = flags & 4 ? 5 : 4;
+			const std::array<unsigned, 2> next{
+				flags & 8 ? 0u : bound[0] + unsigned(!!(flags & 16)),
+				flags & 32 ? 0u : bound[1] + unsigned(!!(flags & 64))};
+			const table vertex{!(flags & 128), bool(flags & 256), {next[0]}};
+			const table fragment{!(flags & 512), bool(flags & 1024), {next[1]}};
+			auto reference = graphics;
+			const bool clean = vertex.m_device && fragment.m_device && next[0] && next[1] &&
+				!vertex.m_any_descriptors_dirty && !fragment.m_any_descriptors_dirty;
+			const bool expected = open && pipeline == 9 && clean && !reference.update(layout, next).count;
+			assert(graphics.keep_draw(open, 9u, pipeline, layout, vertex, fragment) == expected);
+		}
+	}
+	const table vertex{true, false, {17}}, fragment{true, false, {23}};
+	assert(!graphics.keep_draw(true, 0u, 0u, 4, vertex, fragment));
+	graphics = {}; // Dynamic offsets or a new command recording.
+	assert(!graphics.keep_draw(true, 9u, 9u, 4, vertex, fragment));
+	assert(compute.keep_draw(true, 9u, 9u, 4, vertex, fragment));
+}
+
 int main()
 {
+	test_clean_draw();
 	draw_inputs::test();
 	test_immediate_writes();
 	using namespace uwp_descriptors;

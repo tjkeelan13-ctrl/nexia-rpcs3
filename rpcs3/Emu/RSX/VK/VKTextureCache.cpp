@@ -7,7 +7,9 @@
 
 #include "util/asm.hpp"
 #ifdef RPCS3_UWP
+#include "VKGSRender.h"
 #include "Emu/Cell/timers.hpp"
+#include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_rsx_protection.h"
 #include "uwp/app/uwp_rsx_transfer.h"
 #include "uwp/app/uwp_diagnostics.h"
@@ -1090,9 +1092,104 @@ namespace vk
 		vk::get_resource_manager()->dispose(disposable);
 	}
 
+#ifdef RPCS3_UWP
+	// Stage only the uncovered pixels of a native-size, linear 2D atlas.
+	// All the regular transfer barriers and live-surface copies still run.
+	// Do not retain guest data or a pointer to it beyond this call.
+	template<class Desc>
+	static bool stage_atlas_background(vk::command_buffer& cmd, vk::image* dst, const Desc& desc,
+		const rsx::subresource_layout& part, vk::data_heap& upload)
+	{
+		if (desc.swizzled || desc.depth != 1 || desc.mipmaps != 1 || desc.bpp != 4 ||
+			g_cfg.video.resolution_scale_percent.get() != 100 ||
+			part.border || part.layer || part.level || part.depth != 1 ||
+			part.width_in_block != desc.width || part.height_in_block != desc.height ||
+			part.width_in_texel != desc.width || part.height_in_texel != desc.height ||
+			part.pitch_in_block != desc.pitch / 4 || dst->aspect() != VK_IMAGE_ASPECT_COLOR_BIT ||
+			dst->width() != desc.width || dst->height() != desc.height ||
+			dst->current_layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ||
+			vk::get_format_texel_width(dst->format()) != 4 || vk::is_renderpass_open(cmd)) return false;
+
+		// Match the scalar word size used by upload_texture_subresource.
+		bool pairs = false;
+		switch (desc.gcm_format)
+		{
+		case CELL_GCM_TEXTURE_A8R8G8B8:
+		case CELL_GCM_TEXTURE_D8R8G8B8:
+		case CELL_GCM_TEXTURE_X32_FLOAT:
+			break;
+		case CELL_GCM_TEXTURE_Y16_X16:
+		case CELL_GCM_TEXTURE_Y16_X16_FLOAT:
+			pairs = true;
+			break;
+		default:
+			return false;
+		}
+
+		const auto [source, length] = part.data.raw();
+		uwp_rsx::atlas_background plan;
+		if (!source || !length || length > UINT32_MAX || length - 1 > UINT32_MAX - desc.address ||
+			!plan.plan(desc.width, desc.height, desc.pitch, length, desc.sections_to_copy) ||
+			!upload.can_stage_atlas(plan.bytes)) return false;
+
+		// Only a guaranteed one-to-one copy can cover a gap. In particular
+		// reject feedback, typeless, multisample and rescaling operations.
+		for (const auto& s : desc.sections_to_copy)
+		{
+			if (!s.src || s.src == dst || s.level || s.dst_z || s.src_w != s.dst_w || s.src_h != s.dst_h ||
+				s.src->samples() != 1 || s.src->aspect() != dst->aspect() ||
+				s.src->format() != dst->format() || u32{s.src_x} + s.src_w > s.src->width() ||
+				u32{s.src_y} + s.src_h > s.src->height() ||
+				(s.xform != rsx::surface_transform::identity && s.xform != rsx::surface_transform::coordinate_transform))
+				return false;
+		}
+		if (!vm::check_addr(desc.address, vm::page_readable, static_cast<u32>(length))) return false;
+
+		const auto [offset, mapped] = upload.alloc_and_map<512, u8>(plan.bytes);
+		if (pairs) plan.stage<2>(mapped, static_cast<const u8*>(source), desc.pitch);
+		else plan.stage<4>(mapped, static_cast<const u8*>(source), desc.pitch);
+		upload.unmap();
+
+		std::array<VkBufferImageCopy, uwp_rsx::atlas_background::limit> regions{};
+		for (u32 i = 0; i < plan.count; ++i)
+		{
+			const auto& r = plan.gaps[i];
+			auto& copy = regions[i];
+			copy.bufferOffset = offset + r.offset;
+			copy.bufferRowLength = r.stride / 4;
+			copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+			copy.imageOffset = {static_cast<s32>(r.x), static_cast<s32>(r.y), 0};
+			copy.imageExtent = {r.w, r.h, 1};
+		}
+		vkCmdCopyBufferToImage(cmd, upload.heap->value, dst->value, dst->current_layout, plan.count, regions.data());
+		if (auto renderer = static_cast<VKGSRender*>(rsx::get_current_render_backend()))
+		{
+			if (uwp_pacing::active.load(std::memory_order_relaxed))
+				renderer->uwp_note_upload(cmd, plan.pixels_bytes, uwp_graphics::scheduler::upload_type::plain);
+			renderer->on_guest_texture_read(cmd);
+		}
+		uwp_rsx::scanout.tiles.saved_bytes.fetch_add(plan.saved, std::memory_order_relaxed);
+		return true;
+	}
+#endif
+
 	void texture_cache::initialize_subresource_from_memory(vk::command_buffer& cmd, vk::image* dst, const deferred_subresource& desc, rsx::texture_dimension_extended type) const
 	{
 		const auto subresources_layout = rsx::get_subresources_layout(desc, type);
+#ifdef RPCS3_UWP
+		auto& trace = uwp_rsx::scanout.tiles;
+		if (trace.lbp3() && desc.force_bg_load && desc.op == rsx::deferred_request_command::atlas_gather &&
+			type == rsx::texture_dimension_extended::texture_dimension_2d)
+		{
+			if (m_texture_upload_heap && subresources_layout.size() == 1 &&
+				stage_atlas_background(cmd, dst, desc, subresources_layout.front(), *m_texture_upload_heap))
+			{
+				trace.partial_loads.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+			trace.full_loads.fetch_add(1, std::memory_order_relaxed);
+		}
+#endif
 		const u16 layer_count = (type == rsx::texture_dimension_extended::texture_dimension_cubemap) ? 6 : 1;
 		vk::upload_image(cmd, dst, subresources_layout, desc.gcm_format, desc.swizzled, layer_count,
 			dst->aspect(), *vk::get_upload_heap(), desc.pitch, vk::upload_contents_inline);

@@ -267,6 +267,11 @@ namespace vk
 
 			void bind_uniform(const VkDescriptorImageInfoEx& image_descriptor, u32 set_id, u32 binding_point);
 #ifdef RPCS3_UWP
+			bool reuse_draw(const vk::command_buffer& cmd) const
+			{
+				return cmd.reuse_graphics_draw(m_pipeline, m_pipeline_layout,
+					m_sets[binding_set_index_vertex], m_sets[binding_set_index_fragment]);
+			}
 			void bind_draw_image(const auto& view, const auto& sampler, u32 set_id, u32 binding_point)
 			{
 				uwp_descriptors::bind_image<VkDescriptorImageInfoEx>(m_sets[set_id], binding_point, view, sampler);

@@ -245,7 +245,14 @@ namespace
 			*/
 			u32 min_index, max_index;
 #ifdef RPCS3_UWP
-			if (!ranges.empty())
+			// The native triangle path already knows its topology. Do not
+			// construct a callback and classify it again for every draw.
+			if (primitive == rsx::primitive_type::triangles && !input_assembly.restart_index_enabled &&
+				command.raw_index_buffer.size_bytes() == upload_size)
+			{
+				std::tie(min_index, max_index, index_count) = upload_native_indices(dst, command.raw_index_buffer, index_type);
+			}
+			else if (!ranges.empty())
 			{
 				const auto expand = [&]<typename T>()
 				{
@@ -365,7 +372,13 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 	}
 
 	//Do actual vertex upload
-	auto required = RSX(m_ctx)->draw_processor()->calculate_memory_requirements(m_vertex_layout, vertex_base, vertex_count);
+#ifdef RPCS3_UWP
+	const u32 regular = result.index_rebase ? m_uwp_arrays.prepare_ranges(m_vertex_layout.interleaved_blocks, vertex_base, vertex_count) : 0;
+	const auto required = regular ? std::pair<u32, u32>{regular, 0} :
+		RSX(m_ctx)->draw_processor()->calculate_memory_requirements(m_vertex_layout, vertex_base, vertex_count);
+#else
+	const auto required = RSX(m_ctx)->draw_processor()->calculate_memory_requirements(m_vertex_layout, vertex_base, vertex_count);
+#endif
 #ifdef RPCS3_UWP
 	// Both R8 views must be addressable before allocating or copying.
 	if (result.index_rebase && (required.first > m_texbuffer_view_size || required.second > m_texbuffer_view_size))

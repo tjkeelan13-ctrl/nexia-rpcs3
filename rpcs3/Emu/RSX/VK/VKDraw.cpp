@@ -1179,6 +1179,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
 				state.frequency_divider_operation_mask(), registers + NV4097_SET_VERTEX_DATA_ARRAY_FORMAT,
 				registers + NV4097_SET_VERTEX_DATA_ARRAY_OFFSET, m_vertex_layout.interleaved_blocks, analyse);
 			stats.layout_reuses += rebase;
+			stats.layout_relocations += m_uwp_arrays.relocated;
 		}
 		else
 #endif
@@ -1375,9 +1376,12 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	// Sample a small fraction of the draw stream for binding cost.
 	const bool sample_binding = (m_uwp_graphics.current.geometry_draws & 127u) == 0;
 	const auto bind_begin = sample_binding ? get_system_time() : 0;
-	uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 8, __LINE__ + 2);
+	uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::draw, 8, __LINE__ + 5);
+	if (m_program->reuse_draw(*m_current_command_buffer))
+		++m_uwp_graphics.current.clean_bind_reuses;
+	else
 #endif
-	m_program->bind(*m_current_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
+		m_program->bind(*m_current_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
 
 #ifdef RPCS3_UWP
 	if (sample_binding)

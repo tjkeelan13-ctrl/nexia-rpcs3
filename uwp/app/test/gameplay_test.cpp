@@ -13,6 +13,81 @@ int main()
 {
 	trophy_test();
 	{
+		using uwp_gameplay::row;
+		using totals = uwp_window_detail::totals;
+		row raw{};
+		constexpr unsigned fields[] = {233,234,235,239,240,241};
+		for (auto i : fields) raw[i] = 65535;
+		auto unchanged = raw;
+		totals::pack_activity(unchanged, 1, {1,2});
+		assert(unchanged == raw);
+		for (auto layout : {totals::tag, totals::timing_tag})
+		{
+			raw[220] = layout | (7u << 28);
+			for (auto i : fields)
+			{
+				auto overflow = raw;
+				overflow[i]++;
+				auto copy = overflow;
+				totals::pack_activity(copy, 1, {1,2});
+				assert(copy == overflow);
+			}
+			auto packed = raw;
+			totals::pack_activity(packed, 0, {});
+			assert(packed == raw);
+			totals::pack_activity(packed, 17, {19,21});
+			assert(packed[220] == (raw[220] | totals::activity_detail));
+			assert(packed[233] == UINT32_MAX && packed[235] == UINT32_MAX && packed[240] == UINT32_MAX);
+			assert(packed[234] == 17 && packed[239] == 19 && packed[241] == 21);
+			auto copy = packed;
+			totals::pack_activity(copy, 8, {9,10});
+			assert(copy == packed);
+		}
+		uwp_window_detail::discard_pending();
+		totals t{};
+		uwp_gameplay::counters c{};
+		c.rsx.graphics.layout_relocations = 70000;
+		c.rsx.graphics.clean_bind_reuses = UINT32_MAX;
+		t.add(c);
+		t.add(c);
+		auto& sound = uwp_protected_park::audio_detail;
+		sound.steady_us = 110;
+		sound.phrase_matches = 2;
+		row peek{}, done{};
+		for (auto r : {&peek, &done})
+		{
+			(*r)[233] = 5;
+			(*r)[234] = 6;
+			(*r)[235] = 7;
+			(*r)[239] = 8;
+			(*r)[240] = 9;
+			(*r)[241] = 10;
+			t.write(*r, {}, {}, r == &done);
+			assert((*r)[220] & totals::activity_detail);
+			assert((*r)[233] == (5u | 6u << 16) && (*r)[234] == (11u | 2u << 16));
+			assert((*r)[235] == (7u | 8u << 16) && (*r)[239] == 140000);
+			assert((*r)[240] == (9u | 10u << 16) && (*r)[241] == UINT32_MAX);
+		}
+		assert(!sound.recovery15(false));
+		auto& tiles = uwp_rsx::scanout.tiles;
+		tiles.begin(true);
+		tiles.partial_loads = 3;
+		tiles.full_loads = 11;
+		tiles.saved_bytes = 7u << 20;
+		tiles.aliases = 8;
+		for (unsigned profile = 0; profile < 4; ++profile)
+		{
+			row report{};
+			report[288] = profile;
+			report[306] = uwp_rsx::tile_trace::active;
+			t.write(report, {}, {});
+			assert(report[239] == (profile ? 140000u : (3u | 11u << 16)));
+			assert(report[241] == (profile ? UINT32_MAX : (7u | 8u << 16)));
+		}
+		tiles.begin(false);
+		uwp_window_detail::discard_pending();
+	}
+	{
 		namespace calls = uwp_stall_calls;
 		using uwp_gameplay::row;
 		using totals = uwp_window_detail::totals;

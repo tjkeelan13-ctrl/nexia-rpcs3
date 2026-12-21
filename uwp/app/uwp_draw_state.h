@@ -35,19 +35,66 @@ namespace uwp_draw
 		return matched && !programmable_blend && recording && recording == current;
 	}
 
-	// Reuse only the grouping of indexed vertex arrays. Offsets and formats
-	// include the memory selector, stride, type, size and frequency. The
-	// current base register and IO mapping are resolved again on every hit.
+	// Reuse only the grouping of indexed vertex arrays. Compare active
+	// formats (including stride and frequency) and address spaces. Every
+	// hit still resolves the base register and the current IO mapping.
 	class array_layout
 	{
 		using word = std::uint32_t;
 		std::array<word, 16> formats{}, offsets{};
 		std::array<std::int32_t, 32> attributes{};
-		word mask{}, dividers{};
-		bool can_pack{}, packed{};
+		std::array<std::uint16_t, 16> preceding_stride{};
+		word mask{}, dividers{}, stride_sum{}, packed_count{};
+		bool independent{}, can_pack{}, packed{}, multiple{}, reused{};
+
+		template<typename Blocks>
+		bool relocate(const word* format, const word* offset, const Blocks& blocks)
+		{
+			// Moving all locations of a stream by the same signed amount
+			// preserves their ordering, distances and minimum. Only streams
+			// of equal stride might merge. Require a common move or prove
+			// separation. Differences of 31-bit positions are unique in
+			// unsigned arithmetic even when a stream moves backwards.
+			const auto leader = std::countr_zero(mask);
+			const word common = offset[leader] - offsets[leader];
+			for (const auto* block : blocks)
+			{
+				const auto first = block->locations.front().index;
+				const word delta = offset[first] - offsets[first];
+				if (!independent && delta != common)
+				{
+					// Two equal-stride streams remain separate if even
+					// their widest possible spans cannot touch. A block
+					// can extend by at most one stride per added input.
+					if (blocks.size() != 2) return false;
+					const auto* a = blocks[0];
+					const word x = a->base_offset + common;
+					const word y = block->base_offset + delta;
+					const auto* lower = x < y ? a : block;
+					if ((x < y ? y - x : x - y) <= lower->locations.size() * lower->attribute_stride)
+						return false;
+				}
+				for (const auto& attr : block->locations)
+				{
+					const auto i = attr.index;
+					if (formats[i] != format[i] || ((offsets[i] ^ offset[i]) >> 31) ||
+						offset[i] - offsets[i] != delta) return false;
+				}
+			}
+			for (auto* block : blocks)
+			{
+				const auto first = block->locations.front().index;
+				const word shift = offset[first] - offsets[first];
+				relocated |= shift != 0;
+				block->base_offset += shift;
+			}
+			std::memcpy(offsets.data(), offset, sizeof(offsets));
+			std::memcpy(formats.data(), format, sizeof(formats));
+			return true;
+		}
 
 	public:
-		bool enabled{};
+		bool enabled{}, relocated{};
 
 		void invalidate() { mask = 0; }
 
@@ -55,40 +102,74 @@ namespace uwp_draw
 		bool prepare(word inputs, word referenced, word modulo, const word* format, const word* offset,
 			const Blocks& blocks, Analyse analyse)
 		{
-			if (mask && mask == referenced && (inputs & mask) == mask && dividers == modulo &&
-				!std::memcmp(formats.data(), format, sizeof(formats)) &&
-				!std::memcmp(offsets.data(), offset, sizeof(offsets)))
-				return true;
+			relocated = false;
+			if (mask && mask == referenced && (inputs & mask) == mask && dividers == modulo)
+			{
+				reused = (!std::memcmp(formats.data(), format, sizeof(formats)) &&
+					!std::memcmp(offsets.data(), offset, sizeof(offsets))) || relocate(format, offset, blocks);
+				if (reused) return true;
+			}
 
 			invalidate();
 			analyse();
-			// Disabled arrays can fall back to live register inputs, which
-			// are independent of the two register files compared above.
+			// A disabled input can fall back to a live register, which
+			// is independent of the two register files compared above.
 			if (!referenced || (inputs & referenced) != referenced || blocks.empty()) return false;
 			word persistent = 0;
-			can_pack = blocks.size() == 1;
+			can_pack = independent = true;
+			multiple = blocks.size() > 1;
+			stride_sum = 0;
+			std::array<std::uint64_t, 4> seen{};
 			for (const auto* block : blocks)
-			for (const auto& attr : block->locations)
 			{
-				persistent |= 1u << attr.index;
-				if (attr.frequency > 1) can_pack = false;
+				if (block->locations.empty()) return false;
+				if (block->single_vertex || !block->attribute_stride) can_pack = false;
+				if (multiple)
+				{
+					auto& bin = seen[block->attribute_stride >> 6];
+					const auto bit = std::uint64_t{1} << (block->attribute_stride & 63);
+					if (bin & bit) independent = false;
+					bin |= bit;
+				}
+				for (const auto& attr : block->locations)
+				{
+					persistent |= 1u << attr.index;
+					if (attr.frequency > 1) can_pack = false;
+					if (multiple) preceding_stride[attr.index] = static_cast<std::uint16_t>(stride_sum);
+				}
+				stride_sum += block->attribute_stride;
 			}
 			if (persistent != referenced) return false;
 			std::memcpy(formats.data(), format, sizeof(formats));
 			std::memcpy(offsets.data(), offset, sizeof(offsets));
 			mask = referenced;
 			dividers = modulo;
-			packed = false;
+			packed = reused = false;
 			return false;
 		}
 
-		// For one persistent stream without division or modulo the only
-		// varying attribute field is its current ring window offset. Let
-		// the original RSX encoder build the template in ordinary RAM.
-		template<typename Fill>
-		void write(std::int32_t* dst, word base, Fill fill)
+		// Every ordinary persistent stream uses exactly the rebased index
+		// range. Populate the same per-draw ranges the uploader consumes.
+		// The existing span check limits count to 2^20 and strides to 8 bits.
+		template<typename Blocks>
+		word prepare_ranges(const Blocks& blocks, word first, word count) const
 		{
-			if (!mask || !can_pack)
+			if (!mask || !can_pack) return 0;
+			for (auto* block : blocks) block->vertex_range = {first, count};
+			return stride_sum * count;
+		}
+
+		// Retain the RSX encoder's flags. For several regular streams each
+		// attribute moves by the preceding streams' total stride times the
+		// change in vertex count. Keep the original encoder for large
+		// streams where a base-zero offset could overlap the flag bits.
+		template<typename Fill>
+		void write(std::int32_t* dst, word base, word count, Fill fill)
+		{
+			constexpr word low = (1u << 29) - 1;
+			// The first draw can write directly into the mapped layout.
+			// Build a template only if this layout is actually reused.
+			if (!mask || !can_pack || !reused || (multiple && std::uint64_t{stride_sum} * count > low - 4096u))
 			{
 				fill(dst, base);
 				return;
@@ -96,17 +177,18 @@ namespace uwp_draw
 			if (!packed)
 			{
 				fill(attributes.data(), 0);
+				packed_count = count;
 				packed = true;
 			}
+			const word change = multiple ? count - packed_count : 0;
 			for (word refs = mask; refs; refs &= refs - 1)
 			{
-				const auto i = 2 * std::countr_zero(refs);
-				// Low 29 bits hold the local byte offset. Reapply flags
-				// with OR after addition, just like fill_vertex_layout_state.
-				constexpr word low = (1u << 29) - 1;
+				const auto attr = std::countr_zero(refs);
+				const auto i = 2 * attr;
 				const word position = attributes[i + 1];
+				const word offset = (position & low) + base + change * preceding_stride[attr];
 				dst[i] = attributes[i];
-				dst[i + 1] = static_cast<std::int32_t>((position & ~low) | ((position & low) + base));
+				dst[i + 1] = static_cast<std::int32_t>((position & ~low) | offset);
 			}
 		}
 	};
@@ -221,38 +303,42 @@ namespace uwp_draw
 		{
 			if (range.first > size || range.count > size - range.first) return {};
 			const auto start = result.written;
-			unsigned run = 0;
-			T first{}, second{}, last{};
-			for (std::uint32_t i = 0; i < range.count; ++i)
+			T last{};
+			std::uint32_t i = 0;
+			// Validate the first triangle before emitting a bridge. The
+			// interior of a long strip then needs no per-index run state.
+			while (i < range.count)
 			{
-				const T index = read(range.first + i);
-				if (index == marker)
+				const T first = read(range.first + i++);
+				if (first == marker) { ++cuts; continue; }
+				if (i == range.count) break;
+				const T second = read(range.first + i++);
+				if (second == marker) { ++cuts; continue; }
+				if (i == range.count) break;
+				const T third = read(range.first + i++);
+				if (third == marker) { ++cuts; continue; }
+
+				const auto prior = result.written - start;
+				const auto bridge = prior ? 2u + (prior & 1u) : 0u;
+				if (dst.size() - result.written < bridge + 3) return {};
+				if (prior)
 				{
-					++cuts;
-					run = 0;
-					continue;
+					dst[result.written++] = last;
+					if (prior & 1u) dst[result.written++] = last;
+					dst[result.written++] = first;
 				}
-				// Discard incomplete runs without changing vertex bounds.
-				if (!run) { first = index; ++run; continue; }
-				if (run == 1) { second = index; ++run; continue; }
-				if (run == 2)
+				emit(first);
+				emit(second);
+				emit(third);
+				last = third;
+				while (i < range.count)
 				{
-					const auto prior = result.written - start;
-					const auto bridge = prior ? 2u + (prior & 1u) : 0u;
-					if (dst.size() - result.written < bridge + 3) return {};
-					if (prior)
-					{
-						dst[result.written++] = last;
-						if (prior & 1u) dst[result.written++] = last;
-						dst[result.written++] = first;
-					}
-					emit(first);
-					emit(second);
-					++run;
+					const T index = read(range.first + i++);
+					if (index == marker) { ++cuts; break; }
+					if (result.written == dst.size()) return {};
+					emit(index);
+					last = index;
 				}
-				else if (result.written == dst.size()) return {};
-				emit(index);
-				last = index;
 			}
 			if (counts) counts->push_back(result.written - start);
 		}

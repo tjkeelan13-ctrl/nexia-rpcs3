@@ -108,6 +108,17 @@ namespace vk
 		u64 uwp_recording_id = 0;
 		mutable bool uwp_pipeline_reused{};
 		mutable u32 uwp_changed_sets{};
+
+		bool reuse_graphics_draw(VkPipeline pipeline, VkPipelineLayout layout,
+			const auto& vertex, const auto& fragment) const
+		{
+			constexpr auto graphics = VK_PIPELINE_BIND_POINT_GRAPHICS;
+			if (!m_bound_descriptor_sets[graphics].keep_draw(is_open, m_bound_pipelines[graphics],
+				pipeline, layout, vertex, fragment)) return false;
+			uwp_pipeline_reused = true;
+			uwp_changed_sets = 0;
+			return true;
+		}
 #endif
 
 	public:

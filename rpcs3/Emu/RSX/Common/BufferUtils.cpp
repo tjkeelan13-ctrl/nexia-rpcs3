@@ -977,6 +977,23 @@ namespace
 	}
 }
 
+#ifdef RPCS3_UWP
+std::tuple<u32, u32, u32> upload_native_indices(std::span<std::byte> dst,
+	std::span<const std::byte> src, rsx::index_array_type type)
+{
+	if (src.empty() || src.size() > dst.size()) return {UINT32_MAX, 0u, 0u};
+	switch (type)
+	{
+	case rsx::index_array_type::u16:
+		return untouched_impl::upload_untouched<u16>(utils::bless<const be_t<u16>>(src), utils::bless<u16>(dst));
+	case rsx::index_array_type::u32:
+		return untouched_impl::upload_untouched<u32>(utils::bless<const be_t<u32>>(src), utils::bless<u32>(dst));
+	default:
+		fmt::throw_exception("Unreachable");
+	}
+}
+#endif
+
 std::tuple<u32, u32, u32> write_index_array_data_to_buffer(std::span<std::byte> dst_ptr,
 	std::span<const std::byte> src_ptr,
 	rsx::index_array_type type, rsx::primitive_type draw_mode, bool restart_index_enabled, u32 restart_index,

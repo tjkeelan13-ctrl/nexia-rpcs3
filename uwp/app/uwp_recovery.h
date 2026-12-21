@@ -342,10 +342,53 @@ namespace uwp_recovery
 		}
 	};
 
+	// Some LBP writers supply one slot per notification. Even when
+	// every current slot is complete they may never have *all* next
+	// slots ready. An unpaid gap would otherwise leave the output
+	// shallow and disable protection for the next load indefinitely.
+	struct steady_refill
+	{
+		unsigned consecutive{}, mask{};
+		bool event{};
+
+		us commit(unsigned active, bool driven, bool ready, us queued, us ceiling, us tick, us& owed)
+		{
+			if (event != driven || mask != active)
+			{
+				mask = active;
+				event = driven;
+				consecutive = 0;
+			}
+			if (!active || !(active & (active - 1)) || !ready || !owed || !tick || ceiling <= tick)
+			{
+				consecutive = 0;
+				return 0;
+			}
+			// Match the MIX refill's pre-commit limit. Polling's
+			// horizon already refers to pre-commit depth. Once back at
+			// the limit, retire any residual credit from callback phase.
+			const auto target = driven ? ceiling - tick : ceiling;
+			if (queued >= target)
+			{
+				owed = 0;
+				consecutive = 0;
+				return 0;
+			}
+			// Train on two complete rings. Restore only time already
+			// borrowed, at most 1/96 of a period per actual commit.
+			consecutive = (std::min)(consecutive + 1, 16u);
+			if (consecutive < 16) return 0;
+			const us step = (std::min)({owed, tick / 96, target - queued});
+			owed -= step;
+			uwp_protected_park::audio_detail.steady_us.fetch_add(static_cast<std::uint32_t>(step), std::memory_order_relaxed);
+			return step;
+		}
+	};
+
 	// A stalled MIX consumer can miss an entire ring before its writes
 	// become visible again. Keep issuing every event. Cover only the
 	// leading part of a confirmed whole-group stall with queued PCM.
-	// No further borrowing until the measured pre-gap depth returns.
+	// No further borrowing before reaching the rearm depth below.
 	struct event_gap
 	{
 		unsigned ports{}, stable{}, span{};
@@ -353,7 +396,7 @@ namespace uwp_recovery
 		bool covered{};
 
 		void commit(unsigned active, unsigned missing, unsigned sound, unsigned ahead,
-			bool blocked, bool wrapping, us depth, us tick, us hazard)
+			bool blocked, bool wrapping, us depth, us tick, us hazard, us base = 0)
 		{
 			if (active != ports) { *this = {}; ports = active; }
 			covered = false;
@@ -362,7 +405,10 @@ namespace uwp_recovery
 			if (missing == active && !sound && (span || open) && span < 4 &&
 				depth >= std::max(40'000 + tick, 26'000 + hazard) + tick)
 			{
-				if (!span) restore = depth;
+				// A depth sampled just before a callback can exceed the
+				// refill ceiling. Cap the rearm point to the configured
+				// pre-commit target instead of waiting for an overshoot.
+				if (!span) restore = base > tick ? (std::min)(depth, base - tick) : depth;
 				++span;
 				covered = true;
 				stable = 0;
@@ -486,9 +532,9 @@ namespace uwp_recovery
 
 		// Called exactly once per commit, after reading or rechecking the
 		// guest samples. A supplied zero, partial mix, changed set of
-		// writers or movie cannot open or continue a bridge. Refill only
-		// from fully supplied audio with complete lookahead, at most 1/12
-		// of a period at a time and never more than was borrowed.
+		// writers or movie cannot open or continue a bridge. Fast refill
+		// requires complete lookahead, at most 1/12 of a period at a
+		// time. LBP's slower fallback shares this same credit.
 		us commit(unsigned active, unsigned missing, unsigned sound, unsigned ahead,
 			bool pressure, us queued, us tick, bool wrapping = false)
 		{

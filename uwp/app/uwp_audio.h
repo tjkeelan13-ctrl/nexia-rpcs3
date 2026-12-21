@@ -386,6 +386,55 @@ namespace uwp_audio
 		}
 	};
 
+	// Loading audio can return with a gain change after a whole-ring
+	// gap. Keep only local slope directions from the front channels.
+	// Eight distinct, consecutive blocks must match. This is diagnostic
+	// only. Never suppress PCM based on a match, including music loops.
+	struct phrase_probe
+	{
+		static constexpr u32_t span = 8, limit = 1500, capacity = span + limit;
+		std::array<std::uint16_t, capacity> keys{};
+		std::array<u32_t, 512> last{};
+		u32_t cursor{}, ports{};
+
+		void reset()
+		{
+			if (cursor) last.fill(0);
+			cursor = ports = 0;
+		}
+
+		bool observe(const float* pcm, u32_t frames, u32_t channels, u32_t active)
+		{
+			if (cursor == UINT32_MAX || ports != active) reset();
+			ports = active;
+			u32_t key = 0;
+			if (pcm && active && frames == 256 && channels >= 2 && channels <= 8)
+			{
+				for (unsigned i = 0; i < 256; i += 16)
+				{
+					const auto* a = pcm + i * channels;
+					const auto* b = a + 8 * channels;
+					key = (key << 1) | u32_t{a[0] + a[1] > b[0] + b[1]};
+				}
+			}
+			if (key == 65535u) key = 0;
+			keys[cursor++ % capacity] = static_cast<std::uint16_t>(key);
+			if (!key) return false;
+			auto& index = last[(key ^ (key >> 9)) & 511u];
+			const u32_t prior = index;
+			index = cursor;
+			if (prior < span || cursor - prior < span || cursor - prior > limit) return false;
+			for (unsigned i = 1; i <= span; ++i)
+			{
+				const auto value = keys[(cursor - i) % capacity];
+				if (!value || value != keys[(prior - i) % capacity]) return false;
+				for (unsigned j = 1; j < i; ++j)
+					if (value == keys[(cursor - j) % capacity]) return false;
+			}
+			return true;
+		}
+	};
+
 	// One changing voice may loop under unrelated music. Sample a few
 	// already scaled front channels on the mixing thread, before summing.
 	// No PCM, signatures, channel indices or guest identifiers leave it.

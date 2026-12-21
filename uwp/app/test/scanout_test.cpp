@@ -2,9 +2,102 @@
 
 #include <cassert>
 #include <limits>
+#include <vector>
+
+struct overlay
+{
+	unsigned dst_x, dst_y, dst_w, dst_h;
+};
+
+static void check_atlas(unsigned w, unsigned h, unsigned pitch, const std::vector<overlay>& sections)
+{
+	using byte = std::uint8_t;
+	uwp_rsx::atlas_background plan;
+	const unsigned length = (h - 1) * pitch + w * 4;
+	assert(!plan.plan(w, h, pitch, length - 1, sections));
+	assert(plan.plan(w, h, pitch, length, sections));
+	std::vector<byte> guest(length), staged(plan.bytes), covered(w * h);
+	for (const auto& s : sections)
+		for (unsigned y = s.dst_y; y < s.dst_y + s.dst_h; ++y)
+			for (unsigned x = s.dst_x; x < s.dst_x + s.dst_w; ++x)
+				covered[y * w + x] = 1;
+	unsigned saved = 0;
+	for (auto c : covered) saved += c * 4;
+	assert(saved == plan.saved && plan.pixels_bytes + saved == w * h * 4);
+
+	// A later frame can have entirely new guest data at the same address.
+	for (unsigned frame = 1; frame <= 2; ++frame)
+	for (unsigned unit : {2u, 4u})
+	{
+		for (unsigned i = 0; i < length; ++i) guest[i] = static_cast<byte>(i * 73 + (i >> 9) + 57 * frame);
+		if (unit == 2) plan.stage<2>(staged.data(), guest.data(), pitch);
+		else plan.stage<4>(staged.data(), guest.data(), pitch);
+		auto written = covered;
+		unsigned previous = 0;
+		for (unsigned i = 0; i < plan.count; ++i)
+		{
+			const auto& r = plan.gaps[i];
+			assert(r.offset >= previous && !(r.offset & 511u) && !(r.stride & 255u));
+			assert(r.w && r.h && r.w * 4 <= r.stride && r.x + r.w <= w && r.y + r.h <= h);
+			previous = r.offset + r.stride * r.h;
+			assert(previous <= plan.bytes);
+			for (unsigned y = 0; y < r.h; ++y)
+			for (unsigned x = 0; x < r.w; ++x)
+			{
+				auto& c = written[(r.y + y) * w + r.x + x];
+				assert(!c);
+				c = 1;
+				for (unsigned b = 0; b < 4; ++b)
+					assert(staged[r.offset + y * r.stride + x * 4 + b] ==
+						guest[(r.y + y) * pitch + (r.x + x) * 4 + (b ^ (unit - 1))]);
+			}
+		}
+		for (auto c : written) assert(c == 1);
+	}
+}
+
+static void test_atlas()
+{
+	check_atlas(1280, 720, 5120, {{0, 0, 1280, 576}});
+	check_atlas(1280, 720, 5376, {{19, 67, 1121, 585}, {0, 0, 700, 81}, {33, 170, 200, 240}});
+	check_atlas(1280, 720, 5120, {{320, 0, 960, 720}, {320, 0, 960, 720}});
+	for (unsigned edge = 0; edge < 32; ++edge)
+		check_atlas(287, 261, 1172, {{edge, edge, 236, 219}});
+
+	uwp_rsx::atlas_background plan;
+	const auto rejected = [&](const std::vector<overlay>& list)
+	{
+		return !plan.plan(1280, 720, 5120, 5120 * 720, list);
+	};
+	assert(rejected({}) && rejected({{0, 0, 1280, 0}}));
+	assert(rejected({{0, 0, 1281, 300}}) && rejected({{0, 0, UINT32_MAX, 300}}));
+	assert(rejected({{0, 0, 1280, 4}}) && rejected({{0, 0, 1280, 720}}));
+	assert(rejected(std::vector<overlay>(13, {0, 0, 1280, 400})));
+	std::vector<overlay> fragmented;
+	for (unsigned i = 0; i < 12; ++i) fragmented.push_back({1 + 100 * i, 1, 80, 700});
+	assert(rejected(fragmented));
+	const std::vector<overlay> stripe{{0, 0, 1280, 360}};
+	assert(!plan.plan(1280, 720, 5116, UINT32_MAX, stripe));
+	assert(!plan.plan(1280, 720, 5121, UINT32_MAX, stripe));
+	assert(!plan.plan(4096, 4096, 16384, UINT32_MAX, std::vector<overlay>{{0, 0, 4096, 2048}}));
+
+	uwp_rsx::tile_trace trace;
+	trace.begin(true);
+	trace.partial_loads = 3;
+	trace.full_loads = 2;
+	trace.aliases = 5;
+	trace.saved_bytes = (7ull << 20) - 1;
+	assert(trace.lbp3() && trace.detail15()[0] == 0x20003 && trace.detail15()[1] == 0x50006);
+	trace.saved_bytes = UINT64_MAX;
+	trace.partial_loads = trace.full_loads = trace.aliases = UINT32_MAX;
+	assert(trace.detail15()[0] == UINT32_MAX && trace.detail15()[1] == UINT32_MAX);
+	trace.begin(false);
+	assert(!trace.lbp3() && !trace.detail15()[0] && !trace.detail15()[1]);
+}
 
 int main()
 {
+	test_atlas();
 	using stats = uwp_rsx::scanout_stats;
 	static_assert(stats::tiled_default("BCUS98372"));
 	static_assert(!stats::tiled_default("BCUS98148") && !stats::tiled_default(""));

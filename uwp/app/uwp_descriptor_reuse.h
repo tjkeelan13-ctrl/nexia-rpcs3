@@ -116,6 +116,21 @@ namespace uwp_descriptors
 	public:
 		struct range { unsigned first{}, count{}; };
 
+		// This is the exact no-command case of bind_pipeline followed
+		// by update() for two graphics sets. Never infer clean bindings
+		// from program identity. A commit can replace the command buffer,
+		// so even one dirty table must take the full bind path.
+		template<typename Pipeline, typename Table>
+		bool keep_draw(bool open, Pipeline bound, Pipeline requested, Layout next,
+			const Table& vertex, const Table& fragment) const
+		{
+			if (!open || !requested || requested != bound || size != 2 || layout != next) return false;
+			if (vertex.m_any_descriptors_dirty || fragment.m_any_descriptors_dirty ||
+				!vertex.m_device || !fragment.m_device) return false;
+			return last[0] && last[1] && last[0] == vertex.m_descriptor_set.value() &&
+				last[1] == fragment.m_descriptor_set.value();
+		}
+
 		range update(Layout next, std::span<const Handle> sets)
 		{
 			const auto n = static_cast<unsigned>(sets.size());
