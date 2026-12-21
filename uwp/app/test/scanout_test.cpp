@@ -72,7 +72,7 @@ static void test_linear_uploads()
 		unsigned width_in_texel, height_in_texel, width_in_block, height_in_block, pitch_in_block;
 		unsigned depth = 1, level{}, layer{}, border{};
 	};
-	struct command { const void* src; unsigned length; };
+	struct command { const void* src; unsigned length; const void* dst{}; };
 	struct options
 	{
 		int element_size, block_length;
@@ -123,10 +123,44 @@ static void test_linear_uploads()
 				case 15: copy.deferred_cmds.push_back({input.data(), size}); break;
 				}
 				assert(!plan::linear(src, copy, pitch, size));
+				assert(!plan::compact_pitch(src, copy, pitch, size, 4));
 			}
 			assert(!plan::linear(source, request, pitch, size - 1));
 			assert(!plan::linear(source, request, pitch - 1, size));
 		}
+	}
+
+	// The guest stride can be either wider or narrower than the
+	// destination alignment. Validate every live channel and padding byte.
+	for (unsigned texel : {2u, 4u, 8u, 16u})
+	for (unsigned unit : {2u, 4u})
+	for (unsigned padding : {0u, 1104u})
+	{
+		if (unit > texel) continue;
+		const unsigned row = 2032, columns = row / texel, rows = 288;
+		const unsigned pitch = row + padding, bytes = pitch * rows;
+		std::vector<u8> input(bytes), output(2048 * rows, 0x55);
+		for (unsigned i = 0; i < bytes; ++i) input[i] = static_cast<u8>(i * 37 + (i >> 11));
+		const image src{{input.data(), bytes}, columns, rows, columns, rows, pitch / texel};
+		options copy{static_cast<int>(unit), static_cast<int>(texel / unit), true, false, true, {{input.data(), bytes}}};
+		const auto stride = plan::compact_pitch(src, copy, pitch, bytes, texel);
+		assert(stride == 2048);
+		plan current;
+		current.count = 1;
+		current.gaps[0] = {0, 0, row / 4, rows, 0, stride};
+		if (unit == 2) current.stage<2>(output.data(), input.data(), pitch);
+		else current.stage<4>(output.data(), input.data(), pitch);
+		for (unsigned y = 0; y < rows; ++y)
+		for (unsigned x = 0; x < stride; ++x)
+			assert(output[y * stride + x] == (x < row ? input[y * pitch + (x ^ (unit - 1))] : 0x55));
+		assert(!plan::compact_pitch(src, copy, pitch, bytes, 0));
+		assert(!plan::compact_pitch(src, copy, pitch, bytes - 1, texel));
+		auto altered = src;
+		--altered.width_in_texel;
+		--altered.width_in_block;
+		if (texel == 2) assert(!plan::compact_pitch(altered, copy, pitch, bytes, texel));
+		copy.deferred_cmds.front().dst = input.data();
+		assert(!plan::compact_pitch(src, copy, pitch, bytes, texel));
 	}
 
 	uwp_rsx::tile_trace trace;
@@ -235,7 +269,19 @@ static void test_temporary_views()
 	trace.recycled = trace.allocated = UINT32_MAX;
 	trace.provision_us = trace.refresh_us = UINT64_MAX;
 	assert(trace.detail17()[0] == UINT32_MAX && trace.detail17()[1] == UINT32_MAX);
+	trace.lookup_us = 1999;
+	trace.lock_us = 3499;
+	trace.background_us = 5000;
+	trace.sections_us = 7020;
+	trace.misses = 76543;
+	trace.backgrounds = 27;
+	trace.compact_loads = 413;
+	trace.compact_bytes = (12u << 20) + 321;
+	const auto detail = trace.detail18();
+	assert(detail[0] == (1u | 3u << 16) && detail[1] == (5u | 7u << 16));
+	assert(detail[2] == (65535u | 27u << 16) && detail[3] == (413u | 12u << 16));
 	trace.begin(false);
+	for (auto word : trace.detail18()) assert(!word);
 	assert(!trace.detail17()[0] && !trace.detail17()[1]);
 }
 

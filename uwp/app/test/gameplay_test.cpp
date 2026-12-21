@@ -15,6 +15,78 @@ int main()
 	{
 		using totals = uwp_window_detail::totals;
 		using uwp_gameplay::row;
+		totals::readings sample{};
+		for (unsigned j = 0; j < sample.size(); ++j) sample[j] = UINT32_MAX - j;
+		for (auto base : {totals::tag, totals::timing_tag})
+		{
+			row raw{};
+			raw[220] = base | totals::activity_detail | totals::extra_flags | totals::stream_detail | 511u;
+			for (auto i : totals::pairs18)
+			{
+				raw[i] = 65535;
+				raw[i + 1] = i;
+			}
+			for (auto i : totals::pairs18)
+			{
+				for (auto column : {i, i + 1})
+				{
+					auto overflow = raw;
+					overflow[column] = 65536;
+					auto copy = overflow;
+					totals::pack18(copy, 1, sample);
+					assert(copy == overflow);
+				}
+			}
+			for (unsigned type : {1, 2, 3})
+			{
+				auto packed = raw;
+				totals::pack18(packed, type, {});
+				assert(packed == raw);
+				totals::pack18(packed, type, sample);
+				const auto once = packed;
+				totals::pack18(packed, 1, sample);
+				assert(once == packed && ((packed[220] & totals::type18) >> 20) == type);
+				for (unsigned j = 0; j < sample.size(); ++j)
+				{
+					const auto i = totals::pairs18[j];
+					assert(packed[i+1] == sample[j]);
+					packed[i+1] = packed[i] >> 16;
+					packed[i] &= 65535u;
+				}
+				packed[220] &= ~totals::flags18;
+				assert(packed == raw);
+			}
+		}
+		namespace ch = uwp_error_classes;
+		ch::counts labels;
+		for (unsigned j = 0; j < 270; ++j) labels.record("sys_fs", "failed with CELL_ENOENT");
+		labels.record("cellFs", "CELL_ENOSPC");
+		labels.record("RSX", "pipeline");
+		labels.record("VK", "VK_ERROR_OUT_OF_DEVICE_MEMORY");
+		labels.record("RSX", "texture");
+		labels.record("HLE");
+		labels.record("FS");
+		labels.record("abc");
+		const auto fields = labels.detail18(false);
+		assert(fields == labels.detail18(true) && !totals::any(labels.detail18(false)));
+		assert(fields[0] == 270u << 8 && fields[1] == 0x100ff && fields[2] == 0x010101);
+		assert(fields[3] == 0x1000000 && fields[4] == 0x1000001);
+		uwp_manual_save::observe(uwp_manual_save::slot_event::auto_commit);
+		totals t{};
+		uwp_gameplay::counters c{};
+		c.rsx.graphics.packed18 = 123456;
+		c.rsx.graphics.fast18 = 234567;
+		t.add(c);
+		row snap{}, sent{};
+		snap[523] = sent[523] = 4;
+		t.write(snap, {}, {});
+		t.write(sent, {}, {}, true);
+		assert(sent == snap && (sent[220] & totals::detail18) && sent[123] == 1);
+		assert(sent[127] == 64 && sent[171] == 123456 && sent[173] == 234567 && !uwp_manual_save::slots18(false));
+	}
+	{
+		using totals = uwp_window_detail::totals;
+		using uwp_gameplay::row;
 		for (auto layout : {totals::tag, totals::timing_tag})
 		{
 			row raw{};
@@ -334,7 +406,8 @@ int main()
 		row peek{}, end{}, next{};
 		t.write(peek, {}, {});
 		t.write(end, {}, {}, true);
-		assert(peek == end && end[220] == (totals::timing_tag | totals::extended));
+		assert(peek == end && end[220] == (totals::timing_tag | totals::extended | totals::flags18));
+		assert(end[121] == (17u | 1u << 16));
 		assert(end[365] == 38 && end[366] == ((38u << 16) | (113u << 4) | 1u));
 		assert(end[236] == 9900 && (end[238] & 128) && end[367] == ((17u << 16) | 4));
 		assert(end[368] == ((100u << 14) | 1u));
@@ -621,12 +694,12 @@ int main()
 		t.source = {3, 4, 6, 9};
 		uwp_gameplay::row row{};
 		t.write(row, {}, {});
-		assert(row[220] == (t.tag | t.channels) && row[198] == 0x40003 && row[199] == 0x90006);
+		assert((row[220] & ~t.flags18) == (t.tag | t.channels) && row[198] == 0x40003 && row[199] == 0x90006);
 		assert(row[200] == 0x10012 && row[201] == 0x204);
 		t.source[1] = 65536;
 		row = {};
 		t.write(row, {}, {}, true);
-		assert(row[220] == t.tag && row[199] == 65536 && !ch::errors.read(false)[0]);
+		assert((row[220] & ~t.flags18) == t.tag && row[199] == 65536 && !ch::errors.read(false)[0]);
 	}
 	{
 		namespace calls = uwp_stall_calls;

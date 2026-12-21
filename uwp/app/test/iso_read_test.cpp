@@ -117,8 +117,85 @@ static void check_peaks()
 	assert((reports.read(true) == sample{20'800, 800, (800u << 8) | 2u}));
 }
 
+static void check_read_detail()
+{
+	using namespace uwp_read_peak;
+	// Complete a write and flush while the read is queued on one
+	// particular mount. Activity on the other mount must be ignored.
+	struct disk_lock
+	{
+		mount drive{};
+		void lock_shared() { completed(drive, true); completed(drive, false); }
+		void unlock_shared() {}
+		void lock() {}
+		void unlock() {}
+	};
+	disk_lock volume{mount::hdd1}, handle{};
+	for (auto drive : {mount::hdd1, mount::hdd0, mount::other})
+	{
+		wide t = 0;
+		read_lock lock(volume, handle, uwp_read_peak::access::cursor, [&]{ return t += 15'000; }, drive);
+		assert(lock.delay.write == (drive == mount::hdd1) && lock.delay.flush == (drive == mount::hdd1));
+	}
+
+	observer reports;
+	waits slow{0, 0, 40'000};
+	slow.write = slow.concurrent = true;
+	reports.observe(0, 40'000, 49'000, 256, 256, mount::hdd1, 0, false, &slow);
+	slow.write = slow.concurrent = false;
+	slow.flush = true;
+	slow.acquired = 12'000;
+	for (unsigned i = 0; i < 300; ++i)
+		reports.observe(0, 12'000, 30'000, 32, 32, mount::hdd0, 0, false, &slow);
+	std::array<word, 2> detail{};
+	assert(reports.read(false, nullptr, &detail)[0] == 49'000);
+	assert(detail[0] == 0x01ff0101 && detail[1] == 0x05010009);
+	const auto peek = detail;
+	assert(reports.read(true, nullptr, &detail)[0] == 49'000 && peek == detail);
+	reports.read(false, nullptr, &detail);
+	assert((detail == std::array<word, 2>{}));
+
+	for (const bool eligible : {false, true})
+	for (const bool checked : {false, true})
+	for (const unsigned size : {0u, 65535u, 65536u, 65537u, 131071u, 131072u, 262145u, 1299166u})
+	for (const auto available : {size, size / 3, 0u})
+	{
+		waits sample{};
+		sample.readonly_hdd = eligible;
+		wide t = 0;
+		std::vector<unsigned char> output(size + 1, 255);
+		const auto n = staged_read(size, &sample, checked,
+			[&](wide offset, unsigned char* ptr, wide count)
+			{
+				const auto len = (std::min)(count, available - offset);
+				for (wide j = 0; j < len; ++j)
+					ptr[j] = static_cast<unsigned char>((offset + j) % 251);
+				return len;
+			},
+			[&](wide offset, const void* data, wide count)
+			{
+				std::memcpy(output.data() + offset, data, count);
+			}, [&]{ return t += 4000; });
+		assert(n == available && output[available] == 255 && sample.staged);
+		for (word i = 0; i < n; ++i) assert(output[i] == i % 251);
+		const bool batch = eligible && checked && size >= 131072;
+		assert(sample.batched == batch);
+		const unsigned block = batch ? 262144u : 65536u;
+		const unsigned calls = available == size ? (size + block - 1) / block : available / block + 1;
+		assert(sample.calls == calls && sample.host_us == calls * 4000u);
+		if (batch && size == 1299166 && size == available)
+		{
+			assert(calls == 5);
+			reports.observe(0, 0, t, size, n, mount::hdd0, 0, true, &sample);
+			reports.read(true, nullptr, &detail);
+			assert(detail[0] == 0 && detail[1] == 0x38050014);
+		}
+	}
+}
+
 int main()
 {
+	check_read_detail();
 	check_peaks();
 	check_read_locks();
 	using uwp_iso::read_ahead;

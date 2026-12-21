@@ -1287,28 +1287,44 @@ namespace vk
 				// Fuse the swap into the host copy on the normal frame heap.
 				// No shared DMA memory or pending GPU-visible bytes are reused.
 				if (stage_linear && subresource_layout.size() == 1 && !blocks && !is_swizzled &&
-					!requires_depth_processing && block_bytes == 4 && (image_setup_flags & initialize_image_layout) &&
-					dst_image->type() == VK_IMAGE_TYPE_2D && dst_image->samples() == 1 &&
+					!requires_depth_processing && dst_image->type() == VK_IMAGE_TYPE_2D && dst_image->samples() == 1 &&
 					dst_image->current_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
-					uwp_rsx::atlas_background::linear(layout, opt, row_pitch, image_linear_size) &&
-					src_address <= UINT32_MAX && data_length - 1 <= UINT32_MAX - src_address &&
-					upload_heap.can_stage_atlas(image_linear_size) &&
-					vm::check_addr(src_address, vm::page_readable, data_length))
+					src_address <= UINT32_MAX && data_length && data_length - 1 <= UINT32_MAX - src_address)
 				{
-					const auto src = vm::get_super_ptr(static_cast<u32>(src_address));
-					const auto [offset, mapped] = upload_heap.alloc_and_map<512, u8>(image_linear_size);
-					uwp_rsx::atlas_background plan;
-					plan.count = 1;
-					plan.gaps[0] = {0, 0, layout.width_in_texel, layout.height_in_texel, 0, row_pitch};
-					if (opt.element_size == 2) plan.stage<2>(mapped, src, row_pitch);
-					else plan.stage<4>(mapped, src, row_pitch);
-					upload_heap.unmap();
-					// Retain the original completion label, ownership and
-					// upload scheduling. One ordinary region remains.
-					copy_info.bufferOffset = offset;
-					opt.require_upload = opt.require_swap = false;
-					linear_load = true;
-					continue;
+					// LBP3 also initializes some temporary images inline, after
+					// entering the destination layout. For validated single-plane
+					// transfers, carry just the live texels in each aligned row.
+					using staging = uwp_rsx::atlas_background;
+					const bool direct = block_bytes == 4 && (image_setup_flags & initialize_image_layout) &&
+						staging::linear(layout, opt, row_pitch, image_linear_size);
+					const u32 stride = direct ? row_pitch : trace.lbp3() && !(image_setup_flags & upload_contents_async)
+						? staging::compact_pitch(layout, opt, row_pitch, image_linear_size, block_bytes) : 0;
+					const u32 bytes = stride * layout.height_in_texel;
+					if (stride && upload_heap.can_stage_atlas(bytes) &&
+						vm::check_addr(src_address, vm::page_readable, data_length))
+					{
+						const auto src = vm::get_super_ptr(static_cast<u32>(src_address));
+						const auto [offset, mapped] = upload_heap.alloc_and_map<512, u8>(bytes);
+						staging plan;
+						plan.count = 1;
+						const u32 row_bytes = layout.width_in_texel * block_bytes;
+						plan.gaps[0] = {0, 0, row_bytes / 4, layout.height_in_texel, 0, stride};
+						if (opt.element_size == 2) plan.stage<2>(mapped, src, row_pitch);
+						else plan.stage<4>(mapped, src, row_pitch);
+						upload_heap.unmap();
+						// Row length is in texels, even when one texel has
+						// multiple scalar words. Preserve the image extent.
+						copy_info.bufferRowLength = stride / block_bytes;
+						copy_info.bufferOffset = offset;
+						opt.require_upload = opt.require_swap = false;
+						linear_load = true;
+						if (!direct)
+						{
+							trace.compact_loads.fetch_add(1, std::memory_order_relaxed);
+							trace.compact_bytes.fetch_add(row_bytes * layout.height_in_texel, std::memory_order_relaxed);
+						}
+						continue;
+					}
 				}
 #endif
 				auto dma_mapping = vk::map_dma(static_cast<u32>(src_address), static_cast<u32>(data_length));

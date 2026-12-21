@@ -69,12 +69,13 @@ static void test_array_layout()
 			}
 		};
 		encode(expected.data(), window);
-		cache.write(actual.data(), window, 4, [&](std::int32_t* data, word base)
+		const bool paired = cache.write(actual.data(), window, 4, [&](std::int32_t* data, word base)
 		{
 			++encodes;
 			encode(data, base);
 		});
 		assert(expected == actual);
+		return paired;
 	};
 
 	for (word i = 0; i < 16; ++i)
@@ -88,8 +89,12 @@ static void test_array_layout()
 		assert(prepare());
 		write((n * 2048u) % (64u << 20));
 	}
-	write(UINT32_MAX - 7);
-	write((1u << 29) - 20);
+	assert(!write(UINT32_MAX - 7));
+	assert(!write((1u << 29) - 20));
+	constexpr word limit = (1u << 29) - 1 - 15 * 12;
+	assert(write(limit) == (std::endian::native == std::endian::little));
+	assert(!write(limit + 1));
+	assert(write(0) == (std::endian::native == std::endian::little));
 	assert(analyses == 1 && encodes == 1);
 
 	// A single moving stream keeps its register-relative offsets in
@@ -145,8 +150,8 @@ static void test_array_layout()
 		split = mode != 0;
 		assert(!prepare() && prepare());
 		const auto before = encodes;
-		write(0);
-		write(1536);
+		assert(!write(0));
+		assert(!write(1536));
 		assert(encodes == before + (split ? 1 : 2));
 	}
 
@@ -1130,8 +1135,41 @@ static void test_scene_pressure()
 	assert(!s.geometry_pressure);
 }
 
+static void test_sampler_resolution()
+{
+	using uwp_graphics::sampler_checks;
+	const sampler_checks state{22, 45, 0x8005, 0x3};
+	assert(state.unchanged(22, 45, 0x8005, 2, 1, 4));
+	assert(!state.unchanged(0, 45, 1, 0, 0, 0));
+	assert(!state.unchanged(23, 45, 1, 0, 0, 0));
+	assert(!state.unchanged(22, 46, 1, 0, 0, 0));
+	assert(!state.unchanged(22, 45, 1, 0x8000, 1, 0));
+	assert(!state.unchanged(22, 45, 1, 0, 1, 2));
+	assert(!state.unchanged(22, 45, 3, 0, 1, 0));
+	assert(!state.unchanged(22, 45, 1, 0, 5, 0));
+
+	// A bypass must match both output and state of the original resolver.
+	// Dirty slots outside the active mask still invalidate a future hit.
+	for (unsigned lanes = 0; lanes < 16; ++lanes)
+	for (unsigned used = 0; used < 16; ++used)
+	for (unsigned dirty = 0; dirty < 16; ++dirty)
+	{
+		const sampler_checks before{1, 2, lanes, lanes};
+		for (bool vertex : {false, true})
+		{
+			auto reference = before;
+			const auto fs = vertex ? 0 : used, vs = vertex ? used : 0;
+			const auto fd = vertex ? 0 : dirty, vd = vertex ? dirty : 0;
+			const bool clean = reference.reusable(1, 2, false, fs, fd, vs, vd);
+			const bool unchanged = before.unchanged(1, 2, fs, fd, vs, vd);
+			assert(unchanged == (clean && reference.fragment == lanes && reference.vertex == lanes));
+		}
+	}
+}
+
 int main()
 {
+	test_sampler_resolution();
 	{
 		uwp_graphics::frame frame{};
 		uwp_draw::geometry_batch batch{};

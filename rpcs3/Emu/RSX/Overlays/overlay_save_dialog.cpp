@@ -1,6 +1,10 @@
 #include "stdafx.h"
 #include "overlay_save_dialog.h"
 #include "overlay_video.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_savedata.h"
+#include "uwp/app/uwp_manual_save.h"
+#endif
 #include "Utilities/date_time.h"
 
 namespace rsx
@@ -220,7 +224,10 @@ namespace rsx
 				const std::string date_and_size = fmt::format("%s   %s", entry.date(), entry.data_size());
 				std::unique_ptr<overlay_element> e;
 #ifdef RPCS3_UWP
-				const auto& label_text = !entry.subtitle.empty() ? entry.subtitle : !entry.title.empty() ? entry.title : entry.dirName;
+				const auto info = uwp_savedata::describe(entry.title, entry.subtitle, entry.dirName,
+					uwp_savedata::recent.known(base_dir, entry.dirName));
+				if (info.automatic) uwp_manual_save::observe(uwp_manual_save::slot_event::autosaves_shown);
+				const auto& label_text = info.subtitle.empty() ? info.title : info.subtitle;
 #else
 				const auto& label_text = entry.subtitle;
 #endif

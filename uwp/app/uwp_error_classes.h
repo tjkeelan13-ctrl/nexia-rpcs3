@@ -65,10 +65,70 @@ namespace uwp_error_classes
 				? http_ssl | handshake : http_ssl;
 		}
 
+		// A dominant "other" or an expected missing file can obscure
+		// rarer problems. Keep numeric buckets only, without paths, file
+		// names, message fingerprints or guest-generated identifiers.
+		enum cause : word
+		{
+			missing_file, already_exists, failed_io, other_fs,
+			program, image, memory, other_graphics,
+			no_channel, loader, virtual_memory, threading,
+			file_operation, unsupported, gpu_message, unknown, causes
+		};
+		std::array<std::atomic<word>, causes> reasons{};
+
+		static constexpr cause reason(family group, std::string_view name, std::string_view message)
+		{
+			const auto text = message.substr(0, 384);
+			const auto has = [text](std::string_view token) { return text.find(token) != std::string_view::npos; };
+			if (group == storage)
+			{
+				if (has("CELL_ENOENT")) return missing_file;
+				if (has("CELL_EEXIST")) return already_exists;
+				if (has("CELL_EIO") || has("CELL_EACCES") || has("CELL_EPERM") || has("CELL_ENOSPC")) return failed_io;
+				return other_fs;
+			}
+			if (group == graphics)
+			{
+				if (has("OUT_OF") || has("memory") || has("allocat")) return memory;
+				if (has("ipeline") || has("hader") || has("rogram") || has("SPIR-V")) return program;
+				if (has("exture") || has("mage") || has("urface") || has("ramebuffer") || has("format")) return image;
+				return other_graphics;
+			}
+			if (group != other) return causes;
+			if (name == "LDR" || name.starts_with("loader") || name == "SELF") return loader;
+			if (name == "VM" || name.starts_with("sys_memory") || name.starts_with("sys_vm")) return virtual_memory;
+			if (name.starts_with("sys_") || name == "Thread" || name == "HLE") return threading;
+			if (name == "FS" || has("CELL_ENOENT") || has("CELL_EEXIST") || has("sys_fs_")) return file_operation;
+			if (name.starts_with("RSX") || name.starts_with("VK") || has("VK_") || has("pipeline") || has("shader")) return gpu_message;
+			if (has("TODO") || has("nimplemented") || has("nsupported")) return unsupported;
+			return name.empty() ? no_channel : unknown;
+		}
+
+		std::array<word, 5> detail18(bool consume)
+		{
+			std::array<word, 5> data{};
+			word highest = 0;
+			for (word i = 0; i < causes; ++i)
+			{
+				const auto n = consume ? reasons[i].exchange(0, std::memory_order_relaxed) :
+					reasons[i].load(std::memory_order_relaxed);
+				if (n > highest)
+				{
+					highest = n;
+					data[0] = ((std::min)(n, 0xffffffu) << 8) | i;
+				}
+				data[1 + i / 4] |= (std::min)(n, 255u) << (8 * (i % 4));
+			}
+			return data;
+		}
+
 		void record(std::string_view name, std::string_view text = {})
 		{
 			const auto group = category(name);
 			bins[group].fetch_add(1, std::memory_order_relaxed);
+			const auto label = reason(group, name, text);
+			if (label != causes) reasons[label].fetch_add(1, std::memory_order_relaxed);
 			if (group == network) network_kind.fetch_or(classify_network(name, text), std::memory_order_relaxed);
 		}
 

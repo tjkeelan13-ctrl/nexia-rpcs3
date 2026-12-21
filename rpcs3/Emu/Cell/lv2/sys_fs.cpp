@@ -766,7 +766,11 @@ void lv2_file::wait_read(ppu_thread& ppu, u64 end)
 	}
 }
 
+#ifdef RPCS3_UWP
+static u64 read_guest_data(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt_pos, uwp_read_peak::waits* trace)
+#else
 u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt_pos)
+#endif
 {
 	if (u64 region = buf.addr() >> 28, region_end = (buf.addr() + size) >> 28;
 		size < u32{umax} && region == region_end && (region == 0 || region == 0xD) && vm::check_addr(buf.addr(), vm::page_writable, static_cast<u32>(size)))
@@ -776,6 +780,21 @@ u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt
 		return (opt_pos == umax ? file.read(buf_ptr, size) : file.read_at(opt_pos, buf_ptr, size));
 	}
 
+#ifdef RPCS3_UWP
+	// Retain the protected guest copy even on a checked, writable range.
+	const bool checked = trace && trace->readonly_hdd && size >= (128u << 10) &&
+		size <= UINT32_MAX - buf.addr() && vm::check_addr(buf.addr(), vm::page_writable, static_cast<u32>(size));
+	return uwp_read_peak::staged_read(size, trace, checked,
+		[&](u64 offset, void* dst, u64 count)
+		{
+			return opt_pos == umax ? file.read(dst, count) : file.read_at(opt_pos + offset, dst, count);
+		},
+		[&](u64 offset, const void* src, u64 count)
+		{
+			std::memcpy(static_cast<uchar*>(buf.get_ptr()) + offset, src, count);
+		},
+		[]{ return get_system_time(); });
+#else
 	// Copy data from intermediate buffer (avoid passing vm pointer to a native API)
 	std::vector<uchar> local_buf(std::min<u64>(size, 65536));
 
@@ -796,7 +815,15 @@ u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt
 	}
 
 	return result;
+#endif
 }
+
+#ifdef RPCS3_UWP
+u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt_pos)
+{
+	return read_guest_data(file, buf, size, opt_pos, nullptr);
+}
+#endif
 
 u64 lv2_file::op_write(const fs::file& file, vm::cptr<void> buf, u64 size)
 {
@@ -1569,6 +1596,7 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 #ifdef RPCS3_UWP
 	const u64 io_start = get_system_time();
 	uwp_pacing::read_activity reading;
+	const auto before_reads = uwp_pacing::completed_reads.load(std::memory_order_relaxed);
 #endif
 	if (nbytes >= 0x100000 && file->type != lv2_file_type::regular)
 	{
@@ -1579,7 +1607,7 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 	const auto* volume = file->mp.mp;
 	const auto drive = read_drive(volume);
 	uwp_read_peak::read_lock lock(volume->mutex, file->read_cursor, read_access(*file, drive, false),
-		[]{ return get_system_time(); });
+		[]{ return get_system_time(); }, drive);
 #else
 	std::unique_lock lock(file->mp->mutex);
 #endif
@@ -1600,11 +1628,14 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 	const u64 read_offset = read_start != umax ? file->file.pos() : 0;
 #ifdef RPCS3_UWP
 	const u64 io_transfer = get_system_time();
-#endif
-	const u64 read_bytes = file->op_read(buf, nbytes);
-#ifdef RPCS3_UWP
+	const u64 read_bytes = read_guest_data(file->file, buf, nbytes, umax, &lock.delay);
 	const u64 io_end = get_system_time();
+	if (io_end - io_start >= 20'000)
+		lock.delay.concurrent = before_reads != uwp_pacing::completed_reads.load(std::memory_order_relaxed) ||
+			uwp_pacing::foreground_reads.load(std::memory_order_relaxed) > 1;
 	reading.complete(io_end - io_start);
+#else
+	const u64 read_bytes = file->op_read(buf, nbytes);
 #endif
 	const bool failure = !read_bytes && file->file.pos() < file->file.size();
 
@@ -1705,6 +1736,9 @@ error_code sys_fs_write(ppu_thread& ppu, u32 fd, vm::cptr<void> buf, u64 nbytes,
 
 	const u64 written = file->op_write(buf, nbytes);
 	file->writes_total += written;
+#ifdef RPCS3_UWP
+	uwp_read_peak::completed(read_drive(file->mp.mp), false);
+#endif
 
 	lock.unlock();
 	ppu.check_state();
@@ -1744,6 +1778,9 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 		{
 			// Special: Ensure temporary directory for gamedata writes will remain on disk before final gamedata commitment
 			file->file.sync(); // For cellGameContentPermit atomicity
+#ifdef RPCS3_UWP
+			uwp_read_peak::completed(read_drive(file->mp.mp), true);
+#endif
 		}
 
 		if (!FD_state_log.empty())
@@ -2576,6 +2613,7 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 #ifdef RPCS3_UWP
 		const u64 io_start = op == 0x8000000a ? get_system_time() : 0;
 		uwp_pacing::read_activity reading(op == 0x8000000a && arg->size != 0);
+		const auto before_reads = uwp_pacing::completed_reads.load(std::memory_order_relaxed);
 #endif
 		if (op == 0x8000000a && file->type != lv2_file_type::regular && arg->size >= 0x100000)
 		{
@@ -2588,7 +2626,7 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 		const auto drive = read_drive(volume);
 		uwp_read_peak::read_lock io_lock(volume->mutex, file->read_cursor,
 			reading_offset ? read_access(*file, drive, true) : uwp_read_peak::access::exclusive,
-			[reading_offset]{ return reading_offset ? get_system_time() : 0; });
+			[reading_offset]{ return reading_offset ? get_system_time() : 0; }, drive);
 #else
 		std::unique_lock wlock(file->mp->mutex, std::defer_lock);
 		std::shared_lock rlock(file->mp->mutex, std::defer_lock);
@@ -2633,14 +2671,23 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 			? get_guest_system_time() : umax;
 		const u64 transfer_size = arg->size;
 #ifdef RPCS3_UWP
-		const u64 io_transfer = op == 0x8000000a ? get_system_time() : 0;
-#endif
+		const u64 io_transfer = reading_offset ? get_system_time() : 0;
+		const u64 done_size = reading_offset
+			? read_guest_data(file->file, arg->buf, transfer_size, op_pos, &io_lock.delay)
+			: file->op_write(arg->buf, transfer_size);
+		const u64 io_end = reading_offset ? get_system_time() : 0;
+		if (reading_offset)
+		{
+			if (io_end - io_start >= 20'000)
+				io_lock.delay.concurrent = before_reads != uwp_pacing::completed_reads.load(std::memory_order_relaxed) ||
+					uwp_pacing::foreground_reads.load(std::memory_order_relaxed) > 1;
+			reading.complete(io_end - io_start);
+		}
+		else if (transfer_size) uwp_read_peak::completed(drive, false);
+#else
 		const u64 done_size = op == 0x8000000a
 			? file->op_read(arg->buf, transfer_size, op_pos)
 			: file->op_write(arg->buf, transfer_size);
-#ifdef RPCS3_UWP
-		const u64 io_end = op == 0x8000000a ? get_system_time() : 0;
-		if (op == 0x8000000a) reading.complete(io_end - io_start);
 #endif
 
 		arg->out_size = done_size;
@@ -3271,6 +3318,9 @@ error_code sys_fs_fdatasync(ppu_thread& ppu, u32 fd)
 	}
 
 	file->file.sync();
+#ifdef RPCS3_UWP
+	uwp_read_peak::completed(read_drive(file->mp.mp), true);
+#endif
 	return CELL_OK;
 }
 
@@ -3295,6 +3345,9 @@ error_code sys_fs_fsync(ppu_thread& ppu, u32 fd)
 	}
 
 	file->file.sync();
+#ifdef RPCS3_UWP
+	uwp_read_peak::completed(read_drive(file->mp.mp), true);
+#endif
 	return CELL_OK;
 }
 

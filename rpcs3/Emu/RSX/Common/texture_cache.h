@@ -2502,6 +2502,18 @@ namespace rsx
 			{
 				u64 begin;
 				bool refresh = false;
+				bool hit = true;
+
+				void miss()
+				{
+					hit = false;
+					if (!begin) return;
+					const auto end = get_system_time();
+					auto& trace = uwp_rsx::scanout.tiles;
+					if (end > begin) trace.lookup_us.fetch_add(end - begin, std::memory_order_relaxed);
+					trace.misses.fetch_add(1, std::memory_order_relaxed);
+				}
+
 				~temporary_timer()
 				{
 					if (!begin) return;
@@ -2510,6 +2522,7 @@ namespace rsx
 					auto& trace = uwp_rsx::scanout.tiles;
 					trace.temporary_us.fetch_add(end - begin, std::memory_order_relaxed);
 					if (refresh) trace.refresh_us.fetch_add(end - begin, std::memory_order_relaxed);
+					else if (hit) trace.lookup_us.fetch_add(end - begin, std::memory_order_relaxed);
 				}
 			} timer{uwp_rsx::scanout.tiles.lbp3() ? get_system_time() : 0};
 #endif
@@ -2560,7 +2573,19 @@ namespace rsx
 				}
 			}
 
+#ifdef RPCS3_UWP
+			timer.miss();
+			const auto lock_start = timer.begin ? get_system_time() : 0;
+#endif
 			std::lock_guard lock(m_cache_mutex);
+#ifdef RPCS3_UWP
+			if (lock_start)
+			{
+				const auto acquired = get_system_time();
+				if (acquired > lock_start)
+					uwp_rsx::scanout.tiles.lock_us.fetch_add(acquired - lock_start, std::memory_order_relaxed);
+			}
+#endif
 			image_view_type result = 0;
 
 			switch (desc.op)

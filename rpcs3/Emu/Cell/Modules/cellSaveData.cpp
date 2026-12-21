@@ -19,6 +19,7 @@
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_profiles.h"
 #include "uwp/app/uwp_manual_save.h"
+#include "uwp/app/uwp_savedata.h"
 #endif
 #include "cellMsgDialog.h"
 
@@ -382,6 +383,9 @@ static error_code select_and_delete(ppu_thread& ppu)
 			// Remove directory
 			const std::string path = base_dir + save_entries[selected].escaped;
 			fs::remove_all(path);
+#ifdef RPCS3_UWP
+			uwp_savedata::recent.commit(base_dir, entry.dirName, false);
+#endif
 
 			// Remove entry from the list and reset the selection
 			save_entries.erase(save_entries.cbegin() + selected);
@@ -1063,11 +1067,17 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 				selected_list.emplace(listSet->fixedList[i].dirName);
 			}
 
+#ifdef RPCS3_UWP
+			uwp_manual_save::observe(uwp_manual_save::slot_event::before_filter, save_entries.size());
+#endif
 			// Clean save data list
 			save_entries.erase(std::remove_if(save_entries.begin(), save_entries.end(), [&selected_list](const SaveDataEntry& entry) -> bool
 			{
 				return selected_list.count(entry.dirName) == 0;
 			}), save_entries.end());
+#ifdef RPCS3_UWP
+			uwp_manual_save::observe(uwp_manual_save::slot_event::offered, save_entries.size());
+#endif
 
 			if (listSet->newData)
 			{
@@ -1285,6 +1295,9 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 					fmt::throw_exception("Failed to move directory %s (%s)", del_path, fs::g_tls_error);
 				}
 
+#ifdef RPCS3_UWP
+				uwp_savedata::recent.commit(base_dir, entry.dirName, false);
+#endif
 				// Cleanup
 				fs::remove_all(old_path);
 			}
@@ -2341,6 +2354,10 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 
 		// Only report a completed PS3 commit, never an attempted or failed save.
 #ifdef RPCS3_UWP
+		const bool auto_save = operation == SAVEDATA_OP_AUTO_SAVE || operation == SAVEDATA_OP_LIST_AUTO_SAVE;
+		if (auto_save || operation == SAVEDATA_OP_LIST_SAVE || operation == SAVEDATA_OP_FIXED_SAVE)
+			uwp_savedata::recent.commit(base_dir, save_entry.dirName, auto_save);
+		if (auto_save) uwp_manual_save::observe(uwp_manual_save::slot_event::auto_commit);
 		uwp_profiles::record_save(save_owner);
 		uwp_manual_save::record(uwp_manual_save::event::saved);
 #endif

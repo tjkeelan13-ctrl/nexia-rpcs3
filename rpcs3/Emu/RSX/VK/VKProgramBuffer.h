@@ -168,6 +168,15 @@ namespace vk
 		}
 
 #ifdef RPCS3_UWP
+		// During the parallel read pass another thread can still be
+		// assigning a program's numeric ID. Only take its stable address.
+		uwp_shader::link_schedule::key preload_stages(const RSXVertexProgram& vp, const RSXFragmentProgram& fp)
+		{
+			const auto& vertex = std::get<0>(search_vertex_program(nullptr, vp));
+			const auto& fragment = std::get<0>(search_fragment_program(nullptr, fp));
+			return {reinterpret_cast<std::uintptr_t>(&vertex), reinterpret_cast<std::uintptr_t>(&fragment)};
+		}
+
 		static bool prepare_preload(pipeline_props& props)
 		{
 			uwp_shader::match_attachments(props.state, props.renderpass_key, VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT);

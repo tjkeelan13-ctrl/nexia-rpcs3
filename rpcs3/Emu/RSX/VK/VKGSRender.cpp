@@ -2393,8 +2393,6 @@ bool VKGSRender::load_program()
 	auto& glass = res()->texture_cache.uwp_reflections;
 	auto& pair = glass.pair;
 	auto& fp = m_ctx->program.fragment_program;
-	const bool input_producer = shadermode == shader_mode::async_recompiler &&
-		res()->texture_cache.uwp_writes_input(m_ctx->fb.layout.color_write_enabled);
 	const u32 pair_ctrl = pair.candidate
 		? pair.draw(REGS(m_ctx)->msaa_sample_mask(), REGS(m_ctx)->msaa_alpha_to_coverage_enabled()) : 0;
 	const auto classify_hud = [&]
@@ -2502,6 +2500,12 @@ bool VKGSRender::load_program()
 	m_vertex_prog = nullptr;
 	m_fragment_prog = nullptr;
 
+#ifdef RPCS3_UWP
+	// Only a real lookup can block on a new input key. The two
+	// current-program return paths above cannot initiate compilation.
+	const bool input_producer = shadermode == shader_mode::async_recompiler &&
+		res()->texture_cache.uwp_writes_input(m_ctx->fb.layout.color_write_enabled);
+#endif
 	if (shadermode != shader_mode::interpreter_only) [[likely]]
 	{
 		vk::enter_uninterruptible();
@@ -3037,7 +3041,8 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 			vertex_info.allocated_vertex_count, data, offset, vertex_info.volatile_window_offset);
 	};
 #ifdef RPCS3_UWP
-	m_uwp_arrays.write(dst->attrib_data, vertex_info.persistent_window_offset, vertex_info.allocated_vertex_count, fill);
+	m_uwp_graphics.current.packed18 += m_uwp_arrays.write(dst->attrib_data,
+		vertex_info.persistent_window_offset, vertex_info.allocated_vertex_count, fill);
 #else
 	fill(dst->attrib_data, vertex_info.persistent_window_offset);
 #endif

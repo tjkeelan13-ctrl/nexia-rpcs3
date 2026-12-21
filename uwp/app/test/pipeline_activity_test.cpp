@@ -645,8 +645,48 @@ static void test_attachment_state()
 	}
 }
 
+static void test_shallow_priority()
+{
+	using namespace uwp_work;
+	for (const auto lane : {0u, 1u, 3u})
+	for (const auto depth : {1u, 2u, 3u, 15u, 16u})
+	for (const auto age : {499999u, 500000u, 648000u})
+	for (const bool visible : {false, true})
+	for (const auto elapsed : {99999u, 100000u, 349999u, 350000u})
+	for (const bool consecutive : {false, true})
+	for (const bool lbp2 : {false, true})
+	{
+		draw_priority p{};
+		p.normal = consecutive;
+		p.shallow_lbp2 = lbp2;
+		p.finished(1'000'000);
+		p.select(lane, depth, 1, age, 1'000'000 + elapsed, visible);
+		const bool overdue = age >= 500000 && (depth >= 16 || (lbp2 && depth <= 2));
+		assert(p.normal == (lane == 0 && !consecutive && visible && elapsed >= (overdue ? 100000u : 350000u)));
+	}
+
+	// Under pressure the caller withholds promotion completely. Releasing
+	// the pressure does not bypass either the lane or alternation checks.
+	draw_queue<int> queue;
+	draw_priority p{};
+	p.shallow_lbp2 = true;
+	p.finished(1'000'000);
+	for (unsigned i = 0; i < 3; ++i)
+	{
+		auto material = std::make_shared<draw_demand>();
+		queue.submit(0, 500'000, material, i);
+		++scene_frame;
+		material->observe(false);
+		draw_flight primary;
+		assert(*queue.take(0, 1'148'000, i ? &p : nullptr, &primary, true) == static_cast<int>(i));
+		assert(p.normal == (i == 1));
+	}
+	assert(queue.clear().promoted == 1);
+}
+
 int main()
 {
+	test_shallow_priority();
 	test_attachment_state();
 	test_preload_variants();
 	test_strip_stage_identity();

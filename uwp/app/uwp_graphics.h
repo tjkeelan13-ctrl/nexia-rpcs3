@@ -34,6 +34,17 @@ namespace uwp_graphics
 			if (!fs) vs = remaining(vs, vertex);
 		}
 
+		// When no sampler can expire, the resolver has no resource to
+		// access. Only inspect the RSX thread's numeric state. A dirty
+		// slot outside the shader must still invalidate its cached bit.
+		bool unchanged(std::uint64_t command, std::uint64_t surfaces,
+			word fs, word dirty_fs, word vs, word dirty_vs) const
+		{
+			return command && recording == command && surface_tag == surfaces &&
+				!(fs & ~fragment) && !(vs & ~vertex) &&
+				!(dirty_fs & fragment) && !(dirty_vs & vertex);
+		}
+
 		bool reusable(std::uint64_t command, std::uint64_t surfaces, bool invalidated,
 			word fs, word dirty_fs, word vs, word dirty_vs)
 		{
@@ -233,6 +244,7 @@ namespace uwp_graphics
 		word layout_relocations{}, clean_bind_reuses{};
 		word stream_leads{}, stream_dense{};
 		word dense17{}, reuse17{};
+		word packed18{}, fast18{};
 		std::array<word, 10> primitives{};
 		word joined_strips{}, strip_cuts{}, cut_strips{}, host_restart_draws{};
 		word postponed{}, late_links{};

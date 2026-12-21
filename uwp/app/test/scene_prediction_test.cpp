@@ -8,6 +8,53 @@
 
 using plan = uwp_shader::scene_plan;
 
+static void test_link_schedule()
+{
+	uwp_shader::link_schedule q;
+	for (unsigned test = 0; test < 5; ++test)
+	{
+		q.begin(test == 1 ? 127 : test == 2 ? 8193 : 2156, test == 3 ? 1 : test == 4 ? 33 : 8, test != 0);
+		assert(q.keys.empty() && q.index(6) == 6);
+		q.prepare(128, 1000);
+		q.finish(1000);
+		assert(uwp_shader::lbp2_preload.read()[0] == 0);
+	}
+	// Simulate file drops on the read pass, leaving only valid slots.
+	constexpr unsigned n = 2156;
+	q.begin(n + 12, 8, true);
+	for (unsigned i = 0; i < n; ++i) q.keys[i] = {i / 6, i / 2};
+	q.prepare(n, 1299);
+	std::vector<bool> seen(n);
+	for (unsigned i = 0; i < n; ++i)
+	{
+		const auto slot = q.index(i);
+		assert(slot < n && !seen[slot]);
+		seen[slot] = true;
+	}
+	const auto during = uwp_shader::lbp2_preload.read();
+	assert(during[0] == 129 && during[1] == (n | (n / 2 << 16)));
+	assert((during[2] & 0xffffu) == n / 2 && (during[2] >> 16) < n / 2);
+	assert((during[3] >> 16) < (during[3] & 0xffffu));
+	q.finish(182276);
+	assert(q.keys.empty() && q.index(11) == 11);
+	assert(uwp_shader::lbp2_preload.read()[0] == (129 | (18227u << 16)));
+
+	// Neither a fully independent set nor a single shared pair can
+	// improve. Preserve the original worker order in both cases.
+	for (bool repeated : {false, true})
+	{
+		q.begin(n, 8, true);
+		for (unsigned i = 0; i < n; ++i) q.keys[i] = {repeated ? 1u : i, repeated ? 2u : 2 * i};
+		q.prepare(n, 700000);
+		for (unsigned i = 0; i < n; ++i) assert(q.index(i) == i);
+		q.finish(900000);
+		const auto stats = uwp_shader::lbp2_preload.read();
+		assert(stats[0] == UINT32_MAX && stats[1] >> 16 == (repeated ? 1 : n));
+		assert(stats[2] == (repeated ? (n - 1) * 65537u : 0u));
+	}
+	uwp_shader::lbp2_preload.reset();
+}
+
 static void test_preload()
 {
 	plan fresh;
@@ -290,6 +337,7 @@ static void test_pressure_trim()
 
 int main()
 {
+	test_link_schedule();
 	test_preload();
 	test_large_preload();
 	test_revisit();

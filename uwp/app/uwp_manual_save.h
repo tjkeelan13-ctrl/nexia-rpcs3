@@ -22,6 +22,27 @@ namespace uwp_manual_save
 	enum class event { requested, created_slot, existing, canceled, unavailable, declined, saved, loaded };
 	inline std::array<std::atomic<std::uint32_t>, 8> events{};
 
+	// Per-window counts only. No profile IDs or save names.
+	enum class slot_event { auto_commit, before_filter, offered, autosaves_shown };
+	inline std::array<std::atomic<std::uint32_t>, 4> slot_counts{};
+
+	inline void observe(slot_event e, std::size_t count = 1)
+	{
+		slot_counts[static_cast<unsigned>(e)].fetch_add(static_cast<std::uint32_t>(count), std::memory_order_relaxed);
+	}
+
+	inline std::uint32_t slots18(bool consume)
+	{
+		std::uint32_t result = 0;
+		for (unsigned i = 0; i < slot_counts.size(); ++i)
+		{
+			auto& count = slot_counts[i];
+			const auto n = consume ? count.exchange(0, std::memory_order_relaxed) : count.load(std::memory_order_relaxed);
+			result |= (n > 255 ? 255 : n) << (8 * i);
+		}
+		return result;
+	}
+
 	inline void record(event e)
 	{
 		events[static_cast<unsigned>(e)].fetch_add(1, std::memory_order_relaxed);

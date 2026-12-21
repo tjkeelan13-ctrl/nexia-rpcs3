@@ -88,6 +88,7 @@ namespace rsx
 
 		backend_storage& m_storage;
 #ifdef RPCS3_UWP
+		uwp_shader::link_schedule link_order;
 		uwp_shader::recent_files vertex_files, fragment_files;
 		uwp_shader::recent_descriptors<pipeline_data> descriptor_files;
 		uwp_shader::write_queue<pipeline_data> writes;
@@ -219,6 +220,17 @@ namespace rsx
 						if (pos < hints.size() && tmp.mtime > 0)
 							hints[pos] = {tmp.mtime, m_storage.scene_hint(std::get<1>(entry), std::get<2>(entry), std::get<0>(entry))};
 					}
+					if constexpr (requires { m_storage.preload_stages(std::get<1>(entry), std::get<2>(entry)); })
+					{
+						if (!link_order.keys.empty())
+						{
+							const auto stages = m_storage.preload_stages(std::get<1>(entry), std::get<2>(entry));
+							const auto slot = unpacked.push_begin();
+							link_order.keys[slot] = stages;
+							unpacked[slot] = std::move(entry);
+							continue;
+						}
+					}
 #endif
 					m_storage.preload_programs(nullptr, std::get<1>(entry), std::get<2>(entry));
 
@@ -246,7 +258,11 @@ namespace rsx
 				// Processed is incremented before work starts in order to avoid two workers working on the same shader
 				while (((pos = processed++) < stop_at) && !Emu.IsStopped() && !dlg->skip_requested())
 				{
+#ifdef RPCS3_UWP
+					auto& entry = unpacked[link_order.index(pos)];
+#else
 					auto& entry = unpacked[pos];
+#endif
 					m_storage.add_pipeline_entry(std::get<1>(entry), std::get<2>(entry), std::get<0>(entry), std::forward<Args>(args)...);
 				}
 				// Do not account for an extra shader that was never processed
@@ -374,6 +390,9 @@ namespace rsx
 		template <typename... Args>
 		void load(shader_loading_dialog* dlg, Args&& ...args)
 		{
+#ifdef RPCS3_UWP
+			uwp_shader::lbp2_preload.reset();
+#endif
 			if (root_path.empty())
 			{
 				return;
@@ -438,6 +457,8 @@ namespace rsx
 			uint nb_workers = g_cfg.video.renderer == video_renderer::vulkan ? utils::get_thread_count() : 1;
 
 #ifdef RPCS3_UWP
+			if constexpr (requires { m_storage.predictions(); })
+				link_order.begin(entry_count, nb_workers, m_storage.predictions().enabled && Emu.GetTitleID() == "BCUS98372");
 			const auto read_start = steady_clock::now();
 #endif
 			load_shaders(nb_workers, unpacked, directory_path, entries, entry_count, dlg);
@@ -453,14 +474,16 @@ namespace rsx
 				dlg->close();
 				return;
 			}
+			link_order.prepare(entry_count, std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - read_start).count());
 			dlg->set_limit(1, entry_count);
 			const auto link_start = steady_clock::now();
 #endif
 
 			compile_shaders(nb_workers, unpacked, entry_count, dlg, skip_after, std::forward<Args>(args)...);
 #ifdef RPCS3_UWP
-			rsx_log.notice("UWP: shader link pass %u ms",
-				std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - link_start).count());
+			const auto link_ms = std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - link_start).count();
+			link_order.finish(link_ms);
+			rsx_log.notice("UWP: shader link pass %u ms", link_ms);
 			if constexpr (requires { m_storage.predictions(); })
 			{
 				auto& plan = m_storage.predictions();

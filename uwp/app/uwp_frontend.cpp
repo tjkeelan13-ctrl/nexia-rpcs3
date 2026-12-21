@@ -2742,7 +2742,7 @@ namespace uwp_frontend
 			const auto data = std::make_shared<uwp_profiles::catalog>(profiles().scan());
 			auto menu = std::make_unique<list_menu>();
 			menu->title = "Saved Data Utility (PS3)";
-			menu->header = [] { return std::string("Choose a profile to back up or restore its PS3 saves. Each profile has separate copies."); };
+			menu->header = [] { return std::string("Choose a profile to see its game saves, autosaves and backups."); };
 			menu->back = [] { show_profiles(); };
 			menu->build = [data]
 			{
@@ -2786,6 +2786,7 @@ namespace uwp_frontend
 					store->disk.snapshot = uwp_manual_save::generation.load();
 					if (!(store->disk.snapshot & 1u))
 						result = item.slot ? store->restore(item.folder, item.slot) : store->backup(item.folder);
+					if (item.slot && result.success) uwp_savedata::recent.commit(store->live, item.folder, false);
 				}
 				post_ui([user, paused, item, result]
 				{
@@ -2834,28 +2835,35 @@ namespace uwp_frontend
 			{
 				const auto path = item.slot ? store->archive + item.folder + "/" + std::to_string(item.slot) : store->live + item.folder;
 				const auto meta = psf::load_object(path + "/PARAM.SFO");
-				auto name = std::string(psf::get_string(meta, "TITLE"));
-				if (name.empty() || name.size() > 128 || std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32; }))
-					name = item.folder;
+				const auto info = uwp_savedata::describe(psf::get_string(meta, "TITLE"), psf::get_string(meta, "SUB_TITLE"),
+					item.folder, !item.slot && uwp_savedata::recent.known(store->live, item.folder));
+				if (!item.slot && info.automatic) uwp_manual_save::observe(uwp_manual_save::slot_event::autosaves_shown);
+				auto name = info.title;
 				if (item.slot) name += "    Backup " + std::to_string(item.slot);
-				const auto line = item.folder + "    " + save_stamp(item.modified, item.bytes);
+				const auto line = (info.subtitle.empty() ? std::string{} : info.subtitle + "    ") +
+					save_stamp(item.modified, item.bytes) + "    " + item.folder;
 				items->push_back({name, line, [user, item, name, line, paused]
 				{
 					if (item.slot && paused) return;
 					const std::string text = name + "\n" + line + "\n\n" + (item.slot ?
 						"Restore this backup for user " + uwp_profiles::folder(user) + "? The existing save will move to a new backup first." :
-						"Make a verified copy of the last PS3 save written by this game? Progress since then is only captured by Save game now.");
+						"Make a verified backup of this PS3 save? The game keeps using the original slot.");
 					show_modal(item.slot ? "Restore PS3 save?" : "Back up PS3 save?", text, item.slot ? "Restore" : "Back up",
 						[user, paused, item] { copy_native_save(user, paused, item); });
 					if (item.slot) g_ui->dialog->cancel_first = true;
 				}});
 			}
 			auto menu = std::make_unique<list_menu>();
-			menu->title = backups ? "Restore a PS3 save" : "Back up a PS3 save";
+			if (store->disk.snapshot != uwp_manual_save::generation.load())
+			{
+				show_modal("Saved data changed", "Reopen Saved Data Utility to see the latest game saves.");
+				return;
+			}
+			menu->title = backups ? "Restore a PS3 save" : "Saved Data Utility (PS3)";
 			std::string header = "User " + uwp_profiles::folder(user) + "    ";
 			if (saves.empty()) header += backups ? "No backups found for this profile." : "No completed PS3 saves found for this profile.";
 			else header += backups ? "Choose a backup to restore. Dates show when the game saved." :
-				"Choose a save to copy. The game controls when progress is written to disk.";
+				"Game saves and autosaves. Choose a slot to back it up. Use the game's Load menu to play.";
 			menu->header = [header] { return header; };
 			menu->back = [user, backups, paused]
 			{
@@ -2929,7 +2937,7 @@ namespace uwp_frontend
 				if (!choosing)
 				{
 					if (!g_in_game && !data->users.empty())
-						items.push_back({"Saved Data Utility (PS3)", "Back up or restore a PS3 save for any local profile.", select_save_profile});
+						items.push_back({"Saved Data Utility (PS3)", "View PS3 saves and autosaves or restore a backup for any local profile.", select_save_profile});
 					for (unsigned i = 0; i < data->slots.size(); ++i)
 					{
 						const auto user = data->slots[i];

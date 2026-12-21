@@ -509,6 +509,20 @@ namespace vk
 	}
 #endif
 
+#ifdef RPCS3_UWP
+	struct temporary_section_timer
+	{
+		std::atomic<std::uint64_t>& elapsed;
+		u64 start = uwp_rsx::scanout.tiles.lbp3() ? get_system_time() : 0;
+		~temporary_section_timer()
+		{
+			if (!start) return;
+			const auto end = get_system_time();
+			if (end > start) elapsed.fetch_add(end - start, std::memory_order_relaxed);
+		}
+	};
+#endif
+
 	void texture_cache::copy_transfer_regions_impl(vk::command_buffer& cmd, vk::image* dst, const rsx::simple_array<copy_region_descriptor>& sections_to_transfer) const
 	{
 		const auto dst_aspect = dst->aspect();
@@ -516,6 +530,7 @@ namespace vk
 
 		std::unordered_set<decltype(sections_to_transfer.front().src)> processed_input_images;
 #ifdef RPCS3_UWP
+		temporary_section_timer section_time{uwp_rsx::scanout.tiles.sections_us};
 		// Most temporary images have only one source. Track it directly
 		// without allocating a hash table on every copy or refresh.
 		const auto single = sections_to_transfer.size() == 1 ? sections_to_transfer.front().src : nullptr;
@@ -882,6 +897,7 @@ namespace vk
 			if (x != section.src_x || y != section.src_y || w != section.src_w || h != section.src_h) return false;
 		}
 
+		temporary_section_timer section_time{uwp_rsx::scanout.tiles.sections_us};
 		if (vk::is_renderpass_open(cmd)) vk::end_renderpass(cmd);
 		constexpr VkPipelineStageFlags shaders = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 		constexpr VkAccessFlags read = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
@@ -1155,6 +1171,12 @@ namespace vk
 		const auto image = result->image();
 		VkImageAspectFlags dst_aspect = vk::get_aspect_flags(result->info.format);
 		VkImageSubresourceRange dst_range = { dst_aspect, 0, 1, 0, 1 };
+#ifdef RPCS3_UWP
+		// A one-piece atlas filling the entire destination needs neither
+		// a preliminary clear nor a transfer-to-transfer dependency.
+		if (uwp_rsx::scanout.tiles.lbp3() && !desc.force_bg_load && sections_to_copy.size() == 1 &&
+			copy_native_color(cmd, image, sections_to_copy.front())) return result;
+#endif
 		vk::change_image_layout(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst_range);
 
 		if (desc.force_bg_load)
@@ -1332,6 +1354,11 @@ namespace vk
 
 	void texture_cache::initialize_subresource_from_memory(vk::command_buffer& cmd, vk::image* dst, const deferred_subresource& desc, rsx::texture_dimension_extended type) const
 	{
+#ifdef RPCS3_UWP
+		temporary_section_timer background_time{uwp_rsx::scanout.tiles.background_us};
+		if (background_time.start)
+			uwp_rsx::scanout.tiles.backgrounds.fetch_add(1, std::memory_order_relaxed);
+#endif
 		const auto subresources_layout = rsx::get_subresources_layout(desc, type);
 #ifdef RPCS3_UWP
 		auto& trace = uwp_rsx::scanout.tiles;

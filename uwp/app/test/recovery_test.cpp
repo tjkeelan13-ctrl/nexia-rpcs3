@@ -4,6 +4,92 @@
 int main()
 {
 	{
+		using namespace uwp_protected_park;
+		assert(regular_stream(true, 1, 4, false));
+		assert(!regular_stream(false, 1, 4, false));
+		assert(!regular_stream(true, 0, 4, false));
+		assert(!regular_stream(true, 3, 4, false));
+		assert(!regular_stream(true, 1, 3, false));
+		assert(!regular_stream(true, 1, 4, true));
+
+		recovery_observations detail{};
+		detail.regular(1'999);
+		detail.regular(2'000);
+		detail.reserve_us = 42'665;
+		detail.uncovered = 99;
+		const auto expected = detail.recovery18(false);
+		assert(expected[0] == 0x10002u && expected[1] == (4266u | 99u << 16));
+		assert(detail.recovery18(true) == expected);
+		assert(!detail.recovery18(false)[0] && !detail.recovery18(false)[1]);
+		detail.regular_waits = UINT64_MAX;
+		detail.reserve_us = detail.uncovered = UINT32_MAX;
+		assert(detail.recovery18(false)[0] == UINT32_MAX && detail.recovery18(true)[1] == UINT32_MAX);
+	}
+	{
+		// After losing a reserve, only a stable, audible MIX stream may
+		// restore it. Never overlap ordinary repayment or a pressure run.
+		using namespace uwp_recovery;
+		constexpr us tick = 5333;
+		mix_reserve r;
+		const auto train = [&](us depth)
+		{
+			for (unsigned i = 0; i < 32; ++i)
+				assert(!r.commit(3, true, false, false, depth, 100'000, tick));
+		};
+		train(49'000);
+		assert(!r.commit(3, false, true, true, 49'000, 100'000, tick));
+		assert(!r.remaining);
+		train(100'000);
+		assert(!r.commit(3, false, true, true, 39'000, 100'000, tick));
+		assert(r.remaining && r.target == 100'000 - tick);
+		assert(!r.commit(3, true, false, true, 49'000, 100'000, tick));
+		for (unsigned i = 0; i < 15; ++i)
+			assert(!r.commit(3, true, false, false, 49'000, 100'000, tick));
+		assert(!r.commit(3, false, false, false, 49'000, 100'000, tick));
+		for (unsigned i = 0; i < 15; ++i)
+			assert(!r.commit(3, true, false, false, 49'000, 100'000, tick));
+		const auto armed = r;
+		assert(!r.commit(3, true, false, false, 95'000, 100'000, tick) && !r.remaining);
+		r = armed;
+		assert(!r.commit(3, true, false, false, 73'000, 75'000, tick) && !r.remaining);
+		r = armed;
+		assert(!r.commit(7, true, false, false, 49'000, 100'000, tick) && !r.remaining);
+		r = armed;
+		for (unsigned i = 0; i < 2000; ++i)
+			assert(!r.commit(3, false, false, false, 49'000, 100'000, tick));
+		assert(!r.remaining);
+		// Reproduce the shallow .17 LBP2 plateau with 10 ms callback
+		// phases and a 48 kHz fractional clock. No extra guest samples.
+		for (us phase = 100; phase <= 10'000; phase += 100)
+		{
+			r = armed;
+			media_clock clock;
+			us now = 1'000'000, callback = now + phase, samples = 54 * 48, paid = 0;
+			const auto depth = [&]{ return samples * 1000 / 48; };
+			for (unsigned i = 0; i < 1000; ++i)
+			{
+				assert(clock.select(now, 2, 0, 0));
+				const auto dt = clock.period(now, 256, 48'000, depth(), 180'000, true, true);
+				assert(dt >= tick - tick / 96 && dt <= tick + 1);
+				now += dt;
+				while (callback <= now)
+				{
+					assert(samples >= 480);
+					samples -= 480;
+					callback += 10'000;
+				}
+				const auto step = r.commit(3, true, false, false, depth(), 100'000, tick);
+				assert(step <= tick / 96);
+				paid += step;
+				clock.due -= step;
+				clock.finish(0, true);
+				samples += 256;
+			}
+			assert(paid <= 8 * tick && paid >= 37'000);
+			assert(depth() >= 84'000 && depth() < 104'000);
+		}
+	}
+	{
 		using namespace uwp_recovery;
 		auto& detail = uwp_protected_park::audio_detail;
 		assert(detail.recovery16(true) == 0);

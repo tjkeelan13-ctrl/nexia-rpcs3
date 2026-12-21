@@ -62,7 +62,7 @@ namespace uwp_draw
 		std::array<word, 16> formats{}, offsets{};
 		std::array<std::int32_t, 32> attributes{};
 		std::array<std::uint16_t, 16> preceding_stride{};
-		word mask{}, dividers{}, stride_sum{}, packed_count{};
+		word mask{}, dividers{}, stride_sum{}, packed_count{}, packed_limit{};
 		bool independent{}, can_pack{}, packed{}, multiple{}, reused{};
 
 		// A single stream has no merge candidates. The complete format
@@ -203,7 +203,7 @@ namespace uwp_draw
 		// change in vertex count. Keep the original encoder for large
 		// streams where a base-zero offset could overlap the flag bits.
 		template<typename Fill>
-		void write(std::int32_t* dst, word base, word count, Fill fill)
+		bool write(std::int32_t* dst, word base, word count, Fill fill)
 		{
 			constexpr word low = (1u << 29) - 1;
 			// The first draw can write directly into the mapped layout.
@@ -211,13 +211,41 @@ namespace uwp_draw
 			if (!mask || !can_pack || !reused || (multiple && std::uint64_t{stride_sum} * count > low - 4096u))
 			{
 				fill(dst, base);
-				return;
+				return false;
 			}
 			if (!packed)
 			{
 				fill(attributes.data(), 0);
 				packed_count = count;
+				packed_limit = low;
+				if (!multiple)
+				{
+					for (word refs = mask; refs; refs &= refs - 1)
+					{
+						const word limit = low - (attributes[2 * std::countr_zero(refs) + 1] & low);
+						if (limit < packed_limit) packed_limit = limit;
+					}
+				}
 				packed = true;
+			}
+			// The mapped upload ring may use write-combining. A single
+			// stream translates each active pair by the same amount. Never
+			// read the ring or carry an offset into the three flag bits.
+			if constexpr (std::endian::native == std::endian::little)
+			{
+				if (!multiple && base <= packed_limit)
+				{
+					const auto delta = std::uint64_t{base} << 32;
+					for (word refs = mask; refs; refs &= refs - 1)
+					{
+						const auto i = 2 * std::countr_zero(refs);
+						std::uint64_t entry;
+						std::memcpy(&entry, attributes.data() + i, sizeof(entry));
+						entry += delta;
+						std::memcpy(dst + i, &entry, sizeof(entry));
+					}
+					return true;
+				}
 			}
 			const word change = multiple ? count - packed_count : 0;
 			for (word refs = mask; refs; refs &= refs - 1)
@@ -229,6 +257,7 @@ namespace uwp_draw
 				dst[i] = attributes[i];
 				dst[i + 1] = static_cast<std::int32_t>((position & ~low) | offset);
 			}
+			return false;
 		}
 	};
 

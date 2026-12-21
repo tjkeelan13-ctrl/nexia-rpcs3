@@ -470,6 +470,14 @@ namespace uwp_diagnostics
 				fs::remove_file(folder + "active-gameplay.txt");
 			log_audio(audio, *pending);
 			const auto& r = *pending;
+			using layout = uwp_window_detail::totals;
+			if (r[220] & layout::detail18)
+			{
+				incident_log.always()("Window v18 end_ms=%u type=%u mixer=%u reserve=%u disk_overlap=%u disk_peak=%u slots=%u "
+					"draw_layout=%u samplers=%u renderer=%u/%u/%u/%u error_peak=%u storage=%u graphics=%u other=%u/%u",
+					r[257], (r[220] & layout::type18) >> 20, r[113], r[117], r[119], r[121], r[123],
+					r[171], r[173], r[175], r[177], r[179], r[181], r[127], r[183], r[185], r[187], r[189]);
+			}
 			if (r[220] == uwp_window_detail::totals::tag)
 			{
 				incident_log.always()("Timing detail v1 end_ms=%u guest=%u/%u/%u/%u cube=%u/%u/%u/%u source=%u/%u/%u/%u mixer=%u/%u/%u/%u query=%u/%u/%u/%u/%u/%u",

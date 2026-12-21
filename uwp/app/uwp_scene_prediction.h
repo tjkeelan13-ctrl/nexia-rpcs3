@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <unordered_map>
@@ -9,6 +11,138 @@
 
 namespace uwp_shader
 {
+	// Launch counters only. Stage identities stay local to the read/link
+	// passes and never enter the report, a cache key or persistent storage.
+	struct preload_stats
+	{
+		using word = std::uint32_t;
+		std::atomic<word> timing{}, counts{}, pairs{}, stages{};
+
+		static word halves(std::uint64_t lo, std::uint64_t hi)
+		{
+			return static_cast<word>(std::min<std::uint64_t>(lo, 65535) | (std::min<std::uint64_t>(hi, 65535) << 16));
+		}
+		void reset()
+		{
+			timing = counts = pairs = stages = 0;
+		}
+		std::array<word, 4> read() const
+		{
+			return {timing.load(), counts.load(), pairs.load(), stages.load()};
+		}
+	};
+	inline preload_stats lbp2_preload;
+
+	// Disk workers join before link workers start. Spread related PSOs
+	// over those workers so the first use of a stage can release its
+	// compile_once lock and the driver can publish a linked pair. No
+	// worker waits for another. A permutation never filters a state.
+	class link_schedule
+	{
+	public:
+		using key = std::pair<std::uintptr_t, std::uintptr_t>;
+		static constexpr unsigned capacity = 8192;
+		std::vector<key> keys;
+
+	private:
+		std::vector<unsigned> order;
+		unsigned lanes{};
+		struct proximity
+		{
+			unsigned pairs{}, stages{};
+		};
+
+		// Count jobs with the same pair (2) or either stage (1)
+		// among the preceding worker slots. These are ordering proxies,
+		// not measured driver cache misses or worker wait times.
+		unsigned conflict(unsigned pos, unsigned candidate) const
+		{
+			const auto& current = keys[candidate];
+			unsigned rank = 0;
+			for (unsigned i = 1; i < lanes && i <= pos; ++i)
+			{
+				const auto& prior = keys[order[pos - i]];
+				if (current == prior) return 2;
+				if (current.first == prior.first || current.second == prior.second) rank = 1;
+			}
+			return rank;
+		}
+
+		proximity measure() const
+		{
+			proximity score{};
+			for (unsigned i = 0; i < order.size(); ++i)
+			{
+				const auto rank = conflict(i, order[i]);
+				score.pairs += rank == 2;
+				score.stages += rank != 0;
+			}
+			return score;
+		}
+
+	public:
+		void begin(unsigned count, unsigned workers, bool automatic_lbp2)
+		{
+			lbp2_preload.reset();
+			keys.clear();
+			order.clear();
+			if (!automatic_lbp2 || workers < 2 || workers > 32 || count < 128 || count > capacity) return;
+			keys.resize(count);
+			lanes = workers;
+		}
+
+		void prepare(unsigned count, std::uint64_t read_ms)
+		{
+			if (!count || count > keys.size()) return;
+			keys.resize(count);
+			order.resize(count);
+			for (unsigned i = 0; i < count; ++i) order[i] = i;
+			const auto before = measure();
+			if (before.stages)
+			{
+				// Pull a nearby independent job forward and preserve the
+				// relative order of the others, including same-pair variants.
+				for (unsigned pos = 1; pos < count; ++pos)
+				{
+					const unsigned end = std::min(count, pos + 4 * lanes);
+					auto best = pos;
+					auto cost = conflict(pos, order[pos]);
+					for (auto i = pos + 1; cost && i < end; ++i)
+					{
+						const auto next = conflict(pos, order[i]);
+						if (next < cost) { best = i; cost = next; }
+					}
+					if (best != pos) std::rotate(order.begin() + pos, order.begin() + best, order.begin() + best + 1);
+				}
+			}
+			auto after = measure();
+			if (after.pairs > before.pairs || after.stages > before.stages ||
+				(after.pairs == before.pairs && after.stages == before.stages))
+			{
+				after = before;
+				order.clear();
+			}
+			std::sort(keys.begin(), keys.end());
+			const auto unique = std::unique(keys.begin(), keys.end()) - keys.begin();
+			lbp2_preload.timing = preload_stats::halves(read_ms / 10, 0);
+			lbp2_preload.counts = preload_stats::halves(count, unique);
+			lbp2_preload.pairs = preload_stats::halves(before.pairs, after.pairs);
+			lbp2_preload.stages = preload_stats::halves(before.stages, after.stages);
+		}
+
+		unsigned index(unsigned pos) const
+		{
+			return order.empty() ? pos : order[pos];
+		}
+
+		void finish(std::uint64_t link_ms)
+		{
+			if (!keys.empty()) lbp2_preload.timing.fetch_or(preload_stats::halves(0, link_ms / 10));
+			decltype(keys){}.swap(keys);
+			decltype(order){}.swap(order);
+		}
+	};
+
 	// Renderer-local first-use order. Only non-executable scheduling hints
 	// are written to disk. Never deserialize driver keys or shader handles.
 	class scene_plan

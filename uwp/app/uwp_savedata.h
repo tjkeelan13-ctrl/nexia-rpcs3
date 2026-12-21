@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
@@ -54,6 +55,86 @@ namespace uwp_savedata
 		return stem != "CON" && stem != "PRN" && stem != "AUX" && stem != "NUL" &&
 			!(stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) &&
 				stem.back() >= '0' && stem.back() <= '9');
+	}
+
+	// A hint for games that leave SUB_TITLE blank or use the mission
+	// name. Never use a label to select a slot, filter a game list or
+	// authorize a restore. No extra files are written into PS3 saves.
+	struct autosave_hints
+	{
+		std::mutex mutex;
+		std::set<std::string> slots;
+
+		static std::string key(std::string base, const std::string& folder)
+		{
+			std::replace(base.begin(), base.end(), '\\', '/');
+			while (!base.empty() && base.back() == '/') base.pop_back();
+			return base + "/" + folder;
+		}
+
+		void commit(const std::string& base, const std::string& folder, bool automatic)
+		{
+			const auto path = key(base, folder);
+			std::lock_guard lock(mutex);
+			if (!automatic) slots.erase(path);
+			else if (slots.size() < 1024) slots.emplace(path);
+		}
+
+		bool known(const std::string& base, const std::string& folder)
+		{
+			std::lock_guard lock(mutex);
+			return slots.contains(key(base, folder));
+		}
+	};
+	inline autosave_hints recent;
+
+	// Use the game's own persisted labels on subsequent launches. Match
+	// an explicit token, never an arbitrary occurrence of "auto" in a title.
+	inline bool says_autosave(std::string_view value)
+	{
+		const auto s = uppercase(std::string(value));
+		const auto letter = [](char c) { return c >= 'A' && c <= 'Z'; };
+		for (auto pos = s.find("AUTO"); pos != std::string::npos; pos = s.find("AUTO", pos + 1))
+		{
+			if (pos && letter(s[pos - 1])) continue;
+			auto end = pos + 4;
+			if (end < s.size() && (s[end] == ' ' || s[end] == '-' || s[end] == '_')) ++end;
+			if (s.compare(end, 4, "SAVE") == 0 && (end + 4 == s.size() || !letter(s[end + 4]))) return true;
+		}
+		return false;
+	}
+
+	inline std::string clean_label(std::string_view text)
+	{
+		if (text.size() > 256) return {};
+		std::string out;
+		bool space = false;
+		for (const unsigned char c : text)
+		{
+			if (c <= 32 || c == 127) { space = !out.empty(); continue; }
+			if (space) out += ' ';
+			space = false;
+			out += static_cast<char>(c);
+		}
+		return out;
+	}
+
+	struct presentation
+	{
+		std::string title, subtitle;
+		bool automatic{};
+	};
+
+	inline presentation describe(std::string_view title, std::string_view subtitle, const std::string& folder, bool known)
+	{
+		presentation p{clean_label(title), clean_label(subtitle)};
+		const bool explicit_label = says_autosave(p.title) || says_autosave(p.subtitle);
+		p.automatic = known || explicit_label || says_autosave(folder);
+		if (p.title.empty()) p.title = folder;
+		if (p.subtitle == p.title) p.subtitle.clear();
+		if (p.automatic && !explicit_label)
+			p.subtitle = p.subtitle.empty() ? "Autosave" : "Autosave  /  " + p.subtitle;
+		return p;
 	}
 
 	inline unsigned number(std::string_view name)

@@ -20,6 +20,14 @@ namespace uwp_protected_park
 		return queued < 100'000 && audible && !full && (multi || stressed_poll);
 	}
 
+	// inFamous can miss the regular mixer wake even with more than
+	// 100 ms buffered. Protect the sleep once a lone polling writer has
+	// supplied a continuous audible run, never for a tag recheck.
+	inline constexpr bool regular_stream(bool infamous, word port, word run, bool full)
+	{
+		return infamous && port && !(port & (port - 1)) && run >= 4 && !full;
+	}
+
 	struct observations
 	{
 		std::atomic<us> parks{};
@@ -65,6 +73,31 @@ namespace uwp_protected_park
 		std::atomic<word> group_probes{}, group_rescues{}, single_probes{}, single_rescues{};
 
 		std::atomic<word> burst_limits{}, burst_gaps{};
+
+		std::atomic<us> regular_waits{};
+		std::atomic<word> reserve_us{}, uncovered{};
+
+		void regular(us slip)
+		{
+			regular_waits.fetch_add(1 + (us{slip >= 2'000} << 32), std::memory_order_relaxed);
+		}
+
+		// Count a whole-mix silence only inside a previously audible
+		// interruption. Intentional zero writes do not start an episode.
+		std::array<word, 2> recovery18(bool consume)
+		{
+			const auto get = [consume](auto& value)
+			{
+				return consume ? value.exchange(0, std::memory_order_relaxed) : value.load(std::memory_order_relaxed);
+			};
+			const auto pack = [](word low, word high)
+			{
+				return (std::min)(low, 65535u) | ((std::min)(high, 65535u) << 16);
+			};
+			const auto waits = get(regular_waits);
+			return {pack(static_cast<word>(waits), static_cast<word>(waits >> 32)),
+				pack(get(reserve_us) / 10, get(uncovered))};
+		}
 
 		// Count actual limited commits and distinct gap onsets within
 		// their next four commits. A gap can land in the next window.

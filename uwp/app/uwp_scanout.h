@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <cstring>
 #include <string_view>
+#if defined(__SSSE3__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace uwp_rsx
 {
@@ -113,6 +116,30 @@ namespace uwp_rsx
 			return src && src == transfer.src && transfer.length == footprint && length >= footprint;
 		}
 
+		// Large single-plane, linear images can be staged in a narrower
+		// footprint than guest pitch. Validate the exact deferred transfer
+		// before using its word size. The swap loop processes whole dwords.
+		template<class Layout, class Options>
+		static word compact_pitch(const Layout& layout, const Options& options, word pitch, word footprint, word texel)
+		{
+			if (!options.require_upload || !options.require_swap || options.require_deswizzle ||
+				(options.element_size != 2 && options.element_size != 4) ||
+				(texel != 2 && texel != 4 && texel != 8 && texel != 16) ||
+				static_cast<word>(options.block_length) != texel / options.element_size ||
+				options.deferred_cmds.size() != 1 || layout.layer || layout.level || layout.border ||
+				layout.depth != 1 || !layout.width_in_texel || !layout.height_in_texel ||
+				layout.width_in_block != layout.width_in_texel || layout.height_in_block != layout.height_in_texel ||
+				layout.pitch_in_block < layout.width_in_block || size{layout.pitch_in_block} * texel != pitch ||
+				size{pitch} * layout.height_in_texel != footprint || footprint > (8u << 20)) return 0;
+			const auto row = layout.width_in_texel * texel;
+			const word stride = (row + 255u) & ~255u;
+			if ((row & 3u) || size{row} * layout.height_in_texel < (512u << 10) ||
+				size{stride} * layout.height_in_texel > (4u << 20)) return 0;
+			const auto [src, length] = layout.data.raw();
+			const auto& transfer = options.deferred_cmds.front();
+			return src && src == transfer.src && !transfer.dst && transfer.length == footprint && length >= footprint ? stride : 0;
+		}
+
 		// Copy raw guest words, preserving float payloads and channel order.
 		// Each row ends at its last texel. Do not read alignment padding.
 		template<unsigned Unit>
@@ -126,7 +153,32 @@ namespace uwp_rsx
 				{
 					const auto* in = src + size{r.y + y} * pitch + r.x * 4;
 					auto* out = dst + r.offset + y * r.stride;
-					for (word x = 0; x < r.w * 4; x += 4)
+					word x = 0;
+#if defined(__SSSE3__) || defined(__AVX2__)
+					// Swap only within each guest scalar. Keep the tail
+					// scalar so a row never reads beyond the last pixel.
+					const auto mask = Unit == 2 ?
+						_mm_setr_epi8(1,0,3,2,5,4,7,6,9,8,11,10,13,12,15,14) :
+						_mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12);
+#ifdef __AVX2__
+					for (; x + 32 <= r.w * 4; x += 32)
+					{
+						__m256i v;
+						std::memcpy(&v, in + x, 32);
+						v = _mm256_shuffle_epi8(v, _mm256_broadcastsi128_si256(mask));
+						std::memcpy(out + x, &v, 32);
+					}
+#else
+					for (; x + 16 <= r.w * 4; x += 16)
+					{
+						__m128i v;
+						std::memcpy(&v, in + x, 16);
+						v = _mm_shuffle_epi8(v, mask);
+						std::memcpy(out + x, &v, 16);
+					}
+#endif
+#endif
+					for (; x < r.w * 4; x += 4)
 					{
 						word v;
 						std::memcpy(&v, in + x, 4);
@@ -243,6 +295,9 @@ namespace uwp_rsx
 		std::atomic<std::uint64_t> upload_us{}, temporary_us{};
 		std::atomic<word> recycled{}, allocated{};
 		std::atomic<std::uint64_t> provision_us{}, refresh_us{};
+		std::atomic<std::uint64_t> lookup_us{}, lock_us{}, background_us{}, sections_us{};
+		std::atomic<word> misses{}, backgrounds{}, compact_loads{};
+		std::atomic<std::uint64_t> compact_bytes{};
 
 		void begin(bool enabled)
 		{
@@ -254,6 +309,9 @@ namespace uwp_rsx
 			upload_us = temporary_us = 0;
 			recycled = allocated = 0;
 			provision_us = refresh_us = 0;
+			lookup_us = lock_us = background_us = sections_us = 0;
+			misses = backgrounds = compact_loads = 0;
+			compact_bytes = 0;
 			if (enabled) flags = active;
 		}
 
@@ -288,6 +346,22 @@ namespace uwp_rsx
 			const auto limited = [](std::uint64_t n) { return n < 65535 ? static_cast<word>(n) : 65535u; };
 			return {limited(recycled.load(order)) | (limited(allocated.load(order)) << 16),
 				limited(provision_us.load(order) / 1000) | (limited(refresh_us.load(order) / 1000) << 16)};
+		}
+
+		// Cumulative per launch. Count actual guest pixels, not heap padding.
+		// A miss includes a bypass of the temporary cache. Section recording
+		// includes any required format conversion and layout transitions.
+		std::array<word, 4> detail18() const
+		{
+			constexpr auto order = std::memory_order_relaxed;
+			const auto pair = [](std::uint64_t a, std::uint64_t b)
+			{
+				return static_cast<word>((a > 65535 ? 65535 : a) | ((b > 65535 ? 65535 : b) << 16));
+			};
+			return {pair(lookup_us.load(order) / 1000, lock_us.load(order) / 1000),
+				pair(background_us.load(order) / 1000, sections_us.load(order) / 1000),
+				pair(misses.load(order), backgrounds.load(order)),
+				pair(compact_loads.load(order), compact_bytes.load(order) >> 20)};
 		}
 
 		void encode(word rows, bool partial, bool pitch_matches)

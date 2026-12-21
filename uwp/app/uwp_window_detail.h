@@ -11,6 +11,7 @@
 #include "uwp_render_cost.h"
 #include "uwp_manual_save.h"
 #include "uwp_scanout.h"
+#include "uwp_scene_prediction.h"
 #include "uwp_shader_exit.h"
 #include "uwp_trophy.h"
 #include <algorithm>
@@ -39,6 +40,9 @@ namespace uwp_window_detail
 		uwp_protected_park::audio_detail.recovery16(true);
 		uwp_protected_park::audio_detail.recovery17(true);
 		uwp_manual_save::activity(true);
+		uwp_manual_save::slots18(true);
+		uwp_error_classes::errors.detail18(true);
+		uwp_protected_park::audio_detail.recovery18(true);
 		uwp_queue_trace::receiver_peak.read(true);
 		uwp_read_peak::stats.read(true);
 		uwp_stall_calls::gaps.read(true);
@@ -64,6 +68,32 @@ namespace uwp_window_detail
 		static constexpr word extra_detail = 1u << 15;
 		enum : word { cache_path = 1u << 17, tile_path = 2u << 17, draw_path = 3u << 17 };
 		static constexpr word extra_flags = extra_detail | draw_path;
+
+		static constexpr word detail18 = 1u << 19;
+		static constexpr word type18 = 3u << 20;
+		static constexpr word flags18 = detail18 | type18;
+		static constexpr std::array<unsigned, 16> pairs18{
+			112, 116, 118, 120, 122, 126, 170, 172, 174, 176, 178, 180, 182, 184, 186, 188};
+		using readings = std::array<word, pairs18.size()>;
+
+		// Keep the legacy fixed report size. In particular, a large
+		// original count must never wrap or clobber another audio lane.
+		template<class Row>
+		static void pack18(Row& row, word type, const readings& sample)
+		{
+			if (!type || type > 3 || !any(sample)) return;
+			const auto layout = row[220] & (0xfffe00u & ~(stream_detail | extra_flags));
+			if (layout != tag && layout != timing_tag) return;
+			for (auto i : pairs18)
+				if ((row[i] | row[i + 1]) > 65535u) return;
+			for (unsigned j = 0; j < pairs18.size(); ++j)
+			{
+				const auto i = pairs18[j];
+				row[i] |= row[i + 1] << 16;
+				row[i + 1] = sample[j];
+			}
+			row[220] |= detail18 | (type << 20);
+		}
 
 		// Automatic reports only. A marker is set only if the original
 		// eight continuity counts can be reconstructed exactly.
@@ -147,7 +177,7 @@ namespace uwp_window_detail
 		quartet polling_extra{}, sky_detail{}, cube_paths{};
 		std::array<word, 2> cube_checks{}, cube_cache{}, query_tail{}, layouts{}, draw_reuse{}, stream{};
 		std::array<word, 6> queries{};
-		std::array<word, 2> draw17{};
+		std::array<word, 2> draw17{}, draw18{};
 		word cap_min{}, cap_max{}, retired{};
 
 		template<class Dest, class Src>
@@ -227,6 +257,8 @@ namespace uwp_window_detail
 				cap_max = (std::max)(cap_max, cap);
 				retired = (std::max)(retired, g.pipeline_retired);
 			}
+			if (g.packed18 || g.fast18)
+				sum(draw18, std::array<word, 2>{g.packed18, g.fast18});
 			if (g.dense17 || g.reuse17)
 				sum(draw17, std::array<word, 2>{g.dense17, g.reuse17});
 			sum(sky_detail, c.rsx.graphics.sky_detail);
@@ -251,7 +283,15 @@ namespace uwp_window_detail
 			const auto gap = uwp_stall_calls::gaps.read(consume, &replay);
 			const auto park = uwp_protected_park::stats.read(consume);
 			word delay{};
-			const auto io = uwp_read_peak::stats.read(consume, &delay);
+			std::array<word, 2> io18{};
+			const auto io = uwp_read_peak::stats.read(consume, &delay, &io18);
+			const auto audio18 = uwp_protected_park::audio_detail.recovery18(consume);
+			const auto slots = uwp_manual_save::slots18(consume);
+			auto reasons = uwp_error_classes::errors.detail18(consume);
+			// Preserve the same four-title classification in short inbox
+			// projections and the 365-column compatibility fallback.
+			if constexpr (std::tuple_size_v<Row> > 523)
+				if (row[523] <= 4) reasons[0] |= row[523] << 4;
 			const auto sound = uwp_protected_park::audio_detail.read(consume);
 			const word edges = uwp_protected_park::audio_detail.recovery14(consume);
 			const word recovery = uwp_protected_park::audio_detail.recovery15(consume);
@@ -336,6 +376,16 @@ namespace uwp_window_detail
 					pack_extra(row, saves, pacing, tile_path, uwp_rsx::scanout.tiles.detail17());
 				else
 					pack_extra(row, saves, pacing, draw_path, draw17);
+
+				// Unlike the older layout, this tag has its own renderer
+				// selector even if the regular tile columns were occupied.
+				const auto& trace = uwp_rsx::scanout.tiles;
+				const word type = cap_max ? 1 : trace.lbp3() ? 2 : 3;
+				const auto path = type == 1 ? uwp_shader::lbp2_preload.read() :
+					type == 2 ? trace.detail18() : quartet{};
+				pack18(row, type, {audio18[0], audio18[1], io18[0], io18[1], slots, reasons[0],
+					draw18[0], draw18[1], path[0], path[1], path[2], path[3],
+					reasons[1], reasons[2], reasons[3], reasons[4]});
 			}
 			const bool idle_queries = !any(queries);
 			const bool sky_window = (row[220] & cubes) != 0;

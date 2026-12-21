@@ -368,8 +368,8 @@
                   </Grid.ColumnDefinitions>
                   <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8B7;" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Center"/>
                   <StackPanel Grid.Column="1">
-                    <TextBlock VerticalAlignment="Center" FontSize="16">Back up PS3 save data</TextBlock>
-                    <TextBlock x:Name="PauseBackupDetail" FontSize="13" Opacity="0.84" TextWrapping="Wrap" Text="Copy the last progress saved by the game."/>
+                    <TextBlock VerticalAlignment="Center" FontSize="16">PS3 saves and autosaves</TextBlock>
+                    <TextBlock x:Name="PauseBackupDetail" FontSize="13" Opacity="0.84" TextWrapping="Wrap" Text="View saved slots and back up progress written by the game."/>
                   </StackPanel>
                 </Grid>
               </Button>

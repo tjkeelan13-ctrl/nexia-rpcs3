@@ -385,6 +385,62 @@ namespace uwp_recovery
 		}
 	};
 
+	// A long MIX stall can lose more queue time than the ordinary
+	// 48 ms refill budget. LBP2 stayed near 49 ms for minutes after a
+	// 90 ms wake. Remember the actual healthy depth before the loss.
+	// Never raise a shallow stream that has not demonstrated that depth.
+	struct mix_reserve
+	{
+		unsigned ports{}, stable{}, remaining{};
+		us crest{}, target{}, budget{};
+
+		us commit(unsigned active, bool ready, bool outage, bool ordinary, us depth, us base, us tick)
+		{
+			if (ports != active || !active || !(active & (active - 1)) || !tick || base <= tick)
+			{
+				*this = {};
+				ports = active;
+				return 0;
+			}
+
+			// The normal refill and notification clock have priority. Do
+			// not pay for the same missing time twice. A new shortfall
+			// requires a fresh run of observed healthy pre-commit depths.
+			const us ceiling = (std::min)(base - tick, us{95'000});
+			if (outage && crest >= 65'000 && !remaining)
+			{
+				target = (std::min)(crest, ceiling);
+				crest = 0;
+				budget = 8 * tick;
+				remaining = 1880; // Ten seconds at 48 kHz.
+			}
+			if (outage || ordinary || !ready)
+			{
+				stable = 0;
+				if (remaining) --remaining;
+				return 0;
+			}
+			stable = (std::min)(stable + 1, 16u);
+			if (!remaining)
+			{
+				if (stable == 16) crest = (std::min)(ceiling, (std::max)(crest, depth));
+				return 0;
+			}
+			--remaining;
+			if (stable < 16) return 0;
+			target = (std::min)(target, ceiling);
+			if (depth >= target || !budget)
+			{
+				remaining = 0;
+				crest = 0;
+				return 0;
+			}
+			const us step = (std::min)({tick / 96, budget, target - depth});
+			budget -= step;
+			return step;
+		}
+	};
+
 	// Waiting on the first missing slot can itself stall an index-driven
 	// group or delay its next MIX. A typical ~62 ms queue is just under
 	// the old 65 ms polling threshold. A 40 ms wait there spends almost

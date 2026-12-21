@@ -250,6 +250,7 @@ namespace uwp_work
 	{
 		bool normal = false;
 		std::uint64_t eligible = 0;
+		bool shallow_lbp2 = false;
 
 		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now,
 			bool persistent = false, bool opening = false)
@@ -259,7 +260,11 @@ namespace uwp_work
 			// Under prolonged visible demand, let the primary recover after
 			// 100 ms instead of 350 ms. It still alternates with low priority,
 			// and the caller disallows promotion under guest or mixer pressure.
-			const bool overdue = persistent && depth >= 16 && age >= 500'000;
+			// A persistent LBP2 state can wait over half a second even
+			// with only one or two jobs queued. Share the deep-queue
+			// cooldown for those claims only. Do not promote helpers.
+			const bool overdue = persistent && age >= 500'000 &&
+				(depth >= 16 || (shallow_lbp2 && depth && depth <= 2));
 			const bool cooled = now >= eligible || (overdue && eligible - now <= 250'000);
 			normal = !normal && lane == 0 && cooled &&
 				(opening || (age >= 33'333 && ((depth >= 3 && recent >= 2) || persistent)));

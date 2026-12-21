@@ -113,6 +113,22 @@ static void test_savedata(const std::string& root)
 	std::ofstream(progress) << "first";
 	std::ofstream(save + "/EMPTY");
 	std::ofstream(save + "/COSTUME.DAT", std::ios::binary).write("abc\0xyz", 7);
+	// A real automatic and manual slot under the same title remain
+	// individually visible. A later save replaces the same slot in place.
+	const std::string auto_slot = "BCUS98119-AUTOSAVE";
+	const auto automatic = data.live + auto_slot;
+	fs::create_directory(automatic);
+	std::ofstream(automatic + "/PARAM.SFO") << auto_slot;
+	std::ofstream(automatic + "/LEVEL.DAT") << "one";
+	assert(data.list_saves().size() == 2 && data.list_backups().empty());
+	std::ofstream(automatic + "/LEVEL.DAT") << "second";
+	const auto refreshed = data.list_saves();
+	assert(refreshed.size() == 2);
+	const auto it = std::find_if(refreshed.begin(), refreshed.end(), [&](const auto& e){ return e.folder == auto_slot; });
+	assert(it != refreshed.end() && !it->slot && it->bytes == auto_slot.size() + 6);
+	assert(data.backup(auto_slot).success && data.list_backups().size() == 1);
+	fs::remove_all(data.archive + auto_slot);
+	fs::remove_all(automatic);
 	const auto live = data.list_saves();
 	assert(live.size() == 1 && live[0].folder == "GAME" && !live[0].slot && live[0].bytes == 16);
 	for (const auto& name : {"", "..", "a/b", "a\\b", "a:b", "abc.", ".writing-7", "con", "Lpt1", "bad name"})
@@ -229,6 +245,28 @@ int main()
 		report(issue::confirmation);
 		assert(activity(false) == (0x86000000u | 7u << 21 | 1u << 18 | 1u << 15));
 		assert(activity(true) == 0x86e48000u && !activity(true));
+		observe(slot_event::auto_commit);
+		observe(slot_event::before_filter, 500);
+		observe(slot_event::offered, 3);
+		observe(slot_event::autosaves_shown, 2);
+		assert(slots18(false) == 0x0203ff01 && slots18(true) == 0x0203ff01 && !slots18(false));
+		using uwp_savedata::describe;
+		const auto profile = "E:/home/00000001/savedata/";
+		const std::string folder = "BCUS98119-001";
+		uwp_savedata::recent.commit(profile, folder, true);
+		assert(uwp_savedata::recent.known("E:\\home\\00000001\\savedata", folder));
+		assert(!uwp_savedata::recent.known("E:/home/00000002/savedata", folder));
+		assert(!uwp_savedata::recent.known(profile, folder + "A"));
+		const auto auto_entry = describe(" inFamous ", " First\n   mission ", folder, true);
+		assert(auto_entry.title == "inFamous" && auto_entry.subtitle == "Autosave  /  First mission");
+		uwp_savedata::recent.commit(profile, folder, false);
+		assert(!uwp_savedata::recent.known(profile, folder));
+		assert(describe("LBP", "Auto-Save 1", folder, true).subtitle == "Auto-Save 1");
+		assert(describe("LBP", "", "BCUS98119AUTOSAVE0", false).automatic);
+		assert(describe("", "Auto Save", folder, false).title == folder);
+		assert(!describe("Grand Theft Auto", "Slot 1", folder, false).automatic);
+		assert(!describe("Manual", "Autosaver", folder, false).automatic);
+		assert(describe("LBP", "LBP", folder, false).subtitle.empty());
 		const auto before = generation.load();
 		assert(!(before & 1u));
 		{

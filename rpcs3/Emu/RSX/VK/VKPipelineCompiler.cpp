@@ -604,6 +604,7 @@ namespace vk
 				// Only one primary can run at normal priority. Leave the
 				// previous cooldown intact if the mixer or LLVM needs time.
 				const bool promote = lane == 0 && !draw_pressure();
+				if (promote) priority.shallow_lbp2 = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
 				uwp_work::draw_flight flight;
 				if (auto job = draws.take(lane, get_system_time(), promote ? &priority : nullptr, &flight, true))
 				{

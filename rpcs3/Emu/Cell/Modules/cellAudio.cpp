@@ -1150,6 +1150,8 @@ void cell_audio_thread::operator()()
 	uwp_recovery::event_gap events;
 	const bool lbp = uwp_lbp::supported(Emu.GetTitleID(), Emu.GetTitle());
 	const bool infamous = uwp_spu::is_infamous(Emu.GetTitleID());
+	const bool lbp2_reserve = lbp && Emu.GetTitleID() == "BCUS98372";
+	uwp_recovery::mix_reserve reserve;
 	uwp_recovery::steady_refill steady;
 	uwp_recovery::group_guard group;
 	uwp_audio::phrase_probe phrases;
@@ -1251,7 +1253,8 @@ void cell_audio_thread::operator()()
 				lbp && (capped || events.span || pending || m_uwp_queue_pressure));
 			if (events.covered) media.refill.defer(cfg.audio_block_period);
 		}
-		if (media.refill.deferred)
+		const bool ordinary = media.refill.deferred != 0;
+		if (ordinary)
 		{
 			// Never run through a pending writer, a full queue, movie
 			// playback or a period already catching up from a late wake.
@@ -1274,9 +1277,22 @@ void cell_audio_thread::operator()()
 				driven ? cfg.desired_buffer_duration : (std::min<u64>)(cfg.desired_buffer_duration, polling.horizon),
 				cfg.audio_block_period, owed);
 			if (media.due > refund) media.due -= refund;
+			if (lbp2_reserve && driven)
+			{
+				const bool outage = events.covered || (m_uwp_queue_pressure && missing == m_uwp_started_mask);
+				const auto step = reserve.commit(m_uwp_started_mask, ready && !wake.recent_hazard(commit_time),
+					outage, ordinary, ringbuffer->get_enqueued_playtime(), cfg.desired_buffer_duration, cfg.audio_block_period);
+				if (step && media.due > step)
+				{
+					media.due -= step;
+					uwp_protected_park::audio_detail.reserve_us.fetch_add(static_cast<u32>(step), std::memory_order_relaxed);
+				}
+			}
+			else reserve = {};
 		}
 		else
 		{
+			reserve = {};
 			steady = {};
 			group = {};
 		}
@@ -1300,6 +1316,8 @@ void cell_audio_thread::operator()()
 				(m_uwp_started_mask & (m_uwp_started_mask - 1)) != 0,
 				port && (single.protect(port) || wake.recent_hazard(deadline)),
 				m_uwp_queue_pressure && !recovering);
+		const bool regular = margin && !preventive && port == single.port &&
+			uwp_protected_park::regular_stream(infamous, port, single.run, m_uwp_queue_pressure != 0);
 		const auto slip = wake.scheduled_wait(deadline, margin, timed_idle, urgent,
 			[](bool raise)
 			{
@@ -1315,7 +1333,9 @@ void cell_audio_thread::operator()()
 				return false;
 			},
 			[] { return get_system_time(); }, [](u64 delay) { thread_ctrl::wait_for(delay); },
-			[&](u64 delay) { utils::spin_on_cacheline_once(idle_line, 0u, delay); }, preventive);
+			[&](u64 delay) { utils::spin_on_cacheline_once(idle_line, 0u, delay); }, preventive || regular);
+		if (regular && wake.last_wait == uwp_protected_park::path::preventive)
+			uwp_protected_park::audio_detail.regular(slip);
 		uwp_protected_park::stats.record(wake.last_wait, slip, depth);
 		if (slip >= 2'000)
 		{
@@ -1498,6 +1518,7 @@ void cell_audio_thread::operator()()
 					output_gate = {};
 					repeats.reset();
 					phrases.reset();
+					reserve = {};
 					steady = {};
 					group = {};
 					for (auto& history : m_uwp_history) history.reset();
@@ -1803,6 +1824,7 @@ void cell_audio_thread::operator()()
 				partial_write = {};
 				repeats.reset();
 				phrases.reset();
+				reserve = {};
 				steady = {};
 				group = {};
 				previous_missing = 0;
@@ -1947,6 +1969,8 @@ void cell_audio_thread::operator()()
 				else
 				{
 					++uwp_audio::totals.inserted;
+					if (writer_timing.open & m_uwp_started_mask)
+						uwp_protected_park::audio_detail.uncovered.fetch_add(1, std::memory_order_relaxed);
 					if (edges.missing(ringbuffer->get_current_buffer(), cfg.audio_channels, cfg.audio_sampling_rate, AUDIO_BUFFER_SAMPLES))
 					{
 						uwp_protected_park::audio_detail.softened.fetch_add(1, std::memory_order_relaxed);

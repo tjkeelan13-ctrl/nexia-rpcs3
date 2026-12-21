@@ -1730,6 +1730,22 @@ bool VKGSRender::resolve_sampler_state(rsx::flags32_t& invalidated_programs)
 	uwp_graphics::stage_timer sampler_time(sampler_frame,
 		&uwp_graphics::frame::sampler_us, [] { return get_system_time(); },
 		!!m_samplers_dirty || ((sampler_frame.draws + sampler_frame.skipped_draws) & 127u) == 0);
+	// A clean prefix covering the entire draw needs no expiry scan.
+	// No resource is touched and the atomic invalidation flag is never
+	// cleared here. The normal resolver still owns all dirty work, depth
+	// feedback and async synchronization. Binding rechecks live layouts.
+	if (m_uwp_arrays.enabled && !m_config.supports_asynchronous_compute &&
+		!(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE) &&
+		m_uwp_sampler_checks.unchanged(m_current_command_buffer->uwp_recording_id, res()->surface_cache.cache_tag,
+			m_ctx->program.fp_metadata.referenced_textures_mask, m_ctx->textures.fragment_textures_dirty,
+			m_ctx->program.vp_metadata.referenced_textures_mask, m_ctx->textures.vertex_textures_dirty) &&
+		!m_samplers_dirty)
+	{
+		++sampler_frame.fast18;
+		m_uwp_geometry.feedback = false;
+		invalidated_programs = 0;
+		return true;
+	}
 #endif
 	invalidated_programs = load_texture_env();
 	return true;

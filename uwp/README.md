@@ -408,6 +408,27 @@ Decode this extension first. Bit 15 in column 220 identifies extra detail when c
 
 Renderer type is `(column[220] >> 17) & 3`. Compare cumulative counts only within one launch. All halves saturate at 65,535. The save measurements contain no names, paths or save contents. A slot selection alone cannot establish that a game wrote a save.
 
+#### Automatic timing detail in 1.4.0.18
+
+Decode this extension before .17. Bit 19 of column 220 signals extra automatic detail. With mask `0xfffe00` and bits 13, 15, 17–21 removed, the marker must be `0x415600` or `0x415800`. Type `(column[220] >> 20) & 3` is 1 for the LBP2 pipeline budget, 2 for the LBP3 tile trace or 3 for other windows. Each field listed below occupies the odd column of a pair. Save all odd fields, then split the preceding even columns into their original low and high 16-bit counts. Clear bits 19–21 and decode .17 normally. The original layout wins if any original count exceeds 65,535. Manual bins and active upper ports retain their original layout.
+
+Counts within each field are ordered from least to most significant. Byte and half-word counts saturate. Timers for overlapping work must not be added together.
+
+| Column | Measurement |
+| --- | --- |
+| 113 | Two 16-bit counts of newly protected inFamous mixer waits and the subset that woke at least 2 ms late. |
+| 117 | Two halves. LBP2 refill time recovered in 10 µs units and uncovered whole-mix silence blocks during interruptions of previously audible sound. |
+| 119 | Four byte counts for slow reads of 20 ms or more. At least half spent waiting for a mount, write observed over a long mount wait, flush observed over a long mount wait and another foreground read observed. Overlap alone does not prove a cause. |
+| 121 | Longest read. Low 16 bits give host transfer ms, next byte gives calls. Bits 24–29 indicate a write, flush, competing read, staged transfer, larger batch and regular read-only HDD handle. The direct timer includes the surrounding checks. |
+| 123 | Four byte counts of automatic save commits, candidates before the game filters its list, remaining candidates and autosave rows shown. Listing a slot twice can count twice. No slot contents, names or file paths are included. |
+| 127 | Low nibble gives the index of the largest bucket from 183–189. Next nibble repeats the existing game code from 523 for short reports. High 24 bits give the largest count, zero if no errors in those groups. |
+| 171, 173 | Packed vertex layout writes and clean sampler resolutions, per window. |
+| 175, 177, 179, 181 for type 1 | Launch totals in pairs of halves. Read and link passes in 10 ms units, candidates and unique shader pairs, nearby pair overlaps before and after scheduling, then nearby shared stages including pairs before and after. Overlaps estimate ordering only. |
+| 175, 177, 179, 181 for type 2 | Launch totals in pairs of halves. Static hit and miss lookup time and lock wait in ms, background and section recording in ms, misses including bypass and requested backgrounds, then newly eligible direct uploads and their texel MiB. |
+| 183 | Storage error bytes for missing file, existing file, I/O or permission or space failure and other storage errors. |
+| 185 | Graphics error bytes for program or shader, texture or image, memory and remaining graphics messages. |
+| 187, 189 | Previously uncategorized errors in eight byte buckets. Empty channel, loader, virtual memory, system or thread, file operation, unsupported operation, graphics terms and unclassified. These are hints from fixed categories, never raw messages. |
+
 ## Branches
 
 - `main` is the base for console-tested changes.
@@ -1493,3 +1514,13 @@ The 568-column row keeps its zero-based game code at 523. The following addition
 - **inFamous and LBP3.** Busy scenes can start GPU work earlier. Compiled draws can upload transform data directly and spend less CPU time preparing vertex inputs. The skybox path is unchanged.
 - **Audio.** inFamous eases the refill rate after a late audio delivery to give subsequent blocks more time to arrive. LBP audio pacing stays unchanged in this build.
 - **Console checks.** Try creating a new save and loading it after a restart. Compare the same LBP2 level entrance, a busy LBP3 scene and a fast inFamous traversal. Automatic reports now distinguish slot choices from completed writes and record the new graphics and audio paths. Stable 30 FPS remains a console test target.
+
+## Xbox beta 1.4.0.18
+
+- **PS3 saves and autosaves.** Open View + Menu → Saved Data Utility (PS3) → PS3 saves and autosaves. Each completed slot shows the game's title, available subtitle, save time and size. Choose a slot to back it up. After quitting the game, open Settings → Profiles → Saved Data Utility to browse another profile or restore a backup.
+- **In-game lists.** Recognizable autosaves are labeled in the slots a game offers. Games still decide what you may load or overwrite. Slots with no automatic label in the PS3 metadata or folder can be recognized after a successful automatic write during this app session. Save states remain separate.
+- **LittleBigPlanet 2.** Automatic scheduling spaces out startup pipelines that share shaders. An overdue visible job can get priority even when the compile queue is short. Audio gradually restores lost reserve when the game is supplying complete blocks.
+- **LittleBigPlanet 3.** Compatible texture transfers use direct staging with less padding work. The renderer can group transitions for a matching single-piece atlas. New timing measurements distinguish texture lookup, lock waits and copying.
+- **inFamous and LBP3.** The renderer reduces repeated vertex and sampler setup in dense scenes. inFamous also protects more timed audio waits against late wakeups. Resolution and the existing skybox path are unchanged.
+- **Storage and diagnostics.** Large checked reads on eligible read-only HDD handles can use larger batches. Automatic reports distinguish disk waits, graphics work, audio gaps, save activity and error categories.
+- **Console checks.** Compare a repeated level entrance, fast travel through new scenery and audio after a loading stall. For saves, let an autosave finish and reopen the utility. Stable 30 FPS remains a console test target.
