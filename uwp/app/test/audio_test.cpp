@@ -60,6 +60,69 @@ namespace
 int main()
 {
 	{
+		using namespace uwp_polling_audio;
+		constexpr us tick = 5333;
+		auto& detail = uwp_protected_park::audio_detail;
+		assert(!detail.recovery17(true));
+		stream s;
+		const auto period = [&](us depth, bool ahead = true)
+		{
+			const auto proposed = s.period(1, tick / 2, tick, depth, false, ahead);
+			return s.burst_period(1, proposed, tick, depth, false, ahead, 0);
+		};
+		// No training from ordinary playback. A return after one
+		// missing revolution arms the short burst guard on that port.
+		s.commit(1, false, true, false, false, false, false, 0);
+		assert(period(70'000) == tick / 2);
+		for (unsigned i = 0; i < 8; ++i)
+			s.commit(1, true, false, false, false, false, false, 55'000);
+		s.commit(1, false, true, false, false, false, false, 0);
+		assert(period(46'999) == tick / 2);
+		assert(period(47'000) == tick - tick / 3);
+		assert(period(64'999) == tick - tick / 3);
+		assert(period(65'000) == tick - tick / 6);
+		assert(period(74'999) == tick - tick / 6);
+		assert(period(75'000) == tick / 2);
+		assert(period(99'999) == tick / 2);
+		assert(period(100'000) == tick - tick / 6);
+		assert(period(55'000, false) == tick);
+		assert(s.burst_period(2, 2666, tick, 60'000, false, true, 0) == 2666);
+		assert(s.burst_period(1, 2666, tick, 60'000, true, true, 0) == 2666);
+		assert(s.burst_period(1, 2666, tick, 60'000, false, true, 10'000) == 2666);
+		assert(s.burst_period(1, 5500, tick, 60'000, false, true, 0) == 5500);
+		assert(s.burst_period(1, 4600, tick, 60'000, false, true, 0) == 4600);
+		assert(s.burst_period(1, 2666, tick, 100'000, false, true, 0) == 2666);
+		assert(!detail.recovery17(false)); // Pre-deadline tag scans
+		// A two-block burst can miss a following write at 14 ms when
+		// its first slot is taken twice as fast as nominal. Leave the
+		// last slot at nominal. Both still finish before real time.
+		const auto first = period(55'000);
+		const auto last = period(55'000, false);
+		assert(tick / 2 + last + tick < 14'000);
+		assert(first + last + tick >= 14'000 && first + last < 2 * tick);
+		for (unsigned i = 0; i < 4; ++i)
+		{
+			assert(period(55'000) == first);
+			s.commit(1, false, true, true, false, false, true, 0, {100'000 + i * first, tick, false, true});
+		}
+		assert(period(55'000) == tick / 2);
+		assert(detail.recovery17(true) == 4);
+		for (unsigned i = 0; i < 5; ++i)
+		{
+			auto t = s;
+			for (unsigned j = 0; j < i; ++j)
+				t.commit(1, false, true, true, false, false, true, 0);
+			t.commit(1, true, false, false, false, false, false, 55'000);
+			t.commit(1, true, false, false, false, false, false, 55'000);
+			assert(detail.recovery17(true) == (i < 4 ? 65536u : 0u));
+		}
+		s.commit(2, true, false, false, false, false, false, 55'000);
+		assert(!detail.recovery17(false));
+		detail.burst_gaps = 70'000;
+		detail.burst_limits = 80'000;
+		assert(detail.recovery17(true) == 0xffffffffu && !detail.recovery17(false));
+	}
+	{
 		uwp_audio::phrase_probe probe;
 		const auto feed = [&](unsigned key, float gain)
 		{

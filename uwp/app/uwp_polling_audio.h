@@ -1,5 +1,7 @@
 #pragma once
 
+#include "uwp_protected_park.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -34,7 +36,7 @@ namespace uwp_polling_audio
 	struct timing
 	{
 		us now{}, tick{};
-		bool repaid{};
+		bool repaid{}, burst_limited{};
 	};
 
 	// A late write to a slot just cleared by the mixer can cost a whole
@@ -42,7 +44,7 @@ namespace uwp_polling_audio
 	// empty slots. Only a single independent polling writer qualifies.
 	struct stream
 	{
-		word port{}, lease{}, run{}, holes{}, thin{}, recent_refills{};
+		word port{}, lease{}, run{}, holes{}, thin{}, recent_refills{}, recent_limits{};
 		us next{}, credit{};
 
 		bool protect(word active) const
@@ -73,6 +75,20 @@ namespace uwp_polling_audio
 				return proposed + (std::min)({tick - proposed, tick / 6, credit});
 			if (!thin || queued < 100'000) return proposed;
 			return (std::max)(proposed, tick - tick / 6);
+		}
+
+		// inFamous can deliver only two or three blocks after a stall.
+		// A ready successor alone does not mean the whole ring is ready.
+		// Ease back into refill for up to four supplied successors.
+		// Keep a faster refill below 65 ms. Above it, cover just one
+		// more 10 ms callback, so larger queues can still reach the
+		// 90 ms threshold for the longer adaptive writer check.
+		us burst_period(word active, us proposed, us tick, us queued, bool wrap, bool ahead, us hazard) const
+		{
+			if (!lease || port != active || !thin || wrap || hazard ||
+				queued < 47'000 || queued >= 75'000 || proposed >= tick) return proposed;
+			if (!ahead) return tick;
+			return (std::max)(proposed, tick - tick / (queued < 65'000 ? 3 : 6));
 		}
 
 		// One polling writer, no event listener. Let it use only time
@@ -114,6 +130,18 @@ namespace uwp_polling_audio
 				if (audible) extra[short_returns].fetch_add(1, std::memory_order_relaxed);
 			}
 			if (lease) --lease;
+			if (time.burst_limited && !missing)
+			{
+				uwp_protected_park::audio_detail.burst_limits.fetch_add(1, std::memory_order_relaxed);
+				recent_limits = 4;
+			}
+			else if (recent_limits)
+			{
+				if (missing && run)
+					uwp_protected_park::audio_detail.burst_gaps.fetch_add(1, std::memory_order_relaxed);
+				if (missing || !audible) recent_limits = 0;
+				else --recent_limits;
+			}
 			if (missing)
 			{
 				if (run)

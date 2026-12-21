@@ -178,10 +178,83 @@ static void test_primary_window()
 	assert(!quit::primary_usage.load());
 }
 
+static void test_lbp2_retention()
+{
+	uwp_graphics::pipeline_budget budget;
+	std::uint64_t time = 1;
+	const auto probe = [&](unsigned free, unsigned gpu, unsigned reserve = 1280, bool pressure = false)
+	{
+		time += 500'000;
+		const auto normal = budget.normal(true, 512, time, reserve, [&](auto& cap)
+		{
+			cap = 5120ull << 20;
+			return (5120ull - free) << 20;
+		}, pressure);
+		assert(normal <= 1152); // unchanged prediction limit
+		return budget.retention(true, normal, reserve, gpu);
+	};
+	const auto standard = probe(3774, 1536);
+	assert(standard == 1152); // unselected title
+	budget.keep_lbp2 = true;
+	assert(probe(3774, 1536) == 2304);
+	assert(budget.retention(false, 512, 1280, 1536) == 512 && !budget.retained);
+	assert(budget.retention(false, 4096, 1280, 1536) == 4096);
+	assert(budget.retention(false, 0, 1280, 1536) == 0);
+
+	// .16's startup and gameplay low points, allowing another 256 MiB
+	// for objects now kept live. Exercise the real automatic batch trim.
+	const auto startup = probe(2763, 1487);
+	const auto playing = probe(1820 - 256, 1536 - 473);
+	assert(startup == 2304 && playing == startup);
+	struct program { std::atomic<std::uint64_t> uwp_last_use{}; };
+	std::unordered_map<unsigned, std::unique_ptr<program>> live;
+	decltype(live) baseline;
+	for (unsigned i = 0; i < 2160; ++i)
+	{
+		live[i] = std::make_unique<program>();
+		baseline[i] = std::make_unique<program>();
+	}
+	uwp_shader::pipeline_expiry expiry;
+	uwp_shader::pipeline_expiry prior;
+	const auto* current = live.at(0).get();
+	const auto* previous = live.at(1).get();
+	// With 2,160 synthetic idle objects and the old 24 per flip trim,
+	// reproduce the observed 1,008 retirements. Compare identical flips.
+	for (unsigned i = 0; i < 45; ++i)
+	{
+		const auto now = 58'000'000u + i * 33'333u;
+		prior.collect(baseline, standard, 10'000'000, now, baseline.at(0).get(), baseline.at(1).get(), 24);
+		assert(expiry.collect(live, playing, 10'000'000, now, current, previous, 24).empty());
+	}
+	assert(baseline.size() == 1152 && live.size() == 2160);
+	assert(probe(1536, 512) == 2304);
+	const auto reduced = probe(1535, 512);
+	assert(reduced == 1664);
+	assert(expiry.collect(live, reduced, 10'000'000, 60'000'001, current, previous, 24).size() == 24);
+	assert(probe(1472, 384) == 1664);
+	assert(probe(1471, 384) <= 1152 && !budget.retained);
+	assert(probe(2559, 1536) == 1664);
+	assert(probe(2560, 1536) == 2304);
+	assert(probe(2560, 511) == 1664);
+	assert(probe(2560, 383) <= 1152 && !budget.retained);
+	assert(probe(2560, 0) <= 1152);
+	assert(probe(2560, 1536) == 2304);
+	assert(probe(2560, 1536, 2560) == 512);
+	assert(probe(2560, 1536) == 2304);
+	const auto emergency = probe(2560, 1536, 1280, true);
+	assert(emergency == 512 && !budget.retained);
+	assert(expiry.collect(live, emergency, 10'000'000, 60'000'002, current, previous).size() == 2160 - 24 - 448);
+	assert(live.at(0).get() == current && live.at(1).get() == previous);
+	assert(probe(1820, 1536) <= 1152);
+	assert(probe(3000, 1536) == 2304);
+	assert(probe(0, 1536) == 512);
+}
+
 int main()
 {
 	test_shutdown();
 	test_primary_window();
+	test_lbp2_retention();
 	using cache = uwp_shader::driver_cache;
 	const auto hash = [](std::string_view path, auto& digest)
 	{

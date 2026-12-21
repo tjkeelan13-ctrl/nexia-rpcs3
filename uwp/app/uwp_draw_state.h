@@ -35,6 +35,24 @@ namespace uwp_draw
 		return matched && !programmable_blend && recording && recording == current;
 	}
 
+	// Compiled vertex programs know the exact transform byte count.
+	// Map it once, without constructing and copying a type-erased
+	// allocator for every draw. Keep the full indexed window and the
+	// encoder's relocation order. Never retain a mapping or guest data.
+	template<typename Allocator, typename Heap, typename Offset, typename Fill>
+	std::size_t upload_transforms(Allocator& allocator, Heap& heap, Offset& offset,
+		bool indexed, std::span<const std::uint16_t> ids, Fill fill)
+	{
+		const std::size_t bytes = indexed ? 8192 : ids.size() * 16;
+		if (!bytes) return 0;
+		const auto start = allocator.alloc_bytes(bytes);
+		auto* dst = heap.map(start, bytes);
+		fill(dst, bytes == 8192 ? std::span<const std::uint16_t>{} : ids);
+		heap.unmap();
+		offset = start;
+		return bytes;
+	}
+
 	// Reuse only the grouping of indexed vertex arrays. Compare active
 	// formats (including stride and frequency) and address spaces. Every
 	// hit still resolves the base register and the current IO mapping.
@@ -46,6 +64,26 @@ namespace uwp_draw
 		std::array<std::uint16_t, 16> preceding_stride{};
 		word mask{}, dividers{}, stride_sum{}, packed_count{};
 		bool independent{}, can_pack{}, packed{}, multiple{}, reused{};
+
+		// A single stream has no merge candidates. The complete format
+		// vector already matched. Check the displacement and address
+		// space of every active input before updating the block in place.
+		template<typename Blocks>
+		bool move_single(const word* offset, const Blocks& blocks)
+		{
+			const auto leader = std::countr_zero(mask);
+			const word delta = offset[leader] - offsets[leader];
+			for (const auto& attr : blocks[0]->locations)
+			{
+				const auto i = attr.index;
+				if (((offset[i] ^ offsets[i]) >> 31) || offset[i] - offsets[i] != delta)
+					return false;
+			}
+			blocks[0]->base_offset += delta;
+			relocated = delta != 0;
+			std::memcpy(offsets.data(), offset, sizeof(offsets));
+			return true;
+		}
 
 		template<typename Blocks>
 		bool relocate(const word* format, const word* offset, const Blocks& blocks)
@@ -105,8 +143,9 @@ namespace uwp_draw
 			relocated = false;
 			if (mask && mask == referenced && (inputs & mask) == mask && dividers == modulo)
 			{
-				reused = (!std::memcmp(formats.data(), format, sizeof(formats)) &&
-					!std::memcmp(offsets.data(), offset, sizeof(offsets))) || relocate(format, offset, blocks);
+				const bool same_formats = !std::memcmp(formats.data(), format, sizeof(formats));
+				reused = (same_formats && !std::memcmp(offsets.data(), offset, sizeof(offsets))) ||
+					(same_formats && !multiple ? move_single(offset, blocks) : relocate(format, offset, blocks));
 				if (reused) return true;
 			}
 

@@ -672,6 +672,9 @@ namespace rsx
 		ranged_storage m_storage;
 		std::unordered_multimap<u32, std::pair<deferred_subresource, image_view_type>> m_temporary_subresource_cache;
 		std::vector<image_view_type> m_uncached_subresources;
+#ifdef RPCS3_UWP
+		uwp_rsx::temporary_views<image_view_type> m_uwp_temporary_views;
+#endif
 		predictor_type m_predictor;
 
 		atomic_t<u64> m_cache_update_tag = {0};
@@ -1891,6 +1894,9 @@ namespace rsx
 
 		virtual void on_frame_end()
 		{
+#ifdef RPCS3_UWP
+			m_uwp_temporary_views.begin(0, [this](image_view_type view) { release_temporary_subresource(view); });
+#endif
 			// Must manually release each cached entry
 			for (auto& entry : m_temporary_subresource_cache)
 			{
@@ -2495,11 +2501,15 @@ namespace rsx
 			struct temporary_timer
 			{
 				u64 begin;
+				bool refresh = false;
 				~temporary_timer()
 				{
 					if (!begin) return;
 					const auto end = get_system_time();
-					if (end > begin) uwp_rsx::scanout.tiles.temporary_us.fetch_add(end - begin, std::memory_order_relaxed);
+					if (end <= begin) return;
+					auto& trace = uwp_rsx::scanout.tiles;
+					trace.temporary_us.fetch_add(end - begin, std::memory_order_relaxed);
+					if (refresh) trace.refresh_us.fetch_add(end - begin, std::memory_order_relaxed);
 				}
 			} timer{uwp_rsx::scanout.tiles.lbp3() ? get_system_time() : 0};
 #endif
@@ -2533,7 +2543,12 @@ namespace rsx
 					}
 #endif
 					if (desc.op == deferred_request_command::copy_image_dynamic)
+					{
+#ifdef RPCS3_UWP
+						timer.refresh = true;
+#endif
 						update_image_contents(cmd, It->second.second, desc);
+					}
 
 					if (It->second.first.remap.encoded != desc.remap.encoded)
 					{
@@ -2627,10 +2642,18 @@ namespace rsx
 		{
 			for (auto& view : m_uncached_subresources)
 			{
+#ifdef RPCS3_UWP
+				if (m_uwp_temporary_views.retire(view)) continue;
+#endif
 				release_temporary_subresource(view);
 			}
 
 			m_uncached_subresources.clear();
+#ifdef RPCS3_UWP
+			// All samplers have been resolved. No other sampler from this
+			// binding pass can now take an image needed by the same draw.
+			m_uwp_temporary_views.finish_bindings();
+#endif
 		}
 
 		void notify_surface_changed(const utils::address_range32& range)
@@ -2640,7 +2663,10 @@ namespace rsx
 				const auto& desc = It->second.first;
 				if (range.overlaps(desc.cache_range))
 				{
-					release_temporary_subresource(It->second.second);
+#ifdef RPCS3_UWP
+					if (!m_uwp_temporary_views.retire(It->second.second))
+#endif
+						release_temporary_subresource(It->second.second);
 					It = m_temporary_subresource_cache.erase(It);
 				}
 				else

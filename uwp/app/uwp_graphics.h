@@ -226,11 +226,13 @@ namespace uwp_graphics
 		// Clause and transfer-only submissions are disjoint subsets of large.
 		word target_splits{}, mixed_splits{}, large_splits{}, clause_upload_splits{};
 		word preload_reclaims{}, reclaims{}, unseen_retired{}, new_states{}, new_stages{}, predicted_ready{};
+		word pipeline_cap{}, pipeline_retired{};
 		word fan_ranges{}, dense_deferrals{}, mixed_dense{};
 		word indexed_single{}, expanded_fans{}, quad_draws{}, reused_index{}, pipeline_skips{}, pipeline_binds{}, ranges_peak{}, descriptor_changes{};
 		word layout_checks{}, layout_reuses{};
 		word layout_relocations{}, clean_bind_reuses{};
 		word stream_leads{}, stream_dense{};
+		word dense17{}, reuse17{};
 		std::array<word, 10> primitives{};
 		word joined_strips{}, strip_cuts{}, cut_strips{}, host_restart_draws{};
 		word postponed{}, late_links{};
@@ -319,6 +321,8 @@ namespace uwp_graphics
 	{
 		us next_probe{}, evicted{};
 		word free_mib{}, capacity = 512;
+		bool keep_lbp2{};
+		word retained{};
 
 		template <typename Probe>
 		word normal(bool automatic, word limit, us now, word reserve_mib, Probe probe, bool pressure = false)
@@ -340,6 +344,26 @@ namespace uwp_graphics
 			// Memory waiters and video heap pressure override cached probes.
 			if (pressure) capacity = limit;
 			return capacity;
+		}
+
+		// LBP2 linked more than 2,100 pipelines during startup, then had
+		// to recreate 215 of the discarded ones during play. Keep already
+		// linked objects only. Idle predictions still use the normal limit.
+		// Require 1,280 MiB above the app reserve to admit the larger set.
+		// Subsequent samples already include its cost in the measured use.
+		word retention(bool automatic, word normal_limit, word reserve_mib, word video_free_mib)
+		{
+			const word reserve = (std::max)(reserve_mib, 1280u);
+			const word extra = free_mib > reserve ? free_mib - reserve : 0;
+			if (!automatic || !keep_lbp2 || normal_limit <= 512 || video_free_mib < 384)
+				retained = 0;
+			else if (video_free_mib >= 512 && extra >= (retained == 2304 ? 256u : 1280u))
+				retained = 2304;
+			else if (extra >= (retained ? 192u : 768u))
+				retained = 1664;
+			else
+				retained = 0;
+			return retained ? retained : normal_limit;
 		}
 	};
 
@@ -379,7 +403,7 @@ namespace uwp_graphics
 		word remaining{}, pending{};
 		us previous_submit{}, previous_idle{};
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
-		word costly_frames{}, dense_pressure{};
+		word costly_frames{}, dense_pressure{}, geometry_pressure{};
 		bool query_pressure{}, previous_prefix{};
 		word lead_frames{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
@@ -399,9 +423,16 @@ namespace uwp_graphics
 			// on the CPU even with a short display fence. Only adjust geometry
 			// spacing after two active, dense frames. Keep the ordinary target
 			// and upload budgets independent of this earlier threshold.
-			const bool saturated = previous_submit && elapsed >= 34'000 && elapsed <= 125'000 &&
-				idle >= previous_idle && idle - previous_idle < elapsed / 10 &&
-				current.geometry_draws >= 8192 && current.draws >= 4096;
+			const bool producing = previous_submit && elapsed >= 34'000 && elapsed <= 125'000 &&
+				idle >= previous_idle && idle - previous_idle < elapsed / 10 && current.draws >= 4096;
+			const bool saturated = producing && current.geometry_draws >= 8192;
+			// A moving camera can straddle the 8192-draw boundary. Require
+			// two CPU-heavy passes, substantial work and no large stream
+			// before using a proportional deadline in that smaller scene.
+			const bool geometry = producing && current.geometry_draws >= 6144 &&
+				current.geometry_units >= (1u << 20) && current.host_upload_bytes < stream_bytes &&
+				current.setup_us + current.vertex_us >= 13'000;
+			geometry_pressure = geometry ? (geometry_pressure ? 2u : 1u) : 0;
 			dense_pressure = saturated ? (dense_pressure ? 2u : 1u) : 0;
 			const bool streaming = previous_submit && elapsed >= 43'000 && elapsed <= 500'000 &&
 				idle >= previous_idle && idle - previous_idle < elapsed / 3 &&
@@ -494,7 +525,7 @@ namespace uwp_graphics
 			else if (lead_frames) --lead_frames;
 			current = {};
 			submitted();
-			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = 0;
+			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = geometry_pressure = 0;
 			else if (late) remaining = 8;
 			else if ((busy_frames >= 2 || stream_frames) && remaining < 3) remaining = 3;
 			else if (remaining) --remaining;
@@ -643,7 +674,7 @@ namespace uwp_graphics
 
 		// Only the upload action can send transfer-only work. The other
 		// actions use the same guarded post-clause geometry path.
-		enum class clause_action { none, upload, dense, lead, pressure };
+		enum class clause_action { none, upload, dense, lead, pressure, paced };
 		template<typename Geometry, typename PassOpen>
 		clause_action after_clause(const Geometry& batch, std::uint64_t recording, PassOpen pass_open) const
 		{
@@ -656,12 +687,27 @@ namespace uwp_graphics
 				(!current.dense_splits || current.geometry_draws >= 8192);
 			const bool dense = batch.ready(current, dense_frames, remaining || pressure, previous_draws);
 			const bool lead = streamed_geometry(recording, batch.draws);
-			if (!upload && !dense && !lead) return clause_action::none;
+			// Retain the normal first two slots, including the stream
+			// opportunity. When both prior frames were geometry bound, use
+			// the second slot near 3/4 of the last frame instead of waiting
+			// for a draw number the next frame may never reach. A new
+			// upload, ordinary deadline or existing split has priority.
+			bool paced = false;
+			if (!upload && !dense && !lead && !remaining && geometry_pressure >= 2 &&
+				dense_frames >= 2 && current.dense_splits < 2 && !current.batches &&
+				current.host_upload_bytes < stream_bytes && batch.draws >= 2048 &&
+				batch.units >= (384u << 10))
+			{
+				const word tail = (std::min)(previous_draws - previous_draws / 4, 7680u);
+				paced = !current.dense_splits || current.geometry_draws >= tail;
+			}
+			if (!upload && !dense && !lead && !paced) return clause_action::none;
 			const bool open = pass_open();
 			if (!open && upload) return clause_action::upload;
 			if (open && dense && (!pressure || batch.ready(current, dense_frames, 0, previous_draws)))
 				return clause_action::dense;
 			if (lead) return clause_action::lead;
+			if (open && paced) return clause_action::paced;
 			return open && dense ? clause_action::pressure : clause_action::none;
 		}
 

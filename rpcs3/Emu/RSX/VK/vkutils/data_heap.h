@@ -42,6 +42,7 @@ namespace vk
 		bool can_allocate_heap(const vk::memory_type_info& target_heap, usz size, int max_usage_percent);
 
 		void* map_impl(usz offset, usz size);
+		void unmap_forced();
 
 	public:
 		std::unique_ptr<buffer> heap;
@@ -66,7 +67,12 @@ namespace vk
 			return reinterpret_cast<T*>(map_impl(offset, size));
 		}
 
-		void unmap(bool force = false);
+		// Mappings stay live between draws. Keep the common no-op
+		// visible to callers in other translation units.
+		void unmap(bool force = false)
+		{
+			if (force) unmap_forced();
+		}
 
 		void sync(const vk::command_buffer& cmd);
 

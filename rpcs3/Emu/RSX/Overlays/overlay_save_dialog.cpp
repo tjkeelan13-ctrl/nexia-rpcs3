@@ -219,7 +219,12 @@ namespace rsx
 			{
 				const std::string date_and_size = fmt::format("%s   %s", entry.date(), entry.data_size());
 				std::unique_ptr<overlay_element> e;
-				e = std::make_unique<save_dialog_entry>(entry.subtitle, date_and_size, entry.details, image_resource_id::raw_image, entry.iconBuf, base_dir + entry.dirName + "/ICON1.PAM");
+#ifdef RPCS3_UWP
+				const auto& label_text = !entry.subtitle.empty() ? entry.subtitle : !entry.title.empty() ? entry.title : entry.dirName;
+#else
+				const auto& label_text = entry.subtitle;
+#endif
+				e = std::make_unique<save_dialog_entry>(label_text, date_and_size, entry.details, image_resource_id::raw_image, entry.iconBuf, base_dir + entry.dirName + "/ICON1.PAM");
 				entries.emplace_back(std::move(e));
 			}
 

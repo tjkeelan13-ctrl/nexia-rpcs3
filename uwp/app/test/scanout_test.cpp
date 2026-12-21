@@ -183,8 +183,65 @@ static void test_atlas()
 	assert(!trace.lbp3() && !trace.detail15()[0] && !trace.detail15()[1]);
 }
 
+static void test_temporary_views()
+{
+	uwp_rsx::temporary_views<unsigned> views;
+	std::array<unsigned, 128> releases{};
+	const auto release = [&](unsigned id) { assert(id && ++releases.at(id) == 1); };
+	const auto any = [](unsigned) { return true; };
+	views.watch(1);
+	assert(!views.retire(1)); // No command recording.
+	views.begin(31, release);
+	views.watch(2);
+	views.watch(3);
+	assert(views.retire(3));
+	assert(!views.take(any)); // Another sampler in this draw.
+	views.finish_bindings();
+	assert(!views.take([](unsigned v) { return v == 2; }));
+	assert(views.take(any) == 3 && !views.take(any));
+	views.watch(3);
+	assert(views.retire(3));
+	views.begin(31, release);
+	assert(!releases[3]);
+	views.begin(32, release);
+	assert(!releases[2] && releases[3] && !views.retire(2));
+	views.finish_bindings();
+	assert(!views.take(any));
+
+	// Four retired images maximum. Discarding a watch leaves disposal
+	// with the original owner. Reset only releases owned images.
+	for (unsigned v = 4; v < 9; ++v)
+	{
+		views.watch(v);
+		assert(views.retire(v) == (v != 8));
+	}
+	views.finish_bindings();
+	for (unsigned v = 9; v < 64; ++v) views.watch(v);
+	assert(!views.retire(9));
+	assert(views.take([](unsigned v) { return v == 6; }) == 6);
+	assert(views.retire(63));
+	views.begin(0, release);
+	views.begin(0, release);
+	for (unsigned i = 1; i < releases.size(); ++i)
+		assert(releases[i] == unsigned(i == 3 || i == 4 || i == 5 || i == 7 || i == 63));
+
+	uwp_rsx::tile_trace trace;
+	trace.begin(true);
+	trace.recycled = 5;
+	trace.allocated = 11;
+	trace.provision_us = 3111;
+	trace.refresh_us = 42999;
+	assert(trace.detail17()[0] == 0xb0005 && trace.detail17()[1] == 0x2a0003);
+	trace.recycled = trace.allocated = UINT32_MAX;
+	trace.provision_us = trace.refresh_us = UINT64_MAX;
+	assert(trace.detail17()[0] == UINT32_MAX && trace.detail17()[1] == UINT32_MAX);
+	trace.begin(false);
+	assert(!trace.detail17()[0] && !trace.detail17()[1]);
+}
+
 int main()
 {
+	test_temporary_views();
 	test_atlas();
 	test_linear_uploads();
 	using stats = uwp_rsx::scanout_stats;
@@ -199,22 +256,23 @@ int main()
 		report.begin(title);
 		// Main-memory tiling must never switch on local pitch overrides.
 		assert(!report.record(1280, 720, 5120) && !report.enabled);
-		assert(report.tiles.flags == 32 && !report.tiles.counts());
+		assert(report.tiles.flags == 32 && !report.tiles.counts() && report.stage_linear());
 		report.tiles.encode(720, true, true);
 		report.tiles.decode(720, false);
 		assert(report.tiles.counts() == 0x10001 && report.tiles.flags == 39);
 	}
 	report.begin("BCUS98148");
-	assert(!report.tiles.flags && !report.tiles.counts());
+	assert(!report.tiles.flags && !report.tiles.counts() && !report.stage_linear());
 	assert(!report.record(1280, 720, 5120) && !report.width.load());
 	report.begin("BCUS98372");
+	assert(report.stage_linear() && !report.tiles.lbp3());
 	assert(report.record(1280, 720, 5120));
 	assert(report.width == 1280 && report.height == 720 && report.pitch == 5120);
 	report.pitch_rejected = 3;
 	report.begin("BCUS98372");
 	assert(!report.pitch_rejected.load() && !report.width.load());
 	report.begin("");
-	assert(!report.record(1280, 720, 5120));
+	assert(!report.stage_linear() && !report.record(1280, 720, 5120));
 
 	constexpr unsigned local = 0xc0000000u, bytes = 5120 * 720;
 	constexpr auto reject = [](unsigned pitch, bool swizzled, bool supported, unsigned address)

@@ -139,6 +139,97 @@ namespace uwp_rsx
 		}
 	};
 
+	// A short list of recently created Vulkan views. The regular cache or
+	// the current draw owns a watched view until retire() accepts it. A
+	// retired image may only be overwritten in a later batch of bindings,
+	// in the same recording, through the usual shader -> transfer barriers.
+	// This list never serves pixels or keeps references to source surfaces.
+	template<class View>
+	class temporary_views
+	{
+		enum class state { watched, pending, ready };
+		struct entry
+		{
+			View view{};
+			state stage{};
+		};
+		std::array<entry, 12> entries{};
+		std::uint64_t recording{};
+		unsigned cursor{}, retained{};
+
+	public:
+		template<class Release>
+		void begin(std::uint64_t id, Release release)
+		{
+			if (recording == id) return;
+			for (auto& slot : entries)
+			{
+				if (slot.stage != state::watched) release(slot.view);
+				slot = {};
+			}
+			cursor = retained = 0;
+			recording = id;
+		}
+
+		void watch(View view)
+		{
+			if (!recording || !view) return;
+			// Forgetting a watched view just restores normal disposal.
+			for (unsigned n = 0; n < entries.size(); ++n)
+			{
+				auto& slot = entries[cursor];
+				if (++cursor == entries.size()) cursor = 0;
+				if (slot.stage == state::watched)
+				{
+					slot.view = view;
+					return;
+				}
+			}
+		}
+
+		bool retire(View view)
+		{
+			if (!recording || !view) return false;
+			for (auto& slot : entries)
+			{
+				if (slot.view != view) continue;
+				if (retained >= 4)
+				{
+					slot = {};
+					return false;
+				}
+				slot.stage = state::pending;
+				++retained;
+				return true;
+			}
+			return false;
+		}
+
+		void finish_bindings()
+		{
+			if (!retained) return;
+			for (auto& slot : entries)
+				if (slot.stage == state::pending) slot.stage = state::ready;
+		}
+
+		template<class Matches>
+		View take(Matches matches)
+		{
+			if (retained)
+			{
+				for (auto& slot : entries)
+				{
+					if (slot.stage != state::ready || !matches(slot.view)) continue;
+					const auto view = slot.view;
+					slot = {};
+					--retained;
+					return view;
+				}
+			}
+			return {};
+		}
+	};
+
 	// Count commands recorded for registered main-memory tiles. The
 	// setting alone cannot tell whether any transfers used these paths.
 	struct tile_trace
@@ -150,6 +241,8 @@ namespace uwp_rsx
 		std::atomic<std::uint64_t> saved_bytes{};
 		std::atomic<word> linear_loads{}, other_loads{};
 		std::atomic<std::uint64_t> upload_us{}, temporary_us{};
+		std::atomic<word> recycled{}, allocated{};
+		std::atomic<std::uint64_t> provision_us{}, refresh_us{};
 
 		void begin(bool enabled)
 		{
@@ -159,6 +252,8 @@ namespace uwp_rsx
 			saved_bytes = 0;
 			linear_loads = other_loads = 0;
 			upload_us = temporary_us = 0;
+			recycled = allocated = 0;
+			provision_us = refresh_us = 0;
 			if (enabled) flags = active;
 		}
 
@@ -183,6 +278,16 @@ namespace uwp_rsx
 			const auto limited = [](std::uint64_t n) { return n < 65535 ? static_cast<word>(n) : 65535u; };
 			return {limited(linear_loads.load(order)) | (limited(other_loads.load(order)) << 16),
 				limited(upload_us.load(order) / 1000) | (limited(temporary_us.load(order) / 1000) << 16)};
+		}
+
+		// Subsets of temporary_us. Storage and view setup exclude pixel
+		// copies. A refresh updates an existing dynamic cache entry.
+		std::array<word, 2> detail17() const
+		{
+			constexpr auto order = std::memory_order_relaxed;
+			const auto limited = [](std::uint64_t n) { return n < 65535 ? static_cast<word>(n) : 65535u; };
+			return {limited(recycled.load(order)) | (limited(allocated.load(order)) << 16),
+				limited(provision_us.load(order) / 1000) | (limited(refresh_us.load(order) / 1000) << 16)};
 		}
 
 		void encode(word rows, bool partial, bool pitch_matches)
@@ -238,6 +343,13 @@ namespace uwp_rsx
 			render = cached = linear = pitch_rejected = offset_applied = invalid = 0;
 			width = height = pitch = 0;
 			enabled = title == "BCUS98372";
+		}
+
+		// BCUS98372 uses the same transfer heap and byte ordering. Only
+		// share the exact linear staging path, never the LBP3 title flag.
+		bool stage_linear() const
+		{
+			return tiles.lbp3() || enabled.load(std::memory_order_relaxed);
 		}
 
 		bool record(word w, word h, word stride)

@@ -1183,6 +1183,7 @@ namespace vk
 			!!(image_setup_flags & source_is_gpu_resident) || !!(image_setup_flags & source_is_userptr), layer_count);
 		auto& trace = uwp_rsx::scanout.tiles;
 		const auto begin_upload = host.valid && trace.lbp3() ? get_system_time() : 0;
+		const bool stage_linear = host.valid && uwp_rsx::scanout.stage_linear();
 		bool linear_load = false;
 		const bool blocks = host.valid && rsx::is_compressed_host_format(caps, format);
 		const u32 block_bytes = !host.valid ? 0u : (blocks ? rsx::get_format_block_size_in_bytes(format)
@@ -1285,7 +1286,7 @@ namespace vk
 				// device scratch, a shuffle dispatch and the final image copy.
 				// Fuse the swap into the host copy on the normal frame heap.
 				// No shared DMA memory or pending GPU-visible bytes are reused.
-				if (begin_upload && subresource_layout.size() == 1 && !blocks && !is_swizzled &&
+				if (stage_linear && subresource_layout.size() == 1 && !blocks && !is_swizzled &&
 					!requires_depth_processing && block_bytes == 4 && (image_setup_flags & initialize_image_layout) &&
 					dst_image->type() == VK_IMAGE_TYPE_2D && dst_image->samples() == 1 &&
 					dst_image->current_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&

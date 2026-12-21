@@ -622,8 +622,17 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		const u32 blocked = adjustable ? uwp_work::memory_waiters.load(std::memory_order_relaxed) : 0;
 		const u32 waiting = adaptive ? blocked : 0;
 		const auto& usage_frame = m_uwp_graphics.current;
-		const bool pressure = blocked || (usage_frame.budget_mib &&
-			u64{usage_frame.used_mib} * 100 >= u64{usage_frame.budget_mib} * 85);
+		const bool keep_lbp2 = adjustable && budget.keep_lbp2;
+		u32 video_budget = usage_frame.budget_mib;
+		u32 video_used = usage_frame.used_mib;
+		if (keep_lbp2 && !video_budget)
+		{
+			// Loading-dialog flips can precede the first texture-trim sample.
+			const auto& memory = m_device->get_memory_mapping();
+			video_budget = static_cast<u32>(memory.device_local_total_bytes >> 20);
+			video_used = static_cast<u32>(vk::vmm_get_application_memory_usage(memory.device_local) >> 20);
+		}
+		const bool pressure = blocked || (video_budget && u64{video_used} * 100 >= u64{video_budget} * 85);
 		const u64 now = adjustable || waiting ? get_system_time() : 0;
 		const auto normal = budget.normal(adjustable, g_uwp_pipeline_limit, now, gate::headroom_mb, [](auto& cap)
 		{
@@ -638,6 +647,8 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			resources->texture_cache.uwp_reflections.pipelines.free_mib = adjustable ? budget.free_mib : 0;
 		}
 		m_uwp_graphics.current.free_mib = adjustable ? budget.free_mib : 0;
+		const u32 video_free = video_used < video_budget ? video_budget - video_used : 0u;
+		const auto retention = budget.retention(adjustable, normal, gate::headroom_mb, video_free);
 		const u32 target = m_uwp_graphics.relief.target(waiting && gate::idle(), normal,
 			adaptive ? uwp_diagnostics::spu_optimized.load(std::memory_order_relaxed) : 0, now);
 		// Preserve active, previous and pending pipelines. Limit the two extra
@@ -646,12 +657,18 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		// keeps the original immediate reclamation behavior. Victim order
 		// can still protect imminent draws without reducing the trim.
 		const u32 batch = target ? 48 : (adjustable && normal > 512 ? 24 : 0);
+		const u32 effective_limit = target ? target : retention;
 		uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 22, __LINE__ + 1);
-		const auto retired = m_prog_buffer->evict_idle_pipelines(target ? target : normal,
+		const auto retired = m_prog_buffer->evict_idle_pipelines(effective_limit,
 			target ? 30'000'000 : 10'000'000, m_program, m_prev_program,
 			[](std::unique_ptr<vk::glsl::program>& prog) { vk::get_gc()->dispose(prog); }, batch,
 			adjustable);
 		budget.evicted += retired;
+		if (keep_lbp2)
+		{
+			m_uwp_graphics.current.pipeline_cap = effective_limit;
+			m_uwp_graphics.current.pipeline_retired = static_cast<u32>((std::min<u64>)(budget.evicted, UINT32_MAX));
+		}
 		// Use spare capacity only after real demand has subsided. Never
 		// evict a working pipeline just to make room for a prediction.
 		if (info.emu_flip && adjustable && !retired && !target && m_prog_buffer->predictions().pending() &&

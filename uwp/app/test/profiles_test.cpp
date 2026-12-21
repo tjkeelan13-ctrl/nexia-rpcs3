@@ -194,6 +194,41 @@ int main()
 {
 	{
 		using namespace uwp_manual_save;
+		for (int n = 0; n <= 128; ++n)
+		{
+			assert(display_index(-1, n, true, true, true) == 0);
+			assert(display_index(-1, n, true, false, true) == n);
+			assert(display_index(-1, n, false, false, false) == 0);
+			for (int i = 0; i < n; ++i)
+			{
+				assert(display_index(i, n, true, true, false) == i + 1);
+				assert(display_index(i, n, true, false, false) == i);
+				assert(display_index(i, n, false, false, false) == i);
+			}
+		}
+		int starts = 0, shows = 0, ends = 0;
+		const auto dialog = [&](int result, bool offer, bool ready = true, bool can_begin = true)
+		{
+			return choose(2, offer, ready, [&]{ ++starts; return can_begin; },
+				[&]{ ++shows; assert(shows == ends + 1); return result; }, [&]{ ++ends; });
+		};
+		assert(dialog(0, true, false) == -2 && !starts);
+		assert(dialog(0, true, true, false) == -2 && !shows && !ends);
+		assert(dialog(-1, true) == -1 && dialog(1, false) == 1 && dialog(0, true) == 0);
+		assert(dialog(-1, false) == -2 && dialog(-2, true) == -2);
+		assert(dialog(-3, true) == -2 && dialog(-4, false) == -2 && dialog(2, true) == -2);
+		assert(ends == 8 && shows == ends && starts == ends + 1);
+		constexpr auto expected = 7u | 1u << 3 | 2u << 6 | 1u << 9 | 6u << 12;
+		assert(activity(false) == expected && activity(true) == expected && !activity(false));
+		for (int i = 0; i < 17; ++i) record(event::loaded);
+		record(event::saved);
+		record(event::declined);
+		report(issue::export_request);
+		report(issue::no_space);
+		report(issue::no_space);
+		report(issue::confirmation);
+		assert(activity(false) == (0x86000000u | 7u << 21 | 1u << 18 | 1u << 15));
+		assert(activity(true) == 0x86e48000u && !activity(true));
 		const auto before = generation.load();
 		assert(!(before & 1u));
 		{

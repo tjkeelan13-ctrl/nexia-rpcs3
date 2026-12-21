@@ -27,6 +27,7 @@
 #include "uwp/app/uwp_writer_timing.h"
 #include "uwp/app/uwp_source_timing.h"
 #include "uwp/app/uwp_polling_audio.h"
+#include "uwp/app/uwp_spu_defaults.h"
 #endif
 #include "util/video_provider.h"
 
@@ -1148,6 +1149,7 @@ void cell_audio_thread::operator()()
 	uwp_recovery::media_clock media;
 	uwp_recovery::event_gap events;
 	const bool lbp = uwp_lbp::supported(Emu.GetTitleID(), Emu.GetTitle());
+	const bool infamous = uwp_spu::is_infamous(Emu.GetTitleID());
 	uwp_recovery::steady_refill steady;
 	uwp_recovery::group_guard group;
 	uwp_audio::phrase_probe phrases;
@@ -1178,7 +1180,7 @@ void cell_audio_thread::operator()()
 	uwp_audio::partial_write_guard partial_write;
 	uwp_audio::output_admission output_gate;
 	uwp_audio::mix_comparison repeats;
-	bool limited = false, paced = false;
+	bool limited = false, paced = false, burst_limited = false;
 	u32 previous_missing = 0;
 	u32 restarted = 0;
 	const auto finish_media = [&](u32 sound, const float* audible_mix = nullptr)
@@ -1220,7 +1222,7 @@ void cell_audio_thread::operator()()
 			commit_time < m_last_period_end + cfg.audio_block_period;
 		single.commit(port, missing != 0, sound != 0, m_uwp_ahead != 0, held != 0,
 			held && writers.adaptive_single, early, port && missing ? ringbuffer->get_enqueued_playtime() : 0,
-			{commit_time, cfg.audio_block_period, held && writers.repaying});
+			{commit_time, cfg.audio_block_period, held && writers.repaying, burst_limited});
 		const bool capped = lbp && !starts && (event_group(commit_time) || polling_group(commit_time)) &&
 			group.finish(m_uwp_started_mask, missing, sound, !m_uwp_polling, writers.held);
 		bool repaid = false;
@@ -1632,6 +1634,7 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 			if (cfg.uwp_recovery_enabled)
 			{
+				burst_limited = false;
 				const auto before = recovery.target;
 				grace.partial.observe(timestamp, time_since_last_period, before);
 				recovery.observe(timestamp, enqueued_playtime,
@@ -1675,11 +1678,21 @@ void cell_audio_thread::operator()()
 				{
 					if (m_uwp_polling && active_ports == 1)
 					{
+						const auto port = polling_port();
+						const bool ahead = (m_uwp_ahead & m_uwp_started_mask) != 0;
+						const bool wrap = m_uwp_near_wrap || m_uwp_queue_pressure;
+						const auto hazard = wake.recent_hazard(timestamp);
 						m_dynamic_period = uwp_recovery::polling_period(m_dynamic_period, cfg.audio_block_period,
-							enqueued_playtime, (m_uwp_ahead & m_uwp_started_mask) != 0);
-						m_dynamic_period = single.period(polling_port(), m_dynamic_period, cfg.audio_block_period,
-							enqueued_playtime, m_uwp_near_wrap || m_uwp_queue_pressure,
-							(m_uwp_ahead & m_uwp_started_mask) != 0, wake.recent_hazard(timestamp));
+							enqueued_playtime, ahead);
+						m_dynamic_period = single.period(port, m_dynamic_period, cfg.audio_block_period,
+							enqueued_playtime, wrap, ahead, hazard);
+						if (infamous && !grace.waiting && !untouched && !in_progress && !incomplete)
+						{
+							const auto proposed = m_dynamic_period;
+							m_dynamic_period = single.burst_period(port, proposed, cfg.audio_block_period,
+								enqueued_playtime, wrap, ahead, hazard);
+							burst_limited = m_dynamic_period > proposed;
+						}
 					}
 					// A single polling port can also have a late producer.
 					// Use the existing bounded worker hint only for an

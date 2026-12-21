@@ -15,6 +15,75 @@ int main()
 	{
 		using totals = uwp_window_detail::totals;
 		using uwp_gameplay::row;
+		for (auto layout : {totals::tag, totals::timing_tag})
+		{
+			row raw{};
+			raw[220] = layout | totals::activity_detail | totals::channels | totals::stream_detail;
+			for (unsigned i = 156; i < 164; ++i) raw[i] = 65535 - (i - 156);
+			auto packed = raw;
+			totals::pack_extra(packed, 0, 0, totals::draw_path, {});
+			assert(packed == raw);
+			for (unsigned i = 156; i < 164; ++i)
+			{
+				auto overflow = raw;
+				overflow[i] = 65536;
+				packed = overflow;
+				totals::pack_extra(packed, 42, 12, totals::draw_path, {3,4});
+				assert(packed == overflow);
+			}
+			packed = raw;
+			totals::pack_extra(packed, 42, 12, totals::draw_path, {3,4});
+			const auto once = packed;
+			totals::pack_extra(packed, 1, 2, totals::cache_path, {5,6});
+			assert(once == packed && packed[157] == 42 && packed[159] == 12);
+			assert(packed[161] == 3 && packed[163] == 4 && (packed[220] & totals::extra_detail));
+			for (unsigned i = 156; i < 164; i += 2)
+			{
+				packed[i + 1] = packed[i] >> 16;
+				packed[i] &= 65535;
+			}
+			packed[220] &= ~totals::extra_flags;
+			assert(packed == raw);
+		}
+		uwp_gameplay::counters c{};
+		auto& g = c.rsx.graphics;
+		totals pipeline{}, draw{};
+		g.dense17 = 1;
+		g.reuse17 = 12345;
+		draw.add(c);
+		draw.add(c);
+		g.pipeline_cap = 2304;
+		pipeline.add(c);
+		g.pipeline_cap = 512;
+		g.pipeline_retired = 101;
+		pipeline.add(c);
+		uwp_manual_save::record(uwp_manual_save::event::requested);
+		for (bool consume : {false, true})
+		{
+			row r{};
+			pipeline.write(r, {}, {}, consume);
+			assert((r[220] & totals::extra_flags) == (totals::extra_detail | totals::cache_path));
+			assert(r[157] == 1 && r[161] == (512 | (2304u << 16)) && r[163] == 101);
+		}
+		row r{};
+		draw.write(r, {}, {});
+		assert(r[157] == 0 && r[161] == 2 && r[163] == 24690);
+		auto& tile = uwp_rsx::scanout.tiles;
+		tile.begin(true);
+		tile.allocated = 17;
+		tile.recycled = 19;
+		tile.provision_us = 2030;
+		tile.refresh_us = 7899;
+		r = {};
+		r[306] = uwp_rsx::tile_trace::active;
+		draw.write(r, {}, {});
+		assert((r[220] & totals::extra_flags) == (totals::extra_detail | totals::tile_path));
+		assert(r[161] == (19 | 17u << 16) && r[163] == (2 | 7u << 16));
+		tile.begin(false);
+	}
+	{
+		using totals = uwp_window_detail::totals;
+		using uwp_gameplay::row;
 		row raw{};
 		constexpr unsigned fields[] = {244,245,246,247,250,251,252,253};
 		for (auto i : fields) raw[i] = 65535;

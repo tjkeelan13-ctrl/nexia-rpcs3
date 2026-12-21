@@ -9,6 +9,7 @@
 #include "uwp_protected_park.h"
 #include "uwp_read_peak.h"
 #include "uwp_render_cost.h"
+#include "uwp_manual_save.h"
 #include "uwp_scanout.h"
 #include "uwp_shader_exit.h"
 #include "uwp_trophy.h"
@@ -36,6 +37,8 @@ namespace uwp_window_detail
 		uwp_protected_park::audio_detail.recovery14(true);
 		uwp_protected_park::audio_detail.recovery15(true);
 		uwp_protected_park::audio_detail.recovery16(true);
+		uwp_protected_park::audio_detail.recovery17(true);
+		uwp_manual_save::activity(true);
 		uwp_queue_trace::receiver_peak.read(true);
 		uwp_read_peak::stats.read(true);
 		uwp_stall_calls::gaps.read(true);
@@ -57,6 +60,28 @@ namespace uwp_window_detail
 		static constexpr word vertex_layout = 1u << 27;
 		static constexpr word activity_detail = 1u << 31;
 		static constexpr word stream_detail = 1u << 13;
+
+		static constexpr word extra_detail = 1u << 15;
+		enum : word { cache_path = 1u << 17, tile_path = 2u << 17, draw_path = 3u << 17 };
+		static constexpr word extra_flags = extra_detail | draw_path;
+
+		// Automatic reports only. A marker is set only if the original
+		// eight continuity counts can be reconstructed exactly.
+		template<class Row>
+		static void pack_extra(Row& row, word saves, word sound, word path, std::array<word, 2> graphics)
+		{
+			if (!(saves | sound | graphics[0] | graphics[1])) return;
+			const auto layout = row[220] & (0xfffe00u & ~stream_detail);
+			if (layout != timing_tag && layout != tag) return;
+			for (unsigned i = 156; i < 164; ++i)
+				if (row[i] > 65535u) return;
+			for (unsigned i = 156; i < 164; i += 2) row[i] |= row[i + 1] << 16;
+			row[157] = saves;
+			row[159] = sound;
+			row[161] = graphics[0];
+			row[163] = graphics[1];
+			row[220] |= extra_detail | path;
+		}
 
 		// Keep the original measurements intact if either half of any
 		// counter pair overflows. Snapshots and completed windows use the
@@ -122,6 +147,8 @@ namespace uwp_window_detail
 		quartet polling_extra{}, sky_detail{}, cube_paths{};
 		std::array<word, 2> cube_checks{}, cube_cache{}, query_tail{}, layouts{}, draw_reuse{}, stream{};
 		std::array<word, 6> queries{};
+		std::array<word, 2> draw17{};
+		word cap_min{}, cap_max{}, retired{};
 
 		template<class Dest, class Src>
 		static void sum(Dest& dest, const Src& src)
@@ -193,6 +220,15 @@ namespace uwp_window_detail
 				sum(draw_reuse, std::array<word, 2>{g.layout_relocations, g.clean_bind_reuses});
 			if (g.stream_leads || g.stream_dense)
 				sum(stream, std::array<word, 2>{g.stream_leads, g.stream_dense});
+			if (g.pipeline_cap)
+			{
+				const auto cap = (std::min)(65535u, g.pipeline_cap);
+				cap_min = cap_min ? (std::min)(cap_min, cap) : cap;
+				cap_max = (std::max)(cap_max, cap);
+				retired = (std::max)(retired, g.pipeline_retired);
+			}
+			if (g.dense17 || g.reuse17)
+				sum(draw17, std::array<word, 2>{g.dense17, g.reuse17});
 			sum(sky_detail, c.rsx.graphics.sky_detail);
 			if (any(g.cube_paths)) sum(cube_paths, g.cube_paths);
 			const auto& cost = c.rsx.graphics.query_cost;
@@ -220,6 +256,8 @@ namespace uwp_window_detail
 			const word edges = uwp_protected_park::audio_detail.recovery14(consume);
 			const word recovery = uwp_protected_park::audio_detail.recovery15(consume);
 			const word probes = uwp_protected_park::audio_detail.recovery16(consume);
+			const word pacing = uwp_protected_park::audio_detail.recovery17(consume);
+			const word saves = uwp_manual_save::activity(consume);
 			const auto receiver = uwp_queue_trace::receiver_peak.read(consume);
 			const auto errors = uwp_error_classes::errors.read(consume);
 			const auto network = uwp_error_classes::errors.evidence(consume);
@@ -292,6 +330,12 @@ namespace uwp_window_detail
 				pack_activity(row, recovery, tiles ? uwp_rsx::scanout.tiles.detail15() : draw_reuse);
 				const word leads = (std::min)(stream[0], 65535u) | ((std::min)(stream[1], 65535u) << 16);
 				pack_stream(row, probes, leads, tiles ? uwp_rsx::scanout.tiles.detail16() : std::array<word, 2>{});
+				if (cap_max)
+					pack_extra(row, saves, pacing, cache_path, {cap_min | (cap_max << 16), retired});
+				else if (tiles)
+					pack_extra(row, saves, pacing, tile_path, uwp_rsx::scanout.tiles.detail17());
+				else
+					pack_extra(row, saves, pacing, draw_path, draw17);
 			}
 			const bool idle_queries = !any(queries);
 			const bool sky_window = (row[220] & cubes) != 0;

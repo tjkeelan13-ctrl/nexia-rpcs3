@@ -64,6 +64,20 @@ namespace uwp_protected_park
 
 		std::atomic<word> group_probes{}, group_rescues{}, single_probes{}, single_rescues{};
 
+		std::atomic<word> burst_limits{}, burst_gaps{};
+
+		// Count actual limited commits and distinct gap onsets within
+		// their next four commits. A gap can land in the next window.
+		word recovery17(bool consume)
+		{
+			const auto count = [consume](auto& value)
+			{
+				const word n = consume ? value.exchange(0, std::memory_order_relaxed) : value.load(std::memory_order_relaxed);
+				return (std::min)(n, 65535u);
+			};
+			return count(burst_limits) | (count(burst_gaps) << 16);
+		}
+
 		word recovery16(bool consume)
 		{
 			const auto get = [consume](auto& value)

@@ -87,7 +87,8 @@ namespace uwp_shader
 				if (valid(file)) append(file.second);
 			seeded = static_cast<unsigned>(route.size()) - restored;
 
-			// Automatic Xbox retention tops out at 1152 live pipelines.
+			// Automatic speculative admission tops out at 1152 pipelines.
+			// Extra LBP2 retention should never add startup work.
 			// Count only distinct keys present on this launch. An old route
 			// can contain stale keys, and a partial listing has no safe tail.
 			constexpr unsigned ceiling = 1152;

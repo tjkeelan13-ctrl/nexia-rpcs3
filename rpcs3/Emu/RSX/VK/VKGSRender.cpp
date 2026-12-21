@@ -755,6 +755,7 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 				plan.restore(words);
 		}
 	}
+	m_uwp_graphics.pipelines.keep_lbp2 = m_prog_buffer->predictions().enabled && Emu.GetTitleID() == "BCUS98372";
 #endif
 
 	for (u32 i = 0; i < m_swapchain->get_swap_image_count(); ++i)
@@ -1780,6 +1781,7 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 	m_uwp_graphics.short_stream = false;
 	m_uwp_graphics.costly_frames = 0;
 	m_uwp_graphics.dense_pressure = 0;
+	m_uwp_graphics.geometry_pressure = 0;
 	m_uwp_graphics.dense_frames = 0;
 	m_uwp_graphics.submitted();
 #endif
@@ -2356,7 +2358,7 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 			{
 				uwp_try_submit_uploads(upload_point::after_clause);
 			}
-			else if ((next == action::dense || next == action::lead || next == action::pressure) && m_current_frame &&
+			else if ((next == action::dense || next == action::lead || next == action::pressure || next == action::paced) && m_current_frame &&
 				uwp_pacing::active.load(std::memory_order_relaxed) && !m_flush_requests.pending() &&
 				!m_current_frame->swap_command_buffer && !m_occlusion_query_active && !m_ctx->cond_render.hw_cond_active &&
 				!(m_ctx->program.fragment_program.ctrl & (RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING | RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)) &&
@@ -2368,6 +2370,7 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 			{
 				if (next == action::lead) m_uwp_graphics.current.stream_leads = 1;
 				if (next == action::pressure) m_uwp_graphics.current.stream_dense = 1;
+				if (next == action::paced) m_uwp_graphics.current.dense17 = 1;
 				if (m_uwp_geometry.front_loaded(m_uwp_graphics.current, m_uwp_graphics.dense_frames, m_uwp_graphics.remaining))
 					++m_uwp_graphics.current.early_dense;
 				if (m_uwp_graphics.upload_ready()) ++m_uwp_graphics.current.mixed_dense;
@@ -2719,13 +2722,31 @@ void VKGSRender::load_program_env()
 			return std::make_pair(m_instancing_buffer_ring_info.map(constants_data_table_offset, size), size);
 		});
 
-		const auto bound_vertex_prog = m_shader_interpreter.is_interpreter(m_program) ? nullptr : m_vertex_prog;
+		const auto bound_vertex_prog = is_interpreter ? nullptr : m_vertex_prog;
 		RSX(m_ctx)->draw_processor()->fill_constants_instancing_buffer(indirection_table_buf, constants_array_buf, bound_vertex_prog);
 		m_instancing_buffer_ring_info.unmap();
 
 		m_instancing_indirection_buffer_info = { *m_instancing_buffer_ring_info.heap, indirection_table_offset, indirection_table_buf.size() };
 		m_instancing_constants_array_buffer_info = { *m_instancing_buffer_ring_info.heap, constants_data_table_offset, constants_array_buf.size() };
 	}
+#ifdef RPCS3_UWP
+	else if (update_transform_constants && m_uwp_arrays.enabled && !is_interpreter)
+	{
+		const auto bytes = uwp_draw::upload_transforms(*m_transform_constants_allocator,
+			m_transform_constants_ring_info, m_xform_constants_dynamic_offset,
+			m_vertex_prog->has_indexed_constants, std::span<const u16>(m_vertex_prog->constant_ids),
+			[this](void* dst, std::span<const u16> ids)
+			{
+				RSX(m_ctx)->draw_processor()->fill_vertex_program_constants_data(dst, ids);
+			});
+		if (bytes)
+		{
+			uwp_rsx::select_transform_window(m_transform_constants_ring_info, m_vertex_constants_buffer_info,
+				m_xform_constants_dynamic_offset, bytes, gpu_limits.maxUniformBufferRange);
+			++m_uwp_graphics.current.reuse17;
+		}
+	}
+#endif
 	else if (update_transform_constants)
 	{
 		// Transform constants
@@ -2749,7 +2770,7 @@ void VKGSRender::load_program_env()
 		}
 	}
 
-	if (update_fragment_constants && !m_shader_interpreter.is_interpreter(m_program))
+	if (update_fragment_constants && !is_interpreter)
 	{
 		// Fragment constants
 		if (fragment_constants_size)
@@ -2844,7 +2865,7 @@ void VKGSRender::load_program_env()
 		m_program->bind_uniform(m_vertex_constants_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cbuf_location);
 	}
 
-	if (m_shader_interpreter.is_interpreter(m_program))
+	if (is_interpreter)
 	{
 		m_program->bind_uniform(m_vertex_instructions_buffer_info, vk::glsl::binding_set_index_vertex, m_shader_interpreter.get_vertex_instruction_location());
 		m_program->bind_uniform(m_fragment_instructions_buffer_info, vk::glsl::binding_set_index_fragment, m_shader_interpreter.get_fragment_instruction_location());
@@ -2874,12 +2895,12 @@ void VKGSRender::load_program_env()
 	}
 
 	// The interpreter embeds the fragment constants in its instruction block
-	if (!m_shader_interpreter.is_interpreter(m_program))
+	if (!is_interpreter)
 	{
 		m_stale_constants.clear(rsx::draw_state_t::group::fragment_constants);
 	}
 
-	if (m_shader_interpreter.is_interpreter(m_program))
+	if (is_interpreter)
 	{
 		ensure(m_vertex_constants_buffer_info.range >= 468 * 16);
 	}

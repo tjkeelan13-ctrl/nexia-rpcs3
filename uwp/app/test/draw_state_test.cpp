@@ -92,6 +92,23 @@ static void test_array_layout()
 	write((1u << 29) - 20);
 	assert(analyses == 1 && encodes == 1);
 
+	// A single moving stream keeps its register-relative offsets in
+	// both directions. Inactive entries do not relocate the stream.
+	a.base_offset = 0x4000;
+	for (const word delta : {4096u, 0u - 8192u, 4096u})
+	{
+		for (unsigned i = 0; i < 16; ++i)
+			if (refs & (1u << i)) offsets[i] += delta;
+		assert(prepare() && cache.relocated);
+		assert(a.base_offset == (offsets[0] & 0x7fffffffu));
+		assert(prepare() && !cache.relocated);
+	}
+	assert(a.base_offset == 0x4000);
+	offsets[1] ^= 0x80000000u;
+	assert(prepare() && !cache.relocated && a.base_offset == 0x4000);
+	offsets[1] ^= 0x80000000u;
+	assert(prepare() && !cache.relocated);
+
 	for (unsigned i = 0; i < 16; ++i)
 	for (unsigned bit = 0; bit < 32; ++bit)
 	{
@@ -1005,6 +1022,114 @@ static void test_streaming_geometry()
 	assert(check(s, 256) == action::none);
 }
 
+static void test_compiled_transforms()
+{
+	struct fake_heap
+	{
+		std::array<unsigned char, 8192> memory{};
+		std::size_t bytes{}, maps{}, unmaps{};
+		std::size_t alloc_bytes(std::size_t requested)
+		{
+			bytes = requested;
+			return 65536u + 16u;
+		}
+		void* map(std::size_t start, std::size_t length)
+		{
+			assert(start == 65552 && bytes == length && bytes <= memory.size());
+			++maps;
+			return memory.data();
+		}
+		void unmap() { ++unmaps; }
+	} heap;
+	using ids = std::span<const std::uint16_t>;
+	std::uint64_t offset = 88;
+	std::array<std::uint16_t, 468> source{};
+	for (unsigned i = 0; i < source.size(); ++i)
+		source[i] = static_cast<std::uint16_t>((i * 61) % source.size());
+	for (int n = -1; n <= 468; ++n)
+	{
+		bool encoded = false;
+		const auto before = heap.maps;
+		const bool indexed = n == -1;
+		const auto list = ids(source).first(indexed ? 3 : n);
+		const auto size = uwp_draw::upload_transforms(heap, heap, offset, indexed, list,
+			[&](void* destination, ids indices)
+			{
+				assert(destination == heap.memory.data() && !encoded);
+				assert(indices.size() == (indexed ? 0u : list.size()));
+				for (unsigned i = 0; i < indices.size(); ++i) assert(indices[i] == source[i]);
+				encoded = true;
+			});
+		assert(size == (indexed ? 8192u : list.size() * 16u));
+		assert(encoded == !!size && heap.maps == heap.unmaps && heap.maps == before + !!size);
+		assert(offset == (size ? 65552u : 88u));
+		offset = 88;
+	}
+}
+
+static void test_scene_pressure()
+{
+	using scheduler = uwp_graphics::scheduler;
+	using action = scheduler::clause_action;
+	scheduler s{};
+	s.observe_submission(1, 0);
+	const auto complete = [](scheduler& state, unsigned draws, unsigned time = 38'000, unsigned idle = 200,
+		unsigned uploaded = 0, unsigned setup = 10'000)
+	{
+		state.current.draws = state.current.geometry_draws = draws;
+		state.current.geometry_units = draws * 252u;
+		state.current.host_upload_bytes = uploaded;
+		state.current.setup_us = setup;
+		state.current.vertex_us = 6'000;
+		state.observe_submission(state.previous_submit + time, state.previous_idle + idle);
+		state.next_frame(true, false);
+	};
+	complete(s, 8722);
+	assert(s.geometry_pressure == 1);
+	complete(s, 7231);
+	assert(!s.dense_pressure && !s.remaining && s.geometry_pressure == 2);
+	uwp_draw::geometry_batch b{};
+	b.draws = s.pending = s.current.draws = s.current.geometry_draws = 2048;
+	b.recording = 9;
+	b.units = 384u << 10;
+	const auto select = [&](bool open = true) { return s.after_clause(b, 9, [open]{ return open; }); };
+	assert(select() == action::paced && select(false) == action::none);
+	b.recording = 8;
+	assert(select() == action::none);
+	b.recording = 9;
+	b.feedback = true;
+	assert(select() == action::none);
+	b.feedback = false;
+	--b.draws;
+	assert(select() == action::none);
+	++b.draws;
+	--b.units;
+	assert(select() == action::none);
+	++b.units;
+	++s.current.dense_splits;
+	s.current.geometry_draws = 7231 - 7231 / 4 - 1;
+	assert(select() == action::none);
+	++s.current.geometry_draws;
+	assert(select() == action::paced);
+	s.current.batches = 1;
+	assert(select() == action::none);
+	s.current.batches = 0;
+	s.uploaded(9, 636864, scheduler::upload_type::plain);
+	s.current.draws = s.current.geometry_draws;
+	assert(select() == action::lead);
+	s.current.dense_splits = 2;
+	assert(select() == action::none);
+	for (unsigned reject = 0; reject < 6; ++reject)
+	{
+		auto p = s;
+		complete(p, reject == 0 ? 6143u : 7300u, reject == 1 ? 33'999u : reject == 2 ? 125'001u : 38'000u,
+			reject == 3 ? 3800u : 0u, reject == 4 ? scheduler::stream_bytes : 0u, reject == 5 ? 6999u : 9000u);
+		assert(!p.geometry_pressure);
+	}
+	s.next_frame(false, true);
+	assert(!s.geometry_pressure);
+}
+
 int main()
 {
 	{
@@ -1020,6 +1145,8 @@ int main()
 		frame.dense_splits = 1;
 		assert(!batch.ready(frame, 2, 1));
 	}
+	test_compiled_transforms();
+	test_scene_pressure();
 	test_pass_hint();
 	test_array_layout();
 	test_moving_layout();

@@ -75,6 +75,10 @@
 #include "Emu/Cell/Modules/cellMsgDialog.h"
 #include "Emu/Cell/Modules/cellOskDialog.h"
 #include "Emu/Cell/Modules/cellSaveData.h"
+#include "Emu/Cell/Modules/cellSysutil.h"
+#include "Emu/RSX/Overlays/overlay_manager.h"
+#include "Emu/RSX/Overlays/overlay_save_dialog.h"
+#include "uwp_manual_save.h"
 #include "Emu/Cell/Modules/sceNpTrophy.h"
 #include "Emu/Io/Null/null_camera_handler.h"
 #include "Emu/Io/Null/null_music_handler.h"
@@ -829,6 +833,30 @@ namespace
 		return true;
 	}
 
+	class xbox_save_dialog final : public SaveDialogBase
+	{
+	public:
+		s32 ShowSaveDataList(const std::string& base_dir, std::vector<SaveDataEntry>& entries, s32 focused,
+			u32 op, vm::ptr<CellSaveDataListSet> listSet, bool enable_overlay) override
+		{
+			auto manager = g_fxo->try_get<rsx::overlays::display_manager>();
+			const bool has_new = listSet && listSet->newData;
+			const u32 last = static_cast<u32>(entries.size()) - (!has_new && !entries.empty() ? 1u : 0u);
+			const u32 index = focused > 0 ? (std::min)(static_cast<u32>(focused), last) : 0u;
+			const auto selected = uwp_manual_save::choose(entries.size(), has_new, !!manager,
+				[] { return sysutil_send_system_cmd(CELL_SYSUTIL_DRAWING_BEGIN, 0) >= 0; },
+				[&]
+				{
+					return manager->create<rsx::overlays::save_dialog>()->show(base_dir, entries,
+						index, op, listSet, enable_overlay);
+				},
+				[] { sysutil_send_system_cmd(CELL_SYSUTIL_DRAWING_END, 0); });
+			sys_log.notice("UWP: PS3 save dialog op=%u slots=%u new=%d manager=%d choice=%d",
+				op, entries.size(), has_new, !!manager, selected);
+			return selected;
+		}
+	};
+
 	void create_callbacks()
 	{
 		g_emu_callbacks.update_emu_settings = []() {};
@@ -912,7 +940,7 @@ namespace
 
 		g_emu_callbacks.get_msg_dialog = []() -> std::shared_ptr<MsgDialogBase> { return {}; };
 		g_emu_callbacks.get_osk_dialog = []() -> std::shared_ptr<OskDialogBase> { return {}; };
-		g_emu_callbacks.get_save_dialog = []() -> std::unique_ptr<SaveDialogBase> { return {}; };
+		g_emu_callbacks.get_save_dialog = [] { return std::make_unique<xbox_save_dialog>(); };
 		g_emu_callbacks.get_sendmessage_dialog = []() -> std::shared_ptr<SendMessageDialogBase> { return {}; };
 		g_emu_callbacks.get_recvmessage_dialog = []() -> std::shared_ptr<RecvMessageDialogBase> { return {}; };
 		g_emu_callbacks.get_trophy_notification_dialog = []() -> std::unique_ptr<TrophyNotificationBase> { return {}; };

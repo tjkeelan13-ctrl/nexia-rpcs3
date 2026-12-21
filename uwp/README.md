@@ -393,6 +393,21 @@ Decode this extension before checking earlier markers. With mask `0xfffe00`, val
 
 Halves saturate at 65,535. Columns 251 and 253 are cumulative from launch when the two low bits of 288 are clear and bit 5 of 306 is set. Compare successive readings from one session. Zero without the trace gives no information about performance. All of these measurements fit in the shorter automatic report.
 
+#### Automatic timing detail in 1.4.0.17
+
+Decode this extension first. Bit 15 in column 220 identifies extra detail when clearing bits 15, 17 and 18 leaves one of the .16 or earlier layout markers under mask `0xfffe00`. Preserve those three bits until the renderer type is known. Save columns 157, 159, 161 and 163, then split 156, 158, 160 and 162 into adjacent low and high 16-bit counts. Clear bits 15, 17 and 18 and decode .16 as usual. If the original eight counts do not fit, they are kept in full without this extension. No manual test bins or active port lanes are replaced.
+
+| Column | Measurement |
+| --- | --- |
+| 157 | Eight 3-bit counts, low to high, capped at seven per window. List requests, new slot choices, existing slot choices, user cancellations, dialog failures or invalid results, declined confirmations, successful native commits and successful loads with actual data. The last two include fixed and automatic operations. |
+| 157 bits 24–31 | Flags for separate PS3 import or export requests, a guest callback reporting no space, failure, broken data, no data or invalid input, and confirmation dialog errors, in that order. Import and export requests do not imply completed transfers. |
+| 159 | Low and high 16-bit counts of paced inFamous audio refills and new gaps within four same-port commits of a paced refill. A gap can land in the following window. |
+| 161 and 163, type 1 | LBP2 minimum and maximum automatic pipeline limits in the low and high halves of 161. Column 163 is cumulative retirements since renderer startup. |
+| 161 and 163, type 2 | LBP3 low and high halves of 161 count reused and newly allocated temporary images. Low and high halves of 163 measure storage and view setup and dynamic refresh in milliseconds. Cumulative from launch. These timers overlap other texture measurements. |
+| 161 and 163, type 3 | Frames with a geometry submission moved earlier by the new timing rule, then compiled transform uploads using direct mapping, both per window. |
+
+Renderer type is `(column[220] >> 17) & 3`. Compare cumulative counts only within one launch. All halves saturate at 65,535. The save measurements contain no names, paths or save contents. A slot selection alone cannot establish that a game wrote a save.
+
 ## Branches
 
 - `main` is the base for console-tested changes.
@@ -1468,3 +1483,13 @@ The 568-column row keeps its zero-based game code at 523. The following addition
 - **LittleBigPlanet 3.** Eligible large color textures can be converted during upload. Simpler temporary images avoid extra CPU allocation. The renderer also reuses compatible vertex layouts and can start work earlier on sustained slow frames.
 - **inFamous.** The renderer can submit fresh graphics work earlier in busy scenes. The earlier skybox fix and image resolution are preserved.
 - **Console checks.** Compare the same LBP3 level and an inFamous route with new scenery. Listen through consecutive level changes in LBP1 and LBP2. Automatic reports count late audio recoveries, transfer paths and early submissions. Stable 30 FPS remains a console test target.
+
+## Xbox beta 1.4.0.17
+
+- **In-game saves.** Games that request the PS3 save list can now show their slots in the controller overlay. Pick an existing slot or New Saved Data when offered, then confirm. Declining brings you back to the same row. Each game decides when it can save. External storage import and export remain separate.
+- **Save State and backups.** View + Menu still opens Saved Data Utility. You can capture a supported running game or back up a PS3 save already written to disk. To restore a backup, quit to Games and open Settings → Profiles → Saved Data Utility.
+- **LittleBigPlanet 2.** The US Special Edition can keep more preloaded graphics pipelines when both memory budgets allow. Compatible large textures can now be converted during upload. Manual limits, resolution and speculative startup work are unchanged.
+- **LittleBigPlanet 3.** Compatible temporary images can reuse released storage within a command buffer. Each copy still reads fresh pixels. Simple color snapshots group layout transitions into fewer Vulkan commands.
+- **inFamous and LBP3.** Busy scenes can start GPU work earlier. Compiled draws can upload transform data directly and spend less CPU time preparing vertex inputs. The skybox path is unchanged.
+- **Audio.** inFamous eases the refill rate after a late audio delivery to give subsequent blocks more time to arrive. LBP audio pacing stays unchanged in this build.
+- **Console checks.** Try creating a new save and loading it after a restart. Compare the same LBP2 level entrance, a busy LBP3 scene and a fast inFamous traversal. Automatic reports now distinguish slot choices from completed writes and record the new graphics and audio paths. Stable 30 FPS remains a console test target.
