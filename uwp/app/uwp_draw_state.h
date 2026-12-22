@@ -53,6 +53,22 @@ namespace uwp_draw
 		return bytes;
 	}
 
+	// Only after prepare_ranges returned a nonzero byte size. The validated
+	// persistent blocks already contain their exact ranges for this draw.
+	// Keep DMA, stream order, and the original address + byte displacement.
+	template<typename Blocks, typename Copy>
+	void upload_regular(const Blocks& blocks, void* mapping, Copy copy)
+	{
+		auto* dst = static_cast<char*>(mapping);
+		for (const auto* block : blocks)
+		{
+			const auto [first, count] = block->vertex_range;
+			const auto bytes = count * block->attribute_stride;
+			copy(dst, block->real_offset_address, first * block->attribute_stride, bytes);
+			dst += bytes;
+		}
+	}
+
 	// Reuse only the grouping of indexed vertex arrays. Compare active
 	// formats (including stride and frequency) and address spaces. Every
 	// hit still resolves the base register and the current IO mapping.
@@ -62,7 +78,8 @@ namespace uwp_draw
 		std::array<word, 16> formats{}, offsets{};
 		std::array<std::int32_t, 32> attributes{};
 		std::array<std::uint16_t, 16> preceding_stride{};
-		word mask{}, dividers{}, stride_sum{}, packed_count{}, packed_limit{};
+		std::array<std::uint8_t, 16> active{};
+		word mask{}, dividers{}, stride_sum{}, packed_count{}, packed_limit{}, active_count{};
 		bool independent{}, can_pack{}, packed{}, multiple{}, reused{};
 
 		// A single stream has no merge candidates. The complete format
@@ -203,7 +220,7 @@ namespace uwp_draw
 		// change in vertex count. Keep the original encoder for large
 		// streams where a base-zero offset could overlap the flag bits.
 		template<typename Fill>
-		bool write(std::int32_t* dst, word base, word count, Fill fill)
+		bool write(std::int32_t* dst, word base, word count, Fill fill, word* packed_streams = nullptr)
 		{
 			constexpr word low = (1u << 29) - 1;
 			// The first draw can write directly into the mapped layout.
@@ -218,36 +235,49 @@ namespace uwp_draw
 				fill(attributes.data(), 0);
 				packed_count = count;
 				packed_limit = low;
-				if (!multiple)
+				active_count = 0;
+				for (word refs = mask; refs; refs &= refs - 1)
 				{
-					for (word refs = mask; refs; refs &= refs - 1)
-					{
-						const word limit = low - (attributes[2 * std::countr_zero(refs) + 1] & low);
-						if (limit < packed_limit) packed_limit = limit;
-					}
+					const auto attr = std::countr_zero(refs);
+					active[active_count++] = static_cast<std::uint8_t>(attr);
+					const word limit = low - (attributes[2 * attr + 1] & low);
+					if (limit < packed_limit) packed_limit = limit;
 				}
 				packed = true;
 			}
-			// The mapped upload ring may use write-combining. A single
-			// stream translates each active pair by the same amount. Never
-			// read the ring or carry an offset into the three flag bits.
+			// Never read a write-combined ring. Increasing count can move
+			// later stream offsets by at most the total extra byte size.
+			// Decreasing count cannot move any stream before its own base.
+			const word change = multiple ? count - packed_count : 0;
 			if constexpr (std::endian::native == std::endian::little)
 			{
-				if (!multiple && base <= packed_limit)
+				const word growth = multiple && count > packed_count ? change * stride_sum : 0;
+				if (base <= packed_limit && growth <= packed_limit - base)
 				{
-					const auto delta = std::uint64_t{base} << 32;
-					for (word refs = mask; refs; refs &= refs - 1)
+					const auto store = [&](word attr, word offset)
 					{
-						const auto i = 2 * std::countr_zero(refs);
 						std::uint64_t entry;
-						std::memcpy(&entry, attributes.data() + i, sizeof(entry));
-						entry += delta;
-						std::memcpy(dst + i, &entry, sizeof(entry));
+						std::memcpy(&entry, attributes.data() + 2 * attr, sizeof(entry));
+						entry += std::uint64_t{offset} << 32;
+						std::memcpy(dst + 2 * attr, &entry, sizeof(entry));
+					};
+					if (!change)
+					{
+						for (word j = 0; j < active_count; ++j)
+							store(active[j], base);
 					}
-					return true;
+					else
+					{
+						for (word j = 0; j < active_count; ++j)
+						{
+							const auto attr = active[j];
+							store(attr, base + change * preceding_stride[attr]);
+						}
+					}
+					if (multiple && packed_streams) ++*packed_streams;
+					return !multiple;
 				}
 			}
-			const word change = multiple ? count - packed_count : 0;
 			for (word refs = mask; refs; refs &= refs - 1)
 			{
 				const auto attr = std::countr_zero(refs);

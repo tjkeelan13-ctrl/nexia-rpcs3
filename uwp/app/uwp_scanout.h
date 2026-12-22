@@ -282,6 +282,37 @@ namespace uwp_rsx
 		}
 	};
 
+	// Identify complete, disjoint native 2D snapshots before skipping a
+	// clear or grouping copies by input image. No pixels may be reordered
+	// if two destination rectangles overlap. Bound the pairwise checks.
+	struct color_snapshot
+	{
+		using word = std::uint32_t;
+		static constexpr word limit = 16;
+
+		template<class Region>
+		static bool covers(word width, word height, const Region* regions, word count)
+		{
+			if (!width || !height || !count || count > limit) return false;
+			std::uint64_t area = 0;
+			for (word i = 0; i < count; ++i)
+			{
+				const auto& s = regions[i];
+				const word x = s.dst_x, y = s.dst_y, w = s.dst_w, h = s.dst_h;
+				if (s.level || s.dst_z || !w || !h || x >= width || y >= height ||
+					w > width - x || h > height - y || s.src_w != w || s.src_h != h) return false;
+				for (word j = 0; j < i; ++j)
+				{
+					const auto& t = regions[j];
+					if (x < word{t.dst_x} + t.dst_w && t.dst_x < x + w &&
+						y < word{t.dst_y} + t.dst_h && t.dst_y < y + h) return false;
+				}
+				area += std::uint64_t{w} * h;
+			}
+			return area == std::uint64_t{width} * height;
+		}
+	};
+
 	// Count commands recorded for registered main-memory tiles. The
 	// setting alone cannot tell whether any transfers used these paths.
 	struct tile_trace
@@ -296,6 +327,8 @@ namespace uwp_rsx
 		std::atomic<word> recycled{}, allocated{};
 		std::atomic<std::uint64_t> provision_us{}, refresh_us{};
 		std::atomic<std::uint64_t> lookup_us{}, lock_us{}, background_us{}, sections_us{};
+		std::atomic<std::uint64_t> typeless_us{}, scaled_us{}, direct_us{}, native_us{};
+		std::atomic<word> input_regions{}, saved_commands{}, multi_calls{}, batched_calls{};
 		std::atomic<word> misses{}, backgrounds{}, compact_loads{};
 		std::atomic<std::uint64_t> compact_bytes{};
 
@@ -310,6 +343,8 @@ namespace uwp_rsx
 			recycled = allocated = 0;
 			provision_us = refresh_us = 0;
 			lookup_us = lock_us = background_us = sections_us = 0;
+			typeless_us = scaled_us = direct_us = native_us = 0;
+			input_regions = saved_commands = multi_calls = batched_calls = 0;
 			misses = backgrounds = compact_loads = 0;
 			compact_bytes = 0;
 			if (enabled) flags = active;
@@ -362,6 +397,21 @@ namespace uwp_rsx
 				pair(background_us.load(order) / 1000, sections_us.load(order) / 1000),
 				pair(misses.load(order), backgrounds.load(order)),
 				pair(compact_loads.load(order), compact_bytes.load(order) >> 20)};
+		}
+
+		// Mutually exclusive groups of section recording time. A conversion
+		// takes precedence over scaling when both occur within the same call.
+		std::array<word, 4> detail19() const
+		{
+			constexpr auto order = std::memory_order_relaxed;
+			const auto pair = [](std::uint64_t a, std::uint64_t b)
+			{
+				return static_cast<word>((a > 65535 ? 65535 : a) | ((b > 65535 ? 65535 : b) << 16));
+			};
+			return {pair(typeless_us.load(order) / 1000, scaled_us.load(order) / 1000),
+				pair(direct_us.load(order) / 1000, native_us.load(order) / 1000),
+				pair(input_regions.load(order) / 16, saved_commands.load(order)),
+				pair(multi_calls.load(order), batched_calls.load(order))};
 		}
 
 		void encode(word rows, bool partial, bool pitch_matches)

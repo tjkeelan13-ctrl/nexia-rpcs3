@@ -62,6 +62,41 @@ int main()
 	{
 		using namespace uwp_polling_audio;
 		constexpr us tick = 5333;
+		stream s;
+		auto& detail = uwp_protected_park::audio_detail;
+		const auto limit = [&](us depth, bool ahead, us hazard = 0)
+		{
+			return s.lead_period(1, 3000, tick, depth, false, ahead, hazard);
+		};
+		// Two early releases after an observed same-index return. The
+		// mixer can leave some of their lead with a late writer.
+		s.commit(1, false, true, false, true, false, false, 0, {100'000, tick});
+		assert(limit(43'000, false) == 3000);
+		s.commit(1, false, true, true, false, false, true, 0, {103'000, tick});
+		assert(limit(39'999, false) == 3000);
+		assert(limit(43'000, false) == 3000 + tick / 6);
+		assert(limit(43'000, true) == 3000);
+		assert(limit(43'000, false, 10'000) == 3000);
+		s.commit(1, false, true, true, false, false, true, 0, {106'000, tick});
+		assert(limit(43'000, false, 10'000) == 3000 + tick / 6);
+		assert(limit(43'000, true, 10'000) == 3000);
+		assert(limit(43'000, false, 24'000) == 3000);
+		assert(limit(47'000, false, 10'000) == 3000);
+		assert(s.lead_period(2, 3000, tick, 43'000, false, false, 10'000) == 3000);
+		assert(s.lead_period(1, 3000, tick, 43'000, true, false, 10'000) == 3000);
+		s.credit = 199;
+		assert(limit(43'000, false, 10'000) == 3199);
+		assert(s.lead_period(1, tick - 100, tick, 43'000, false, false, 10'000) == tick);
+		assert(!detail.recovery19(false)[1]);
+		s.commit(1, false, true, false, false, false, true, 0, {109'199, tick, false, false, true});
+		s.commit(1, true, false, false, false, false, false, 75'000);
+		s.commit(1, true, false, false, false, false, false, 75'000);
+		assert(detail.recovery19(true)[1] == 0x10001u);
+		assert(!detail.recovery19(false)[1]);
+	}
+	{
+		using namespace uwp_polling_audio;
+		constexpr us tick = 5333;
 		auto& detail = uwp_protected_park::audio_detail;
 		assert(!detail.recovery17(true));
 		stream s;

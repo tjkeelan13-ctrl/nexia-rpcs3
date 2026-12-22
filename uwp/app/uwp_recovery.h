@@ -508,24 +508,61 @@ namespace uwp_recovery
 		unsigned ports{}, stable{}, span{};
 		us restore{};
 		bool covered{};
+		unsigned holes{}, lease{};
+		bool learned_span{};
 
 		void commit(unsigned active, unsigned missing, unsigned sound, unsigned ahead,
-			bool blocked, bool wrapping, us depth, us tick, us hazard, us base = 0, bool loading = false)
+			bool blocked, bool wrapping, us depth, us tick, us hazard, us base = 0, bool loading = false,
+			bool learn = false, bool repaying = false)
 		{
 			if (active != ports) { *this = {}; ports = active; }
 			covered = false;
 			if (!active || !(active & (active - 1)) || !tick) { *this = {}; return; }
+			// LBP2 can miss a whole ring without a pending graphics signal.
+			// Learn only from eight empty commits between complete audible
+			// mixes. An exact return buys one opportunity on these ports.
+			if (learn)
+			{
+				if (lease) --lease;
+				if (missing == active && !sound)
+				{
+					if (holes || stable >= 8) holes = (std::min)(9u, holes + 1);
+					if (holes > 8) lease = 0;
+				}
+				else
+				{
+					if (!missing && (sound & active) && holes == 8)
+					{
+						lease = 5625; // 30 seconds at 48 kHz
+						uwp_protected_park::audio_detail.ring_returns.fetch_add(1, std::memory_order_relaxed);
+					}
+					if (missing || !(sound & active)) lease = 0;
+					holes = 0;
+				}
+			}
+			else holes = lease = 0;
+			// A previous callback crest can remain unreachable after an
+			// unrelated long wake. A fully paid debt and two healthy rings
+			// can rearm a trained group. Still check the live floor below.
+			if (lease && stable >= 16 && !repaying) restore = 0;
+			if (!span) learned_span = lease && !repaying && !blocked && !loading;
 			// An expired LBP group hold also confirms a stall without a
 			// pending graphics signal. Use at most one full ring on LBP,
 			// rechecking the callback floor and late-wake margin each time.
-			const bool open = stable >= 8 && !restore && (blocked || loading) && !wrapping && !ahead;
-			if (missing == active && !sound && (span || open) && span < (loading ? 8u : 4u) &&
+			const bool open = stable >= 8 && !restore && (blocked || loading || learned_span) && !wrapping && !ahead;
+			if (missing == active && !sound && (span || open) && (!learned_span || (learn && !wrapping && !ahead)) &&
+				span < (loading || learned_span ? 8u : 4u) &&
 				depth >= std::max(40'000 + tick, 26'000 + hazard) + tick)
 			{
 				// A depth sampled just before a callback can exceed the
 				// refill ceiling. Cap the rearm point to the configured
 				// pre-commit target instead of waiting for an overshoot.
 				if (!span) restore = base > tick ? (std::min)(depth, base - tick) : depth;
+				if (learned_span)
+				{
+					lease = 0;
+					uwp_protected_park::audio_detail.ring_covered.fetch_add(1, std::memory_order_relaxed);
+				}
 				++span;
 				covered = true;
 				stable = 0;
@@ -533,7 +570,7 @@ namespace uwp_recovery
 				return;
 			}
 			span = 0;
-			stable = !missing && (sound & active) && !blocked ? std::min(stable + 1, 8u) : 0;
+			stable = !missing && (sound & active) && !blocked ? std::min(stable + 1, learn ? 16u : 8u) : 0;
 			if (stable >= 8 && depth >= restore) restore = 0;
 		}
 	};

@@ -238,6 +238,7 @@ namespace uwp_graphics
 		word target_splits{}, mixed_splits{}, large_splits{}, clause_upload_splits{};
 		word preload_reclaims{}, reclaims{}, unseen_retired{}, new_states{}, new_stages{}, predicted_ready{};
 		word pipeline_cap{}, pipeline_retired{};
+		word first_cap{}, first_retired{};
 		word fan_ranges{}, dense_deferrals{}, mixed_dense{};
 		word indexed_single{}, expanded_fans{}, quad_draws{}, reused_index{}, pipeline_skips{}, pipeline_binds{}, ranges_peak{}, descriptor_changes{};
 		word layout_checks{}, layout_reuses{};
@@ -245,6 +246,7 @@ namespace uwp_graphics
 		word stream_leads{}, stream_dense{};
 		word dense17{}, reuse17{};
 		word packed18{}, fast18{};
+		word streams19{}, uploads19{};
 		std::array<word, 10> primitives{};
 		word joined_strips{}, strip_cuts{}, cut_strips{}, host_restart_draws{};
 		word postponed{}, late_links{};
@@ -333,7 +335,7 @@ namespace uwp_graphics
 	{
 		us next_probe{}, evicted{};
 		word free_mib{}, capacity = 512;
-		bool keep_lbp2{};
+		bool keep_lbp2{}, keep_lbp1{};
 		word retained{};
 
 		template <typename Probe>
@@ -367,6 +369,16 @@ namespace uwp_graphics
 		{
 			const word reserve = (std::max)(reserve_mib, 1280u);
 			const word extra = free_mib > reserve ? free_mib - reserve : 0;
+			// The first game lost every warm state it subsequently had
+			// to rebuild. Admit enough for its ~1,500-state route, with
+			// hysteresis on both heaps. Never raise speculative admission.
+			if (keep_lbp1)
+			{
+				const bool room = retained ? extra >= 384 && video_free_mib >= 384 :
+					extra >= 1024 && video_free_mib >= 512;
+				retained = automatic && normal_limit > 512 && room ? 1664u : 0u;
+				return retained ? retained : normal_limit;
+			}
 			if (!automatic || !keep_lbp2 || normal_limit <= 512 || video_free_mib < 384)
 				retained = 0;
 			else if (video_free_mib >= 512 && extra >= (retained == 2304 ? 256u : 1280u))

@@ -77,6 +77,19 @@ namespace uwp_protected_park
 		std::atomic<us> regular_waits{};
 		std::atomic<word> reserve_us{}, uncovered{};
 
+		std::atomic<word> ring_returns{}, ring_covered{}, lead_limits{}, lead_gaps{};
+
+		std::array<word, 2> recovery19(bool consume)
+		{
+			const auto count = [consume](auto& value)
+			{
+				const word n = consume ? value.exchange(0, std::memory_order_relaxed) : value.load(std::memory_order_relaxed);
+				return (std::min)(n, 65535u);
+			};
+			return {count(ring_returns) | (count(ring_covered) << 16),
+				count(lead_limits) | (count(lead_gaps) << 16)};
+		}
+
 		void regular(us slip)
 		{
 			regular_waits.fetch_add(1 + (us{slip >= 2'000} << 32), std::memory_order_relaxed);

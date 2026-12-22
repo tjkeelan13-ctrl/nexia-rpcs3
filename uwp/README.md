@@ -429,6 +429,23 @@ Counts within each field are ordered from least to most significant. Byte and ha
 | 185 | Graphics error bytes for program or shader, texture or image, memory and remaining graphics messages. |
 | 187, 189 | Previously uncategorized errors in eight byte buckets. Empty channel, loader, virtual memory, system or thread, file operation, unsupported operation, graphics terms and unclassified. These are hints from fixed categories, never raw messages. |
 
+#### Automatic timing detail in 1.4.0.19
+
+Decode this extension first. Column 220 must have bits 23 and 19 set, a nonzero .18 type and the .18 marker after masking off bit 23. Save the odd fields below, then unpack each preceding even field into its original low and high 16-bit counts. Clear bit 23 before decoding .18. If any original count exceeds 65,535 the window retains its older layout. The extension adds no columns. Pairs are listed low half first and saturate at 65,535 per half.
+
+| Column | Measurement |
+| --- | --- |
+| 109 | Per window, LBP2 audible returns after eight empty blocks and empty blocks covered using the learned pattern. |
+| 111 | Per window, inFamous refill commits paced using earned time and gaps immediately following such commits. |
+| 129, 131 | Per window, packed multi-stream vertex layout writes and regular uploads that reuse a checked vertex range. |
+| 133, 137 for types 1 and 3 | LBP1 effective minimum and maximum pipeline limits in this window, then cumulative retirements at the last sample. Zero when inactive. |
+| 141, 143 for types 1 and 3 | Startup read and link wall time in ms, available at the end of each pass. |
+| 133, 137 for type 2 | Cumulative LBP3 CPU recording ms per copy group, classified once. Pairs cover groups with format conversion and groups with scaling only, then remaining direct copies and the specialized native path. |
+| 141, 143 for type 2 | Cumulative input regions in units of 16 and Vulkan image copy calls saved, then multi-region calls and the subset batched. |
+| 145, 147 | Startup pipeline creation calls on link workers and the subset taking at least 50 ms, then total driver ms summed across workers. Concurrent times overlap. |
+| 149, 151 | Calls with a pipeline cache handle and peak simultaneous calls, then progress updates presented and their elapsed ms. A handle alone does not establish a cache hit. |
+| 153, 155 | Longest startup pipeline call in µs, then progress updates combined and errors classified as unsupported on link workers. |
+
 ## Branches
 
 - `main` is the base for console-tested changes.
@@ -1524,3 +1541,11 @@ The 568-column row keeps its zero-based game code at 523. The following addition
 - **inFamous and LBP3.** The renderer reduces repeated vertex and sampler setup in dense scenes. inFamous also protects more timed audio waits against late wakeups. Resolution and the existing skybox path are unchanged.
 - **Storage and diagnostics.** Large checked reads on eligible read-only HDD handles can use larger batches. Automatic reports distinguish disk waits, graphics work, audio gaps, save activity and error categories.
 - **Console checks.** Compare a repeated level entrance, fast travel through new scenery and audio after a loading stall. For saves, let an autosave finish and reopen the utility. Stable 30 FPS remains a console test target.
+
+## Xbox beta 1.4.0.19
+
+- **LittleBigPlanet.** Automatic settings can keep up to 1,664 prepared graphics pipelines in the US release while both app and video memory have room. The aim is to avoid rebuilding effects during level changes.
+- **LittleBigPlanet 2.** The US Special Edition can use queued sound when the same eight-block interruption recurs. Startup updates the shader count and progress bar in one frame.
+- **LittleBigPlanet 3.** Compatible texture regions can share a Vulkan copy command. Copies that require conversion or scaling keep their existing path.
+- **inFamous.** During short audio refills, the mixer can give a late writer a little more time. Dense scenes in inFamous and LBP3 also use less repeated vertex setup. Resolution and the skybox path are unchanged.
+- **Diagnostics.** Automatic reports now separate startup driver time, texture copy methods, pipeline retention and audio recovery. Compare level transitions, repeated audio gaps and fast traversal on Xbox. A stable 30 FPS remains a test target.

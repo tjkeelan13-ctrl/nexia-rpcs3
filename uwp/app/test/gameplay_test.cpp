@@ -15,6 +15,77 @@ int main()
 	{
 		using totals = uwp_window_detail::totals;
 		using uwp_gameplay::row;
+		totals::measures19 sample{};
+		for (unsigned j = 0; j < sample.size(); ++j) sample[j] = UINT32_MAX - j;
+		for (auto base : {totals::tag, totals::timing_tag})
+		{
+			row initial{};
+			initial[220] = base | totals::extra_flags | totals::stream_detail | totals::activity_detail | 511u;
+			for (auto i : totals::pairs19)
+			{
+				initial[i] = i;
+				initial[i + 1] = 65535;
+			}
+			auto raw = initial;
+			totals::pack19(raw, sample);
+			assert(raw == initial);
+			for (unsigned type : {1, 2, 3})
+			{
+				raw = initial;
+				totals::pack18(raw, type, {1});
+				for (auto i : totals::pairs19)
+				{
+					for (auto column : {i, i + 1})
+					{
+						auto overflow = raw;
+						overflow[column] = 65536;
+						auto copy = overflow;
+						totals::pack19(copy, sample);
+						assert(copy == overflow);
+					}
+				}
+				auto packed = raw;
+				totals::pack19(packed, {});
+				assert(packed == raw);
+				totals::pack19(packed, sample);
+				const auto once = packed;
+				totals::pack19(packed, {2});
+				assert(once == packed && packed[220] == (raw[220] | totals::detail19));
+				for (unsigned j = 0; j < sample.size(); ++j)
+				{
+					const auto i = totals::pairs19[j];
+					assert(packed[i + 1] == sample[j]);
+					packed[i + 1] = packed[i] >> 16;
+					packed[i] &= 65535u;
+				}
+				packed[220] &= ~totals::detail19;
+				assert(packed == raw);
+			}
+		}
+		totals t{};
+		uwp_gameplay::counters c{};
+		auto& g = c.rsx.graphics;
+		g.streams19 = 150000;
+		g.uploads19 = 42;
+		g.first_cap = 1664;
+		g.first_retired = 23;
+		t.add(c);
+		g.first_cap = 1024;
+		t.add(c);
+		uwp_protected_park::audio_detail.ring_returns = 7;
+		uwp_protected_park::audio_detail.lead_gaps = 2;
+		row snap{}, sent{};
+		snap[523] = sent[523] = 1;
+		t.write(snap, {}, {});
+		t.write(sent, {}, {}, true);
+		assert(sent == snap && (sent[220] & totals::detail19));
+		assert(sent[109] == 7 && sent[111] == 2u << 16 && sent[129] == 300000 && sent[131] == 84);
+		assert(sent[133] == (1024u | (1664u << 16)) && sent[137] == 23);
+		assert(!totals::any(uwp_protected_park::audio_detail.recovery19(false)));
+	}
+	{
+		using totals = uwp_window_detail::totals;
+		using uwp_gameplay::row;
 		totals::readings sample{};
 		for (unsigned j = 0; j < sample.size(); ++j) sample[j] = UINT32_MAX - j;
 		for (auto base : {totals::tag, totals::timing_tag})

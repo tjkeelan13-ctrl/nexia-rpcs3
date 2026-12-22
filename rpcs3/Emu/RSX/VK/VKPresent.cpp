@@ -625,7 +625,8 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		const bool keep_lbp2 = adjustable && budget.keep_lbp2;
 		u32 video_budget = usage_frame.budget_mib;
 		u32 video_used = usage_frame.used_mib;
-		if (keep_lbp2 && !video_budget)
+		const bool keep_lbp1 = adjustable && budget.keep_lbp1;
+		if ((keep_lbp2 || keep_lbp1) && !video_budget)
 		{
 			// Loading-dialog flips can precede the first texture-trim sample.
 			const auto& memory = m_device->get_memory_mapping();
@@ -664,6 +665,11 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			[](std::unique_ptr<vk::glsl::program>& prog) { vk::get_gc()->dispose(prog); }, batch,
 			adjustable);
 		budget.evicted += retired;
+		if (keep_lbp1)
+		{
+			m_uwp_graphics.current.first_cap = effective_limit;
+			m_uwp_graphics.current.first_retired = static_cast<u32>((std::min<u64>)(budget.evicted, UINT32_MAX));
+		}
 		if (keep_lbp2)
 		{
 			m_uwp_graphics.current.pipeline_cap = effective_limit;

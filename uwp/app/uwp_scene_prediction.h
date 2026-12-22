@@ -11,6 +11,81 @@
 
 namespace uwp_shader
 {
+	// The progress dialog runs on the renderer. Refresh its two fields
+	// together while workers link. Never throttle the skip control.
+	struct progress_gate
+	{
+		unsigned last{};
+		std::uint64_t previous_us{};
+		bool due(unsigned done, unsigned count, std::uint64_t now, bool skipping)
+		{
+			if (done <= last) return false;
+			if (last && done < count && !skipping && now >= previous_us && now - previous_us < 100'000) return false;
+			last = done;
+			previous_us = now;
+			return true;
+		}
+	};
+
+	inline thread_local bool in_disk_link = false;
+	struct link_scope
+	{
+		bool prior = in_disk_link;
+		link_scope() { in_disk_link = true; }
+		~link_scope() { in_disk_link = prior; }
+		link_scope(const link_scope&) = delete;
+	};
+
+	struct launch_cost
+	{
+		using word = std::uint32_t;
+		using wide = std::uint64_t;
+		std::atomic<word> calls{}, slow{}, cached{}, peak_lanes{}, longest_us{}, active{}, unsupported{};
+		std::atomic<word> presented{}, combined{}, read_ms{}, link_ms{};
+		std::atomic<wide> progress_us{}, driver_us{};
+
+		void reset()
+		{
+			calls = slow = cached = peak_lanes = longest_us = active = unsupported = 0;
+			presented = combined = read_ms = link_ms = 0;
+			progress_us = driver_us = 0;
+		}
+
+		static void peak(std::atomic<word>& dest, word value)
+		{
+			auto old = dest.load(std::memory_order_relaxed);
+			while (old < value && !dest.compare_exchange_weak(old, value, std::memory_order_relaxed)) {}
+		}
+
+		void entering()
+		{
+			peak(peak_lanes, active.fetch_add(1, std::memory_order_relaxed) + 1);
+		}
+
+		void completed(wide us, bool used_cache)
+		{
+			active.fetch_sub(1, std::memory_order_relaxed);
+			calls.fetch_add(1, std::memory_order_relaxed);
+			if (used_cache) cached.fetch_add(1, std::memory_order_relaxed);
+			if (us >= 50'000) slow.fetch_add(1, std::memory_order_relaxed);
+			driver_us.fetch_add(us, std::memory_order_relaxed);
+			peak(longest_us, static_cast<word>((std::min)(us, wide{UINT32_MAX})));
+		}
+
+		static word pair(wide low, wide high)
+		{
+			return static_cast<word>((std::min)(low, wide{65535}) | ((std::min)(high, wide{65535}) << 16));
+		}
+
+		std::array<word, 6> read() const
+		{
+			return {pair(calls, slow), static_cast<word>((std::min)(driver_us.load() / 1000, wide{UINT32_MAX})),
+				pair(cached, peak_lanes), pair(presented, progress_us.load() / 1000),
+				longest_us.load(), pair(combined, unsupported)};
+		}
+	};
+	inline launch_cost launch19;
+
 	// Launch counters only. Stage identities stay local to the read/link
 	// passes and never enter the report, a cache key or persistent storage.
 	struct preload_stats

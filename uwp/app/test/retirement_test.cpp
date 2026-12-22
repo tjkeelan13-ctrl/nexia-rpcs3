@@ -178,6 +178,25 @@ static void test_primary_window()
 	assert(!quit::primary_usage.load());
 }
 
+static void test_first_retention()
+{
+	uwp_graphics::pipeline_budget b;
+	const auto cap = [&](unsigned free, unsigned video, unsigned normal = 1152, bool automatic = true)
+	{
+		b.free_mib = free;
+		return b.retention(automatic, normal, 1280, video);
+	};
+	assert(cap(3500, 1000) == 1152);
+	b.keep_lbp1 = true;
+	assert(cap(2303, 600) == 1152 && cap(2400, 511) == 1152);
+	assert(cap(2304, 512) == 1664 && cap(1664, 384) == 1664);
+	assert(cap(1663, 384) == 1152 && !b.retained);
+	assert(cap(3000, 600) == 1664 && cap(3000, 383) == 1152);
+	assert(cap(3000, 600) == 1664 && cap(3000, 600, 512) == 512);
+	assert(cap(3000, 600, 750, false) == 750 && !b.retained);
+	assert(cap(0, 1000) == 1152 && cap(3000, 0) == 1152);
+}
+
 static void test_lbp2_retention()
 {
 	uwp_graphics::pipeline_budget budget;
@@ -254,6 +273,7 @@ int main()
 {
 	test_shutdown();
 	test_primary_window();
+	test_first_retention();
 	test_lbp2_retention();
 	using cache = uwp_shader::driver_cache;
 	const auto hash = [](std::string_view path, auto& digest)

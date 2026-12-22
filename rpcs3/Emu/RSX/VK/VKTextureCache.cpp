@@ -514,11 +514,23 @@ namespace vk
 	{
 		std::atomic<std::uint64_t>& elapsed;
 		u64 start = uwp_rsx::scanout.tiles.lbp3() ? get_system_time() : 0;
+		std::atomic<std::uint64_t>* path = nullptr;
+
+		void record(u32 count, std::atomic<std::uint64_t>& metric)
+		{
+			path = &metric;
+			auto& trace = uwp_rsx::scanout.tiles;
+			trace.input_regions.fetch_add(count, std::memory_order_relaxed);
+			if (count > 1) trace.multi_calls.fetch_add(1, std::memory_order_relaxed);
+		}
+
 		~temporary_section_timer()
 		{
 			if (!start) return;
 			const auto end = get_system_time();
-			if (end > start) elapsed.fetch_add(end - start, std::memory_order_relaxed);
+			if (end <= start) return;
+			elapsed.fetch_add(end - start, std::memory_order_relaxed);
+			if (path) path->fetch_add(end - start, std::memory_order_relaxed);
 		}
 	};
 #endif
@@ -531,6 +543,7 @@ namespace vk
 		std::unordered_set<decltype(sections_to_transfer.front().src)> processed_input_images;
 #ifdef RPCS3_UWP
 		temporary_section_timer section_time{uwp_rsx::scanout.tiles.sections_us};
+		if (section_time.start) section_time.record(static_cast<u32>(sections_to_transfer.size()), uwp_rsx::scanout.tiles.direct_us);
 		// Most temporary images have only one source. Track it directly
 		// without allocating a hash table on every copy or refresh.
 		const auto single = sections_to_transfer.size() == 1 ? sections_to_transfer.front().src : nullptr;
@@ -626,6 +639,9 @@ namespace vk
 
 			if (typeless) [[unlikely]]
 			{
+#ifdef RPCS3_UWP
+				if (section_time.start) section_time.path = &uwp_rsx::scanout.tiles.typeless_us;
+#endif
 				const auto src_bpp = vk::get_format_texel_width(section.src->format());
 				const u16 convert_w = u16(src_w * src_bpp) / dst_bpp;
 				const u16 convert_x = u16(src_x * src_bpp) / dst_bpp;
@@ -666,6 +682,10 @@ namespace vk
 			}
 			else
 			{
+#ifdef RPCS3_UWP
+				if (section_time.path == &uwp_rsx::scanout.tiles.direct_us)
+					section_time.path = &uwp_rsx::scanout.tiles.scaled_us;
+#endif
 				vk::image* _dst = dst;
 
 				if (src_image->info.format != dst->info.format) [[ unlikely ]]
@@ -862,84 +882,127 @@ namespace vk
 	}
 
 #ifdef RPCS3_UWP
-	// A full native 2D color snapshot needs one copy bracketed by two
-	// dependencies. Batch the independent source/destination transitions
-	// in each direction, including on repeated dynamic refreshes.
+	// Batch the transitions of independent 2D color images in each
+	// direction. All validation precedes recording, so any unsupported
+	// image or uncertain coverage can still use the normal copy path.
 	template<class Region>
-	static bool copy_native_color(vk::command_buffer& cmd, vk::image* dst, const Region& section)
+	static bool copy_native_color(vk::command_buffer& cmd, vk::image* dst, const Region* sections, u32 count = 1)
 	{
-		const auto src = section.src;
-		if (!src || src == dst || !cmd.is_recording() ||
-			(src->current_layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
-			 src->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
+		using plan = uwp_rsx::color_snapshot;
+		if (!sections || !cmd.is_recording() ||
 			(dst->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && dst->current_layout != VK_IMAGE_LAYOUT_UNDEFINED) ||
-			src->format() != dst->format() || src->aspect() != VK_IMAGE_ASPECT_COLOR_BIT ||
-			src->type() != VK_IMAGE_TYPE_2D || dst->type() != VK_IMAGE_TYPE_2D ||
-			src->layers() != 1 || src->mipmaps() != 1 || src->samples() != 1 ||
-			dst->layers() != 1 || dst->mipmaps() != 1 || dst->samples() != 1 ||
-			!(src->info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(dst->info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
-			(src->current_queue_family != VK_QUEUE_FAMILY_IGNORED && src->current_queue_family != cmd.get_queue_family()) ||
+			dst->type() != VK_IMAGE_TYPE_2D || dst->layers() != 1 || dst->mipmaps() != 1 || dst->samples() != 1 ||
+			!(dst->info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
 			(dst->current_queue_family != VK_QUEUE_FAMILY_IGNORED && dst->current_queue_family != cmd.get_queue_family()) ||
-			section.level || section.dst_x || section.dst_y || section.dst_z ||
-			section.dst_w != dst->width() || section.dst_h != dst->height() ||
-			section.src_w != section.dst_w || section.src_h != section.dst_h ||
-			u32{section.src_x} + section.src_w > src->width() || u32{section.src_y} + section.src_h > src->height() ||
-			(section.xform != rsx::surface_transform::identity && section.xform != rsx::surface_transform::coordinate_transform) ||
-			!formats_are_bitcast_compatible(dst, src)) return false;
+			!plan::covers(dst->width(), dst->height(), sections, count)) return false;
 
-		if (src->format() != VK_FORMAT_B8G8R8A8_UNORM && src->format() != VK_FORMAT_R8G8B8A8_UNORM &&
-			src->format() != VK_FORMAT_R16G16B16A16_SFLOAT && src->format() != VK_FORMAT_R32_SFLOAT) return false;
-		if (const auto surface = dynamic_cast<vk::render_target*>(src))
+		if (dst->format() != VK_FORMAT_B8G8R8A8_UNORM && dst->format() != VK_FORMAT_R8G8B8A8_UNORM &&
+			dst->format() != VK_FORMAT_R16G16B16A16_SFLOAT && dst->format() != VK_FORMAT_R32_SFLOAT) return false;
+
+		std::array<vk::image*, plan::limit> sources;
+		u32 used = 0;
+		for (u32 i = 0; i < count; ++i)
 		{
-			if (surface->get_spp() != 1) return false;
-			auto x = section.src_x, y = section.src_y, w = section.src_w, h = section.src_h;
-			surface->transform_samples_to_pixels(x, w, y, h);
-			if (x != section.src_x || y != section.src_y || w != section.src_w || h != section.src_h) return false;
+			const auto& section = sections[i];
+			const auto src = section.src;
+			if (!src || src == dst || src->value == dst->value ||
+				(src->current_layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+				 src->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
+				src->format() != dst->format() || src->aspect() != VK_IMAGE_ASPECT_COLOR_BIT ||
+				src->type() != VK_IMAGE_TYPE_2D || src->layers() != 1 || src->mipmaps() != 1 || src->samples() != 1 ||
+				!(src->info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+				(src->current_queue_family != VK_QUEUE_FAMILY_IGNORED && src->current_queue_family != cmd.get_queue_family()) ||
+				u32{section.src_x} + section.src_w > src->width() || u32{section.src_y} + section.src_h > src->height() ||
+				(section.xform != rsx::surface_transform::identity && section.xform != rsx::surface_transform::coordinate_transform) ||
+				!formats_are_bitcast_compatible(dst, src)) return false;
+
+			if (const auto surface = dynamic_cast<vk::render_target*>(src))
+			{
+				if (surface->get_spp() != 1) return false;
+				auto x = section.src_x, y = section.src_y, w = section.src_w, h = section.src_h;
+				surface->transform_samples_to_pixels(x, w, y, h);
+				if (x != section.src_x || y != section.src_y || w != section.src_w || h != section.src_h) return false;
+			}
+			u32 j = 0;
+			while (j < used && sources[j] != src)
+			{
+				if (sources[j]->value == src->value) return false;
+				++j;
+			}
+			if (j == used) sources[used++] = src;
 		}
 
-		temporary_section_timer section_time{uwp_rsx::scanout.tiles.sections_us};
+		auto& trace = uwp_rsx::scanout.tiles;
+		temporary_section_timer section_time{trace.sections_us};
+		if (section_time.start)
+		{
+			section_time.record(count, count == 1 ? trace.native_us : trace.direct_us);
+			if (count > 1)
+			{
+				trace.batched_calls.fetch_add(1, std::memory_order_relaxed);
+				trace.saved_commands.fetch_add(count - used, std::memory_order_relaxed);
+			}
+		}
 		if (vk::is_renderpass_open(cmd)) vk::end_renderpass(cmd);
 		constexpr VkPipelineStageFlags shaders = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 		constexpr VkAccessFlags read = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
-		const bool attachment = src->current_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-		const VkPipelineStageFlags stages = attachment ? (shaders | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) : shaders;
-		VkImageMemoryBarrier pair[2]{};
-		for (auto& b : pair)
+		VkPipelineStageFlags stages = shaders;
+		std::array<VkImageMemoryBarrier, plan::limit + 1> barriers;
+		VkImageMemoryBarrier base{};
+		base.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		base.srcQueueFamilyIndex = base.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		base.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+		for (u32 i = 0; i < used; ++i)
 		{
-			b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-			b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+			auto& b = barriers[i];
+			b = base;
+			b.image = sources[i]->value;
+			b.oldLayout = sources[i]->current_layout;
+			b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+			const bool attachment = b.oldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			if (attachment) stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+			b.srcAccessMask = attachment ? VkAccessFlags{VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT} : read;
+			b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 		}
-		pair[0].image = src->value;
-		pair[0].oldLayout = src->current_layout;
-		pair[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-		pair[0].srcAccessMask = attachment ? VkAccessFlags{VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT} : read;
-		pair[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-		pair[1].image = dst->value;
-		pair[1].oldLayout = dst->current_layout;
-		pair[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-		pair[1].srcAccessMask = dst->current_layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : read;
-		pair[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		vkCmdPipelineBarrier(cmd, stages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, pair);
+		auto& output = barriers[used];
+		output = base;
+		output.image = dst->value;
+		output.oldLayout = dst->current_layout;
+		output.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		output.srcAccessMask = dst->current_layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : read;
+		output.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(cmd, stages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, used + 1, barriers.data());
 
-		const VkImageCopy region = {
-			.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-			.srcOffset = {section.src_x, section.src_y, 0},
-			.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-			.dstOffset = {0, 0, 0},
-			.extent = {section.src_w, section.src_h, 1}
-		};
-		vkCmdCopyImage(cmd, src->value, pair[0].newLayout, dst->value, pair[1].newLayout, 1, &region);
-
-		pair[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-		pair[0].newLayout = src->current_layout;
-		pair[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-		pair[0].dstAccessMask = attachment ? (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) : read;
-		pair[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-		pair[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-		pair[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		pair[1].dstAccessMask = read;
-		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, stages, 0, 0, nullptr, 0, nullptr, 2, pair);
+		std::array<VkImageCopy, plan::limit> regions;
+		for (u32 i = 0; i < used; ++i)
+		{
+			const auto src = sources[i];
+			u32 n = 0;
+			for (u32 j = 0; j < count; ++j)
+			{
+				const auto& s = sections[j];
+				if (s.src != src) continue;
+				regions[n++] = VkImageCopy{
+					.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+					.srcOffset = {s.src_x, s.src_y, 0},
+					.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+					.dstOffset = {s.dst_x, s.dst_y, 0},
+					.extent = {s.src_w, s.src_h, 1}
+				};
+			}
+			auto& b = barriers[i];
+			vkCmdCopyImage(cmd, src->value, b.newLayout, dst->value, output.newLayout, n, regions.data());
+			b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+			b.newLayout = src->current_layout;
+			b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+			b.dstAccessMask = src->current_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ?
+				(VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) : read;
+		}
+		output.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		output.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		output.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		output.dstAccessMask = read;
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, stages, 0, 0, nullptr, 0, nullptr, used + 1, barriers.data());
 		dst->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		return true;
 	}
@@ -1033,7 +1096,7 @@ namespace vk
 #endif
 
 #ifdef RPCS3_UWP
-		if (copy && !(started && copy_native_color(cmd, image.get(), *copy)))
+		if (copy && !(started && copy_native_color(cmd, image.get(), copy)))
 #else
 		if (copy)
 #endif
@@ -1172,10 +1235,10 @@ namespace vk
 		VkImageAspectFlags dst_aspect = vk::get_aspect_flags(result->info.format);
 		VkImageSubresourceRange dst_range = { dst_aspect, 0, 1, 0, 1 };
 #ifdef RPCS3_UWP
-		// A one-piece atlas filling the entire destination needs neither
+		// An exactly covered native atlas needs neither
 		// a preliminary clear nor a transfer-to-transfer dependency.
-		if (uwp_rsx::scanout.tiles.lbp3() && !desc.force_bg_load && sections_to_copy.size() == 1 &&
-			copy_native_color(cmd, image, sections_to_copy.front())) return result;
+		if (uwp_rsx::scanout.tiles.lbp3() && !desc.force_bg_load &&
+			copy_native_color(cmd, image, sections_to_copy.data(), sections_to_copy.size())) return result;
 #endif
 		vk::change_image_layout(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst_range);
 
@@ -1383,9 +1446,8 @@ namespace vk
 	{
 		auto dst = dst_view->image();
 #ifdef RPCS3_UWP
-		if (uwp_rsx::scanout.tiles.lbp3() && desc.sections_to_copy.size() == 1 &&
-			dst->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
-			copy_native_color(cmd, dst, desc.sections_to_copy.front())) return;
+		if (uwp_rsx::scanout.tiles.lbp3() && dst->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+			copy_native_color(cmd, dst, desc.sections_to_copy.data(), desc.sections_to_copy.size())) return;
 #endif
 		dst->push_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 		copy_transfer_regions_impl(cmd, dst, desc.sections_to_copy);

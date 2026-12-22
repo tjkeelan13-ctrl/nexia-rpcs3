@@ -280,13 +280,81 @@ static void test_temporary_views()
 	const auto detail = trace.detail18();
 	assert(detail[0] == (1u | 3u << 16) && detail[1] == (5u | 7u << 16));
 	assert(detail[2] == (65535u | 27u << 16) && detail[3] == (413u | 12u << 16));
+	trace.typeless_us = 1999;
+	trace.scaled_us = 2678;
+	trace.direct_us = 3000;
+	trace.native_us = 4096;
+	trace.input_regions = 95;
+	trace.saved_commands = 6;
+	trace.multi_calls = 7;
+	trace.batched_calls = 8;
+	const auto paths = trace.detail19();
+	assert(paths[0] == (1u | 2u << 16) && paths[1] == (3u | 4u << 16));
+	assert(paths[2] == (5u | 6u << 16) && paths[3] == (7u | 8u << 16));
+	trace.typeless_us = trace.scaled_us = trace.direct_us = trace.native_us = UINT64_MAX;
+	trace.input_regions = trace.saved_commands = trace.multi_calls = trace.batched_calls = UINT32_MAX;
+	for (auto word : trace.detail19()) assert(word == UINT32_MAX);
 	trace.begin(false);
+	for (auto word : trace.detail19()) assert(!word);
 	for (auto word : trace.detail18()) assert(!word);
 	assert(!trace.detail17()[0] && !trace.detail17()[1]);
 }
 
+static void test_color_snapshot()
+{
+	using plan = uwp_rsx::color_snapshot;
+	struct region
+	{
+		unsigned dst_x, dst_y, dst_w, dst_h, src_w, src_h, dst_z{}, level{};
+	};
+	region r[] = {{0, 0, 8, 4, 8, 4}, {0, 4, 4, 4, 4, 4}, {4, 4, 4, 4, 4, 4}};
+	assert(plan::covers(8, 8, r, 3));
+	assert(!plan::covers(8, 8, r, 2));
+	assert(!plan::covers(8, 8, r, 0));
+	assert(!plan::covers(8, 8, r, plan::limit + 1));
+	std::swap(r[1], r[2]);
+	assert(plan::covers(8, 8, r, 3));
+	r[1].dst_x = 3; // Equal total area with an overlap and a hole.
+	assert(!plan::covers(8, 8, r, 3));
+	r[1].dst_x = UINT32_MAX;
+	assert(!plan::covers(8, 8, r, 3));
+	r[1].dst_x = 4;
+	r[2].src_w = 3;
+	assert(!plan::covers(8, 8, r, 3));
+	r[2].src_w = 4;
+	r[2].dst_z = 1;
+	assert(!plan::covers(8, 8, r, 3));
+	r[2].dst_z = 0;
+	r[0].level = 1;
+	assert(!plan::covers(8, 8, r, 3));
+
+	// Compare the geometric proof with a pixel oracle over every pair
+	// of fitting nonempty rectangles on a small surface.
+	std::vector<region> choices;
+	for (unsigned x = 0; x < 5; ++x)
+		for (unsigned y = 0; y < 4; ++y)
+			for (unsigned w = 1; w <= 5 - x; ++w)
+				for (unsigned h = 1; h <= 4 - y; ++h)
+					choices.push_back({x, y, w, h, w, h});
+	for (const auto& a : choices)
+		for (const auto& b : choices)
+		{
+			const region pair[] = {a, b};
+			unsigned pixels[4][5]{};
+			for (const auto& t : pair)
+				for (unsigned y = t.dst_y; y < t.dst_y + t.dst_h; ++y)
+					for (unsigned x = t.dst_x; x < t.dst_x + t.dst_w; ++x)
+						++pixels[y][x];
+			bool exact = true;
+			for (const auto& row : pixels)
+				for (unsigned n : row) exact &= n == 1;
+			assert(plan::covers(5, 4, pair, 2) == exact);
+		}
+}
+
 int main()
 {
+	test_color_snapshot();
 	test_temporary_views();
 	test_atlas();
 	test_linear_uploads();

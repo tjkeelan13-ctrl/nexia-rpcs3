@@ -36,7 +36,7 @@ namespace uwp_polling_audio
 	struct timing
 	{
 		us now{}, tick{};
-		bool repaid{}, burst_limited{};
+		bool repaid{}, burst_limited{}, lead_limited{};
 	};
 
 	// A late write to a slot just cleared by the mixer can cost a whole
@@ -46,6 +46,7 @@ namespace uwp_polling_audio
 	{
 		word port{}, lease{}, run{}, holes{}, thin{}, recent_refills{}, recent_limits{};
 		us next{}, credit{};
+		bool limited_last{};
 
 		bool protect(word active) const
 		{
@@ -91,6 +92,24 @@ namespace uwp_polling_audio
 			return (std::max)(proposed, tick - tick / (queued < 65'000 ? 3 : 6));
 		}
 
+		// inFamous can run out after just two or three supplied blocks.
+		// Protect the last one below the ordinary 47 ms cutoff, using
+		// only earned lead. Keep full speed for ready pairs. A recent
+		// wake requires two consecutive early commits and room for a
+		// repeat of that wake above two callbacks and a guest block.
+		us lead_period(word active, us proposed, us tick, us queued, bool wrap, bool ahead, us hazard) const
+		{
+			if (!lease || port != active || wrap || ahead || !credit || run < 2 || proposed >= tick ||
+				queued < 40'000 || queued >= 47'000 || !(recent_refills & 1u)) return proposed;
+			if (hazard)
+			{
+				if (!thin || (recent_refills & 3u) != 3 || queued < 26'000 + tick ||
+					hazard > queued - 26'000 - tick) return proposed;
+			}
+			else if (run >= 4) return proposed; // Already protected by period().
+			return proposed + (std::min)({tick - proposed, tick / 6, credit});
+		}
+
 		// One polling writer, no event listener. Let it use only time
 		// already gained by consuming its previous blocks early. Most
 		// gaps use one period. Two full periods require a measured lead
@@ -130,6 +149,11 @@ namespace uwp_polling_audio
 				if (audible) extra[short_returns].fetch_add(1, std::memory_order_relaxed);
 			}
 			if (lease) --lease;
+			if (limited_last && missing)
+				uwp_protected_park::audio_detail.lead_gaps.fetch_add(1, std::memory_order_relaxed);
+			limited_last = time.lead_limited && !missing && audible;
+			if (limited_last)
+				uwp_protected_park::audio_detail.lead_limits.fetch_add(1, std::memory_order_relaxed);
 			if (time.burst_limited && !missing)
 			{
 				uwp_protected_park::audio_detail.burst_limits.fetch_add(1, std::memory_order_relaxed);

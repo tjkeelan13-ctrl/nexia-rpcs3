@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_compile_work.h"
+#include "uwp/app/uwp_scene_prediction.h"
 #include "uwp/app/uwp_diagnostics.h"
 #include <chrono>
 #include <mutex>
@@ -556,8 +557,14 @@ namespace vk
 				// session, generic memory headroom, or the VkResult alone.
 				const long start = guest_strip && uwp_diagnostics::redirected_mesa ? std::ftell(stderr) : -1L;
 				uwp_work::graphics_call driver_call;
+				const bool loading = uwp_shader::in_disk_link;
+				if (loading) uwp_shader::launch19.entering();
+				const auto start19 = loading ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 				constexpr unsigned call_line = __LINE__ + 1;
 				const auto result = vkCreateGraphicsPipelines(m_device, pipeline_cache, 1, &create_info, nullptr, &m_pipeline);
+				if (loading)
+					uwp_shader::launch19.completed(std::chrono::duration_cast<std::chrono::microseconds>(
+						std::chrono::steady_clock::now() - start19).count(), pipeline_cache != VK_NULL_HANDLE);
 				if (result != VK_SUCCESS || !m_pipeline)
 				{
 					const auto* ia = create_info.pInputAssemblyState;

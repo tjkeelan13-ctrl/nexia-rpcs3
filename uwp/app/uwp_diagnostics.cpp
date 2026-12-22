@@ -471,6 +471,13 @@ namespace uwp_diagnostics
 			log_audio(audio, *pending);
 			const auto& r = *pending;
 			using layout = uwp_window_detail::totals;
+			if ((r[220] & (layout::detail18 | layout::detail19)) == (layout::detail18 | layout::detail19))
+			{
+				incident_log.always()("Window v19 end_ms=%u type=%u ring=%u lead=%u streams=%u uploads=%u renderer=%u/%u/%u/%u "
+					"calls=%u driver_ms=%u lanes=%u progress=%u max_us=%u coalesced=%u",
+					r[257], (r[220] & layout::type18) >> 20, r[109], r[111], r[129], r[131], r[133], r[137], r[141], r[143],
+					r[145], r[147], r[149], r[151], r[153], r[155]);
+			}
 			if (r[220] & layout::detail18)
 			{
 				incident_log.always()("Window v18 end_ms=%u type=%u mixer=%u reserve=%u disk_overlap=%u disk_peak=%u slots=%u "

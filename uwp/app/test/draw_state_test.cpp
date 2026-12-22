@@ -196,6 +196,7 @@ static void test_moving_layout()
 		});
 	};
 	unsigned encoded = 0;
+	word packed_streams = 0;
 	auto draw = [&](word count, word base)
 	{
 		const auto size = cache.prepare_ranges(blocks, 17, count);
@@ -217,11 +218,18 @@ static void test_moving_layout()
 			}
 		};
 		fill(expected.data(), base);
-		cache.write(observed.data(), base, count, [&](auto* data, word dst){ ++encoded; fill(data, dst); });
+		const auto previous = packed_streams;
+		const bool single = cache.write(observed.data(), base, count, [&](auto* data, word dst)
+		{
+			++encoded;
+			fill(data, dst);
+		}, &packed_streams);
+		assert(!single && packed_streams >= previous && packed_streams - previous <= 1);
 		assert(expected == observed);
 	};
 	assert(!prepare());
 	draw(128, 99);
+	assert(!packed_streams);
 	// Independent moves in opposite directions. Ignore unused register 3.
 	offset[0] -= 4096;
 	offset[2] -= 4096;
@@ -230,9 +238,18 @@ static void test_moving_layout()
 	format[3] = offset[3] = 88;
 	assert(prepare() && cache.relocated);
 	assert(a.base_offset == 4096 && b.base_offset == 559);
-	draw(1, 65536);
+	draw(128, 65536);
 	assert(prepare() && !cache.relocated);
+	// The two offsets move in opposite directions when the count
+	// decreases and the base grows. Exercise both signs at the limit.
+	draw(1, 65552);
+	draw(800, 32768);
+	draw(128, (1u << 29) - 1 - 128 * 24 - 8);
+	const word packed = std::endian::native == std::endian::little ? 4 : 0;
+	assert(packed_streams == packed);
+	draw(128, (1u << 29) - 128 * 24 - 8);
 	draw(1u << 20, UINT32_MAX - 3);
+	assert(packed_streams == packed);
 	assert(encoded == 2);
 	// No reuse across a local/main memory transition.
 	offset[5] ^= 0x80000000u;
@@ -265,6 +282,50 @@ static void test_moving_layout()
 	assert(!prepare() && !cache.prepare_ranges(blocks, 50, 100));
 	cache.invalidate();
 	assert(!cache.prepare_ranges(blocks, 50, 100));
+}
+
+static void test_regular_upload()
+{
+	using word = std::uint32_t;
+	struct location { unsigned index, frequency; };
+	struct block
+	{
+		std::vector<location> locations;
+		std::uint8_t attribute_stride;
+		word real_offset_address, base_offset{};
+		bool single_vertex{};
+		std::pair<word, word> vertex_range{};
+	};
+	block a{{{0, 1}}, 23, 0x80001234};
+	block b{{{9, 1}}, 8, 0x00000500};
+	std::vector<block*> blocks{&a};
+	std::array<word, 16> formats{}, offsets{};
+	uwp_draw::array_layout layout;
+	for (const word refs : {1u, 513u})
+	{
+		if (refs == 513) blocks.push_back(&b);
+		assert(!layout.prepare(refs, refs, 0, formats.data(), offsets.data(), blocks, []{}));
+		for (const word first : {0u, 77u, (1u << 20) - 1})
+		for (const word count : {1u, 37u})
+		{
+			const auto size = layout.prepare_ranges(blocks, first, count);
+			assert(size == count * (refs == 1 ? 23 : 31));
+			std::vector<char> ring(size + 2, -1);
+			unsigned calls = 0;
+			uwp_draw::upload_regular(blocks, ring.data() + 1, [&](char* dst, word address, word offset, word bytes)
+			{
+				const word stride = calls ? 8 : 23;
+				assert(address == (calls ? b : a).real_offset_address);
+				assert(offset == first * stride && bytes == count * stride);
+				assert(dst == ring.data() + 1 + calls * 23 * count);
+				std::memset(dst, ++calls, bytes);
+			});
+			assert(calls == blocks.size());
+			assert(ring.front() == char(-1) && ring.back() == char(-1));
+			for (word i = 0; i < size; ++i)
+				assert(ring[i + 1] == (i < count * 23 ? 1 : 2));
+		}
+	}
 }
 
 static void test_pass_hint()
@@ -1188,6 +1249,7 @@ int main()
 	test_pass_hint();
 	test_array_layout();
 	test_moving_layout();
+	test_regular_upload();
 	test_index_binding();
 	test_index_ranges();
 	test_indexed_span();

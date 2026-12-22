@@ -1,5 +1,6 @@
 #pragma once
 
+#include "uwp_scene_prediction.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -128,6 +129,8 @@ namespace uwp_error_classes
 			const auto group = category(name);
 			bins[group].fetch_add(1, std::memory_order_relaxed);
 			const auto label = reason(group, name, text);
+			if (label == unsupported && uwp_shader::in_disk_link)
+				uwp_shader::launch19.unsupported.fetch_add(1, std::memory_order_relaxed);
 			if (label != causes) reasons[label].fetch_add(1, std::memory_order_relaxed);
 			if (group == network) network_kind.fetch_or(classify_network(name, text), std::memory_order_relaxed);
 		}

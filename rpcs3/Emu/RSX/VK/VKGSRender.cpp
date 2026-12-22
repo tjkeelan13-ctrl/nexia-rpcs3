@@ -755,6 +755,7 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 				plan.restore(words);
 		}
 	}
+	m_uwp_graphics.pipelines.keep_lbp1 = m_prog_buffer->predictions().enabled && Emu.GetTitleID() == "BCUS98148";
 	m_uwp_graphics.pipelines.keep_lbp2 = m_prog_buffer->predictions().enabled && Emu.GetTitleID() == "BCUS98372";
 #endif
 
@@ -3042,7 +3043,7 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 	};
 #ifdef RPCS3_UWP
 	m_uwp_graphics.current.packed18 += m_uwp_arrays.write(dst->attrib_data,
-		vertex_info.persistent_window_offset, vertex_info.allocated_vertex_count, fill);
+		vertex_info.persistent_window_offset, vertex_info.allocated_vertex_count, fill, &m_uwp_graphics.current.streams19);
 #else
 	fill(dst->attrib_data, vertex_info.persistent_window_offset);
 #endif

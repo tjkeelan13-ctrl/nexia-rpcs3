@@ -7,6 +7,7 @@
 #include <span>
 #ifdef RPCS3_UWP
 #include "util/to_endian.hpp"
+#include "Emu/Memory/vm.h"
 #include <cstring>
 #endif
 
@@ -455,7 +456,22 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 		if (required.first > 0 && persistent_offset != umax)
 		{
 			void *persistent_mapping = m_attrib_ring_info.map(persistent_offset, required.first);
-			RSX(m_ctx)->draw_processor()->write_vertex_data_to_memory(m_vertex_layout, vertex_base, vertex_count, persistent_mapping, nullptr);
+#ifdef RPCS3_UWP
+			if (regular && persistent_mapping)
+			{
+				auto& dma = g_fxo->get<rsx::dma_manager>();
+				uwp_draw::upload_regular(m_vertex_layout.interleaved_blocks, persistent_mapping,
+					[&](char* dst, u32 address, u32 offset, u32 bytes)
+					{
+						dma.copy(dst, vm::_ptr<char>(address) + offset, bytes);
+					});
+				++m_uwp_graphics.current.uploads19;
+			}
+			else
+#endif
+			{
+				RSX(m_ctx)->draw_processor()->write_vertex_data_to_memory(m_vertex_layout, vertex_base, vertex_count, persistent_mapping, nullptr);
+			}
 			m_attrib_ring_info.unmap();
 		}
 

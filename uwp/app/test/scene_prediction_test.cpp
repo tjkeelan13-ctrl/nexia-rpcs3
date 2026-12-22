@@ -338,6 +338,37 @@ static void test_pressure_trim()
 int main()
 {
 	test_link_schedule();
+	{
+		uwp_shader::progress_gate gate;
+		assert(!gate.due(0, 50, 0, false) && gate.due(1, 50, 1, false));
+		assert(!gate.due(2, 50, 100000, false) && gate.due(3, 50, 100001, false));
+		assert(gate.due(4, 50, 100002, true) && !gate.due(4, 50, 200003, true));
+		assert(gate.due(50, 50, 100003, false));
+		uwp_shader::progress_gate batch;
+		unsigned updates = 0;
+		for (unsigned n = 1; n <= 2221; ++n) updates += batch.due(n, 2221, 16000ull * n, false);
+		assert(updates == 319 && batch.last == 2221);
+		assert(!uwp_shader::in_disk_link);
+		{
+			uwp_shader::link_scope task;
+			{ uwp_shader::link_scope nested; }
+			assert(uwp_shader::in_disk_link);
+		}
+		assert(!uwp_shader::in_disk_link);
+		uwp_shader::launch_cost stats{};
+		stats.entering(); stats.entering();
+		stats.completed(50'000, true);
+		stats.completed(49'999, false);
+		stats.progress_us = 3579;
+		stats.presented = 2;
+		stats.combined = 70000;
+		stats.unsupported = 1;
+		const auto s = stats.read();
+		assert(s[0] == 65538 && s[1] == 99 && s[2] == 131073 && s[3] == 196610);
+		assert(s[4] == 50'000 && s[5] == 131071 && !stats.active);
+		stats.reset();
+		assert(stats.read() == decltype(s){});
+	}
 	test_preload();
 	test_large_preload();
 	test_revisit();

@@ -43,6 +43,7 @@ namespace uwp_window_detail
 		uwp_manual_save::slots18(true);
 		uwp_error_classes::errors.detail18(true);
 		uwp_protected_park::audio_detail.recovery18(true);
+		uwp_protected_park::audio_detail.recovery19(true);
 		uwp_queue_trace::receiver_peak.read(true);
 		uwp_read_peak::stats.read(true);
 		uwp_stall_calls::gaps.read(true);
@@ -93,6 +94,30 @@ namespace uwp_window_detail
 				row[i + 1] = sample[j];
 			}
 			row[220] |= detail18 | (type << 20);
+		}
+
+		static constexpr word detail19 = 1u << 23;
+		static constexpr std::array<unsigned, 14> pairs19{
+			108, 110, 128, 130, 132, 136, 140, 142, 144, 146, 148, 150, 152, 154};
+		using measures19 = std::array<word, pairs19.size()>;
+
+		// Only extend a recognized .18 layout. Its selector also identifies
+		// whether the new four renderer words describe tile copies or cache use.
+		template<class Row>
+		static void pack19(Row& row, const measures19& sample)
+		{
+			if (!(row[220] & detail18) || !(row[220] & type18) || !any(sample)) return;
+			const auto layout = row[220] & (0xfffe00u & ~(stream_detail | extra_flags | flags18));
+			if (layout != tag && layout != timing_tag) return;
+			for (auto i : pairs19)
+				if ((row[i] | row[i + 1]) > 65535u) return;
+			for (unsigned j = 0; j < pairs19.size(); ++j)
+			{
+				const auto i = pairs19[j];
+				row[i] |= row[i + 1] << 16;
+				row[i + 1] = sample[j];
+			}
+			row[220] |= detail19;
 		}
 
 		// Automatic reports only. A marker is set only if the original
@@ -177,7 +202,8 @@ namespace uwp_window_detail
 		quartet polling_extra{}, sky_detail{}, cube_paths{};
 		std::array<word, 2> cube_checks{}, cube_cache{}, query_tail{}, layouts{}, draw_reuse{}, stream{};
 		std::array<word, 6> queries{};
-		std::array<word, 2> draw17{}, draw18{};
+		std::array<word, 2> draw17{}, draw18{}, draw19{};
+		word first_min{}, first_max{}, first_retired{};
 		word cap_min{}, cap_max{}, retired{};
 
 		template<class Dest, class Src>
@@ -257,6 +283,15 @@ namespace uwp_window_detail
 				cap_max = (std::max)(cap_max, cap);
 				retired = (std::max)(retired, g.pipeline_retired);
 			}
+			if (g.first_cap)
+			{
+				const auto cap = (std::min)(65535u, g.first_cap);
+				first_min = first_min ? (std::min)(first_min, cap) : cap;
+				first_max = (std::max)(first_max, cap);
+				first_retired = (std::max)(first_retired, g.first_retired);
+			}
+			if (g.streams19 || g.uploads19)
+				sum(draw19, std::array<word, 2>{g.streams19, g.uploads19});
 			if (g.packed18 || g.fast18)
 				sum(draw18, std::array<word, 2>{g.packed18, g.fast18});
 			if (g.dense17 || g.reuse17)
@@ -285,6 +320,7 @@ namespace uwp_window_detail
 			word delay{};
 			std::array<word, 2> io18{};
 			const auto io = uwp_read_peak::stats.read(consume, &delay, &io18);
+			const auto audio19 = uwp_protected_park::audio_detail.recovery19(consume);
 			const auto audio18 = uwp_protected_park::audio_detail.recovery18(consume);
 			const auto slots = uwp_manual_save::slots18(consume);
 			auto reasons = uwp_error_classes::errors.detail18(consume);
@@ -386,6 +422,13 @@ namespace uwp_window_detail
 				pack18(row, type, {audio18[0], audio18[1], io18[0], io18[1], slots, reasons[0],
 					draw18[0], draw18[1], path[0], path[1], path[2], path[3],
 					reasons[1], reasons[2], reasons[3], reasons[4]});
+				const auto& launch = uwp_shader::launch19;
+				const auto startup = launch.read();
+				const auto path19 = type == 2 ? trace.detail19() :
+					quartet{first_min | (first_max << 16), first_retired, launch.read_ms.load(), launch.link_ms.load()};
+				pack19(row, {audio19[0], audio19[1], draw19[0], draw19[1],
+					path19[0], path19[1], path19[2], path19[3],
+					startup[0], startup[1], startup[2], startup[3], startup[4], startup[5]});
 			}
 			const bool idle_queries = !any(queries);
 			const bool sky_window = (row[220] & cubes) != 0;

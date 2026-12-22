@@ -254,6 +254,9 @@ namespace rsx
 
 			std::function<void(u32)> shader_comp_worker = [&](u32 stop_at)
 			{
+#ifdef RPCS3_UWP
+				uwp_shader::link_scope scope;
+#endif
 				u32 pos;
 				// Processed is incremented before work starts in order to avoid two workers working on the same shader
 				while (((pos = processed++) < stop_at) && !Emu.IsStopped() && !dlg->skip_requested())
@@ -285,6 +288,22 @@ namespace rsx
 				}
 			};
 
+#ifdef RPCS3_UWP
+			uwp_shader::progress_gate gate;
+			const auto report = [&](u32 value)
+			{
+				using namespace std::chrono;
+				const auto start = steady_clock::now();
+				if (!gate.due(value, entry_count, duration_cast<microseconds>(start.time_since_epoch()).count(), skip_enabled))
+				{
+					uwp_shader::launch19.combined.fetch_add(1, std::memory_order_relaxed);
+					return;
+				}
+				dlg->set_progress(step, get_message(step, value, entry_count), value);
+				uwp_shader::launch19.progress_us.fetch_add(duration_cast<microseconds>(steady_clock::now() - start).count(), std::memory_order_relaxed);
+				uwp_shader::launch19.presented.fetch_add(1, std::memory_order_relaxed);
+			};
+#endif
 			if (nb_workers == 1)
 			{
 				steady_clock::time_point last_update;
@@ -301,8 +320,12 @@ namespace rsx
 					steady_clock::time_point now = steady_clock::now();
 					if ((std::chrono::duration_cast<std::chrono::milliseconds>(now - last_update) > 16ms) || (stop_at == entry_count))
 					{
+#ifdef RPCS3_UWP
+						report(stop_at);
+#else
 						dlg->update_msg(step, get_message(step, stop_at, entry_count));
 						dlg->set_value(step, stop_at);
+#endif
 						last_update = now;
 					}
 
@@ -331,8 +354,12 @@ namespace rsx
 					if (last_update_progress != current_progress)
 					{
 						last_update_progress = current_progress;
+#ifdef RPCS3_UWP
+						report(current_progress);
+#else
 						dlg->update_msg(step, get_message(step, current_progress, entry_count));
 						dlg->set_value(step, current_progress);
+#endif
 					}
 				}
 			}
@@ -392,6 +419,7 @@ namespace rsx
 		{
 #ifdef RPCS3_UWP
 			uwp_shader::lbp2_preload.reset();
+			uwp_shader::launch19.reset();
 #endif
 			if (root_path.empty())
 			{
@@ -474,7 +502,9 @@ namespace rsx
 				dlg->close();
 				return;
 			}
-			link_order.prepare(entry_count, std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - read_start).count());
+			const auto read_ms = std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - read_start).count();
+			uwp_shader::launch19.read_ms = static_cast<u32>(read_ms);
+			link_order.prepare(entry_count, read_ms);
 			dlg->set_limit(1, entry_count);
 			const auto link_start = steady_clock::now();
 #endif
@@ -482,6 +512,7 @@ namespace rsx
 			compile_shaders(nb_workers, unpacked, entry_count, dlg, skip_after, std::forward<Args>(args)...);
 #ifdef RPCS3_UWP
 			const auto link_ms = std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - link_start).count();
+			uwp_shader::launch19.link_ms = static_cast<u32>(link_ms);
 			link_order.finish(link_ms);
 			rsx_log.notice("UWP: shader link pass %u ms", link_ms);
 			if constexpr (requires { m_storage.predictions(); })

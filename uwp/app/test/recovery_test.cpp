@@ -4,6 +4,62 @@
 int main()
 {
 	{
+		using namespace uwp_recovery;
+		constexpr us tick = 5333;
+		auto& detail = uwp_protected_park::audio_detail;
+		const auto play = [&](event_gap& e, unsigned missing, unsigned sound,
+			us depth = 56'000, bool owed = false, unsigned ahead = 0, bool wrap = false, us hazard = 0)
+		{
+			e.commit(3, missing, sound, ahead, false, wrap, depth, tick, hazard, 180'000, false, true, owed);
+			return e.covered;
+		};
+		const auto train = [&](unsigned slots)
+		{
+			event_gap e;
+			for (unsigned i = 0; i < 16; ++i) assert(!play(e, 0, 3));
+			for (unsigned i = 0; i < slots; ++i) assert(!play(e, 3, 0));
+			for (unsigned i = 0; i < 16; ++i) assert(!play(e, 0, 3));
+			return e;
+		};
+		for (unsigned n : {1u, 7u, 9u, 16u})
+		{
+			auto e = train(n);
+			assert(!play(e, 3, 0));
+		}
+		auto e = train(8);
+		const auto learned = e;
+		assert(play(e, 3, 0));
+		assert(play(e, 3, 0, 50'666, true));
+		assert(!play(e, 3, 0, 50'665, true));
+		assert(!play(e, 3, 0, 90'000, true));
+		assert(detail.recovery19(false)[0] == 0x20001u);
+		assert(detail.recovery19(true)[0] == 0x20001u);
+		assert(!detail.recovery19(false)[0]);
+		assert(!play(e = learned, 3, 0, 80'000, true));
+		assert(!play(e = learned, 3, 0, 80'000, false, 1));
+		assert(!play(e = learned, 3, 0, 80'000, false, 0, true));
+		assert(!play(e = learned, 3, 0, 80'000, false, 0, false, 50'000));
+		assert(!play(e = learned, 0, 0));
+		assert(!e.lease);
+		assert(!play(e = learned, 1, 2));
+		assert(!e.lease);
+		e = learned;
+		e.commit(7, 7, 0, 0, false, false, 90'000, tick, 0, 180'000, false, true);
+		assert(!e.lease && !e.covered);
+		e = learned;
+		for (unsigned i = 0; i < 5625; ++i) assert(!play(e, 0, 1));
+		assert(!play(e, 3, 0));
+		e = learned;
+		for (unsigned i = 0; i < 8; ++i) assert(play(e, 3, 0, 100'000, i != 0));
+		assert(!play(e, 3, 0, 100'000, true));
+		assert(!e.lease);
+		detail.recovery14(true);
+		detail.recovery19(true);
+		uwp_protected_park::recovery_observations saturated;
+		saturated.lead_gaps = saturated.lead_limits = saturated.ring_returns = saturated.ring_covered = UINT32_MAX;
+		assert(saturated.recovery19(false)[0] == UINT32_MAX && saturated.recovery19(true)[1] == UINT32_MAX);
+	}
+	{
 		using namespace uwp_protected_park;
 		assert(regular_stream(true, 1, 4, false));
 		assert(!regular_stream(false, 1, 4, false));

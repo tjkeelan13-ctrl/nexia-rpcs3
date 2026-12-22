@@ -1182,7 +1182,7 @@ void cell_audio_thread::operator()()
 	uwp_audio::partial_write_guard partial_write;
 	uwp_audio::output_admission output_gate;
 	uwp_audio::mix_comparison repeats;
-	bool limited = false, paced = false, burst_limited = false;
+	bool limited = false, paced = false, burst_limited = false, lead_limited = false;
 	u32 previous_missing = 0;
 	u32 restarted = 0;
 	const auto finish_media = [&](u32 sound, const float* audible_mix = nullptr)
@@ -1224,7 +1224,7 @@ void cell_audio_thread::operator()()
 			commit_time < m_last_period_end + cfg.audio_block_period;
 		single.commit(port, missing != 0, sound != 0, m_uwp_ahead != 0, held != 0,
 			held && writers.adaptive_single, early, port && missing ? ringbuffer->get_enqueued_playtime() : 0,
-			{commit_time, cfg.audio_block_period, held && writers.repaying, burst_limited});
+			{commit_time, cfg.audio_block_period, held && writers.repaying, burst_limited, lead_limited});
 		const bool capped = lbp && !starts && (event_group(commit_time) || polling_group(commit_time)) &&
 			group.finish(m_uwp_started_mask, missing, sound, !m_uwp_polling, writers.held);
 		bool repaid = false;
@@ -1250,7 +1250,8 @@ void cell_audio_thread::operator()()
 			events.commit(m_uwp_started_mask, missing, sound, m_uwp_ahead,
 				pending || m_uwp_queue_pressure, m_uwp_near_wrap, depth,
 				cfg.audio_block_period, wake.recent_hazard(commit_time), lbp ? cfg.desired_buffer_duration : 0,
-				lbp && (capped || events.span || pending || m_uwp_queue_pressure));
+				lbp && (capped || events.span || pending || m_uwp_queue_pressure),
+				lbp2_reserve, media.refill.deferred != 0);
 			if (events.covered) media.refill.defer(cfg.audio_block_period);
 		}
 		const bool ordinary = media.refill.deferred != 0;
@@ -1655,7 +1656,7 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 			if (cfg.uwp_recovery_enabled)
 			{
-				burst_limited = false;
+				burst_limited = lead_limited = false;
 				const auto before = recovery.target;
 				grace.partial.observe(timestamp, time_since_last_period, before);
 				recovery.observe(timestamp, enqueued_playtime,
@@ -1713,6 +1714,10 @@ void cell_audio_thread::operator()()
 							m_dynamic_period = single.burst_period(port, proposed, cfg.audio_block_period,
 								enqueued_playtime, wrap, ahead, hazard);
 							burst_limited = m_dynamic_period > proposed;
+							const auto before_lead = m_dynamic_period;
+							m_dynamic_period = single.lead_period(port, before_lead, cfg.audio_block_period,
+								enqueued_playtime, wrap, ahead, hazard);
+							lead_limited = m_dynamic_period > before_lead;
 						}
 					}
 					// A single polling port can also have a late producer.
