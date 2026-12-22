@@ -36,7 +36,7 @@ namespace uwp_polling_audio
 	struct timing
 	{
 		us now{}, tick{};
-		bool repaid{}, burst_limited{}, lead_limited{};
+		bool repaid{}, burst_limited{}, lead_limited{}, keep_lead{};
 	};
 
 	// A late write to a slot just cleared by the mixer can cost a whole
@@ -129,6 +129,40 @@ namespace uwp_polling_audio
 			return left >= 500 ? now + left : 0;
 		}
 
+		// An independent inFamous writer can fall one ring behind during
+		// accelerated refill. A first interruption need not have a previous
+		// successful hold. Require four consecutive audible blocks and at
+		// least two recent early commits for that first check. The same
+		// absolute deadline also bounds a hold crossing a callback boundary.
+		us funded_deadline(word active, us now, us tick, us queued, us hazard) const
+		{
+			if (!active || port != active || run < 4 || hazard || !credit || !tick || next <= now ||
+				queued < 40'000 || queued >= 65'000) return 0;
+			const auto early = recent_refills & 15u;
+			if (!early || (!lease && !(early & (early - 1)))) return 0;
+			const bool low = queued < 47'000;
+			const us floor = (low ? 30'000 : 40'000) + tick;
+			if (queued <= floor) return 0;
+			const us limit = low ? tick / 2 : (lease && queued >= 55'000 ? 2 * tick : tick);
+			const us left = (std::min)({next - now, credit, limit, queued - floor});
+			return left >= 500 ? now + left : 0;
+		}
+
+		// The ordinary bridge stops with ~32 ms in the device queue.
+		// For the final hole of an audible run, an already tagged next
+		// slot can safely use one more queued block above two callbacks
+		// and a guest block. Do not alter any guest index or timestamp.
+		bool cover_end(word active, bool ahead, bool blocked, us tick, us queued, us hazard) const
+		{
+			if (!active || port != active || !ahead || holes < 2 || holes > 8 || !tick ||
+				queued >= 40'000) return false;
+			auto& detail = uwp_protected_park::audio_detail;
+			detail.tagged_ends.fetch_add(1, std::memory_order_relaxed);
+			if (blocked || hazard || queued < 26'000 + tick) return false;
+			detail.covered_ends.fetch_add(1, std::memory_order_relaxed);
+			return true;
+		}
+
 		void commit(word active, bool missing, bool audible, bool ahead, bool held,
 			bool adaptive, bool early, us queued, timing time = {})
 		{
@@ -198,7 +232,11 @@ namespace uwp_polling_audio
 			// early tag polls can never earn new credit on their own.
 			// Only accumulate beyond one block when a trained writer
 			// supplied another complete successor after earning the first.
-			const us cap = ahead && protect(active) && credit >= time.tick ? 2 * time.tick : time.tick;
+			// The last ready slot used to throw away up to a block of
+			// existing credit when its successor was missing. Preserve
+			// that time without granting any new second-block credit.
+			const us cap = ahead && protect(active) && credit >= time.tick ? 2 * time.tick :
+				time.keep_lead && protect(active) ? (std::max)(time.tick, credit) : time.tick;
 			credit = run > 1 && recent_refills && !held && time.tick && next > time.now &&
 				next - time.now <= time.tick + credit ?
 				(std::min)(next - time.now, early ? cap : credit) : 0;

@@ -61,6 +61,93 @@ int main()
 {
 	{
 		using namespace uwp_polling_audio;
+		using uwp_continuity::writer_guard;
+		constexpr us tick = 5333;
+		auto& detail = uwp_protected_park::audio_detail;
+		assert(detail.recovery20(true) == (std::array<word, 2>{}));
+		stream s;
+		uwp_continuity::counters stats;
+		writer_guard writer;
+		us now = 100'000;
+		// A clean first burst has no prior late-writer history.
+		for (unsigned i = 0; i < 4; ++i)
+		{
+			now += tick / 2;
+			s.commit(1, false, true, i != 3, false, false, true, 0, {now, tick});
+			writer.finish(now, 1, 0, 1, stats);
+			if (i < 3) assert(!s.funded_deadline(1, now + tick, tick, 60'000, 0));
+		}
+		now += tick;
+		const auto due = s.funded_deadline(1, now, tick, 60'000, 0);
+		assert(!s.protect(1) && due == now + tick && !s.deadline(1, now, tick, 60'000, 0));
+		assert(!s.funded_deadline(2, now, tick, 60'000, 0));
+		assert(!s.funded_deadline(1, now, tick, 39'999, 0));
+		assert(!s.funded_deadline(1, now, tick, 65'000, 0));
+		assert(!s.funded_deadline(1, now, tick, 60'000, 10'000));
+		assert(!s.funded_deadline(1, due, tick, 60'000, 0));
+		assert(s.funded_deadline(1, now, tick, 40'000, 0) == now + tick / 2);
+		auto stale = s;
+		stale.recent_refills = 1;
+		assert(!stale.funded_deadline(1, now, tick, 60'000, 0));
+		auto probe = writer;
+		assert(!probe.check_single(now, 60'000, 1, 1, 0, false, false, stats, false, 0, tick));
+		assert(!probe.check_single(now, 60'000, 1, 1, 1, false, false, stats, false, 0, tick, due));
+		assert(!probe.check_single(now, 60'000, 1, 1, 0, true, false, stats, false, 0, tick, due));
+		assert(!probe.check_single(now, 60'000, 1, 1, 0, false, true, stats, false, 0, tick, due));
+		assert(probe.check_single(now, 60'000, 1, 1, 0, false, false, stats, false, 0, tick, due));
+		assert(probe.funded && probe.until == due);
+		assert(probe.check_single(now + 500, 50'000, 1, 1, 0, false, false, stats, false, 0, tick, due + 500));
+		assert(probe.until == due);
+		probe.finish(now + 1000, 1, 0, 1, stats);
+		assert(!probe.funded && detail.recovery20(true)[0] == 0x10001);
+		probe = writer;
+		probe.lanes[0].retry = due;
+		assert(!probe.check_single(now, 60'000, 1, 1, 0, false, false, stats, false, 0, tick, due));
+		// An existing check can cross a callback boundary only
+		// inside the original deadline and above the funded floor.
+		s.lease = 100;
+		for (unsigned i = 0; i < 4; ++i) writer.finish(now, 1, 0, 1, stats);
+		probe = writer;
+		assert(probe.check_single(now, 69'000, 1, 1, 0, false, false, stats, true, 0, tick));
+		assert(probe.check_single(now + 500, 59'000, 1, 1, 0, false, false, stats, true, due, tick, due));
+		assert(probe.funded && probe.until == due);
+		assert(!probe.check_single(now + 1000, 39'900, 1, 1, 0, false, false, stats, true, due, tick, due));
+		probe.finish(now + 1000, 1, 1, 0, stats);
+		assert(detail.recovery20(true)[0] == 1);
+		// Keep previously earned time through the last supplied
+		// block. A late write still consumes the balance.
+		for (unsigned i = 0; i < 4; ++i)
+		{
+			now += tick / 2;
+			s.commit(1, false, true, true, false, false, true, 0, {now, tick});
+		}
+		assert(s.credit == 2 * tick);
+		now += tick;
+		auto plain = s;
+		plain.commit(1, false, true, false, false, false, false, 0, {now, tick});
+		assert(plain.credit == 2 * tick);
+		plain = s;
+		plain.commit(1, false, true, false, false, false, true, 0, {now - 500, tick});
+		assert(plain.credit == tick);
+		s.commit(1, false, true, false, false, false, true, 0, {now - 500, tick, false, false, false, true});
+		assert(s.credit == 2 * tick);
+		s.commit(1, true, false, false, false, false, false, 36'000, {now + tick, tick});
+		assert(!s.credit && !s.cover_end(1, true, false, tick, 36'000, 0));
+		s.commit(1, true, false, true, false, false, false, 36'000, {now + 2 * tick, tick});
+		assert(!s.cover_end(1, false, false, tick, 36'000, 0));
+		assert(!s.cover_end(2, true, false, tick, 36'000, 0));
+		assert(!s.cover_end(1, true, false, tick, 36'000, 10'000));
+		assert(!s.cover_end(1, true, true, tick, 36'000, 0));
+		assert(!s.cover_end(1, true, false, tick, 31'332, 0));
+		assert(s.cover_end(1, true, false, tick, 31'333, 0));
+		assert(detail.recovery20(false)[1] == 0x10004 && detail.recovery20(true)[1] == 0x10004);
+		assert(!detail.recovery20(false)[1]);
+		detail.funded_waits = 70'000;
+		detail.tagged_ends = 70'000;
+		assert(detail.recovery20(true) == (std::array<word, 2>{65535, 65535}));
+	}
+	{
+		using namespace uwp_polling_audio;
 		constexpr us tick = 5333;
 		stream s;
 		auto& detail = uwp_protected_park::audio_detail;

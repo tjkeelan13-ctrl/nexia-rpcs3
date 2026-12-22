@@ -15,6 +15,7 @@
 #include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_rsx_inputs.h"
 #include "uwp/app/uwp_scanout.h"
+#include "VKFormats.h"
 #endif
 
 namespace vk
@@ -515,13 +516,15 @@ namespace vk
 		std::atomic<std::uint64_t>& elapsed;
 		u64 start = uwp_rsx::scanout.tiles.lbp3() ? get_system_time() : 0;
 		std::atomic<std::uint64_t>* path = nullptr;
+		bool multi = false, merged = false;
 
 		void record(u32 count, std::atomic<std::uint64_t>& metric)
 		{
 			path = &metric;
 			auto& trace = uwp_rsx::scanout.tiles;
 			trace.input_regions.fetch_add(count, std::memory_order_relaxed);
-			if (count > 1) trace.multi_calls.fetch_add(1, std::memory_order_relaxed);
+			multi = count > 1;
+			if (multi) trace.multi_calls.fetch_add(1, std::memory_order_relaxed);
 		}
 
 		~temporary_section_timer()
@@ -531,8 +534,114 @@ namespace vk
 			if (end <= start) return;
 			elapsed.fetch_add(end - start, std::memory_order_relaxed);
 			if (path) path->fetch_add(end - start, std::memory_order_relaxed);
+			auto& trace = uwp_rsx::scanout.tiles;
+			if (multi && path == &trace.typeless_us) trace.multi_conversion_us.fetch_add(end - start, std::memory_order_relaxed);
+			if (merged) trace.merged_us.fetch_add(end - start, std::memory_order_relaxed);
 		}
 	};
+
+	// Same conversion as copy_image_typeless for uncompressed color.
+	// Gather disjoint regions in one allocation, then shuffle the packed
+	// words once. Validate the entire request before recording anything.
+	template<class Region>
+	static bool copy_converted_color(vk::command_buffer& cmd, vk::image* dst, const Region* regions, u32 count)
+	{
+		using plan = uwp_rsx::color_conversion;
+		if (count < 2 || count > plan::limit || !regions[0].src || !cmd.is_recording() ||
+			dst->current_layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL || dst->samples() != 1 ||
+			dst->aspect() != VK_IMAGE_ASPECT_COLOR_BIT || !(dst->info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+			(dst->type() != VK_IMAGE_TYPE_3D && dst->type() != VK_IMAGE_TYPE_2D)) return false;
+
+		const auto first = regions[0].src;
+		if (first->aspect() != VK_IMAGE_ASPECT_COLOR_BIT || formats_are_bitcast_compatible(dst, first)) return false;
+		const auto from = vk::get_format_convert_flags(first->format());
+		const auto to = vk::get_format_convert_flags(dst->format());
+		// The other formats without a byte-order operation are block-compressed.
+		if ((!from.first && first->format() != VK_FORMAT_R8_UNORM) ||
+			(!to.first && dst->format() != VK_FORMAT_R8_UNORM)) return false;
+		const u32 a = vk::get_format_texel_width(first->format());
+		const u32 b = vk::get_format_texel_width(dst->format());
+		if (!a || !b || (256 % a) || (256 % b)) return false;
+
+		const bool volume = dst->type() == VK_IMAGE_TYPE_3D;
+		plan scratch;
+		std::array<VkBufferImageCopy, plan::limit> input, output;
+		for (u32 i = 0; i < count; ++i)
+		{
+			const auto& s = regions[i];
+			const auto src = s.src;
+			if (!src || src->value == dst->value || src->format() != first->format() ||
+				src->aspect() != VK_IMAGE_ASPECT_COLOR_BIT || src->samples() != 1 ||
+				src->type() != VK_IMAGE_TYPE_2D || !(src->info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+				src->current_layout == VK_IMAGE_LAYOUT_UNDEFINED || s.level >= dst->mipmaps() || s.level >= 16 ||
+				(src->current_queue_family != VK_QUEUE_FAMILY_IGNORED && src->current_queue_family != cmd.get_queue_family()))
+				return false;
+			u32 x = s.src_x, w = s.src_w;
+			if (s.xform == rsx::surface_transform::coordinate_transform)
+			{
+				if ((x * b) % a || (w * b) % a) return false;
+				x = x * b / a;
+				w = w * b / a;
+			}
+			else if (s.xform != rsx::surface_transform::identity) return false;
+			if (x + w > src->width() || u32{s.src_y} + s.src_h > src->height() || s.src_h != s.dst_h) return false;
+			if (const auto surface = dynamic_cast<vk::render_target*>(src))
+			{
+				if (surface->get_spp() != 1) return false;
+				auto sx = static_cast<u16>(x), sw = static_cast<u16>(w), sy = s.src_y, sh = s.src_h;
+				surface->transform_samples_to_pixels(sx, sw, sy, sh);
+				if (sx != x || sw != w || sy != s.src_y || sh != s.src_h) return false;
+			}
+
+			u32 offset, pitch;
+			const auto mip = [&](u32 n) { return (std::max)(1u, n >> s.level); };
+			if (!scratch.append(regions, i, mip(dst->width()), mip(dst->height()),
+				volume ? mip(dst->depth()) : dst->layers(), w * a, s.dst_w * b, offset, pitch)) return false;
+			input[i] = VkBufferImageCopy{offset, pitch / a, 0,
+				{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+				{static_cast<s32>(x), s.src_y, 0}, {w, s.src_h, 1}};
+			output[i] = VkBufferImageCopy{offset, pitch / b, 0,
+				{VK_IMAGE_ASPECT_COLOR_BIT, s.level, volume ? 0u : s.dst_z, 1},
+				{s.dst_x, s.dst_y, volume ? s.dst_z : 0}, {s.dst_w, s.dst_h, 1}};
+		}
+
+		if (vk::is_renderpass_open(cmd)) vk::end_renderpass(cmd);
+		auto buffer = vk::get_scratch_buffer(cmd, scratch.bytes, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+		for (u32 i = 0; i < count;)
+		{
+			const auto src = regions[i].src;
+			u32 next = i + 1;
+			while (next < count && regions[next].src == src) ++next;
+			src->push_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+			const auto reads = plan::compact(input.data() + i, next - i, a, false);
+			vkCmdCopyImageToBuffer(cmd, src->value, src->current_layout, buffer->value, reads, input.data() + i);
+			src->pop_layout(cmd);
+			i = next;
+		}
+		if (from.first != to.first || (from.first && from.second != to.second))
+		{
+			vk::insert_buffer_memory_barrier(cmd, buffer->value, 0, scratch.bytes,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+			vk::cs_shuffle_base* task;
+			if (from.first && to.first) task = vk::get_compute_task<vk::cs_shuffle_32_16>();
+			else if ((from.first ? from.second : to.second) == 4) task = vk::get_compute_task<vk::cs_shuffle_32>();
+			else task = vk::get_compute_task<vk::cs_shuffle_16>();
+			task->run(cmd, buffer, scratch.bytes);
+			vk::insert_buffer_memory_barrier(cmd, buffer->value, 0, scratch.bytes,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+		}
+		else
+		{
+			vk::insert_buffer_memory_barrier(cmd, buffer->value, 0, scratch.bytes,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+		}
+		const auto writes = plan::compact(output.data(), count, b, volume);
+		vkCmdCopyBufferToImage(cmd, buffer->value, dst->value, dst->current_layout, writes, output.data());
+		return true;
+	}
 #endif
 
 	void texture_cache::copy_transfer_regions_impl(vk::command_buffer& cmd, vk::image* dst, const rsx::simple_array<copy_region_descriptor>& sections_to_transfer) const
@@ -543,7 +652,21 @@ namespace vk
 		std::unordered_set<decltype(sections_to_transfer.front().src)> processed_input_images;
 #ifdef RPCS3_UWP
 		temporary_section_timer section_time{uwp_rsx::scanout.tiles.sections_us};
-		if (section_time.start) section_time.record(static_cast<u32>(sections_to_transfer.size()), uwp_rsx::scanout.tiles.direct_us);
+		if (section_time.start)
+		{
+			auto& trace = uwp_rsx::scanout.tiles;
+			const auto count = static_cast<u32>(sections_to_transfer.size());
+			section_time.record(count, trace.direct_us);
+			if (count > 1 && copy_converted_color(cmd, dst, sections_to_transfer.data(), count))
+			{
+				section_time.path = &trace.typeless_us;
+				section_time.merged = true;
+				trace.color_regions.fetch_add(count, std::memory_order_relaxed);
+				trace.merged_regions.fetch_add(count, std::memory_order_relaxed);
+				trace.merged_calls.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+		}
 		// Most temporary images have only one source. Track it directly
 		// without allocating a hash table on every copy or refresh.
 		const auto single = sections_to_transfer.size() == 1 ? sections_to_transfer.front().src : nullptr;
@@ -640,7 +763,14 @@ namespace vk
 			if (typeless) [[unlikely]]
 			{
 #ifdef RPCS3_UWP
-				if (section_time.start) section_time.path = &uwp_rsx::scanout.tiles.typeless_us;
+				if (section_time.start)
+				{
+					auto& trace = uwp_rsx::scanout.tiles;
+					section_time.path = &trace.typeless_us;
+					auto& count = (section.src->aspect() | dst_aspect) == VK_IMAGE_ASPECT_COLOR_BIT ?
+						trace.color_regions : trace.depth_regions;
+					count.fetch_add(1, std::memory_order_relaxed);
+				}
 #endif
 				const auto src_bpp = vk::get_format_texel_width(section.src->format());
 				const u16 convert_w = u16(src_w * src_bpp) / dst_bpp;
@@ -1498,6 +1628,7 @@ namespace vk
 #ifdef RPCS3_UWP
 		// Capture the old section before async uploads can replace its image
 		// and before set_dirty(false) clears evidence of a guest rewrite.
+		bool reused_image = false;
 		const bool rewritten = region.exists() && region.is_dirty() &&
 			region.get_context() == rsx::texture_upload_context::shader_read && region.matches(rsx_range);
 #endif
@@ -1528,6 +1659,9 @@ namespace vk
 				ensure(region.is_managed());
 
 				// Reuse
+#ifdef RPCS3_UWP
+				reused_image = true;
+#endif
 				region.set_rsx_pitch(pitch);
 
 				if (flags & texture_create_flags::initialize_image_contents)
@@ -1591,6 +1725,9 @@ namespace vk
 			if (auto found = find_cached_image(vk_format, width, height, depth, mipmaps, image_type, create_flags, usage_flags, sharing_mode))
 			{
 				image = found.release();
+#ifdef RPCS3_UWP
+				reused_image = true;
+#endif
 			}
 			else
 			{
@@ -1626,7 +1763,27 @@ namespace vk
 		region.set_swizzled(swizzled);
 		region.set_dirty(false);
 
-		image->native_component_map = apply_component_mapping_flags(gcm_format, swizzle_flags, rsx::default_remap_vector);
+		const auto mapping = apply_component_mapping_flags(gcm_format, swizzle_flags, rsx::default_remap_vector);
+#ifdef RPCS3_UWP
+		auto& trace = uwp_rsx::scanout.tiles;
+		const bool lbp3 = trace.lbp3();
+		if (lbp3 && reused_image)
+		{
+			// The Vulkan view key contains the requested remap and aspect,
+			// but omits the image's native channels. Changing these on reuse
+			// must retire old views or a mask may sample a stale channel.
+			const auto& old = image->native_component_map;
+			if (old.r != mapping.r || old.g != mapping.g || old.b != mapping.b || old.a != mapping.a)
+			{
+				image->set_native_component_layout(mapping);
+				trace.remapped.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		else
+#endif
+		{
+			image->native_component_map = mapping;
+		}
 
 		// Its not necessary to lock blit dst textures as they are just reused as necessary
 		switch (context)
@@ -1637,9 +1794,16 @@ namespace vk
 #ifdef RPCS3_UWP
 			const bool sampled_2d = context == rsx::texture_upload_context::shader_read &&
 				type == rsx::texture_dimension_extended::texture_dimension_2d && image->aspect() == VK_IMAGE_ASPECT_COLOR_BIT;
-			const uwp_rsx::texture_upload_watch watch(uwp_rsx::texture_upload_watch::classify(
-				sampled_2d, mipmaps, width, height, rsx_range.length(),
-				gcm_format == CELL_GCM_TEXTURE_B8 || gcm_format == CELL_GCM_TEXTURE_G8B8, rewritten));
+			const bool mask = gcm_format == CELL_GCM_TEXTURE_B8 || gcm_format == CELL_GCM_TEXTURE_G8B8;
+			using guard = uwp_rsx::texture_upload_watch;
+			auto hint = guard::classify(sampled_2d, mipmaps, width, height, rsx_range.length(), mask, rewritten);
+			if (lbp3 && hint == guard::reason::ordinary &&
+				uwp_rsx::watch_mask(sampled_2d, mask, width, height, mipmaps, rsx_range.length()))
+			{
+				hint = guard::reason::mask;
+				trace.protected_masks.fetch_add(1, std::memory_order_relaxed);
+			}
+			const guard watch(hint);
 #endif
 			region.protect(utils::protection::ro);
 			read_only_range = region.get_min_max(read_only_range, rsx::section_bounds::locked_range);

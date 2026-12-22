@@ -460,6 +460,69 @@ static void test_indexed_span()
 	assert(!indexed_span_valid(domain - 1, 65536, blocks));
 }
 
+static void test_fast_indices()
+{
+	using namespace uwp_draw;
+	static_assert(native_list(false, 2, 3, 6) && native_list(false, 4, 3, 12));
+	static_assert(!native_list(true, 2, 3, 6) && !native_list(false, 2, 3, 5));
+	static_assert(!native_list(false, 4, UINT32_MAX, UINT32_MAX - 3u));
+	static_assert(!native_list(false, 1, 3, 3) && !native_list(false, 4, 0, 0));
+
+	// Stale input slots must not survive disabling an attribute that
+	// remains declared by the program. Leave unrelated slots untouched.
+	std::array<unsigned, 16> placement{};
+	for (unsigned active = 0; active < 65536; ++active)
+	{
+		placement.fill(2);
+		clear_disabled(placement, 0x9035, static_cast<std::uint16_t>(active));
+		for (unsigned i = 0; i < 16; ++i)
+			assert(placement[i] == ((0x9035 & ~active & (1u << i)) ? 0u : 2u));
+	}
+
+	// Compare against the scalar restart path. Include unaligned
+	// sources and destinations, partial ranges, non-default markers,
+	// high unsigned values, short output spans and the 32-bit sentinel.
+	struct range { unsigned first, count; };
+	using T = std::uint16_t;
+	std::array<T, 260> input{};
+	std::array<std::byte, 521> bytes{};
+	std::array<T, 400> reference{}, accelerated{};
+	unsigned hits = 0;
+	for (unsigned trial = 0; trial < 4096; ++trial)
+	{
+		const auto n = 16 + trial % 245;
+		const unsigned marker = trial % 3 == 0 ? UINT32_MAX : trial % 3 == 1 ? 65535 : 317;
+		const auto offset = trial & 1u;
+		for (unsigned i = 0; i < n; ++i)
+		{
+			input[i] = static_cast<T>((i + trial) % (6 + trial % 89) ? 14561u * i + trial : marker);
+			bytes[offset + 2 * i] = static_cast<std::byte>(input[i] >> 8);
+			bytes[offset + 2 * i + 1] = static_cast<std::byte>(input[i] & 255u);
+		}
+		const unsigned split = trial % n;
+		std::array<range, 2> ranges{{{0, split}, {split, n - split}}};
+		const unsigned limit = trial % 5 == 0 ? n / 2 : strip_capacity(n, 2);
+		reference.fill(0x3a3a);
+		accelerated = reference;
+		unsigned cuts1{}, cuts2{};
+		std::vector<unsigned> counts1, counts2;
+		bool used = false;
+		const auto read = [&](unsigned i) { assert(i < n); return input[i]; };
+		const auto first = expand_restart_strips(std::span<T>(reference).subspan(1, limit),
+			n, read, ranges, marker, cuts1, &counts1);
+		const auto next = expand_restart_strips(std::span<T>(accelerated).subspan(1, limit),
+			n, read, ranges, marker, cuts2, &counts2, std::span(bytes).subspan(offset, 2 * n), &used);
+		assert(first.minimum == next.minimum && first.maximum == next.maximum && first.written == next.written);
+		assert(cuts1 == cuts2 && counts1 == counts2 && reference == accelerated);
+		hits += used;
+	}
+#if defined(__x86_64__) || defined(_M_X64)
+	assert(hits > 2000);
+#else
+	assert(!hits);
+#endif
+}
+
 template <typename T>
 static void test_restart_strips()
 {
@@ -1253,6 +1316,7 @@ int main()
 	test_index_binding();
 	test_index_ranges();
 	test_indexed_span();
+	test_fast_indices();
 	test_restart_strips<std::uint16_t>();
 	test_restart_strips<std::uint32_t>();
 	test_expansion<std::uint16_t>();

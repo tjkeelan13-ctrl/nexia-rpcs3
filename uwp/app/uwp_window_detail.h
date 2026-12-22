@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_loading_probe.h"
+#include "uwp_cube_cache.h"
 #include "uwp_quit_progress.h"
 #include "uwp_queue_trace.h"
 #include "uwp_spu_startup_report.h"
@@ -44,6 +45,8 @@ namespace uwp_window_detail
 		uwp_error_classes::errors.detail18(true);
 		uwp_protected_park::audio_detail.recovery18(true);
 		uwp_protected_park::audio_detail.recovery19(true);
+		uwp_protected_park::audio_detail.recovery20(true);
+		uwp_cube_cache::streaming.read(true);
 		uwp_queue_trace::receiver_peak.read(true);
 		uwp_read_peak::stats.read(true);
 		uwp_stall_calls::gaps.read(true);
@@ -118,6 +121,38 @@ namespace uwp_window_detail
 				row[i + 1] = sample[j];
 			}
 			row[220] |= detail19;
+		}
+
+		// Both older signatures have bit 16 set. Clear it only inside
+		// a complete .19 extension. No validation or session IDs move.
+		static constexpr word legacy_bit = 1u << 16;
+		static constexpr std::array<unsigned, 10> pairs20{
+			265, 267, 269, 271, 273, 275, 279, 281, 310, 312};
+		using measures20 = std::array<word, pairs20.size()>;
+
+		static bool has20(word value)
+		{
+			return (value & (detail18 | detail19 | legacy_bit)) == (detail18 | detail19);
+		}
+
+		template<class Row>
+		static void pack20(Row& row, const measures20& sample)
+		{
+			if constexpr (std::tuple_size_v<Row> >= 314)
+			{
+				if (!(row[220] & detail18) || !(row[220] & detail19) || !(row[220] & type18) || !any(sample)) return;
+				const auto layout = row[220] & (0xfffe00u & ~(stream_detail | extra_flags | flags18 | detail19));
+				if (layout != tag && layout != timing_tag) return;
+				for (auto i : pairs20)
+					if ((row[i] | row[i + 1]) > 65535u) return;
+				for (unsigned j = 0; j < pairs20.size(); ++j)
+				{
+					const auto i = pairs20[j];
+					row[i] |= row[i + 1] << 16;
+					row[i + 1] = sample[j];
+				}
+				row[220] &= ~legacy_bit;
+			}
 		}
 
 		// Automatic reports only. A marker is set only if the original
@@ -202,7 +237,7 @@ namespace uwp_window_detail
 		quartet polling_extra{}, sky_detail{}, cube_paths{};
 		std::array<word, 2> cube_checks{}, cube_cache{}, query_tail{}, layouts{}, draw_reuse{}, stream{};
 		std::array<word, 6> queries{};
-		std::array<word, 2> draw17{}, draw18{}, draw19{};
+		std::array<word, 2> draw17{}, draw18{}, draw19{}, draw20{};
 		word first_min{}, first_max{}, first_retired{};
 		word cap_min{}, cap_max{}, retired{};
 
@@ -290,6 +325,8 @@ namespace uwp_window_detail
 				first_max = (std::max)(first_max, cap);
 				first_retired = (std::max)(first_retired, g.first_retired);
 			}
+			if (g.triangles20 || g.glyphs20)
+				sum(draw20, std::array<word, 2>{g.triangles20, g.glyphs20});
 			if (g.streams19 || g.uploads19)
 				sum(draw19, std::array<word, 2>{g.streams19, g.uploads19});
 			if (g.packed18 || g.fast18)
@@ -320,6 +357,8 @@ namespace uwp_window_detail
 			word delay{};
 			std::array<word, 2> io18{};
 			const auto io = uwp_read_peak::stats.read(consume, &delay, &io18);
+			const auto audio20 = uwp_protected_park::audio_detail.recovery20(consume);
+			const auto materials = uwp_cube_cache::streaming.read(consume);
 			const auto audio19 = uwp_protected_park::audio_detail.recovery19(consume);
 			const auto audio18 = uwp_protected_park::audio_detail.recovery18(consume);
 			const auto slots = uwp_manual_save::slots18(consume);
@@ -429,6 +468,10 @@ namespace uwp_window_detail
 				pack19(row, {audio19[0], audio19[1], draw19[0], draw19[1],
 					path19[0], path19[1], path19[2], path19[3],
 					startup[0], startup[1], startup[2], startup[3], startup[4], startup[5]});
+				const auto path20 = type == 2 ? trace.detail20() :
+					quartet{materials[0], materials[1], materials[2], materials[3]};
+				pack20(row, {audio20[0], audio20[1], draw20[0], draw20[1],
+					path20[0], path20[1], path20[2], path20[3], materials[4], materials[5]});
 			}
 			const bool idle_queries = !any(queries);
 			const bool sky_window = (row[220] & cubes) != 0;

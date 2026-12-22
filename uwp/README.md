@@ -446,6 +446,24 @@ Decode this extension first. Column 220 must have bits 23 and 19 set, a nonzero 
 | 149, 151 | Calls with a pipeline cache handle and peak simultaneous calls, then progress updates presented and their elapsed ms. A handle alone does not establish a cache hit. |
 | 153, 155 | Longest startup pipeline call in µs, then progress updates combined and errors classified as unsupported on link workers. |
 
+#### Automatic timing detail in 1.4.0.20
+
+Decode .20 before .19. Column 220 has bits 23 and 19 set, a nonzero .18 type and bit 16 clear. Restoring bit 16 must produce a valid .19 marker. Save the ten new fields in order, then split the immediately preceding column into the original two values, low half first. Set bit 16 and decode .19 normally. A missing .19 extension or an original value above 65,535 keeps the previous layout. Manual bins, active upper ports, row lengths and session IDs are unchanged.
+
+Pairs use low and high 16-bit values and saturate independently. In type 2, fields 274 through 282 are cumulative LBP3 counters for this launch. Other entries are per window. Timers measure elapsed CPU time and may overlap.
+
+| Column | Measurement |
+| --- | --- |
+| 266 | inFamous extra polling checks paid for by earlier audio delivery and checks returning audible audio. |
+| 268 | Gaps with a tagged successor at low reserve and final empty blocks covered by the queued audio. |
+| 270, 272 | Accelerated native triangle or restart strip uploads and small LBP3 overlay uploads refreshed after a cache hit. |
+| 274, 276 for type 2 | Color and depth conversion regions in units of 16, then input regions accepted in units of 16 and successful batch calls. |
+| 280, 282 for type 2 | CPU ms recording accepted batches and all multi-region conversions, then reused images with a changed channel map and additional mask protections. |
+| 274, 276 for type 3 | inFamous compressed 2D material lookups and index hits. The live section must pass its normal format, size and memory checks. |
+| 280, 282 for type 3 | Eligible inFamous compressed chains staged together and candidates that took the ordinary path, then staged bytes in units of 16 KiB and total levels. |
+| 311 | On LBP3 and inFamous texture misses, total ms preparing layouts, upgrading locks and invalidating ranges, then total ms in the CPU upload routine including image creation. |
+| 313 | Number of measured texture misses and longest such preparation plus upload in ms. |
+
 ## Branches
 
 - `main` is the base for console-tested changes.
@@ -1549,3 +1567,11 @@ The 568-column row keeps its zero-based game code at 523. The following addition
 - **LittleBigPlanet 3.** Compatible texture regions can share a Vulkan copy command. Copies that require conversion or scaling keep their existing path.
 - **inFamous.** During short audio refills, the mixer can give a late writer a little more time. Dense scenes in inFamous and LBP3 also use less repeated vertex setup. Resolution and the skybox path are unchanged.
 - **Diagnostics.** Automatic reports now separate startup driver time, texture copy methods, pipeline retention and audio recovery. Compare level transitions, repeated audio gaps and fast traversal on Xbox. A stable 30 FPS remains a test target.
+
+## Xbox beta 1.4.0.20
+
+- **LittleBigPlanet 3 text.** Small blended overlays can refresh their vertex data when the game rewrites it. Reused textures refresh their views when the channel mapping changes. Additional mask textures receive write tracking.
+- **LittleBigPlanet 3 performance.** Compatible color conversions share temporary storage and GPU commands. The renderer also processes some restart strips in parallel.
+- **inFamous scenery.** Repeated material lookups can find the matching texture sooner. Compatible compressed textures upload their detail levels together. Dense scenes use a shorter path for native triangle lists.
+- **inFamous audio.** The mixer can spend previously earned time waiting for a late writer. It can use queued audio to cover a final gap when the next block is already marked ready and enough reserve remains.
+- **Testing.** Compare small text and the same busy LBP3 level, then move quickly past buildings in inFamous. New reports distinguish texture preparation, upload and conversion costs, and count audio recoveries. LBP1 and LBP2 keep their previous audio and pipeline settings. Xbox frame rates and playback still need console validation.

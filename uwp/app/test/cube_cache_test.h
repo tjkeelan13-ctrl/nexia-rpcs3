@@ -9,6 +9,99 @@
 inline void test_cube_cache()
 {
 	using namespace uwp_cube_cache;
+	{
+		struct page
+		{
+			unsigned base;
+			bool clean;
+			bool valid_range() const { return base != 0; }
+			unsigned get_section_base() const { return base; }
+		};
+		material_index<page> index;
+		std::array<page, 128> block{};
+		bool hit = false;
+		auto find = [&](unsigned addr)
+		{
+			return index.lookup(block, addr, [](auto& item) { return item.clean; }, hit);
+		};
+		block[127] = {128, true};
+		assert(find(128) == &block[127] && !hit);
+		assert(find(128) == &block[127] && hit);
+		index.invalidate(128);
+		block[2] = {128, false};
+		assert(find(128) == &block[127] && !hit);
+		block[2].clean = true;
+		assert(find(128) == &block[2] && hit);
+		index.clear();
+		assert(find(128) == &block[2] && !hit);
+		unsigned state = 33;
+		for (unsigned i = 0; i < 100000; ++i)
+		{
+			auto& changed = block[(state >> 8) % block.size()];
+			if (i % 3)
+			{
+				index.invalidate(changed.base);
+				changed.base = ((state >> 15) % 32) * 8;
+				index.invalidate(changed.base);
+			}
+			changed.clean = !(state & 4096);
+			state = state * 1664525u + 1013904223u;
+			const auto addr = ((state >> 6) % 32) * 8;
+			const auto expected = std::find_if(block.begin(), block.end(), [&](auto& item)
+			{
+				return item.valid_range() && item.base == addr && item.clean;
+			});
+			assert(find(addr) == (expected == block.end() ? nullptr : &*expected));
+		}
+	}
+	{
+		struct memory
+		{
+			const char* source;
+			unsigned size;
+			auto raw() const { return std::pair{source, size}; }
+		};
+		struct mip
+		{
+			memory data;
+			unsigned width_in_texel, height_in_texel, width_in_block, height_in_block, pitch_in_block;
+			unsigned level, depth = 1, layer = 0, border = 0;
+		};
+		std::array<char, 65536> storage{};
+		for (unsigned bytes : {8, 16})
+		for (unsigned width = 5; width < 128; ++width)
+		for (unsigned height : {1, 3, 8, 67, 128})
+		{
+			std::vector<mip> chain;
+			unsigned total = 0, w = width, h = height;
+			for (;;)
+			{
+				unsigned x = (w + 3) / 4, y = (h + 3) / 4, n = x * y * bytes;
+				chain.push_back({{storage.data() + total, n}, w, h, x, y, x, static_cast<unsigned>(chain.size())});
+				total += n;
+				if (w == 1 && h == 1) break;
+				w = (std::max)(w / 2, 1u);
+				h = (std::max)(h / 2, 1u);
+			}
+			assert(mip_bytes(chain, bytes, 16) == total && !mip_bytes(chain, bytes, 1));
+			for (auto& part : chain)
+			{
+				const auto original = part;
+				++part.data.source;
+				assert(!mip_bytes(chain, bytes, 16));
+				part = original;
+				--part.data.size;
+				assert(!mip_bytes(chain, bytes, 16));
+				part = original;
+				++part.pitch_in_block;
+				assert(!mip_bytes(chain, bytes, 16));
+				part = original;
+				++part.depth;
+				assert(!mip_bytes(chain, bytes, 16));
+				part = original;
+			}
+		}
+	}
 	struct bytes
 	{
 		const char* first;

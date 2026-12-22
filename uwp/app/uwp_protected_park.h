@@ -90,6 +90,19 @@ namespace uwp_protected_park
 				count(lead_limits) | (count(lead_gaps) << 16)};
 		}
 
+		std::atomic<word> funded_waits{}, funded_returns{}, tagged_ends{}, covered_ends{};
+
+		std::array<word, 2> recovery20(bool consume)
+		{
+			const auto count = [consume](auto& value)
+			{
+				const word n = consume ? value.exchange(0, std::memory_order_relaxed) : value.load(std::memory_order_relaxed);
+				return (std::min)(n, 65535u);
+			};
+			return {count(funded_waits) | (count(funded_returns) << 16),
+				count(tagged_ends) | (count(covered_ends) << 16)};
+		}
+
 		void regular(us slip)
 		{
 			regular_waits.fetch_add(1 + (us{slip >= 2'000} << 32), std::memory_order_relaxed);

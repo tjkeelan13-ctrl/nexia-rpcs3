@@ -5,6 +5,8 @@
 #include "Emu/Cell/timers.hpp"
 #include "Emu/Memory/vm.h"
 #include "uwp/app/uwp_scanout.h"
+#include "uwp/app/uwp_cube_cache.h"
+#include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_rsx_transfer.h"
 #endif
@@ -1188,6 +1190,35 @@ namespace vk
 		const bool blocks = host.valid && rsx::is_compressed_host_format(caps, format);
 		const u32 block_bytes = !host.valid ? 0u : (blocks ? rsx::get_format_block_size_in_bytes(format)
 			: vk::get_format_texel_width(dst_image->format()));
+
+		// A material often arrives with a complete chain of tiny levels.
+		// Snapshot the current guest data once into fresh frame storage,
+		// retaining one copy region per mip and the normal image barriers.
+		bool staged_chain = false;
+		if (blocks && !heap_align && subresource_layout.size() > 1 &&
+			uwp_diagnostics::game_code.load(std::memory_order_relaxed) == 4 &&
+			(image_setup_flags & initialize_image_layout) && !(image_setup_flags & upload_contents_async) &&
+			!requires_depth_processing && dst_image->type() == VK_IMAGE_TYPE_2D && dst_image->samples() == 1 &&
+			dst_image->current_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+			(format == CELL_GCM_TEXTURE_COMPRESSED_DXT1 || format == CELL_GCM_TEXTURE_COMPRESSED_DXT23 ||
+				format == CELL_GCM_TEXTURE_COMPRESSED_DXT45))
+		{
+			const auto bytes = uwp_cube_cache::mip_bytes(subresource_layout, block_bytes, dst_image->mipmaps());
+			const auto src = uptr(subresource_layout.front().data.raw().first) - uptr(vm::g_base_addr);
+			if (bytes && src <= UINT32_MAX && bytes - 1 <= UINT32_MAX - src &&
+				upload_heap.can_stage_atlas(bytes) && vm::check_addr(static_cast<u32>(src), vm::page_readable, bytes))
+			{
+				const auto [offset, mapped] = upload_heap.alloc_and_map<512, u8>(bytes);
+				std::memcpy(mapped, vm::get_super_ptr(static_cast<u32>(src)), bytes);
+				upload_heap.unmap();
+				offset_in_upload_buffer = offset;
+				upload_buffer = upload_heap.heap.get();
+				staged_chain = true;
+				uwp_cube_cache::streaming.bytes.fetch_add(bytes, std::memory_order_relaxed);
+				uwp_cube_cache::streaming.levels.fetch_add(::size32(subresource_layout), std::memory_order_relaxed);
+			}
+			uwp_cube_cache::streaming.staged.fetch_add(staged_chain ? 1ull : 1ull << 32, std::memory_order_relaxed);
+		}
 #endif
 		for (const rsx::subresource_layout &layout : subresource_layout)
 		{
@@ -1206,6 +1237,16 @@ namespace vk
 			host.add(layout.layer, layout.level, layout.depth,
 				blocks ? layout.width_in_block : layout.width_in_texel, blocks ? layout.height_in_block : layout.height_in_texel,
 				block_bytes, row_pitch, image_linear_size);
+			if (staged_chain)
+			{
+				auto& part = copy_regions.emplace_back();
+				part.bufferOffset = offset_in_upload_buffer;
+				part.bufferRowLength = upload_pitch_in_texel;
+				part.imageSubresource = {flags, layout.level, 0, 1};
+				part.imageExtent = {layout.width_in_texel, layout.height_in_texel, 1};
+				offset_in_upload_buffer += image_linear_size;
+				continue;
+			}
 #endif
 
 			// Only do GPU-side conversion if occupancy is good

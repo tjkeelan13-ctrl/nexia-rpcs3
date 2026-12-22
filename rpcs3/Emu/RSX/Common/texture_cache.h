@@ -2737,6 +2737,18 @@ namespace rsx
 						}
 						return nullptr;
 					}
+					if (uwp_reflections.sky_enabled && extended_dimension == texture_dimension_extended::texture_dimension_2d)
+					{
+						bool hit = false;
+						auto* found = m_storage.materials.lookup(m_storage.block_for(attr.address), attr.address,
+							[&](auto& tex)
+							{
+								return !tex.is_dirty() && tex.matches(attr.address, attr.gcm_format, attr.width,
+									attr.height, attr.depth, 0) && tex.sync_protection();
+							}, hit);
+						uwp_cube_cache::streaming.probes.fetch_add(hit ? 0x100000001ull : 1ull, std::memory_order_relaxed);
+						return found;
+					}
 #endif
 					return find_texture_from_dimensions(attr.address, attr.gcm_format, attr.width, attr.height, attr.depth);
 				};
@@ -3655,6 +3667,9 @@ namespace rsx
 
 			// Do direct upload from CPU as the last resort
 			m_texture_upload_misses_this_frame++;
+#ifdef RPCS3_UWP
+			const auto miss_start = uwp_reflections.sky_enabled || uwp_rsx::scanout.tiles.lbp3() ? get_system_time() : 0;
+#endif
 
 			const auto subresources_layout = get_subresources_layout(m_ctx, tex);
 			const auto format_class = classify_format(attributes.gcm_format);
@@ -3678,9 +3693,15 @@ namespace rsx
 			const address_range32 tex_range = address_range32::start_length(attributes.address, tex_size);
 			invalidate_range_impl_base(cmd, tex_range, invalidation_cause::read, {}, std::forward<Args>(extras)...);
 
+#ifdef RPCS3_UWP
+			const auto transfer_start = miss_start ? get_system_time() : 0;
+#endif
 			// Upload from CPU. Note that sRGB conversion is handled in the FS
 			auto uploaded = upload_image_from_cpu(cmd, tex_range, attributes.width, attributes.height, attributes.depth, tex.get_exact_mipmap_count(), attributes.pitch, attributes.gcm_format,
 				texture_upload_context::shader_read, subresources_layout, extended_dimension, attributes.swizzled);
+#ifdef RPCS3_UWP
+			if (miss_start) uwp_cube_cache::streaming.upload(miss_start, transfer_start, get_system_time());
+#endif
 
 			return
 			{

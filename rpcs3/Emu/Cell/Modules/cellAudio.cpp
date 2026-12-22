@@ -1224,7 +1224,7 @@ void cell_audio_thread::operator()()
 			commit_time < m_last_period_end + cfg.audio_block_period;
 		single.commit(port, missing != 0, sound != 0, m_uwp_ahead != 0, held != 0,
 			held && writers.adaptive_single, early, port && missing ? ringbuffer->get_enqueued_playtime() : 0,
-			{commit_time, cfg.audio_block_period, held && writers.repaying, burst_limited, lead_limited});
+			{commit_time, cfg.audio_block_period, held && writers.repaying, burst_limited, lead_limited, infamous});
 		const bool capped = lbp && !starts && (event_group(commit_time) || polling_group(commit_time)) &&
 			group.finish(m_uwp_started_mask, missing, sound, !m_uwp_polling, writers.held);
 		bool repaid = false;
@@ -1888,10 +1888,12 @@ void cell_audio_thread::operator()()
 				const auto now = get_system_time();
 				const auto depth = ringbuffer->get_enqueued_playtime();
 				const auto port = polling_port();
-				const auto earned = single.deadline(port, now, cfg.audio_block_period, depth, wake.recent_hazard(now));
+				const auto hazard = wake.recent_hazard(now);
+				const auto earned = single.deadline(port, now, cfg.audio_block_period, depth, hazard);
+				const auto funded = infamous ? single.funded_deadline(port, now, cfg.audio_block_period, depth, hazard) : 0;
 				if (writers.check_single(now, depth, m_uwp_open_mask, m_uwp_missing_mask, m_uwp_ahead,
 					m_uwp_queue_pressure || m_uwp_near_wrap, uwp_pacing::signal_pending(),
-					uwp_continuity::totals, single.protect(port), earned, cfg.audio_block_period))
+					uwp_continuity::totals, single.protect(port), earned, cfg.audio_block_period, funded))
 				{
 					uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_writer, [] { return get_system_time(); });
 					mixer_wait(std::min<u64>(writers.until, now + 500), 0, true);
@@ -1963,8 +1965,12 @@ void cell_audio_thread::operator()()
 				finish_grace(0, timestamp);
 				++uwp_audio::totals.empty_blocks;
 				// Decoder and event-driven streams retain the media clock.
+				const auto depth = media.active ? 0 : ringbuffer->get_enqueued_playtime();
 				const bool covered = media.active ? (polling.covered || events.covered) :
-					grace.bridge(ringbuffer->get_enqueued_playtime(), cfg.audio_block_period);
+					grace.bridge(depth, cfg.audio_block_period) ||
+					(infamous && writer_timing.open && single.cover_end(polling_port(), m_uwp_ahead != 0,
+						m_uwp_queue_pressure || uwp_pacing::signal_pending(), cfg.audio_block_period, depth,
+						wake.recent_hazard(timestamp)));
 				if (covered)
 				{
 					// The next queue observation accounts for the borrowed

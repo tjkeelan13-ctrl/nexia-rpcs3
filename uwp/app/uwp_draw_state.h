@@ -7,6 +7,9 @@
 #include <cstring>
 #include <span>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 namespace uwp_draw
 {
@@ -149,7 +152,7 @@ namespace uwp_draw
 		}
 
 	public:
-		bool enabled{}, relocated{};
+		bool enabled{}, relocated{}, lbp3{};
 
 		void invalidate() { mask = 0; }
 
@@ -346,6 +349,24 @@ namespace uwp_draw
 		std::uint32_t minimum{UINT32_MAX}, maximum{}, written{};
 	};
 
+	// analyse_inputs_interleaved only visits the active mask, but the
+	// shader can still declare inputs outside it. Never inherit a fetch
+	// descriptor from the preceding draw for one of those locations.
+	template<typename Slots>
+	void clear_disabled(Slots& slots, std::uint16_t referenced, std::uint16_t active)
+	{
+		for (unsigned missing = referenced & ~active; missing; missing &= missing - 1)
+			slots[std::countr_zero(missing)] = {};
+	}
+
+	// The direct path only accepts an entire unexpanded triangle list.
+	// Keep custom restart handling and all size mismatches in the visitor.
+	inline constexpr bool native_list(bool restart, unsigned width, std::uint32_t count, std::size_t bytes)
+	{
+		return !restart && (width == 2 || width == 4) && count && bytes <= UINT32_MAX &&
+			bytes == std::uint64_t{count} * width;
+	}
+
 	// The RSX rebases into a 20-bit index space. Bound the span, not the
 	// raw maximum: high, tightly packed indices are still representable.
 	template <typename Blocks>
@@ -382,10 +403,18 @@ namespace uwp_draw
 	// triangle. Read the actual guest marker before any Vulkan remapping.
 	template <typename T, typename Read, typename Ranges>
 	expanded_indices expand_restart_strips(std::span<T> dst, std::size_t size, Read read, const Ranges& ranges,
-		std::uint32_t marker, std::uint32_t& cuts, std::vector<std::uint32_t>* counts = nullptr)
+		std::uint32_t marker, std::uint32_t& cuts, std::vector<std::uint32_t>* counts = nullptr,
+		[[maybe_unused]] std::span<const std::byte> big_endian = {}, [[maybe_unused]] bool* accelerated = nullptr)
 	{
 		expanded_indices result;
 		cuts = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+		const bool vectorize = sizeof(T) == 2 && size >= 11 && big_endian.size() / 2 == size;
+		const auto sign = _mm_set1_epi16(-32768);
+		const auto stop = _mm_set1_epi16(static_cast<short>(marker));
+		__m128i lowest = _mm_set1_epi16(32767), highest = sign;
+		bool used = false;
+#endif
 		if (counts)
 		{
 			counts->clear();
@@ -429,6 +458,29 @@ namespace uwp_draw
 				emit(second);
 				emit(third);
 				last = third;
+#if defined(__x86_64__) || defined(_M_X64)
+				// Once a run is drawable, consume eight big-endian indices
+				// at a time. Stop before the first chunk containing a cut.
+				// Keep the last index in a register, never read the GPU ring.
+				if (vectorize)
+				{
+					while (range.count - i >= 8 && dst.size() - result.written >= 8)
+					{
+						__m128i src;
+						std::memcpy(&src, big_endian.data() + (std::size_t{range.first} + i) * 2, sizeof(src));
+						const auto values = _mm_or_si128(_mm_slli_epi16(src, 8), _mm_srli_epi16(src, 8));
+						if (marker <= UINT16_MAX && _mm_movemask_epi8(_mm_cmpeq_epi16(values, stop))) break;
+						std::memcpy(dst.data() + result.written, &values, sizeof(values));
+						const auto biased = _mm_xor_si128(values, sign);
+						lowest = _mm_min_epi16(lowest, biased);
+						highest = _mm_max_epi16(highest, biased);
+						last = static_cast<T>(_mm_extract_epi16(values, 7));
+						i += 8;
+						result.written += 8;
+						used = true;
+					}
+				}
+#endif
 				while (i < range.count)
 				{
 					const T index = read(range.first + i++);
@@ -440,6 +492,22 @@ namespace uwp_draw
 			}
 			if (counts) counts->push_back(result.written - start);
 		}
+#if defined(__x86_64__) || defined(_M_X64)
+		if (used)
+		{
+			std::array<std::uint16_t, 8> lo{}, hi{};
+			lowest = _mm_xor_si128(lowest, sign);
+			highest = _mm_xor_si128(highest, sign);
+			std::memcpy(lo.data(), &lowest, sizeof(lowest));
+			std::memcpy(hi.data(), &highest, sizeof(highest));
+			for (unsigned k = 0; k < 8; ++k)
+			{
+				if (lo[k] < result.minimum) result.minimum = lo[k];
+				if (hi[k] > result.maximum) result.maximum = hi[k];
+			}
+			if (accelerated) *accelerated = true;
+		}
+#endif
 		return result;
 	}
 

@@ -247,6 +247,7 @@ namespace uwp_graphics
 		word dense17{}, reuse17{};
 		word packed18{}, fast18{};
 		word streams19{}, uploads19{};
+		word triangles20{}, glyphs20{};
 		std::array<word, 10> primitives{};
 		word joined_strips{}, strip_cuts{}, cut_strips{}, host_restart_draws{};
 		word postponed{}, late_links{};

@@ -1166,6 +1166,11 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		const auto analyse = [&]
 		{
 			RSX(m_ctx)->draw_processor()->analyse_inputs_interleaved(m_vertex_layout, m_ctx->program.vp_metadata);
+#ifdef RPCS3_UWP
+			if (m_uwp_arrays.lbp3 && draw_call.command != rsx::draw_command::inlined_array)
+				uwp_draw::clear_disabled(m_vertex_layout.attribute_placement,
+					m_ctx->program.vp_metadata.referenced_inputs_mask, m_vertex_layout.attribute_mask);
+#endif
 		};
 #ifdef RPCS3_UWP
 		if (m_uwp_arrays.enabled && !sub_index && draw_call.command == rsx::draw_command::indexed &&

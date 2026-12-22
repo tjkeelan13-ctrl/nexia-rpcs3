@@ -267,7 +267,8 @@ namespace
 					};
 					if (strip)
 						return uwp_draw::expand_restart_strips(out, src.size_bytes() / sizeof(T), read,
-							ranges, input_assembly.restart_index, uwp_strip_cuts, ranges.size() > 1 ? &uwp_index_counts : nullptr);
+							ranges, input_assembly.restart_index, uwp_strip_cuts, ranges.size() > 1 ? &uwp_index_counts : nullptr,
+							uwp_lbp3 ? src : std::span<const std::byte>{}, &uwp_accelerated);
 					return uwp_draw::expand_index_ranges(out, src.size_bytes() / sizeof(T), read,
 						ranges, expansion_for(m_ctx, primitive), input_assembly.restart_index_enabled,
 						input_assembly.restart_index, ranges.size() > 1 ? &uwp_index_counts : nullptr);
@@ -340,6 +341,7 @@ namespace
 #ifdef RPCS3_UWP
 		std::vector<u32> uwp_index_counts{};
 		u32 uwp_strip_cuts{};
+		bool uwp_lbp3{}, uwp_accelerated{};
 #endif
 	private:
 		rsx::context* m_ctx;
@@ -351,7 +353,42 @@ namespace
 vk::vertex_upload_info VKGSRender::upload_vertex_data()
 {
 	draw_command_visitor visitor(m_ctx, m_index_buffer_ring_info, m_vertex_layout);
+#ifdef RPCS3_UWP
+	visitor.uwp_lbp3 = m_uwp_arrays.lbp3;
+	const auto get_input = [&]() -> vertex_input_state
+	{
+		const auto& clause = REGS(m_ctx)->current_draw_clause;
+		const auto& ia = m_ctx->draw_state.input_assembly;
+		auto* processor = RSX(m_ctx)->draw_processor();
+		if (m_uwp_arrays.enabled && clause.command == rsx::draw_command::indexed && !clause.is_immediate_draw)
+		{
+			// The indexed variant contains just this span. Keep its live
+			// guest translation even for repeated meshes. Dense triangle
+			// lists need no topology dispatch, subranges or restart scratch.
+			const auto raw = processor->get_raw_index_array(clause);
+			if (clause.primitive == rsx::primitive_type::triangles &&
+				uwp_draw::native_list(ia.restart_index_enabled, get_index_type_size(ia.index_type),
+					clause.get_elements_count(), raw.size_bytes()))
+			{
+				const auto bytes = static_cast<u32>(raw.size_bytes());
+				const VkDeviceSize offset = m_index_buffer_ring_info.alloc<64>(bytes);
+				const auto dst = m_index_buffer_ring_info.map<std::byte>(offset, bytes);
+				const auto [first, last, count] = upload_native_indices({dst, bytes}, raw, ia.index_type);
+				m_index_buffer_ring_info.unmap();
+				if (first >= last) return {};
+				visitor.uwp_accelerated = true;
+				return {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true, first, last, count,
+					REGS(m_ctx)->vertex_data_base_index(), std::make_tuple(offset, vk::get_index_type(ia.index_type))};
+			}
+			return visitor(rsx::draw_indexed_array_command{raw});
+		}
+		return std::visit(visitor, processor->get_draw_command(*REGS(m_ctx)));
+	};
+	auto result = get_input();
+	m_uwp_graphics.current.triangles20 += visitor.uwp_accelerated;
+#else
 	auto result = std::visit(visitor, RSX(m_ctx)->draw_processor()->get_draw_command(*REGS(m_ctx)));
+#endif
 
 #ifdef RPCS3_UWP
 	// Invalid or entirely incomplete ranges need no attribute upload.
@@ -409,8 +446,25 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 			{
 				ensure(cached->local_address == storage_address);
 
-				in_cache = true;
-				persistent_range_base = cached->offset_in_heap;
+#ifdef RPCS3_UWP
+				// Like LBP1, a small blended HUD run may rewrite later UVs
+				// at the same address without changing the first eight bytes
+				// checked by the weak cache. Allocate fresh storage on a hit.
+				if (m_uwp_arrays.lbp3 && required.first <= uwp_rsx::hud_streams::max_bytes &&
+					uwp_rsx::hud_streams::matches(m_draw_buffers.size() == 1,
+						m_ctx->program.fp_metadata.referenced_textures_mask,
+						(m_ctx->draw_state.blend.enable_mask & 1u) != 0,
+						m_ctx->draw_state.depth_stencil.depth_test_enabled && m_ctx->draw_state.depth_stencil.depth_write_enabled, true))
+				{
+					to_store = true;
+					++m_uwp_graphics.current.glyphs20;
+				}
+				else
+#endif
+				{
+					in_cache = true;
+					persistent_range_base = cached->offset_in_heap;
+				}
 			}
 			else
 			{

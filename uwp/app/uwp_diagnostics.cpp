@@ -471,6 +471,12 @@ namespace uwp_diagnostics
 			log_audio(audio, *pending);
 			const auto& r = *pending;
 			using layout = uwp_window_detail::totals;
+			if (layout::has20(r[220]))
+			{
+				incident_log.always()("Window v20 end_ms=%u type=%u waits=%u successor=%u indexed=%u overlay=%u "
+					"renderer=%u/%u/%u/%u transfer_ms=%u misses=%u", r[257], (r[220] & layout::type18) >> 20,
+					r[266], r[268], r[270], r[272], r[274], r[276], r[280], r[282], r[311], r[313]);
+			}
 			if ((r[220] & (layout::detail18 | layout::detail19)) == (layout::detail18 | layout::detail19))
 			{
 				incident_log.always()("Window v19 end_ms=%u type=%u ring=%u lead=%u streams=%u uploads=%u renderer=%u/%u/%u/%u "

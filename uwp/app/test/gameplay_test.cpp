@@ -15,6 +15,72 @@ int main()
 	{
 		using totals = uwp_window_detail::totals;
 		using uwp_gameplay::row;
+		totals::measures20 samples{};
+		for (unsigned j = 0; j < samples.size(); ++j) samples[j] = UINT32_MAX - j;
+		for (auto base : {totals::tag, totals::timing_tag})
+		for (unsigned type : {1, 2, 3})
+		{
+			row raw{};
+			raw[220] = base | totals::extra_flags | totals::stream_detail | totals::activity_detail | 511u;
+			totals::pack18(raw, type, {1});
+			auto test = raw;
+			totals::pack20(test, samples);
+			assert(raw == test);
+			totals::pack19(raw, {1});
+			for (auto i : totals::pairs20)
+			{
+				raw[i] = i;
+				raw[i + 1] = 65535;
+			}
+			for (auto i : totals::pairs20)
+			for (auto j : {i, i + 1})
+			{
+				auto overflow = raw;
+				overflow[j] = 65536;
+				test = overflow;
+				totals::pack20(test, samples);
+				assert(test == overflow);
+			}
+			test = raw;
+			totals::pack20(test, {});
+			assert(test == raw && !totals::has20(raw[220]));
+			totals::pack20(test, samples);
+			const auto once = test;
+			totals::pack20(test, {2});
+			assert(once == test && totals::has20(test[220]));
+			for (unsigned j = 0; j < samples.size(); ++j)
+			{
+				const auto i = totals::pairs20[j];
+				assert(test[i + 1] == samples[j]);
+				test[i + 1] = test[i] >> 16;
+				test[i] &= 65535;
+			}
+			test[220] |= totals::legacy_bit;
+			assert(test == raw);
+		}
+		totals t{};
+		uwp_gameplay::counters c{};
+		auto& g = c.rsx.graphics;
+		g.streams19 = 1;
+		g.triangles20 = 100000;
+		g.glyphs20 = 7;
+		t.add(c);
+		uwp_cube_cache::streaming.upload(1, 3501, 6101);
+		uwp_protected_park::audio_detail.funded_waits = 22;
+		uwp_protected_park::audio_detail.funded_returns = 17;
+		row peek{}, sent{};
+		peek[523] = sent[523] = 4;
+		t.write(peek, {}, {});
+		t.write(sent, {}, {}, true);
+		assert(sent == peek && totals::has20(sent[220]));
+		assert(sent[266] == (22u | (17u << 16)) && sent[270] == 100000 && sent[272] == 7);
+		assert(sent[311] == (3u | (2u << 16)) && sent[313] == (1u | (6u << 16)));
+		assert(!totals::any(uwp_cube_cache::streaming.read(false)));
+		assert(!totals::any(uwp_protected_park::audio_detail.recovery20(false)));
+	}
+	{
+		using totals = uwp_window_detail::totals;
+		using uwp_gameplay::row;
 		totals::measures19 sample{};
 		for (unsigned j = 0; j < sample.size(); ++j) sample[j] = UINT32_MAX - j;
 		for (auto base : {totals::tag, totals::timing_tag})

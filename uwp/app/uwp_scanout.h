@@ -313,6 +313,94 @@ namespace uwp_rsx
 		}
 	};
 
+	// Lay out a group of independent color conversions in a single
+	// scratch buffer. Every active row has exactly the same byte span
+	// before and after conversion. Padding never enters the image.
+	struct color_conversion
+	{
+		using word = std::uint32_t;
+		static constexpr word limit = 64;
+		static constexpr word capacity = 4u << 20;
+		word bytes{};
+
+		// Vulkan regions may still become separate D3D12 commands.
+		// Fuse vertically adjacent rows or consecutive volume slices
+		// only if the placed footprints are physically adjacent too.
+		template<class Copy>
+		static word compact(Copy* copies, word count, word texel, bool volume)
+		{
+			word used = 0;
+			for (word i = 0; i < count; ++i)
+			{
+				const auto& next = copies[i];
+				if (used)
+				{
+					auto& prev = copies[used - 1];
+					const auto& pos = prev.imageOffset;
+					auto& size = prev.imageExtent;
+					const auto span = std::uint64_t{prev.bufferRowLength} * texel * size.height * size.depth;
+					if (prev.bufferOffset + span == next.bufferOffset && prev.bufferRowLength == next.bufferRowLength &&
+						prev.imageSubresource.mipLevel == next.imageSubresource.mipLevel &&
+						prev.imageSubresource.baseArrayLayer == next.imageSubresource.baseArrayLayer &&
+						pos.x == next.imageOffset.x && size.width == next.imageExtent.width)
+					{
+						if (volume && pos.y == next.imageOffset.y && size.height == next.imageExtent.height &&
+							pos.z + static_cast<int>(size.depth) == next.imageOffset.z)
+						{
+							++size.depth;
+							continue;
+						}
+						if (!volume && pos.y + static_cast<int>(size.height) == next.imageOffset.y)
+						{
+							size.height += next.imageExtent.height;
+							continue;
+						}
+					}
+				}
+				if (used != i) copies[used] = next;
+				++used;
+			}
+			return used;
+		}
+
+		template<class Region>
+		bool append(const Region* regions, word i, word width, word height, word slices,
+			word src_bytes, word dst_bytes, word& offset, word& pitch)
+		{
+			if (i >= limit || !src_bytes || src_bytes >= 65536 || src_bytes != dst_bytes || (src_bytes & 3u))
+				return false;
+			const auto& s = regions[i];
+			const word x = s.dst_x, y = s.dst_y, w = s.dst_w, h = s.dst_h;
+			if (!w || !h || s.dst_z >= slices || x >= width || y >= height ||
+				w > width - x || h > height - y) return false;
+			// Distinct slices or mip levels cannot overlap. Otherwise keep
+			// the original command order if even one texel is shared.
+			for (word j = 0; j < i; ++j)
+			{
+				const auto& t = regions[j];
+				if (t.level == s.level && t.dst_z == s.dst_z &&
+					x < word{t.dst_x} + t.dst_w && t.dst_x < x + w &&
+					y < word{t.dst_y} + t.dst_h && t.dst_y < y + h) return false;
+			}
+
+			// Match D3D12 footprints. Each offset starts on a whole
+			// shuffle word even when the previous region was only one row.
+			offset = (bytes + 511u) & ~511u;
+			pitch = (src_bytes + 255u) & ~255u;
+			if (h > (capacity - offset) / pitch) return false;
+			bytes = offset + h * pitch;
+			return true;
+		}
+	};
+
+	// Additional LBP3 masks outside the small one-level watch. Bound the
+	// number of pages protected synchronously even for mipmapped images.
+	inline bool watch_mask(bool sampled, bool mask, unsigned width, unsigned height, unsigned levels, std::uint64_t bytes)
+	{
+		return sampled && mask && width && height && width <= 2048 && height <= 2048 &&
+			levels && levels <= 12 && bytes >= 4096 && bytes <= (4u << 20);
+	}
+
 	// Count commands recorded for registered main-memory tiles. The
 	// setting alone cannot tell whether any transfers used these paths.
 	struct tile_trace
@@ -329,6 +417,9 @@ namespace uwp_rsx
 		std::atomic<std::uint64_t> lookup_us{}, lock_us{}, background_us{}, sections_us{};
 		std::atomic<std::uint64_t> typeless_us{}, scaled_us{}, direct_us{}, native_us{};
 		std::atomic<word> input_regions{}, saved_commands{}, multi_calls{}, batched_calls{};
+		std::atomic<word> color_regions{}, depth_regions{}, merged_regions{}, merged_calls{};
+		std::atomic<std::uint64_t> merged_us{}, multi_conversion_us{};
+		std::atomic<word> remapped{}, protected_masks{};
 		std::atomic<word> misses{}, backgrounds{}, compact_loads{};
 		std::atomic<std::uint64_t> compact_bytes{};
 
@@ -345,6 +436,9 @@ namespace uwp_rsx
 			lookup_us = lock_us = background_us = sections_us = 0;
 			typeless_us = scaled_us = direct_us = native_us = 0;
 			input_regions = saved_commands = multi_calls = batched_calls = 0;
+			color_regions = depth_regions = merged_regions = merged_calls = 0;
+			merged_us = multi_conversion_us = 0;
+			remapped = protected_masks = 0;
 			misses = backgrounds = compact_loads = 0;
 			compact_bytes = 0;
 			if (enabled) flags = active;
@@ -412,6 +506,19 @@ namespace uwp_rsx
 				pair(direct_us.load(order) / 1000, native_us.load(order) / 1000),
 				pair(input_regions.load(order) / 16, saved_commands.load(order)),
 				pair(multi_calls.load(order), batched_calls.load(order))};
+		}
+
+		std::array<word, 4> detail20() const
+		{
+			constexpr auto order = std::memory_order_relaxed;
+			const auto pair = [](std::uint64_t a, std::uint64_t b)
+			{
+				return static_cast<word>((a > 65535 ? 65535 : a) | ((b > 65535 ? 65535 : b) << 16));
+			};
+			return {pair(color_regions.load(order) / 16, depth_regions.load(order) / 16),
+				pair(merged_regions.load(order) / 16, merged_calls.load(order)),
+				pair(merged_us.load(order) / 1000, multi_conversion_us.load(order) / 1000),
+				pair(remapped.load(order), protected_masks.load(order))};
 		}
 
 		void encode(word rows, bool partial, bool pitch_matches)

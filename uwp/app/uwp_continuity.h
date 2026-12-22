@@ -248,6 +248,7 @@ namespace uwp_continuity
 		us opened{}, until{};
 		bool probed{}, held{}, adaptive_single{}, repaying{}, thin_single{};
 		us extra_after{};
+		bool funded{};
 		// Whole-port holes can be waiting for the next index, even if
 		// the preceding run had supplied hundreds of blocks. Learn only
 		// from repeated long, completely fruitless polling waits. Never
@@ -281,18 +282,23 @@ namespace uwp_continuity
 		// it has had a bounded chance to finish. Never wait for a stream
 		// that needs a MIX event, a ready successor or a shallow queue.
 		bool check_single(us now, us queued, word active, word holes, word ahead, bool pressure_now,
-			bool pending, counters& stats, bool trained = false, us earned_until = 0, us tick = 0)
+			bool pending, counters& stats, bool trained = false, us earned_until = 0, us tick = 0, us funded_until = 0)
 		{
 			if (!active || (active & (active - 1)) || holes != active ||
 				pressure_now || (active & ahead)) return false;
 			if (queued < 65'000 || repaying)
 			{
-				// A normal hold crossing 65 ms must still end. Only a
-				// freshly observed gap can qualify for earned time.
-				if (!trained || pending || earned_until <= now || (probed && !repaying)) return false;
-				// Crossing either depth threshold during a hold ends it.
-				// The smaller budget is only for a fresh, funded probe.
-				if (queued < 40'000 || (queued < 47'000 && (!tick || (probed && !thin_single)))) return false;
+				// A live early-refill balance can finish an existing
+				// check across a 10 ms drain. Never restart the clock.
+				const bool low_depth = queued < 47'000;
+				if (pending || queued < 40'000 || (low_depth && !tick)) return false;
+				const bool ordinary = trained && earned_until > now && (!probed || repaying) &&
+					(!low_depth || !probed || thin_single);
+				if (!ordinary || funded)
+				{
+					if (funded_until <= now || (probed && !held)) return false;
+					earned_until = funded_until;
+				}
 				if (!probed)
 				{
 					thin_single = queued < 47'000;
@@ -300,7 +306,9 @@ namespace uwp_continuity
 					else if (tick && earned_until - now > tick) extra_after = now + tick;
 				}
 				repaying = true;
-				return check(now, queued, active, holes, ahead, false, false, stats, true, earned_until, true);
+				const bool wait = check(now, queued, active, holes, ahead, false, false, stats, true, earned_until, true);
+				if (wait && !ordinary) funded = true;
+				return wait;
 			}
 			// The ordinary 10 ms limit stays in force until a proven
 			// producer has resumed with four consecutive audible slots.
@@ -413,6 +421,12 @@ namespace uwp_continuity
 			if (held)
 			{
 				const auto elapsed = static_cast<word>(std::min<us>(now >= opened ? now - opened : 0, 1'000'000));
+				if (funded)
+				{
+					auto& detail = uwp_protected_park::audio_detail;
+					detail.funded_waits.fetch_add(1, std::memory_order_relaxed);
+					if (returned) detail.funded_returns.fetch_add(1, std::memory_order_relaxed);
+				}
 				if (thin_single || (extra_after && now > extra_after))
 				{
 					auto& detail = uwp_protected_park::audio_detail;
@@ -493,7 +507,7 @@ namespace uwp_continuity
 			if (masked) stats.add(lost_over_music);
 			first_active = first_missing = protect = watched = 0;
 			opened = until = extra_after = 0;
-			thin_single = false;
+			funded = thin_single = false;
 			probed = held = short_probe = whole_poll = shortened = adaptive_single = repaying = false;
 		}
 	};

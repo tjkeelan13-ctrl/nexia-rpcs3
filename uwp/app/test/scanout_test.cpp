@@ -294,10 +294,104 @@ static void test_temporary_views()
 	trace.typeless_us = trace.scaled_us = trace.direct_us = trace.native_us = UINT64_MAX;
 	trace.input_regions = trace.saved_commands = trace.multi_calls = trace.batched_calls = UINT32_MAX;
 	for (auto word : trace.detail19()) assert(word == UINT32_MAX);
+	trace.color_regions = 272;
+	trace.depth_regions = 31;
+	trace.merged_regions = 255;
+	trace.merged_calls = 9;
+	trace.merged_us = 6729;
+	trace.multi_conversion_us = 12229;
+	trace.remapped = 12;
+	trace.protected_masks = 1;
+	const auto conversion = trace.detail20();
+	assert(conversion[0] == (17u | 1u << 16) && conversion[1] == (15u | 9u << 16));
+	assert(conversion[2] == (6u | 12u << 16) && conversion[3] == (12u | 1u << 16));
+	trace.color_regions = trace.depth_regions = trace.merged_regions = trace.merged_calls = UINT32_MAX;
+	trace.merged_us = trace.multi_conversion_us = UINT64_MAX;
+	trace.remapped = trace.protected_masks = UINT32_MAX;
+	for (auto word : trace.detail20()) assert(word == UINT32_MAX);
 	trace.begin(false);
+	for (auto word : trace.detail20()) assert(!word);
 	for (auto word : trace.detail19()) assert(!word);
 	for (auto word : trace.detail18()) assert(!word);
 	assert(!trace.detail17()[0] && !trace.detail17()[1]);
+}
+
+static void test_converted_regions()
+{
+	using plan = uwp_rsx::color_conversion;
+	struct region
+	{
+		unsigned dst_x, dst_y, dst_w, dst_h, dst_z, level;
+	};
+	region r[plan::limit]{};
+	std::uint32_t offset{}, pitch{};
+	for (unsigned bytes : {4u, 12u, 64u, 128u, 252u, 256u, 260u, 512u})
+	for (unsigned height : {1u, 3u, 16u, 32u})
+	{
+		plan group;
+		for (unsigned i = 0; i < plan::limit; ++i)
+		{
+			r[i] = {0, 0, bytes / 4, height, i, 0};
+			const auto prior = group.bytes;
+			assert(group.append(r, i, bytes / 4, height, plan::limit, bytes, bytes, offset, pitch));
+			assert(offset >= prior && !(offset & 511u) && pitch >= bytes && !(pitch & 255u));
+			assert(group.bytes == offset + pitch * height && group.bytes <= plan::capacity);
+		}
+		assert(!group.append(r, plan::limit, 1, 1, 1, 4, 4, offset, pitch));
+	}
+
+	plan group;
+	r[0] = {0, 0, 8, 8, 0, 0};
+	r[1] = {7, 0, 8, 8, 0, 0};
+	const auto append = [&](unsigned index, unsigned src = 32, unsigned dst = 32)
+	{
+		return group.append(r, index, 16, 8, 2, src, dst, offset, pitch);
+	};
+	assert(append(0) && !append(1));
+	r[1].level = 1;
+	assert(append(1));
+	r[2] = {8, 0, 8, 8, 0, 0};
+	assert(!append(2, 32, 16) && !append(2, 14, 14) && !append(2, 65536, 65536));
+	r[2].dst_z = 2;
+	assert(!append(2));
+	r[2].dst_z = 0;
+	assert(append(2));
+	group.bytes = plan::capacity - 256;
+	assert(!append(0));
+
+	struct copy
+	{
+		unsigned bufferRowLength, bufferOffset;
+		struct { unsigned mipLevel, baseArrayLayer; } imageSubresource;
+		struct { int x, y, z; } imageOffset;
+		struct { unsigned width, height, depth; } imageExtent;
+	};
+	for (unsigned n = 2; n <= 64; ++n)
+	{
+		copy input[64]{}, output[64]{};
+		for (unsigned i = 0; i < n; ++i)
+		{
+			input[i] = {64, i * 8192, {}, {0, int(i * 32), 0}, {32, 32, 1}};
+			output[i] = {128, i * 8192, {}, {0, 0, int(i)}, {64, 32, 1}};
+		}
+		assert(plan::compact(input, n, 4, false) == 1 && input[0].imageExtent.height == 32 * n);
+		assert(plan::compact(output, n, 2, true) == 1 && output[0].imageExtent.depth == n);
+	}
+	copy gaps[] = {
+		{64, 0, {}, {}, {32, 1, 1}},
+		{64, 512, {}, {0, 1, 0}, {32, 1, 1}}, // Padding
+		{64, 768, {0, 1}, {0, 2, 0}, {32, 1, 1}}, // Another layer
+		{64, 1024, {1, 1}, {0, 3, 0}, {32, 1, 1}}, // Another level
+		{64, 1280, {1, 1}, {1, 4, 0}, {32, 1, 1}}}; // Shifted
+	assert(plan::compact(gaps, 5, 4, false) == 5);
+
+	using uwp_rsx::watch_mask;
+	assert(watch_mask(true, true, 2048, 2048, 1, 4u << 20));
+	assert(watch_mask(true, true, 512, 512, 9, 349524));
+	assert(!watch_mask(false, true, 128, 128, 8, 21845));
+	assert(!watch_mask(true, false, 128, 128, 8, 21845));
+	assert(!watch_mask(true, true, 128, 128, 8, 4095));
+	assert(!watch_mask(true, true, 2048, 2048, 8, (4u << 20) + 1));
 }
 
 static void test_color_snapshot()
@@ -354,6 +448,7 @@ static void test_color_snapshot()
 
 int main()
 {
+	test_converted_regions();
 	test_color_snapshot();
 	test_temporary_views();
 	test_atlas();
