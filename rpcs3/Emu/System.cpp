@@ -47,6 +47,7 @@
 #include "uwp/app/uwp_manual_save.h"
 #include "uwp/app/uwp_disc_install.h"
 #include "uwp/app/uwp_scanout.h"
+#include "uwp/app/uwp_spu_defaults.h"
 #endif
 
 #include "rpcs3_version.h"
@@ -1787,11 +1788,13 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			if (m_config_mode == cfg_mode::database_config || m_config_mode == cfg_mode::custom)
 			{
 #ifdef RPCS3_UWP
-				// Apply this title default before merging custom keys. An
-				// online-only custom file must not turn off the renderer fix.
-				// An explicit per-game setting always wins.
+				// Apply title defaults before merging custom keys so only
+				// explicit overrides replace them.
 				if (uwp_rsx::scanout_stats::tiled_default(m_title_id))
 					g_cfg.video.handle_tiled_memory.set(true);
+				// Mega can fail in CellSpursKernel loading the first fight.
+				if (uwp_spu::mk9_edition(m_title_id))
+					g_cfg.core.spu_block_size.set(spu_block_size_type::safe);
 #endif
 				if (!m_db_config)
 				{

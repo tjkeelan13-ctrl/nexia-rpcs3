@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_spu_defaults.h"
+#include "uwp_impact.h"
 #include "uwp_scanout.h"
 #include <atomic>
 #include <array>
@@ -22,6 +23,7 @@ namespace uwp_diagnostics
 	inline constexpr unsigned identify_game(std::string_view serial, std::string_view title)
 	{
 		if (uwp_spu::is_infamous(serial)) return 4;
+		if (const auto edition = uwp_spu::mk9_edition(serial)) return 4 + edition;
 		constexpr std::string_view first[] = {"BCUS98148", "BCUS98199", "BCUS98208", "NPUA80472",
 			"BCES00141", "BCES00611", "NPEA00241", "BCJS30018", "NPJA00052"};
 		constexpr std::string_view second[] = {"BCUS98245", "BCUS98372", "NPUA80662", "BCES00850",
@@ -111,6 +113,7 @@ namespace uwp_diagnostics
 	inline void enter_shell(shell_phase phase, instant now = millis())
 	{
 		shell_beat.beat((now << 3) | static_cast<unsigned>(phase));
+		uwp_impact::events.shell(static_cast<unsigned>(phase));
 	}
 
 	// A complete suspend and resume can fall between polls. The serial
@@ -204,6 +207,19 @@ namespace uwp_diagnostics
 	{
 		unsigned completed{}; // local only, excluded from the array on the wire
 	};
+	// Legacy inbox fields 59 and 523 accept only codes 0..4. During
+	// gameplay the join index is idle. Preserve it throughout shutdown.
+	inline void label_sites(site_sample& sites) noexcept
+	{
+		const unsigned game = game_code.load(std::memory_order_relaxed);
+		sites[32] = game <= 4 ? game : 0;
+		if (uwp_impact::tracked(game) && !(sites[16] >> 4) && !sites[17])
+		{
+			const auto v = uwp_impact::events.read();
+			sites[17] = (v & 3) == game - 4 ? v : (uwp_impact::tag | (game - 4));
+		}
+	}
+
 	inline site_sample last_sites(const site_sample& previous, std::uint32_t rsx_where = 0, instant stamp = millis()) noexcept
 	{
 		site_sample now{};
@@ -229,7 +245,7 @@ namespace uwp_diagnostics
 		now.completed = live_call.returned.load(std::memory_order_acquire);
 		now[25] = (now.completed - previous.completed) & 0x7fffffffu;
 		now[27] = previous[26];
-		now[32] = game_code.load(order);
+		label_sites(now);
 		const unsigned op = (now[0] >> 16) & 255u;
 		if (!(sequence & 1u) && sequence && sequence / 2u != now.completed && op >= 66 && op <= 73)
 		{
@@ -384,7 +400,7 @@ namespace uwp_diagnostics
 	struct rotated_logs { bool core{}, mesa{}, heap{}; };
 	void initialize(std::string local, std::string config, rotated_logs rotated, progress (*probe)());
 	void begin(unsigned game = 0);
-	void running(unsigned game = 0);
+	void running(unsigned game = 0, unsigned block = 0, unsigned decoder = 0);
 	void stop();
 	void signal_fatal(std::string_view channel, std::string_view message, std::string_view prefix = {});
 	bool paired();

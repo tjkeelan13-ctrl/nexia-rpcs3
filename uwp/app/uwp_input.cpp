@@ -6,6 +6,7 @@
 
 #include "stdafx.h"
 #include "uwp_input.h"
+#include "uwp_impact.h"
 #include "uwp_couch.h"
 #include "uwp_profiles.h"
 
@@ -572,7 +573,10 @@ DWORD WINAPI uwp_xinput_set_state(DWORD user_index, XINPUT_VIBRATION* vibration)
 	gamepad_vibration v{};
 	v.left_motor = vibration->wLeftMotorSpeed / 65535.0;
 	v.right_motor = vibration->wRightMotorSpeed / 65535.0;
-	return SUCCEEDED(pad->put_Vibration(v)) ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
+	const auto ticket = uwp_impact::events.request(user_index, vibration->wLeftMotorSpeed || vibration->wRightMotorSpeed);
+	const auto hr = pad->put_Vibration(v);
+	if (ticket) uwp_impact::events.returned(ticket, SUCCEEDED(hr));
+	return SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
 }
 
 DWORD WINAPI uwp_xinput_get_battery_information(DWORD user_index, BYTE, XINPUT_BATTERY_INFORMATION* info)

@@ -9,6 +9,8 @@
 #include "util/logs.hpp"
 
 #include <bcrypt.h>
+#include <memoryapi.h>
+#include <new>
 #include <curl/curl.h>
 #include <roapi.h>
 #include <chrono>
@@ -88,6 +90,35 @@ namespace uwp_diagnostics
 			if (WriteFile(handle, initial.data(), static_cast<DWORD>(initial.size()), &written, nullptr) && written == initial.size())
 				fatal_file.store(handle);
 			else CloseHandle(handle);
+		}
+		// The poller may itself go to sleep for several seconds before a
+		// dashboard exit. Keep a single 40-byte record for paired MK9
+		// launches. Mapped writes need no WriteFile/flush on game threads.
+		// The ordinary watchdog continues if mapping is unavailable.
+		uwp_impact::record* open_impact_locked()
+		{
+			const auto file = folder + "impact.bin";
+			std::wstring path(file.size() + 1, L'\0');
+			if (!MultiByteToWideChar(CP_UTF8, 0, file.c_str(), -1, path.data(), static_cast<int>(path.size()))) return nullptr;
+			const auto handle = CreateFile2(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+			if (handle == INVALID_HANDLE_VALUE) return nullptr;
+			constexpr auto bytes = sizeof(uwp_impact::record);
+			const auto mapping = CreateFileMappingFromApp(handle, nullptr, PAGE_READWRITE, bytes, nullptr);
+			CloseHandle(handle);
+			if (!mapping) return nullptr;
+			auto* view = MapViewOfFileFromApp(mapping, FILE_MAP_WRITE, 0, bytes);
+			CloseHandle(mapping);
+			if (!view) return nullptr;
+			auto* record = ::new (view) uwp_impact::record{};
+			std::memcpy(record->id, active_id.data(), sizeof(record->id));
+			return record;
+		}
+
+		bool close_impact_locked()
+		{
+			if (auto* view = uwp_impact::events.detach()) UnmapViewOfFile(view);
+			const auto file = folder + "impact.bin";
+			return !fs::is_file(file) || fs::remove_file(file) || !fs::is_file(file);
 		}
 		number newest_terminal{}; // queue_mutex
 
@@ -173,6 +204,7 @@ namespace uwp_diagnostics
 			trace_notice.clear();
 			log_notice.clear();
 			bool clean = clear_bookmark();
+			if (!close_impact_locked()) clean = false;
 			for (number i = 0; i < details; ++i)
 			{
 				const auto path = detail_slot(i);
@@ -595,6 +627,7 @@ namespace uwp_diagnostics
 			terminal_evidence evidence{};
 			std::optional<std::uint64_t> mesa_begin;
 			const auto driver_path = rotated.mesa ? local + "mesa.prev.log" : std::string{};
+			if (enabled) recover_impact(checkpoint, tail(folder + "impact.bin", sizeof(uwp_impact::record)));
 			recover_counters(config, rotated.core, checkpoint, evidence, mesa_begin, driver_path);
 			if (valid(checkpoint) && checkpoint.front() == '4')
 			{
@@ -612,7 +645,11 @@ namespace uwp_diagnostics
 				const auto bits = signal.bits | (evidence.bits & ((signal.bits & signature_mask) ? ~signature_mask : ~0u));
 				const bool incident_saved = committed || enqueue(with_faults(checkpoint, extra | bits,
 					read_native_fault(guard), evidence.spu_bits | signal.spu_bits));
-				if (incident_saved) disarm_fatal();
+				if (incident_saved)
+				{
+					disarm_fatal();
+					close_impact_locked();
+				}
 				bool gameplay_saved = true;
 				{
 					std::lock_guard lock(queue_mutex);
@@ -1110,6 +1147,7 @@ namespace uwp_diagnostics
 			}
 			std::lock_guard lock(queue_mutex);
 			fs::remove_file(folder + "active-gameplay.txt");
+			close_impact_locked();
 			if (!log_requests.empty()) seal_logs_locked();
 			paired_at_boot = enabled.load();
 			have_log_begin = paired_at_boot && !live_log.empty() && log_position(log_begin);
@@ -1129,7 +1167,7 @@ namespace uwp_diagnostics
 		}
 		// Drain any pending failure using its original label before
 		// publishing the selected title for the new launch.
-		game_code.store(game <= 4 ? game : 0, std::memory_order_relaxed);
+		game_code.store(game <= 6 ? game : 0, std::memory_order_relaxed);
 		uwp_spu::reset_startup_report();
 		uwp_quit_progress::clear();
 		shutdown_step = exit_step::running;
@@ -1173,11 +1211,18 @@ namespace uwp_diagnostics
 		}
 	}
 
-	void running(unsigned game)
+	void running(unsigned game, unsigned block, unsigned decoder)
 	{
 		if (!active) begin(game);
-		else if (game && game <= 4)
-			game_code.store(game, std::memory_order_relaxed);
+		std::lock_guard session_guard(session_mutex);
+		if (!active) return;
+		if (game && game <= 6) game_code.store(game, std::memory_order_relaxed);
+		const auto code = game_code.load(std::memory_order_relaxed);
+		if (!uwp_impact::tracked(code) || !started) return;
+		std::lock_guard lock(queue_mutex);
+		if (enabled && paired_at_boot && !uwp_impact::events.read() && hex_string(active_id, 32)
+			&& !(flags.load() & fatal) && !native_failure.load())
+			uwp_impact::events.begin(open_impact_locked(), code, block, decoder);
 	}
 
 	void stop()
@@ -1210,12 +1255,16 @@ namespace uwp_diagnostics
 			fs::remove_file(folder + "active.txt");
 			std::lock_guard lock(queue_mutex);
 			clear_bookmark();
+			close_impact_locked();
 			fs::remove_file(folder + "active-gameplay.txt");
 		}
 	}
 
 	void wake_fatal_monitor() noexcept
 	{
+		// Quit also wakes this event and must keep its normal checkpoints.
+		if ((flags.load(std::memory_order_relaxed) & fatal) || native_failure.load(std::memory_order_relaxed))
+			uwp_impact::events.freeze();
 		if (const auto signal = fatal_signal.load(std::memory_order_acquire)) SetEvent(signal);
 	}
 

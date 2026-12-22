@@ -7,6 +7,7 @@
 #include <charconv>
 #include <chrono>
 #include <deque>
+#include <cstring>
 #include <optional>
 
 namespace uwp_diagnostics
@@ -382,6 +383,15 @@ namespace uwp_diagnostics
 			from("cellAdec") ? 9 : from("LLVM") ? 10 :
 			from("VM") ? 11 : from("SYS") ? 12 : from("HLE") ? 13 :
 			channel.empty() && prefix.empty() ? 14 : 15;
+		// Keep shader creation reasons unambiguous even if raised on an
+		// SPU thread. For sources 1/2, 14 and 15 describe SPU faults.
+		if (source == 1 || source == 2)
+		{
+			if (reason == 14 || reason == 15) return (4u << 27) | (reason << 22);
+			if (reason == 31 && has("Compilation failed")) return (source << 27) | (14u << 22);
+			if (reason == 2 && (has("Unknown STOP code: 0x1730 (") || message.ends_with("Unknown STOP code: 0x1730")))
+				return (source << 27) | (15u << 22);
+		}
 		return (source << 27) | (reason << 22);
 	}
 
@@ -515,8 +525,8 @@ namespace uwp_diagnostics
 		site_sample fallback{};
 		if (!sites && kind >= event::stall && kind <= event::interrupted)
 		{
-			fallback[32] = game_code.load(std::memory_order_relaxed);
-			if (fallback[32]) sites = &fallback;
+			label_sites(fallback);
+			if (fallback[32] || fallback[17]) sites = &fallback;
 		}
 		// Only extend the final sample. Even a maximum-width history
 		// fits after dropping the oldest row, without losing the fault.
@@ -707,6 +717,33 @@ namespace uwp_diagnostics
 		}
 		return false;
 	}
+	// Recover only a complete, matching record. Preserve the older
+	// checkpoint if the OS did not persist this optional last update.
+	inline bool recover_impact(std::string& body, std::string_view bytes)
+	{
+		if (bytes.size() != sizeof(uwp_impact::record) || !valid(body) || body.front() != '4') return false;
+		uwp_impact::record r{};
+		std::memcpy(&r, bytes.data(), sizeof(r));
+		const auto v = uwp_impact::unpack(r, std::string_view(body).substr(2, 32));
+		if (!v) return false;
+		const auto start = body.find_last_of("|;") + 1;
+		const std::string_view last = std::string_view(body).substr(start);
+		if (std::count(last.begin(), last.end(), ',') != 65) return false;
+		auto index = start;
+		for (unsigned i = 0; i < 43; ++i) index = body.find(',', index) + 1;
+		const auto from = body.find(',', index) + 1;
+		const auto to = body.find(',', from);
+		number step{}, prior{};
+		std::from_chars(body.data() + index, body.data() + from - 1, step);
+		std::from_chars(body.data() + from, body.data() + to, prior);
+		if ((step >> 4) || !uwp_impact::tagged(prior) || ((prior ^ v) & 3)) return false;
+		auto updated = body;
+		updated.replace(from, to - from, std::to_string(v));
+		if (!valid(updated)) return false;
+		body.swap(updated);
+		return true;
+	}
+
 	// A receipt is only meaningful for an actual incident, not a gameplay
 	// summary or pairing probe. The displayed version comes from validated data.
 	inline std::string_view incident_version(std::string_view body)

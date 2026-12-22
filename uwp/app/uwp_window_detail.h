@@ -58,6 +58,7 @@ namespace uwp_window_detail
 
 	struct totals
 	{
+		word extended_game{}; // Captured at frame time, even when serialized after the next boot.
 		// A tagged optional extension in a window with no activity on
 		// physical ports 3-7. Never remove a real port or manual bin.
 		static constexpr word tag = 0x415600;
@@ -363,10 +364,13 @@ namespace uwp_window_detail
 			const auto audio18 = uwp_protected_park::audio_detail.recovery18(consume);
 			const auto slots = uwp_manual_save::slots18(consume);
 			auto reasons = uwp_error_classes::errors.detail18(consume);
-			// Preserve the same four-title classification in short inbox
-			// projections and the 365-column compatibility fallback.
+			// The short format has four bits for title codes, including the
+			// two MK9 releases. The legacy dedicated column remains 0..4.
 			if constexpr (std::tuple_size_v<Row> > 523)
-				if (row[523] <= 4) reasons[0] |= row[523] << 4;
+			{
+				const word game = extended_game ? extended_game : row[523];
+				if (game <= 6) reasons[0] |= game << 4;
+			}
 			const auto sound = uwp_protected_park::audio_detail.read(consume);
 			const word edges = uwp_protected_park::audio_detail.recovery14(consume);
 			const word recovery = uwp_protected_park::audio_detail.recovery15(consume);

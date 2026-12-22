@@ -9,6 +9,12 @@ using namespace uwp_spu;
 
 namespace
 {
+	static_assert(mk9_edition("BLUS30522") == 1 && mk9_edition("BLES01132") == 1);
+	static_assert(mk9_edition("NPUB30668") == 1 && mk9_edition("NPEB00847") == 1);
+	static_assert(mk9_edition("BLUS30902") == 2 && mk9_edition("BLES01508") == 2);
+	static_assert(!mk9_edition("BLUS30902X") && !mk9_edition("blus30902") && !mk9_edition(""));
+	static_assert(!mk9_edition("NPUB30902") && !mk9_edition("BCUS98119") && !mk9_edition("BCUS98362"));
+
 	static_assert(is_infamous("BCUS98119") && is_infamous("NPUA80480"));
 	static_assert(is_infamous("BCES00609") && is_infamous("NPEA00252"));
 	static_assert(is_infamous("BCAS20074") && is_infamous("BCJS30037") && is_infamous("BCKS10082"));

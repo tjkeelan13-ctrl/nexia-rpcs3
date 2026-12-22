@@ -4,6 +4,16 @@
 
 namespace uwp_spu
 {
+	// Full releases of the 2011 game only. Don't match demos, other
+	// Mortal Kombat games or arbitrary titles by their display names.
+	inline constexpr unsigned mk9_edition(std::string_view serial)
+	{
+		if (serial == "BLUS30522" || serial == "BLES01132" ||
+			serial == "NPUB30668" || serial == "NPEB00847") return 1;
+		if (serial == "BLUS30902" || serial == "BLES01508") return 2;
+		return 0;
+	}
+
 	inline constexpr bool is_infamous(std::string_view serial)
 	{
 		// Only full-game serials. The demo, sequel and Festival of Blood

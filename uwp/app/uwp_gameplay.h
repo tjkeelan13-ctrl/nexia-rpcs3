@@ -534,7 +534,9 @@ namespace uwp_gameplay
 		void add(wide us, wide fence, wide copy, const counters& prev, const counters& now)
 		{
 			// The monitor may serialize this window after the next boot.
-			data[523] = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
+			const auto game = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
+			data[523] = game <= 4 ? game : 0;
+			diagnostics.extended_game = uwp_impact::tracked(game) ? game : 0;
 			time += us;
 			audio.add(time, us, prev, now);
 			diagnostics.add(now);

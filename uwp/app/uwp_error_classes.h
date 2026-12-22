@@ -106,6 +106,26 @@ namespace uwp_error_classes
 			return name.empty() ? no_channel : unknown;
 		}
 
+		// Five bits in the MK9 incident word. Keep the existing window
+		// histograms stable while making a final "other" error actionable.
+		static constexpr word impact_family(std::string_view name, std::string_view text)
+		{
+			const auto group = category(name);
+			if (group != other) return group;
+			if (name.starts_with("cellPad") || name == "sys_io" || name == "XInput") return 24;
+			if (name.starts_with("LLVM") || name == "JIT") return 25;
+			if (name.starts_with("D3D") || name == "Vulkan") return 26;
+			if (name.starts_with("cellSnd") || name.starts_with("cellSurMixer") || name == "sys_audio") return 27;
+			const auto label = reason(other, name, text);
+			if (label == unsupported)
+			{
+				if (name.starts_with("cell")) return 28;
+				if (name.starts_with("sce")) return 29;
+				if (text.substr(0, 384).find("TODO") != text.npos) return 30;
+			}
+			return 16u + (label - no_channel);
+		}
+
 		std::array<word, 5> detail18(bool consume)
 		{
 			std::array<word, 5> data{};

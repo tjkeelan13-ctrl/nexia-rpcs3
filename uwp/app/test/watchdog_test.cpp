@@ -169,6 +169,74 @@ int main()
 	++playing.prepared;
 	assert(startup.tick(160, playing, false, false) == event::none);
 	assert(startup.current[3] == 0);
+	{
+		static_assert(identify_game("BLUS30522", "") == 5);
+		static_assert(identify_game("BLES01508", "") == 6);
+		static_assert(!identify_game("BLUS30522X", "Mortal Kombat"));
+		using namespace uwp_impact;
+		game_code = 6;
+		auto boot = encode(event::interrupted, id, "1.4.0.21", 2048, 0, startup);
+		assert(valid(boot));
+		record marker{};
+		std::memcpy(marker.id, id.data(), 32);
+		const auto bytes = [&] { return std::string_view(reinterpret_cast<const char*>(&marker), sizeof(marker)); };
+		events.begin(&marker, 6, 1, 1);
+		assert((events.read() & 63) == (2 | 4 | 16));
+		assert(!events.request(0, false) && !events.request(32, true));
+		const auto ticket = events.request(0, true);
+		assert(ticket && !events.request(1, false));
+		assert(((events.read() >> 6) & 7) == unsigned(motor::starting));
+		events.returned(ticket, true);
+		assert(((events.read() >> 6) & 7) == unsigned(motor::applied));
+		events.shell(unsigned(shell_phase::copy));
+		assert(((events.read() >> 24) & 7) == unsigned(shell_phase::copy));
+		events.error(13);
+		events.frame(ticket, true, false, true);
+		assert(uwp_impact::unpack(marker, id) == events.read());
+		const auto v = events.read();
+		assert(((v >> 9) & 15) == 1 && ((v >> 13) & 31) == 14 && ((v >> 18) & 7) == 1 && ((v >> 21) & 7) == 5);
+		auto restored = boot;
+		assert(recover_impact(restored, bytes()) && valid(restored) && restored != boot);
+		assert(restored == encode(event::interrupted, id, "1.4.0.21", 2048, 0, startup));
+		assert(!recover_impact(boot, bytes().substr(1)));
+		marker.value ^= 1;
+		assert(!recover_impact(boot, bytes()));
+		marker.value ^= 1;
+		marker.id[0] ^= 1;
+		assert(!recover_impact(boot, bytes()));
+		marker.id[0] ^= 1;
+		site_sample quit{};
+		quit[16] = unsigned(exit_step::joining) << 4;
+		quit[17] = 17;
+		label_sites(quit);
+		assert(quit[17] == 17 && !quit[32]);
+		auto exit = encode(event::interrupted, id, "1.4.0.21", 0, 0, startup, &quit);
+		assert(!recover_impact(exit, bytes()));
+		auto stopping = events.request(0, false);
+		assert(stopping && !events.request(1, false));
+		events.returned(stopping, false);
+		for (int i = 0; i < 20; ++i) events.frame(ticket, false, true, false);
+		assert(((events.read() >> 6) & 7) == unsigned(motor::stop_failed));
+		assert(((events.read() >> 9) & 15) == 15 && ((events.read() >> 18) & 7) == 7);
+		const auto before_fault = events.read();
+		events.freeze();
+		events.shell(unsigned(shell_phase::idle));
+		events.error(2);
+		assert(!events.request(0, true) && events.read() == before_fault);
+		assert(events.detach() == &marker && !events.active() && !events.read());
+		game_code = 5;
+		events.begin(nullptr, 5, 2, 2); // map unavailable
+		auto different = encode(event::interrupted, id, "1.4.0.21", 0, 0, startup);
+		assert(!recover_impact(different, bytes()));
+		assert(events.request(1, true) != ticket);
+		events.returned(ticket, true); // old call cannot complete in a new session
+		assert(((events.read() >> 6) & 7) == unsigned(motor::starting));
+		events.returned(events.active(), false);
+		assert(((events.read() >> 6) & 7) == unsigned(motor::rejected));
+		events.detach();
+		game_code = 0;
+		assert(!events.request(1, true));
+	}
 	const auto v25 = encode(event::interrupted, id, "0.1.35.25", 2048, 0, startup);
 	const auto old = "4|" + id + "|0.1.35.24|0|0|75,541,0,61,0,0,0,2345,5120,0,104,0,0,19,19,0,0,0,0";
 	assert(valid(old) && valid(v25));
@@ -530,6 +598,13 @@ int main()
 
 	// One terminal incident for a .94 SPURS failure, with the launch ID
 	// shared by boot, gameplay and log counters. Ignore near matches.
+	assert(fatal_signature("SPU", "Compilation failed.", "MwyCellSpursKernel") == ((1u << 27) | (14u << 22)));
+	assert(fatal_signature("SPU", "Unknown STOP code: 0x1730 (op=...)") == ((2u << 27) | (15u << 22)));
+	assert(fatal_signature("SPU", "Unknown STOP code: 0x17301 (op=...)") == ((2u << 27) | (2u << 22)));
+	assert(fatal_signature("PPU", "Compilation failed") == ((3u << 27) | (31u << 22)));
+	assert(fatal_signature("SPU", "vkCreateShaderModule") == ((4u << 27) | (14u << 22)));
+	assert((recover_first_fatal("·F {SPU MwyCellSpursKernel} Compilation failed.\n").bits & signature_mask)
+		== ((1u << 27) | (14u << 22)));
 	constexpr auto stop_message = "Thread terminated due to fatal error: Unknown STOP code: 0x0 (op=0x0, Out_MBox=empty)";
 	constexpr auto prefix = "{SPU[0x12345678] Thread (CellSpursKernel0) [0x3f9b0]}";
 	assert(spu_failure_context("Unknown STOP code: 0x01 (op=0x0,") == 0);

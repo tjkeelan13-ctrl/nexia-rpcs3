@@ -824,6 +824,13 @@ int main()
 		namespace ch = uwp_error_classes;
 		static_assert(ch::category("sys_rsx") == ch::graphics && ch::category("sceNpTrophy") == ch::trophy);
 		static_assert(ch::category("unknown") == ch::other);
+		static_assert(ch::counts::impact_family("SPU", "test") == ch::spu);
+		static_assert(ch::counts::impact_family("cellPad", "unsupported") == 24);
+		static_assert(ch::counts::impact_family("LLVM", "unsupported") == 25);
+		static_assert(ch::counts::impact_family("cellExample", "Unimplemented") == 28);
+		static_assert(ch::counts::impact_family("unknown", "TODO") == 30);
+		static_assert(ch::counts::impact_family("unknown", "unsupported") == 21);
+		static_assert(ch::counts::impact_family("", "") == 16);
 		ch::errors.record("RSX");
 		ch::errors.record("cellFs");
 		ch::errors.record("sys_fs");
@@ -1549,6 +1556,19 @@ int main()
 		for (int i = 0; i < 160; ++i) c.frame(33'333, 0, 0, x, 720);
 		auto next = c.checkpoint();
 		assert(next && (*next)[256] == 54 && !(*next)[259] && !(*next)[265] && !(*next)[283] && !(*next)[523]);
+	}
+	for (const unsigned code : {5u, 6u})
+	{
+		uwp_gameplay::window game{};
+		uwp_diagnostics::game_code = code;
+		game.add(33'333, 0, 0, {}, {});
+		uwp_diagnostics::game_code = 4; // delayed serialization after a game switch
+		auto r = game.summarize(4);
+		r[26] = 720;
+		game.automatic(r);
+		assert(!r[523] && (r[220] & uwp_window_detail::totals::detail18) && ((r[127] >> 4) & 15) == code);
+		assert(uwp_diagnostics::valid(uwp_diagnostics::encode_gameplay(std::string(32, 'a'), "1.4.0.21", r)));
+		uwp_diagnostics::game_code = 0;
 	}
 	static_assert(uwp_output::choose(true, false).height == 720);
 	static_assert(!uwp_output::choose(true, true).direct && !uwp_output::choose(false, false).direct);

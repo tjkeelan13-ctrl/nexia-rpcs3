@@ -960,7 +960,11 @@ namespace
 				++g_trace_generation;
 			}
 			g_state = shell_state::running;
-			uwp_diagnostics::running(uwp_diagnostics::identify_game(Emu.GetTitleID(), Emu.GetTitle()));
+			const auto block = g_cfg.core.spu_block_size.get();
+			const auto decoder = g_cfg.core.spu_decoder.get();
+			uwp_diagnostics::running(uwp_diagnostics::identify_game(Emu.GetTitleID(), Emu.GetTitle()),
+				block == spu_block_size_type::safe ? 1u : block == spu_block_size_type::mega ? 2u : 3u,
+				decoder == spu_decoder_type::llvm ? 1u : decoder == spu_decoder_type::asmjit ? 2u : 3u);
 			uwp_frontend::on_emulation_started();
 		};
 		g_emu_callbacks.on_pause = []()
@@ -1230,7 +1234,11 @@ namespace
 				void log(u64, const logs::message& msg, std::string_view prefix, std::string_view text) override
 				{
 					if (logs::level{msg} == logs::level::error && uwp_diagnostics::paired())
-						uwp_error_classes::errors.record(msg->name ? msg->name : "", text);
+					{
+						const auto channel = msg->name ? msg->name : "";
+						uwp_error_classes::errors.record(channel, text);
+						if (uwp_impact::events.active()) uwp_impact::events.error(uwp_error_classes::counts::impact_family(channel, text));
+					}
 					if (logs::level{msg} == logs::level::fatal && !(msg->name && std::string_view{msg->name} == "PAT"))
 					{
 						uwp_diagnostics::signal_fatal(msg->name ? msg->name : "", text, prefix);
@@ -3134,6 +3142,12 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 			if (uwp_diagnostics::paired())
 				uwp_gameplay::reports.frame(last && now > last ? now - last : 0, fence_us, now - start, counts, height);
 		}
+	}
+	if (const auto ticket = uwp_impact::events.active())
+	{
+		constexpr auto order = std::memory_order_relaxed;
+		uwp_impact::events.frame(ticket, uwp_spu::live_pending.load(order) != 0,
+			uwp_spu::live_active.load(order) != 0, uwp_work::busy.load(order) != 0);
 	}
 	uwp_diagnostics::frame_beat.beat();
 	++uwp_diagnostics::frames;

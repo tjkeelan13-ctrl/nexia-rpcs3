@@ -15,6 +15,7 @@
 #include "uwp_certificate.h"
 #include "uwp_xmb.h"
 #include "uwp_spu_cache.h"
+#include "uwp_spu_defaults.h"
 #include "uwp_couch.h"
 #include "uwp_input.h"
 #include "uwp_profile_store.h"
@@ -5655,6 +5656,8 @@ namespace uwp_frontend
 			gs.cfg->from_string(g_cfg.to_string());
 			if (uwp_rsx::scanout_stats::tiled_default(gs.title_id))
 				gs.cfg->video.handle_tiled_memory.set(true);
+			if (uwp_spu::mk9_edition(gs.title_id))
+				gs.cfg->core.spu_block_size.set(spu_block_size_type::safe);
 			if (from_file && !gs.own_file && fs::is_file(gs.path)) gs.online_editable = false;
 			if (gs.own.size() && !gs.cfg->from_string(yaml_text(gs.own)))
 			{
@@ -6116,11 +6119,15 @@ namespace uwp_frontend
 
 		const std::vector<std::string> names = node_path(item.node);
 		const std::string value = item.node->to_string();
-		// Only what differs from config.yml (g_cfg out of a game) is the game's own.
+		// Compare against the effective default. An explicit Mega for
+		// MK9 must survive even when the global setting is also Mega.
 		const cfg::_base* global = find_node(&g_cfg, names);
-		const bool title_default = uwp_rsx::scanout_stats::tiled_default(gs.title_id) &&
-			item.node == &gs.cfg->video.handle_tiled_memory;
-		if (title_default ? value == "true" : global && global->to_string() == value)
+		bool inherit = global && global->to_string() == value;
+		if (item.node == &gs.cfg->video.handle_tiled_memory && uwp_rsx::scanout_stats::tiled_default(gs.title_id))
+			inherit = value == "true";
+		else if (item.node == &gs.cfg->core.spu_block_size && uwp_spu::mk9_edition(gs.title_id))
+			inherit = gs.cfg->core.spu_block_size.get() == spu_block_size_type::safe;
+		if (inherit)
 			yaml_remove(gs.own, names, 0);
 		else
 			yaml_set(gs.own, names, 0, value);
