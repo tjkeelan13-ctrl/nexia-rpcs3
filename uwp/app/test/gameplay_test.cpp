@@ -269,6 +269,34 @@ int main()
 		assert(sent[133] == (1024u | (1664u << 16)) && sent[137] == 23);
 		assert(!totals::any(uwp_protected_park::audio_detail.recovery19(false)));
 	}
+	for (unsigned game : {1u, 2u, 3u, 4u})
+	{
+		using namespace uwp_pad_activity;
+		uwp_window_detail::totals t{};
+		uwp_gameplay::row snap{}, sent{};
+		snap[523] = sent[523] = game;
+		count(picker::numbered);
+		count(picker::manual);
+		count(picker::numbered);
+		count(picker::fallback);
+		mark(second);
+		mark(no_id);
+		t.write(snap, {}, {});
+		t.write(sent, {}, {}, true);
+		assert(sent == snap && !selection(false));
+		if (game < 4)
+		{
+			assert(sent[220] & uwp_window_detail::totals::detail19);
+			assert(sent[111] == 0xa5121012u);
+		}
+		else assert(!sent[111]);
+		count(picker::manual);
+		uwp_protected_park::audio_detail.lead_limits = 7;
+		sent = {};
+		sent[523] = game;
+		t.write(sent, {}, {}, true);
+		assert(sent[111] == 7 && !selection(false));
+	}
 	{
 		using totals = uwp_window_detail::totals;
 		using uwp_gameplay::row;

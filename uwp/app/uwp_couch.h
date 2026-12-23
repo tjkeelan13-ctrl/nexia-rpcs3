@@ -48,6 +48,9 @@ namespace uwp_couch
 		using key = std::wstring;
 		std::array<key, ports> ids{};
 		std::array<std::uint64_t, ports> hold_until{};
+		// A wireless power cycle can replace the app-local ID. Restore
+		// the PS3 port only for an unambiguous one-out, one-in change.
+		std::array<bool, ports> vacant{};
 		bool playing{}, lbp{}, watch_input{};
 
 		template<class Slots>
@@ -57,6 +60,7 @@ namespace uwp_couch
 			lbp = active && game >= 1 && game <= 3;
 			watch_input = active && game == 4;
 			hold_until = {};
+			vacant = {};
 			for (unsigned i = 0; i < ports; ++i)
 				if (!slots[i]) ids[i].clear();
 		}
@@ -88,7 +92,7 @@ namespace uwp_couch
 			return now < hold_until[port];
 		}
 
-		struct placement { unsigned port = ports; bool returning{}, replacement{}; };
+		struct placement { unsigned port = ports; bool returning{}, replacement{}, by_slot{}; };
 		template<class Slots, std::size_t N>
 		std::array<placement, N> place(const Slots& slots, const std::array<bool, N>& fresh,
 			const std::array<key, N>& incoming, std::uint64_t now)
@@ -121,12 +125,28 @@ namespace uwp_couch
 					if (!unique[i]) { ids[p].clear(); continue; }
 					out[i] = {p, true};
 					used[p] = true;
+					vacant[p] = false;
 					break;
+				}
+			}
+			if (lbp && used[0])
+			{
+				unsigned holes = 0, arrivals = 0, slot = 0, pad = 0;
+				for (unsigned p = 1; p < ports; ++p)
+					if (!used[p] && vacant[p]) { ++holes; slot = p; }
+				for (unsigned i = 0; i < N; ++i)
+					if (fresh[i] && !out[i].returning) { ++arrivals; pad = i; }
+				if (holes == 1 && arrivals == 1 && (incoming[pad].empty() || unique[pad]))
+				{
+					out[pad] = {slot, false, !ids[slot].empty(), true};
+					ids[slot] = incoming[pad];
+					used[slot] = true;
+					vacant[slot] = false;
 				}
 			}
 			for (unsigned i = 0; i < N; ++i)
 			{
-				if (!fresh[i] || out[i].returning) continue;
+				if (!fresh[i] || out[i].port < ports) continue;
 				// Exact matches already own their slots. A changed or lost
 				// ID must not divert a replacement P1 to an unused P2.
 				// Keep the remaining guest reservations when possible.
@@ -139,6 +159,7 @@ namespace uwp_couch
 				}
 				if (free == ports) continue;
 				used[free] = true;
+				vacant[free] = false;
 				out[i].replacement = !ids[free].empty();
 				ids[free] = unique[i] ? incoming[i] : key{};
 				out[i].port = free;
@@ -257,6 +278,7 @@ namespace uwp_couch
 	}
 
 	pads read();
+	unsigned mapped_controller(unsigned number);
 	bool swap_controllers(unsigned a, unsigned b);
 	unsigned enable_missing();
 }

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "uwp_couch.h"
+#include "uwp_lbp_prompt.h"
+#include "uwp_pad_activity.h"
 
 #include <algorithm>
 #include <array>
@@ -21,6 +23,14 @@ namespace uwp_profiles
 	constexpr unsigned max_binding_bytes = 3 + 8 * uwp_couch::ports;
 	constexpr id limit = 16; // CELL_USERINFO_USER_MAX
 	constexpr id max_id = 99'999'999;
+
+	inline constexpr unsigned pad_number(std::string_view name)
+	{
+		constexpr std::string_view prefix = "XInput Pad #";
+		if (name.size() != prefix.size() + 1 || !name.starts_with(prefix) ||
+			name.back() < '1' || name.back() > '0' + static_cast<int>(uwp_couch::ports)) return uwp_couch::ports + 1;
+		return static_cast<unsigned>(name.back() - '0');
+	}
 
 	inline std::string folder(id user)
 	{
@@ -137,6 +147,7 @@ namespace uwp_profiles
 		id selected{};
 		unsigned generation{};
 		std::wstring device{};
+		bool by_slot{};
 		// Games can rely on the configured guest without ever opening a
 		// native list. An explicit cancellation suppresses that fallback.
 		id linked(id configured) const { return selected == UINT32_MAX ? 0 : selected ? selected : configured; }
@@ -149,6 +160,14 @@ namespace uwp_profiles
 	// A configured guest is just a suggestion until the picker succeeds.
 	inline bool lbp_session{};
 	inline std::map<std::wstring, id> confirmed;
+	// No disk persistence. Use this fallback only for an explicitly
+	// numbered picker after a single guest left and one pad returned.
+	inline bindings session_slots{};
+	inline void forget_slot(unsigned index)
+	{
+		std::lock_guard lock(join_mutex);
+		if (index < session_slots.size()) session_slots[index] = 0;
+	}
 	inline std::atomic<id> last_write{}, writes{}, last_read{}, reads{}, last_selected{}, selections{};
 
 	// These are observations of real PS3 calls, not ownership overrides.
@@ -198,10 +217,11 @@ namespace uwp_profiles
 		std::lock_guard lock(join_mutex);
 		lbp_session = lbp;
 		confirmed.clear();
+		session_slots = {};
 		for (auto& join : joins) join.reset();
 	}
 	inline void connected(unsigned index, bool same, std::uint64_t now, bool replacement = false,
-		const std::wstring& device = {})
+		const std::wstring& device = {}, bool by_slot = false)
 	{
 		std::lock_guard lock(join_mutex);
 		if (index >= joins.size()) return;
@@ -211,9 +231,21 @@ namespace uwp_profiles
 			join.reset();
 			if (!index) return;
 			join.device = device;
-			if (const auto it = confirmed.find(device); it != confirmed.end()) join.selected = it->second;
+			if (const auto it = confirmed.find(device); it != confirmed.end())
+			{
+				join.selected = it->second;
+				for (auto& user : session_slots)
+					if (user == join.selected) user = 0;
+				session_slots[index] = join.selected;
+			}
+			else if (by_slot)
+			{
+				join.by_slot = true;
+				if (replacement && !device.empty()) uwp_pad_activity::mark(uwp_pad_activity::rotated);
+			}
+			else session_slots[index] = 0;
 			// Also track the very first connection, even without a stored
-			// slot or Start press. The PS3 dialog has no controller index.
+			// slot or Start press. Some localized prompts omit the number.
 			join.returned = now + 1;
 			return;
 		}
@@ -228,9 +260,13 @@ namespace uwp_profiles
 	{
 		std::lock_guard lock(join_mutex);
 		if (!lbp_session || device.empty()) return;
-		confirmed.erase(device);
-		for (auto& join : joins)
-			if (join.device == device) join.reset();
+		if (const auto it = confirmed.find(device); it != confirmed.end())
+		{
+			for (auto& user : session_slots) if (user == it->second) user = 0;
+			confirmed.erase(it);
+		}
+		for (unsigned p = 0; p < joins.size(); ++p)
+			if (joins[p].device == device) { joins[p].reset(); session_slots[p] = 0; }
 	}
 	inline bool signed_in(unsigned index)
 	{
@@ -304,11 +340,11 @@ namespace uwp_profiles
 	{
 		id focus{};
 		unsigned port = uwp_couch::ports, generation{};
-		bool automatic{};
+		bool automatic{}, lbp{}, fallback{};
 	};
 
 	template <typename List>
-	choice choose(id requested, const List& allowed, std::uint64_t now)
+	choice choose(id requested, const List& allowed, std::uint64_t now, unsigned number = 0)
 	{
 		std::lock_guard lock(join_mutex);
 		const auto fresh = [now](std::uint64_t stamp)
@@ -318,9 +354,10 @@ namespace uwp_profiles
 		choice result{requested};
 		if (lbp_session)
 		{
-			// A single Start is stronger evidence than attachment order.
-			// Allow a picker that opens during a slow level transition.
-			// A later Start is a new join even if the pad stayed powered.
+			result.lbp = true;
+			// Use LBP's own controller number even when P1 pressed Start,
+			// another guest also joined, or the attach event was consumed.
+			// Other languages can still use one Start or one arrival.
 			unsigned starts = 0, attached = 0, starter = 0, arrival = 0;
 			for (unsigned p = 0; p < joins.size(); ++p)
 			{
@@ -328,20 +365,30 @@ namespace uwp_profiles
 				if (fresh(std::exchange(join.pressed, 0))) { ++starts; starter = p; }
 				if (join.returned && join.returned - 1 <= now) { ++attached; arrival = p; }
 			}
-			const unsigned port = starts ? starter : arrival;
-			if ((starts ? starts : attached) != 1 || !port)
+			const unsigned port = number ? number - 1 : starts ? starter : arrival;
+			if (number) uwp_pad_activity::count(uwp_pad_activity::picker::numbered);
+			else uwp_pad_activity::mark(uwp_pad_activity::unnumbered);
+			if (!port || port >= joins.size() || (!number && (starts ? starts : attached) != 1))
 			{
-				for (auto& join : joins) join.returned = 0;
+				uwp_pad_activity::mark(uwp_pad_activity::uncertain);
+				if (!number) for (auto& join : joins) join.returned = 0;
 				return result;
 			}
 			auto& join = joins[port];
+			if (port == 1) uwp_pad_activity::mark(uwp_pad_activity::second);
+			if (join.device.empty()) uwp_pad_activity::mark(uwp_pad_activity::no_id);
 			join.returned = 0;
 			result.port = port;
 			result.generation = ++join.generation;
-			const id user = join.selected ? join.selected : guests[port].load();
+			result.fallback = number && !join.selected && join.by_slot && session_slots[port];
+			const id remembered = result.fallback ? session_slots[port] : join.selected;
+			const id user = remembered ? remembered : guests[port].load();
 			if (!user || user == active || std::find(allowed.begin(), allowed.end(), user) == allowed.end())
+			{
+				if (remembered) uwp_pad_activity::mark(uwp_pad_activity::unavailable);
 				return result;
-			if (join.selected)
+			}
+			if (remembered)
 			{
 				// Focus is a default cursor. Only an offered, previously
 				// confirmed guest can take precedence over that default.
@@ -382,12 +429,17 @@ namespace uwp_profiles
 		std::lock_guard lock(join_mutex);
 		if (!token.port || token.port >= joins.size()) return false;
 		auto& join = joins[token.port];
-		if (join.generation != token.generation) return false;
+		if (join.generation != token.generation)
+		{
+			if (lbp_session) uwp_pad_activity::mark(uwp_pad_activity::stale);
+			return false;
+		}
 		++join.generation;
 		if (lbp_session)
 		{
 			if (!user || user > max_id || user == active) return false;
-			if (token.automatic) return user == token.focus && user == join.selected;
+			if (token.automatic && (user != token.focus ||
+				user != (token.fallback ? session_slots[token.port] : join.selected))) return false;
 			// A manual reassignment takes priority over a disconnected
 			// guest. Do not let two controllers reclaim the same user.
 			for (auto& other : joins)
@@ -396,9 +448,14 @@ namespace uwp_profiles
 				other.selected = 0;
 				++other.generation;
 			}
+			for (auto& stored : session_slots) if (stored == user) stored = 0;
+			session_slots[token.port] = user;
 			std::erase_if(confirmed, [user](const auto& item) { return item.second == user; });
 			join.selected = user;
+			join.by_slot = false;
 			if (!join.device.empty()) confirmed[join.device] = user;
+			using uwp_pad_activity::picker;
+			uwp_pad_activity::count(!token.automatic ? picker::manual : token.fallback ? picker::fallback : picker::matched);
 			return true;
 		}
 		join.selected = user && user <= max_id && user != active ? user : UINT32_MAX;

@@ -41,6 +41,7 @@ namespace uwp_window_detail
 		uwp_work::publication.read(true);
 		uwp_work::mk9_claims.snapshot(true);
 		uwp_pad_activity::snapshot(true);
+		uwp_pad_activity::selection(true);
 		uwp_protected_park::stats.read(true);
 		uwp_protected_park::audio_detail.read(true);
 		uwp_protected_park::audio_detail.recovery14(true);
@@ -410,6 +411,7 @@ namespace uwp_window_detail
 			const auto pipeline = uwp_work::publication.read(consume);
 			const auto claims = uwp_work::mk9_claims.snapshot(consume);
 			const auto pads = uwp_pad_activity::snapshot(consume);
+			const auto picker = uwp_pad_activity::selection(consume);
 			const auto audio19 = uwp_protected_park::audio_detail.recovery19(consume);
 			const auto audio18 = uwp_protected_park::audio_detail.recovery18(consume);
 			const auto slots = uwp_manual_save::slots18(consume);
@@ -524,7 +526,11 @@ namespace uwp_window_detail
 				const auto fields19 = mk9 ? claims : (type == 3 && ((reasons[0] >> 4) & 15) == 4) ? pads : first;
 				const auto path19 = type == 2 ? trace.detail19() :
 					quartet{fields19[0], fields19[1], launch.read_ms.load(), launch.link_ms.load()};
-				pack19(row, {audio19[0], audio19[1], draw19[0], draw19[1],
+				// Column 111 normally holds inFamous-only mixer information.
+				// Retain it if populated, even if titles transition mid-window.
+				const auto title = (reasons[0] >> 4) & 15;
+				const word picker_or_audio = title >= 1 && title <= 3 && !audio19[1] ? picker : audio19[1];
+				pack19(row, {audio19[0], picker_or_audio, draw19[0], draw19[1],
 					path19[0], path19[1], path19[2], path19[3],
 					startup[0], startup[1], startup[2], startup[3], startup[4], startup[5]});
 				const auto path20 = type == 2 ? trace.detail20() :

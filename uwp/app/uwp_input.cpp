@@ -204,7 +204,8 @@ namespace
 			return key;
 		}
 
-		// Matches the controller list to the slots, at most every 250 ms. Caller holds the mutex.
+		// Check for short detachments more frequently in LBP sessions.
+		// Caller holds the mutex. Do not infer disconnects from a failed enumeration.
 		void refresh()
 		{
 			if (!init_done)
@@ -228,7 +229,7 @@ namespace
 				return;
 
 			const u64 now = GetTickCount64();
-			if (last_refresh && now - last_refresh < 250)
+			if (last_refresh && now - last_refresh < (links.lbp ? 80u : 250u))
 				return;
 			last_refresh = now;
 
@@ -275,6 +276,7 @@ namespace
 					uwp_input_log.notice("Controller %u disconnected", s + 1);
 					slots[s]->Release();
 					slots[s] = nullptr;
+					if (links.lbp && s) links.vacant[s] = true;
 					++packet[s];
 					gate.require_release(s);
 					if (!links.lbp && uwp_profiles::signed_in(s)) links.hold(s, now);
@@ -304,7 +306,7 @@ namespace
 				const auto plan = links.place(slots, fresh, keys, now);
 				for (UINT32 i = 0; i < n; ++i)
 				{
-					const auto [s, returning, replacement] = plan[i];
+					const auto [s, returning, replacement, by_slot] = plan[i];
 					if (s >= slots.size()) continue;
 					slots[s] = std::exchange(current[i], nullptr);
 					last_timestamp[s] = 0;
@@ -314,7 +316,7 @@ namespace
 					links.hold_until[s] = 0;
 					if (links.lbp && links.ids[s].empty() && !keys[i].empty())
 						uwp_profiles::ambiguous_device(keys[i]);
-					uwp_profiles::connected(s, returning, uwp_profiles::now_ms(), replacement, links.ids[s]);
+					uwp_profiles::connected(s, returning, uwp_profiles::now_ms(), replacement, links.ids[s], by_slot);
 					uwp_input_log.notice("Controller %u connected, same session match %u", s + 1, unsigned(returning));
 				}
 			}
@@ -747,6 +749,16 @@ uwp_couch::pads uwp_couch::read()
 	return result;
 }
 
+unsigned uwp_couch::mapped_controller(unsigned number)
+{
+	// LBP numbers PS3 ports from one. Resolve a custom XInput layout
+	// before using that number to look up the actual gamepad.
+	if (number < 2 || number > ports) return number;
+	const auto& player = *g_cfg_input.player[number - 1];
+	if (player.handler != pad_handler::xinput) return ports + 1;
+	return uwp_profiles::pad_number(player.device.to_string());
+}
+
 bool uwp_couch::swap_controllers(unsigned a, unsigned b)
 {
 	auto& state = get_gamepads();
@@ -756,10 +768,13 @@ bool uwp_couch::swap_controllers(unsigned a, unsigned b)
 	std::swap(state.links.ids[a], state.links.ids[b]);
 	if (!state.slots[b]) state.links.ids[b].clear();
 	state.links.hold_until[a] = state.links.hold_until[b] = 0;
+	state.links.vacant[a] = state.links.vacant[b] = false;
 	// Require a neutral reading before either swapped pad sends input.
 	state.gate.require_release(a);
 	state.gate.require_release(b);
 	state.join_down[a] = state.join_down[b] = false;
+	uwp_profiles::forget_slot(a);
+	uwp_profiles::forget_slot(b);
 	uwp_profiles::connected(a, false, 0, false, state.links.ids[a]);
 	uwp_profiles::connected(b, false, 0, false, state.links.ids[b]);
 	uwp_profiles::clear_joins();

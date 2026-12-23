@@ -390,6 +390,38 @@ static void test_returning_controllers()
 	assert(active == 1 && !writes && !reads && !selections);
 }
 
+static void test_lbp_prompts()
+{
+	using uwp_profiles::lbp_controller_number;
+	static_assert(lbp_controller_number("Select profile for wireless controller 2") == 2);
+	static_assert(lbp_controller_number("  Please SELECT a Profile for the\nWIRELESS Controller ( 4 ).  ") == 4);
+	static_assert(lbp_controller_number("Wireless Controller 2.") == 2);
+	static_assert(lbp_controller_number("Wireless Controller: #5") == 5);
+	static_assert(lbp_controller_number("Choose a user profile for controller [1]") == 1);
+	static_assert(lbp_controller_number("Select an USER for Wireless Controller(TM) 1") == 0);
+	static_assert(lbp_controller_number("Select an USER for Wireless Controller\xe2\x84\xa2\xc2\xa0" "6") == 6);
+	static_assert(lbp_controller_number("Wireless Controller\xc2\xae No. 3") == 3);
+	static_assert(lbp_controller_number("Wireless\xe2\x80\xaf" "Controller#2") == 2);
+	for (const auto* text : {"", "Profile 2", "Choose profile 3 for controller 2", "User 5",
+		"Wireless Controller 2 or 3", "Wireless Controller 2 / Wireless Controller 1",
+		"Select a profile for wireless controller 0", "Wireless Controller 7", "Wireless Controller 22",
+		"Wireless Controller 01", "Wireless Controller -2", "Wireless Controller +3",
+		"Wireless Controller (3", "Wireless Controller 3)", "Wireless Controller (4]",
+		"Wireless Controller 4.5", "Wireless Controller2", "Wireless Controller 4abc",
+		"SelectWireless Controller 4", "Wireless Controller #", "Controller 1", "Wireless Controller",
+		"Choose controller 3", "Select a profile for wireless controller", "Select wireless controller 2",
+		"Wireless Controller\303 3", "Select profile for wireless controller \xff"})
+		assert(!lbp_controller_number(text));
+	assert(!lbp_controller_number(std::string("Wireless Controller 2") + '\0' + " 3"));
+	assert(!lbp_controller_number(std::string(160, ' ') + "Wireless Controller 1"));
+	for (unsigned port = 1; port <= 6; ++port)
+	{
+		const auto prefix = std::string("Select\tprofile \nfor wireless\r\ncontroller: ");
+		assert(lbp_controller_number(prefix + std::to_string(port)) == port);
+		assert(lbp_controller_number(prefix + "(#" + std::to_string(port) + ")") == port);
+	}
+}
+
 static void test_lbp_session()
 {
 	using namespace uwp_profiles;
@@ -470,8 +502,107 @@ static void test_lbp_session()
 	}
 }
 
+static void test_numbered_rejoin()
+{
+	using namespace uwp_profiles;
+	constexpr bindings roster{1, 2, 3, 4, 5, 6};
+	constexpr auto second = lbp_controller_number("Select profile for wireless controller 2");
+	static_assert(pad_number("XInput Pad #2") == 2 && pad_number("XInput Pad #6") == 6);
+	static_assert(pad_number("XInput Pad #12") > 6 && pad_number("XInput Pad #0") > 6);
+	static_assert(pad_number("") > 6 && pad_number("XInput Pad #2x") > 6);
+	uwp_profiles::begin({1, 2, 3});
+	uwp_pad_activity::selection(true);
+	for (unsigned game = 1; game <= 3; ++game)
+	{
+		reset_links(true);
+		connected(1, false, 20, false, L"pad2");
+		connected(2, false, 20, false, L"pad3");
+		start_pressed(0, 21);
+		start_pressed(2, 22);
+		const auto pick = choose(0, roster, 23, second);
+		assert(pick.port == 1 && !pick.automatic && pick.focus == 2);
+		assert(complete_choice(pick, 5)); // accepted before the fade finishes
+		clear_join(1);
+		const auto third = choose(0, roster, 40, 3);
+		assert(third.port == 2 && !third.automatic && complete_choice(third, 4));
+		connected(1, true, 50, false, L"pad2");
+		clear_joins();
+		const auto repeat = choose(1, roster, 9'000'000, second);
+		assert(repeat.automatic && !repeat.fallback && repeat.focus == 5 && complete_choice(repeat, 5));
+		assert(choose(0, roster, 9'000'001, 3).focus == 4);
+		assert(!choose(0, roster, 9'000'002, 1).automatic);
+		assert(!choose(0, roster, 9'000'003, 7).automatic);
+		assert(!choose(0, bindings{1,2,3}, 9'000'004, second).automatic);
+		clear_joins();
+		assert(choose(0, roster, 9'000'005, second).focus == 5);
+		const auto invalidated = choose(0, roster, 100, 3);
+		reset_links();
+		assert(!complete_choice(invalidated, 4));
+		reset_links(true);
+		connected(1, false, 20, false, L"pad2");
+		assert(!choose(0, roster, 21, second).automatic);
+
+		// Replay a full physical disconnect without a usable hardware ID.
+		for (const auto* key : {L"", L"A"})
+		for (const auto* replacement : {L"", L"B"})
+		{
+			uwp_couch::reconnect pads;
+			std::array<bool, 6> live{true, true};
+			pads.ids = {L"owner", key};
+			pads.session(true, live, game);
+			reset_links(true);
+			connected(1, false, 30, false, key);
+			const auto first = choose(0, roster, 31, second);
+			assert(!first.automatic && complete_choice(first, 5));
+			for (unsigned n = 0; n < 40; ++n)
+			{
+				live[1] = false;
+				pads.vacant[1] = true;
+				clear_join(1);
+				assert(!pads.hold(1, n));
+				const auto plan = pads.place(live, std::array{true}, {replacement}, 60 + n)[0];
+				assert(plan.port == 1 && (plan.by_slot || plan.returning));
+				live[1] = true;
+				connected(1, plan.returning, 61 + n, plan.replacement, pads.ids[1], plan.by_slot);
+				start_pressed(0, 65 + n);
+				const auto remembered = choose(2, roster, 66 + n, second);
+				assert(remembered.automatic && remembered.port == 1 && remembered.focus == 5);
+				assert(complete_choice(remembered, 5));
+			}
+			clear_join(1);
+			connected(1, false, 1000, false, L"");
+			assert(!choose(0, roster, 1001, second).automatic);
+		}
+	}
+
+	// Two unidentified returns must never be assigned by list order.
+	uwp_couch::reconnect pads;
+	std::array<bool, 6> live{true};
+	pads.session(true, live, 2);
+	pads.vacant[1] = pads.vacant[2] = true;
+	const auto plan = pads.place(live, std::array{true, true}, {L"", L""}, 1000);
+	assert(!plan[0].by_slot && !plan[1].by_slot);
+	reset_links(true);
+	connected(1, false, 1001, false, L"");
+	assert(complete_choice(choose(0, roster, 1002, second), 4));
+	clear_join(1);
+	connected(1, false, 1003, false, L"", true);
+	const auto old = choose(0, roster, 1004, second);
+	assert(old.automatic && old.fallback);
+	connected(2, false, 1005, false, L"new");
+	assert(complete_choice(choose(0, roster, 1006, 3), 4));
+	assert(!complete_choice(old, 4) && !choose(0, roster, 1007, second).automatic);
+	reset_links();
+	assert(!choose(0, roster, 1100, second).automatic && active == 1);
+	const auto flags = uwp_pad_activity::selection(false);
+	assert((flags & 0xff00ffffu) == 0xa500ffffu && flags == uwp_pad_activity::selection(true));
+	assert(!uwp_pad_activity::selection(false));
+}
+
 int main()
 {
+	test_lbp_prompts();
+	test_numbered_rejoin();
 	pad_checks::player_one();
 	pad_checks::release_controls();
 	test_lbp_session();
