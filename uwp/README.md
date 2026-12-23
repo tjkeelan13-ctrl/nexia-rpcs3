@@ -497,6 +497,8 @@ SPU workers now keep at most one job waiting behind the active job so the profil
 
 Connect the pads, then open **Settings > Controllers**. Hold RT on each pad to identify its slot. Choose a connected pad to swap with P1 during this session. The default profile maps up to six pads. If an older profile has empty slots, use **Enable unused player slots**. The **Only P1 can open pause** switch restricts the shortcut. Use the game's local join prompt. Multiplayer support depends on the title.
 
+In LittleBigPlanet 1–3, choose a local PS3 profile when a guest joins. The same controller can reclaim that choice for the rest of the game. When two guests join together and the picker cannot tell them apart, have each press Start separately. The game still decides when to prompt for a player. Turning off a pad disconnects it immediately. Quitting the game clears the temporary links and leaves saved profile settings alone.
+
 These are experimental Xbox changes. Verify the menu twice, intro playback and two-player controls on hardware before treating them as stable.
 
 ## Xbox beta 0.1.35.27
@@ -1632,3 +1634,17 @@ Use zero-based columns on automatic gameplay windows. Require the detail18 flag 
 The shell matches controllers in memory using the ID supplied by Windows.Gaming.Input. Reconnection does not sign in an Xbox account. Session links end when the game closes. A changed or unavailable controller ID, two simultaneous requests, a conflicting selection, or a user missing from the game's list can require manual selection. A game can handle leaving and joining independently of the PS3 user picker.
 
 On paired LBP3 and MK9 runs, a 66-column incident can carry a workload sample when no active draw or teardown occupies the fields. Require `(row[50] & 0xfffffff0) == 0x574b2300`. Bits 0–1 are the SPU block size (1 Safe, 2 Mega, 3 Giga), with decoder in bits 2–3 (1 LLVM, 2 ASMJIT, 3 other). Zero means unavailable. Columns 51 and 56 pair pending and active SPU work and queued and active graphics calls, respectively, in low and high 16-bit halves. Column 55 is the age of the oldest active graphics call in ms, and 57 is the maximum completed call duration in ms. Column 58 carries the render phase in its low four bits and age in ms above them. Column 62 pairs pending readbacks and active RSX event retries. Columns 63 and 64 record graphics deferrals and SPU deferrals during stalls. Display operation 85 means a refresh of an old picture, while 81 means a new picture. The observations are independent and can race with completion.
+
+## Xbox beta 1.4.0.24
+
+- **LittleBigPlanet 1–3.** Pick the guest's local profile once in the game. A recognized pad can use the same profile when it rejoins, including after a long disconnect or another Start press. A disconnect reaches the game immediately. The choice expires when the game closes. The normal picker remains available if the user is missing or the controller match is uncertain.
+- **Player 1.** A replacement controller can take an empty first slot. A lone guest controller left over from another game moves to Player 1 on launch. A held trigger or drifting stick no longer blocks new button presses after connecting or resuming.
+- **Mortal Kombat (2011) and Komplete Edition.** During automatic compilation, any of the first three workers can prioritize an overdue effect that the game is still requesting. Only one can do so at a time. The Clarity filter can process eight pixels at once with the same output. Graphics settings and the single attempt per Vulkan pipeline are unchanged.
+- **Console checks.** Update in place, keeping existing caches. Try the same MK9 fighters and arena twice, including Johnny Cage's forceball. Reconnect a guest in LittleBigPlanet, then launch inFamous with one controller and try starting and moving. Hardware performance and controller behavior need console verification.
+
+## Automatic measurements in 1.4.0.24
+
+For automatic reports with bits 19 and 23 set and selector 3 in bits 20–21 of column 220, use the title code in bits 4–7 of column 127. Only the following titles reuse the two columns reserved for the first LittleBigPlanet's pipeline budget. Checkpoints read these flags without clearing them.
+
+- **MK9, codes 5 and 6.** Column 133 holds the count of persistent requests claimed in the low 16 bits and the subset promoted to normal priority in the high 16 bits. Both saturate at 65,535. Column 137 is the longest queue wait among these persistent requests in microseconds. The peak in columns 175–181 can include a request no longer on screen.
+- **inFamous, code 4.** Columns 133 and 137 each contain four masks, one per byte from low to high. Bit zero indicates P1 and bit five indicates P6. The masks in 133 show a controller present in the device list, a successful input read, activity before filtering and activity passed to the XInput handler. The masks in 137 indicate a missing pad, a failed read, menu capture and a held or reserved control fully suppressed. Each mask reports whether this happened at least once. These observations do not establish that the game consumed the input. They contain no controller IDs, button values or player identities.

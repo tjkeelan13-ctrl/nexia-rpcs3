@@ -3,6 +3,7 @@
 #include "uwp_pipeline_activity.h"
 #include "uwp_spu_defaults.h"
 
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -136,12 +137,48 @@ namespace uwp_work
 	{
 		template<typename> friend class draw_queue;
 		std::atomic<unsigned>* count = nullptr;
+		std::atomic<bool>* promotion = nullptr;
 	public:
 		draw_flight() = default;
 		draw_flight(const draw_flight&) = delete;
 		draw_flight& operator=(const draw_flight&) = delete;
-		~draw_flight() { if (count) count->fetch_sub(1, std::memory_order_relaxed); }
+		~draw_flight()
+		{
+			if (promotion) promotion->store(false, std::memory_order_release);
+			if (count) count->fetch_sub(1, std::memory_order_relaxed);
+		}
 	};
+
+	// A request that waited a minute may have vanished from the scene
+	// long before it was claimed. Measure the subset with current, repeated
+	// demand. Keep both counts and the peak in one atomic window.
+	class persistent_claims
+	{
+		std::atomic<std::uint64_t> packed{};
+	public:
+		void record(std::uint64_t wait_us, bool promoted)
+		{
+			const auto wait = wait_us > UINT32_MAX ? UINT32_MAX : wait_us;
+			auto old = packed.load(std::memory_order_relaxed);
+			for (;;)
+			{
+				const auto count = old & 0xffffu;
+				const auto boosted = (old >> 16) & 0xffffu;
+				const auto peak = old >> 32;
+				const auto next = (count + (count < 0xffffu)) |
+					((boosted + (promoted && boosted < 0xffffu)) << 16) |
+					((wait > peak ? wait : peak) << 32);
+				if (packed.compare_exchange_weak(old, next, std::memory_order_relaxed)) return;
+			}
+		}
+
+		std::array<std::uint32_t, 2> snapshot(bool reset)
+		{
+			const auto value = reset ? packed.exchange(0, std::memory_order_relaxed) : packed.load(std::memory_order_relaxed);
+			return {static_cast<std::uint32_t>(value), static_cast<std::uint32_t>(value >> 32)};
+		}
+	};
+	inline persistent_claims mk9_claims;
 
 	inline constexpr bool assist(unsigned lane, unsigned free_mib, bool pressure = false)
 	{
@@ -275,15 +312,25 @@ namespace uwp_work
 		return false;
 	}
 
-	// Only the primary worker can borrow normal priority for the start
-	// of a scene or a persistent miss. Its next job runs
-	// low even after a very long compile, and a fast hit cannot retrigger it.
+	// Before the first frame and during a stall, keep the original primary
+	// policy. The clock and heartbeat use steady milliseconds, unlike the
+	// job ages below, which are in microseconds.
+	inline constexpr bool fight_advancing(bool adaptive, std::uint64_t initial, std::uint64_t frame, std::uint64_t now)
+	{
+		return adaptive && frame > initial && now >= frame && now - frame < 100;
+	}
+
+	// The primary can borrow normal priority for the start of a scene or
+	// a persistent miss. During a fight the first two supporting workers
+	// can share this slot for overdue visible work. Each worker still
+	// alternates and fast cache hits cannot retrigger a promotion.
 	struct draw_priority
 	{
 		bool normal = false;
 		std::uint64_t eligible = 0;
 		bool shallow_lbp2 = false;
 		bool pressure = false;
+		bool optimizing{}, advancing{};
 
 		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now,
 			bool persistent = false, bool opening = false, bool mk9 = false)
@@ -300,8 +347,13 @@ namespace uwp_work
 			const bool overdue = persistent && age >= 500'000 &&
 				(depth >= 16 || (shallow_lbp2 && depth && depth <= 2) || (mk9 && depth));
 			const bool cooled = now >= eligible || (overdue && eligible - now <= 250'000);
-			normal = !pressure && !normal && lane == 0 && cooled &&
+			// Optional SPU optimization used to veto every promotion through
+			// a long burst. Only a repeatedly requested MK9 draw can borrow
+			// the slot then. Audio, memory and guest waits remain hard gates.
+			const bool fight = mk9 && advancing && lane <= 2 && depth && persistent && age >= 250'000;
+			const bool primary = !optimizing && !lane &&
 				(opening || (age >= 33'333 && ((depth >= 3 && recent >= 2) || persistent)));
+			normal = !pressure && !normal && cooled && (primary || fight);
 		}
 
 		void finished(std::uint64_t now) { eligible = now + 350'000; }
@@ -333,6 +385,7 @@ namespace uwp_work
 		unsigned turn{};
 		std::atomic<unsigned> queued[private_lane]{};
 		std::atomic<unsigned> depth{}, in_flight{};
+		std::atomic<bool> promotion{};
 		pipeline_activity* const activity = nullptr;
 
 	public:
@@ -343,6 +396,8 @@ namespace uwp_work
 		{
 			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{}, cold_claims{}, final_claims{}, early_helpers{}, scene_claims{}, openings{};
 			std::uint64_t longest_us{};
+			unsigned persistent{}, persistent_promoted{};
+			std::uint64_t persistent_wait_us{};
 		};
 
 	private:
@@ -568,16 +623,34 @@ namespace uwp_work
 				best->misses->queue_us = age;
 			}
 			if (age > totals.longest_us) totals.longest_us = age;
-			if (priority)
+			if (priority || (scene && mk9))
 			{
 				// Include single-item and FIFO turns, which skip the score scan.
 				const auto frame = scene_frame.load(std::memory_order_relaxed);
 				const bool visible = flight && best->misses->persistent(frame);
-				const bool first = scene && opening && now >= opening && now - opening < 33'333 &&
-					best->misses->visibility(frame);
-				priority->select(lane, waiting_count, active_hits, age, now, visible, first, scene && mk9);
-				totals.promoted += priority->normal;
-				totals.openings += first && priority->normal;
+				if (priority)
+				{
+					const bool first = scene && opening && now >= opening && now - opening < 33'333 &&
+						best->misses->visibility(frame);
+					priority->select(lane, waiting_count, active_hits, age, now, visible, first, scene && mk9);
+					if (scene && mk9 && priority->normal)
+					{
+						// An opening promotion on the primary shares this same
+						// lease. A competing worker still runs its job immediately.
+						if (promotion.exchange(true, std::memory_order_acq_rel)) priority->normal = false;
+						else flight->promotion = &promotion;
+					}
+					totals.promoted += priority->normal;
+					totals.openings += first && priority->normal;
+				}
+				if (scene && mk9 && visible)
+				{
+					const bool promoted = priority && priority->normal;
+					++totals.persistent;
+					totals.persistent_promoted += promoted;
+					if (age > totals.persistent_wait_us) totals.persistent_wait_us = age;
+					mk9_claims.record(age, promoted);
+				}
 			}
 			if (!lane) opening = 0;
 			if (flight)

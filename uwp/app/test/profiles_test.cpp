@@ -206,6 +206,93 @@ static void test_savedata(const std::string& root)
 	assert(read(progress) == "first" && read(group + "-hold/2/PLAY.DAT") == "second");
 }
 
+namespace pad_checks
+{
+	using namespace uwp_couch;
+	struct reading
+	{
+		std::uint16_t wButtons{};
+		std::uint8_t bLeftTrigger{}, bRightTrigger{};
+		std::int16_t sThumbLX{}, sThumbLY{}, sThumbRX{}, sThumbRY{};
+		bool operator==(const reading&) const = default;
+	};
+
+	void player_one()
+	{
+		std::array<bool, ports> live{};
+		const std::array<bool, 1> one{true};
+		const std::array<bool, 2> two{true, true};
+		for (const auto* id : {L"changed", L""})
+		{
+			reconnect pads;
+			pads.playing = true;
+			pads.ids = {L"one", L"two"};
+			const auto plan = pads.place(live, one, {id}, 1000);
+			assert(plan[0].port == 0 && plan[0].replacement && !plan[0].returning);
+			assert(pads.ids[0] == id && pads.ids[1] == L"two");
+		}
+
+		reconnect pads;
+		pads.playing = true;
+		pads.ids = {L"one", L"two"};
+		// Never move a returning guest to P1 in the middle of play.
+		assert(pads.place(live, one, {L"two"}, 1010)[0].port == 1);
+		const auto plan = pads.place(live, two, {L"extra", L"one"}, 1020);
+		assert(plan[1].port == 0 && plan[1].returning);
+		assert(plan[0].port == 2 && !plan[0].returning);
+		for (unsigned mask = 0; mask < (1u << ports); ++mask)
+		{
+			unsigned count = 0, last = ports;
+			for (unsigned i = 0; i < ports; ++i)
+			{
+				live[i] = (mask & (1u << i)) != 0;
+				if (live[i]) { ++count; last = i; }
+			}
+			assert(reconnect::sole_guest(live) == (count == 1 && last ? last : ports));
+		}
+	}
+
+	void release_controls()
+	{
+		input_gate gate;
+		constexpr unsigned cross = 0x1000, start = 0x10, select = 0x20, combo = start | select;
+		const auto read = [&](reading g, unsigned port = 0, bool allowed = true)
+		{
+			gate.apply(port, g, combo, allowed);
+			return g;
+		};
+		// Attach with a drifting stick and depressed trigger. A fresh
+		// button must work even if the pad never returns to full neutral.
+		gate.require_release(0);
+		assert(read({0, 31, 0, 9001}) == reading{});
+		for (unsigned n = 0; n < 500; ++n)
+		{
+			const std::uint16_t pressed = n % 2 ? cross : start;
+			assert(read({pressed, 31, 0, 9001}) == reading{pressed});
+		}
+		assert((read({cross, 31, 31, -12000, 13000}) == reading{cross, 0, 31, -12000, 13000}));
+		assert(read({}) == reading{});
+		assert((read({0, 92, 0, 13000}) == reading{0, 92, 0, 13000}));
+
+		gate.set_menu(true);
+		const reading held{cross, 255, 255, 30000, -30000, 15000, -15000};
+		assert(read(held) == reading{});
+		gate.set_menu(false);
+		assert(read(held) == reading{});
+		assert(read(held) == reading{});
+		assert(read({cross | start, 255, 255, 30000, -30000, 15000, -15000}) == reading{start});
+		assert(read({combo}) == reading{});
+		assert(read({select}) == reading{});
+		assert(read({}) == reading{});
+		assert(read({select}) == reading{select});
+		assert(read(held) == held);
+		assert(read({start}, 1) == reading{});
+		assert(read({}, 1) == reading{});
+		assert(read({combo}, 1, false) == reading{combo});
+		assert(read(held, ports) == reading{});
+	}
+}
+
 static void test_returning_controllers()
 {
 	using namespace uwp_profiles;
@@ -303,8 +390,91 @@ static void test_returning_controllers()
 	assert(active == 1 && !writes && !reads && !selections);
 }
 
+static void test_lbp_session()
+{
+	using namespace uwp_profiles;
+	constexpr bindings roster{1, 2, 3, 4, 5, 6};
+	uwp_profiles::begin({1});
+	reset_links(true);
+	connected(1, false, 150, false, L"guest-a");
+	const auto first = choose(0, roster, 200);
+	assert(!first.automatic && first.port == 1 && !first.focus);
+	assert(complete_choice(first, 4) && !complete_choice(first, 3));
+	clear_join(1);
+	connected(1, true, 10'000, false, L"guest-a");
+	const auto delayed = choose(2, roster, 60'000);
+	assert(delayed.automatic && delayed.focus == 4 && complete_choice(delayed, 4));
+	assert(!choose(0, roster, 60'001).automatic);
+	clear_joins();
+	start_pressed(1, 3'600'000);
+	const auto rejoin = choose(0, roster, 3'600'001);
+	assert(rejoin.automatic && rejoin.focus == 4 && complete_choice(rejoin, 4));
+	// A filtered list, cancellation or stop while a dialog is open
+	// cannot silently change the assignment or the owner of the save.
+	start_pressed(1, 100);
+	const auto missing = choose(0, bindings{1, 2, 3}, 101);
+	assert(!missing.automatic && !complete_choice(missing, 0));
+	start_pressed(1, 105);
+	const auto stale = choose(0, roster, 106);
+	assert(stale.automatic && stale.focus == 4);
+	clear_join(1);
+	connected(1, false, 107, true, L"guest-b");
+	assert(!complete_choice(stale, 4));
+	const auto next = choose(0, roster, 108);
+	assert(!next.automatic && complete_choice(next, 2));
+	connected(2, false, 109, false, L"guest-a");
+	const auto moved = choose(0, roster, 110);
+	assert(moved.automatic && moved.port == 2 && moved.focus == 4);
+	clear_join(1);
+	clear_join(2);
+	connected(2, true, 111, false, L"guest-a");
+	connected(1, true, 111, false, L"guest-b");
+	assert(!choose(0, roster, 112).automatic);
+	start_pressed(2, 113);
+	assert(choose(0, roster, 114).focus == 4);
+	start_pressed(1, 115);
+	start_pressed(2, 115);
+	assert(!choose(0, roster, 116).automatic);
+	connected(3, false, 117, false, L"guest-c");
+	start_pressed(1, 118);
+	const auto added = choose(0, roster, 119);
+	assert(added.port == 1 && added.automatic && added.focus == 2);
+	const auto third = choose(0, roster, 120);
+	assert(third.port == 3 && !third.automatic && !complete_choice(third, 1));
+	refresh_guests(roster);
+	start_pressed(2, 121);
+	assert(choose(0, roster, 122).focus == 4);
+	ambiguous_device(L"guest-a");
+	clear_join(2);
+	connected(2, false, 123, false, L"guest-a");
+	assert(!choose(0, roster, 124).automatic);
+	clear_join(2);
+	connected(2, false, 125);
+	assert(complete_choice(choose(0, roster, 126), 6));
+	clear_join(2);
+	connected(2, false, 127);
+	assert(!choose(0, roster, 128).automatic);
+	reset_links(true);
+	connected(1, false, 129, false, L"guest-b");
+	const auto later = choose(0, roster, 130);
+	assert(!later.automatic && later.focus == 2);
+	reset_links();
+	assert(!complete_choice(later, 3) && active == 1 && !writes && !reads);
+	for (unsigned game = 1; game <= 4; ++game)
+	{
+		uwp_couch::reconnect pads{};
+		pads.ids[1] = L"guest";
+		pads.session(true, roster, game);
+		assert(pads.hold(1, 1) == (game == 4));
+		assert(pads.watch_input == (game == 4));
+	}
+}
+
 int main()
 {
+	pad_checks::player_one();
+	pad_checks::release_controls();
+	test_lbp_session();
 	test_returning_controllers();
 	{
 		using namespace uwp_manual_save;

@@ -2253,7 +2253,8 @@ namespace
 			return {};
 		// Filter only the new, privately owned display copy. Repeated
 		// presents reuse it without a second pass or a held frame lock.
-		if (clarity && uwp_output::clarity_720(shown_pixels))
+		static const bool wide_clarity = utils::has_avx2();
+		if (clarity && uwp_output::clarity_720(shown_pixels, wide_clarity))
 			g_filtered_frames.fetch_add(1, std::memory_order_relaxed);
 		if (upload && frame_tex)
 			ctx->UpdateSubresource(frame_tex, 0, nullptr, shown_pixels.data(), uwp_output::active.width * 4, 0);

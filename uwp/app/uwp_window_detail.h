@@ -3,6 +3,8 @@
 #include "uwp_loading_probe.h"
 #include "uwp_impact.h"
 #include "uwp_pipeline_activity.h"
+#include "uwp_compile_work.h"
+#include "uwp_pad_activity.h"
 #include "uwp_cube_cache.h"
 #include "uwp_quit_progress.h"
 #include "uwp_queue_trace.h"
@@ -37,6 +39,8 @@ namespace uwp_window_detail
 	inline void discard_pending()
 	{
 		uwp_work::publication.read(true);
+		uwp_work::mk9_claims.snapshot(true);
+		uwp_pad_activity::snapshot(true);
 		uwp_protected_park::stats.read(true);
 		uwp_protected_park::audio_detail.read(true);
 		uwp_protected_park::audio_detail.recovery14(true);
@@ -404,6 +408,8 @@ namespace uwp_window_detail
 			const auto audio20 = uwp_protected_park::audio_detail.recovery20(consume);
 			const auto materials = uwp_cube_cache::streaming.read(consume);
 			const auto pipeline = uwp_work::publication.read(consume);
+			const auto claims = uwp_work::mk9_claims.snapshot(consume);
+			const auto pads = uwp_pad_activity::snapshot(consume);
 			const auto audio19 = uwp_protected_park::audio_detail.recovery19(consume);
 			const auto audio18 = uwp_protected_park::audio_detail.recovery18(consume);
 			const auto slots = uwp_manual_save::slots18(consume);
@@ -512,8 +518,12 @@ namespace uwp_window_detail
 					reasons[1], reasons[2], reasons[3], reasons[4]});
 				const auto& launch = uwp_shader::launch19;
 				const auto startup = launch.read();
+				// Only LBP1 has first-cap data. Reuse those two words for
+				// MK9 and inFamous without overwriting timing or tile fields.
+				const std::array<word, 2> first{first_min | (first_max << 16), first_retired};
+				const auto fields19 = mk9 ? claims : (type == 3 && ((reasons[0] >> 4) & 15) == 4) ? pads : first;
 				const auto path19 = type == 2 ? trace.detail19() :
-					quartet{first_min | (first_max << 16), first_retired, launch.read_ms.load(), launch.link_ms.load()};
+					quartet{fields19[0], fields19[1], launch.read_ms.load(), launch.link_ms.load()};
 				pack19(row, {audio19[0], audio19[1], draw19[0], draw19[1],
 					path19[0], path19[1], path19[2], path19[3],
 					startup[0], startup[1], startup[2], startup[3], startup[4], startup[5]});

@@ -48,22 +48,42 @@ namespace uwp_couch
 		using key = std::wstring;
 		std::array<key, ports> ids{};
 		std::array<std::uint64_t, ports> hold_until{};
-		bool playing{};
+		bool playing{}, lbp{}, watch_input{};
 
 		template<class Slots>
-		void session(bool active, const Slots& slots)
+		void session(bool active, const Slots& slots, unsigned game = 0)
 		{
 			playing = active;
+			lbp = active && game >= 1 && game <= 3;
+			watch_input = active && game == 4;
 			hold_until = {};
 			for (unsigned i = 0; i < ports; ++i)
 				if (!slots[i]) ids[i].clear();
+		}
+
+		// The shell can be driven by any pad. Only at the start of a new
+		// game, recover a sole pad left in a guest slot by the last game.
+		template<class Slots>
+		static unsigned sole_guest(const Slots& slots)
+		{
+			if (slots[0]) return ports;
+			unsigned only = ports;
+			for (unsigned p = 1; p < ports; ++p)
+			{
+				if (!slots[p]) continue;
+				if (only != ports) return ports;
+				only = p;
+			}
+			return only;
 		}
 
 		// Briefly keep a returning guest signed in with a neutral virtual
 		// pad. P1 must still get the game's normal disconnect handling.
 		bool hold(unsigned port, std::uint64_t now)
 		{
-			if (!playing || !port || port >= ports || ids[port].empty()) return false;
+			// LBP needs a real disconnect to remove the player and open
+			// its local user picker on the next join.
+			if (!playing || lbp || !port || port >= ports || ids[port].empty()) return false;
 			if (!hold_until[port]) hold_until[port] = now + 30'000;
 			return now < hold_until[port];
 		}
@@ -107,14 +127,15 @@ namespace uwp_couch
 			for (unsigned i = 0; i < N; ++i)
 			{
 				if (!fresh[i] || out[i].returning) continue;
-				// Prefer unreserved ports. If all six have been used, a
-				// replacement can take a free one with no automatic login.
+				// Exact matches already own their slots. A changed or lost
+				// ID must not divert a replacement P1 to an unused P2.
+				// Keep the remaining guest reservations when possible.
 				unsigned free = ports;
 				for (unsigned p = 0; p < ports; ++p)
 				{
 					if (used[p] || hold_until[p] > now) continue;
 					if (free == ports) free = p;
-					if (ids[p].empty()) { free = p; break; }
+					if (!p || ids[p].empty()) { free = p; break; }
 				}
 				if (free == ports) continue;
 				used[free] = true;
@@ -160,30 +181,65 @@ namespace uwp_couch
 	{
 		bool menu{};
 		std::array<bool, ports> release{}, chord{};
+		struct held_controls { unsigned buttons{}, axes{}; };
+		std::array<held_controls, ports> held{};
 		void set_menu(bool open)
 		{
 			if (menu == open) return;
 			menu = open;
-			release.fill(true);
+			for (unsigned i = 0; i < ports; ++i) require_release(i);
 		}
 		void require_release(unsigned port)
 		{
-			if (port < ports) release[port] = true;
+			if (port >= ports) return;
+			release[port] = true;
+			held[port] = {~0u, ~0u};
 		}
-		struct result { unsigned buttons{}; bool neutral{}; };
-		result filter(unsigned port, unsigned buttons, unsigned pause_mask, bool analog_neutral, bool chord_allowed)
+		struct result { unsigned buttons{}; bool neutral{}; unsigned muted_axes{}; };
+		result filter(unsigned port, unsigned buttons, unsigned pause_mask, bool analog_neutral,
+			bool chord_allowed, unsigned axes = 0)
 		{
-			if (port >= ports) return {0, true};
+			if (port >= ports || menu) return {0, true};
 			if (!(buttons & pause_mask)) chord[port] = false;
 			else if (chord_allowed && (buttons & pause_mask) == pause_mask) chord[port] = true;
-			if (menu || release[port])
+			// Block only controls down on the first sample after capture.
+			// A drifting stick must never lock out Start or a fresh button.
+			unsigned muted = 0;
+			if (release[port])
 			{
-				if (!menu && !buttons && analog_neutral) release[port] = false;
-				return {0, true};
+				auto& blocked = held[port];
+				blocked.buttons &= buttons;
+				blocked.axes &= axes;
+				muted = blocked.axes;
+				buttons &= ~blocked.buttons;
+				if (!blocked.buttons && !muted && analog_neutral) release[port] = false;
+				if (!buttons && !(axes & ~muted)) return {0, true};
 			}
 			// Hide the whole reserved chord, including a staggered release.
 			// A normal single Start or Select is still available in-game.
-			return {chord[port] ? buttons & ~pause_mask : buttons, false};
+			return {chord[port] ? buttons & ~pause_mask : buttons, false, muted};
+		}
+
+		template<class Gamepad>
+		void apply(unsigned port, Gamepad& g, unsigned pause_mask, bool chord_allowed)
+		{
+			// Track both directions separately so reversing a stick still
+			// works when the sample exactly at center was missed.
+			const auto axis = [](int v, unsigned bit)
+			{
+				return v > 9000 ? bit : v < -9000 ? bit << 1 : 0u;
+			};
+			const unsigned axes = (g.bLeftTrigger > 30 ? 1u : 0u) | (g.bRightTrigger > 30 ? 2u : 0u) |
+				axis(g.sThumbLX, 4) | axis(g.sThumbLY, 16) | axis(g.sThumbRX, 64) | axis(g.sThumbRY, 256);
+			const auto out = filter(port, g.wButtons, pause_mask, !axes, chord_allowed, axes);
+			if (out.neutral) { g = {}; return; }
+			g.wButtons = static_cast<decltype(g.wButtons)>(out.buttons);
+			if (out.muted_axes & 1u) g.bLeftTrigger = 0;
+			if (out.muted_axes & 2u) g.bRightTrigger = 0;
+			if (out.muted_axes & (3u * 4)) g.sThumbLX = 0;
+			if (out.muted_axes & (3u * 16)) g.sThumbLY = 0;
+			if (out.muted_axes & (3u * 64)) g.sThumbRX = 0;
+			if (out.muted_axes & (3u * 256)) g.sThumbRY = 0;
 		}
 	};
 

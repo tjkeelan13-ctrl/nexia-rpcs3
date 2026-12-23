@@ -406,6 +406,9 @@ namespace vk
 			rsx_log.notice("UWP: short graphics bursts used spare workers for %u jobs below the usual queue thresholds", stats.early_helpers);
 		if (stats.scene_claims)
 			rsx_log.notice("UWP: %u live scene jobs selected over older demand during graphics bursts", stats.scene_claims);
+		if (stats.persistent)
+			rsx_log.notice("UWP: MK9 persistent pipeline claims %u, normal priority %u, longest queue wait %.1f ms",
+				stats.persistent, stats.persistent_promoted, stats.persistent_wait_us / 1000.);
 	}
 
 	// scoped_priority restores normal on destruction, so nesting it would
@@ -424,13 +427,23 @@ namespace vk
 		}
 	};
 
-	static bool draw_pressure()
+	static bool guest_draw_pressure()
 	{
 		return uwp_work::memory_waiters.load(std::memory_order_relaxed) || uwp_pacing::audio_pending(get_system_time()) ||
-			uwp_pacing::signal_pending() || uwp_spu::live_active.load(std::memory_order_relaxed) > 1 ||
-			uwp_spu::live_pending.load(std::memory_order_relaxed) >= uwp_work::burst_threshold ||
+			uwp_pacing::signal_pending() ||
 			uwp_diagnostics::paused.load(std::memory_order_relaxed) || uwp_diagnostics::suspended.load(std::memory_order_relaxed) ||
 			uwp_diagnostics::event_retries.load(std::memory_order_relaxed);
+	}
+
+	static bool optimizer_pressure()
+	{
+		return uwp_spu::live_active.load(std::memory_order_relaxed) > 1 ||
+			uwp_spu::live_pending.load(std::memory_order_relaxed) >= uwp_work::burst_threshold;
+	}
+
+	static bool draw_pressure()
+	{
+		return guest_draw_pressure() || optimizer_pressure();
 	}
 
 	bool can_predict_draw()
@@ -605,24 +618,27 @@ namespace vk
 				}
 				// A low-priority claim under pressure counts for alternation.
 				// A lost claim must leave both alternation and cooldown intact.
-				const bool primary = lane == 0;
-				if (primary)
-				{
-					priority.pressure = draw_pressure();
-					if (!priority.pressure) priority.shallow_lbp2 = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
-				}
 				const bool mk9 = uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed));
+				const bool candidate = !lane || (mk9 && lane <= 2);
+				if (candidate)
+				{
+					priority.pressure = guest_draw_pressure();
+					priority.optimizing = optimizer_pressure();
+					priority.shallow_lbp2 = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+					priority.advancing = mk9 && uwp_work::fight_advancing(uwp_pacing::active.load(std::memory_order_relaxed),
+						initial_frame, uwp_diagnostics::frame_beat.read(), uwp_diagnostics::millis());
+				}
 				uwp_work::draw_flight flight;
-				if (auto job = draws.take(lane, [] { return get_system_time(); }, primary ? &priority : nullptr, &flight, true, mk9))
+				if (auto job = draws.take(lane, [] { return get_system_time(); }, candidate ? &priority : nullptr, &flight, true, mk9))
 				{
 					uwp_work::shader_pairs::lease claim(uwp_work::draw_pairs, lane);
 					// A single claim, never a private batch. Return to private
 					// work and check shutdown and memory before each next draw.
 					m_load.reserve();
 					uwp_work::pipeline_load::running account(m_load);
-					run(*job, primary && priority.normal);
+					run(*job, candidate && priority.normal);
 					claim.complete();
-					if (primary && priority.normal) priority.finished(get_system_time());
+					if (candidate && priority.normal) priority.finished(get_system_time());
 					continue;
 				}
 			}

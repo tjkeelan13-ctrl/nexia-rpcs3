@@ -17,9 +17,9 @@ DWORD WINAPI uwp_xinput_get_battery_information(DWORD user_index, BYTE dev_type,
 void uwp_input_attach_view();
 
 // Synchronously suppress guest gamepads while the shell owns input.
-// Re-enable only after a fresh neutral reading per controller.
+// Suppress held controls until release while allowing fresh inputs.
 void uwp_input_menu_capture(bool open);
-void uwp_input_session(bool playing);
+void uwp_input_session(bool playing, unsigned game = 0);
 
 // Seed the default pad layout on first use and extend the original stock layout.
 void uwp_input_default_config();

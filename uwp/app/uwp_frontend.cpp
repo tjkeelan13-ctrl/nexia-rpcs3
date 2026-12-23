@@ -4958,7 +4958,7 @@ namespace uwp_frontend
 
 	void on_emulation_started()
 	{
-		uwp_input_session(true);
+		uwp_input_session(true, uwp_diagnostics::game_code.load(std::memory_order_relaxed));
 		uwp_input_menu_capture(false);
 		g_in_game = true;
 	}

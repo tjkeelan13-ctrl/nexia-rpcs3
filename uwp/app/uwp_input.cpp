@@ -6,6 +6,7 @@
 
 #include "stdafx.h"
 #include "uwp_input.h"
+#include "uwp_pad_activity.h"
 #include "uwp_impact.h"
 #include "uwp_couch.h"
 #include "uwp_profiles.h"
@@ -276,7 +277,7 @@ namespace
 					slots[s] = nullptr;
 					++packet[s];
 					gate.require_release(s);
-					if (uwp_profiles::signed_in(s)) links.hold(s, now);
+					if (!links.lbp && uwp_profiles::signed_in(s)) links.hold(s, now);
 					join_down[s] = false;
 					uwp_profiles::clear_join(s);
 				}
@@ -311,12 +312,17 @@ namespace
 					join_down[s] = false;
 					if (links.playing) gate.require_release(s);
 					links.hold_until[s] = 0;
-					uwp_profiles::connected(s, returning, uwp_profiles::now_ms(), replacement);
+					if (links.lbp && links.ids[s].empty() && !keys[i].empty())
+						uwp_profiles::ambiguous_device(keys[i]);
+					uwp_profiles::connected(s, returning, uwp_profiles::now_ms(), replacement, links.ids[s]);
 					uwp_input_log.notice("Controller %u connected, same session match %u", s + 1, unsigned(returning));
 				}
 			}
 			for (auto* pad : current)
 				if (pad) pad->Release();
+			if (links.watch_input)
+				for (unsigned i = 0; i < slots.size(); ++i)
+					if (slots[i]) uwp_pad_activity::note(i, uwp_pad_activity::attached);
 		}
 
 		IGamepad* get(DWORD index)
@@ -507,12 +513,36 @@ void uwp_input_load_script(const std::string& path)
 	uwp_input_log.notice("autopress: %u scripted presses on controller 1 (%s)", s_script.presses.size(), path);
 }
 
-void uwp_input_session(bool playing)
+void uwp_input_session(bool playing, unsigned game)
 {
 	auto& pads = get_gamepads();
 	std::lock_guard lock(pads.mutex);
-	pads.links.session(playing, pads.slots);
-	uwp_profiles::reset_links();
+	if (playing && pads.links.playing) return;
+	if (playing)
+	{
+		// The launcher reads all controllers directly. Its only pad may
+		// still be P2 from a previous game that lost P1. Never promote a
+		// guest during play or guess between several connected players.
+		pads.last_refresh = 0;
+		pads.refresh();
+		const unsigned from = uwp_couch::reconnect::sole_guest(pads.slots);
+		if (from < uwp_couch::ports && uwp_couch::swap_slots(pads.slots, pads.packet, pads.last_timestamp, 0, from))
+		{
+			pads.links.ids[0] = std::move(pads.links.ids[from]);
+			pads.join_down[0] = pads.join_down[from] = false;
+			pads.gate.require_release(0);
+			pads.gate.require_release(from);
+			uwp_input_log.notice("Using sole controller P%u as P1 at game start", from + 1);
+		}
+	}
+	pads.links.session(playing, pads.slots, game);
+	uwp_profiles::reset_links(pads.links.lbp);
+	if (pads.links.lbp)
+	{
+		const auto now = uwp_profiles::now_ms();
+		for (unsigned i = 1; i < pads.slots.size(); ++i)
+			if (pads.slots[i]) uwp_profiles::connected(i, false, now, false, pads.links.ids[i]);
+	}
 }
 
 void uwp_input_menu_capture(bool open)
@@ -534,14 +564,8 @@ DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
 	IGamepad* pad = pads.get(user_index);
 	const auto filter = [&](XINPUT_GAMEPAD& g)
 	{
-		const bool analog_neutral = g.bLeftTrigger <= 30 && g.bRightTrigger <= 30 &&
-			std::abs(int(g.sThumbLX)) <= 9000 && std::abs(int(g.sThumbLY)) <= 9000 &&
-			std::abs(int(g.sThumbRX)) <= 9000 && std::abs(int(g.sThumbRY)) <= 9000;
-		const auto result = pads.gate.filter(user_index, g.wButtons,
-			XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK, analog_neutral,
+		pads.gate.apply(user_index, g, XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK,
 			!g_cfg.io.lock_overlay_input_to_player_one.get() || user_index == 0);
-		if (result.neutral) g = {};
-		else g.wButtons = static_cast<WORD>(result.buttons);
 	};
 	if (user_index == 0 && state && !s_script.presses.empty())
 	{
@@ -582,7 +606,9 @@ DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
 	gamepad_reading r{};
 	if (!pad || FAILED(pad->GetCurrentReading(&r)))
 	{
-		if (pads.links.ids[user_index].empty() || !uwp_profiles::signed_in(user_index) ||
+		if (pads.links.watch_input)
+			uwp_pad_activity::note(user_index, pad ? uwp_pad_activity::failed : uwp_pad_activity::missing);
+		if (pads.links.lbp || pads.links.ids[user_index].empty() || !uwp_profiles::signed_in(user_index) ||
 			!pads.links.hold(user_index, GetTickCount64())) return ERROR_DEVICE_NOT_CONNECTED;
 		// The physical device may already be unreadable before refresh()
 		// reports its removal. Never replay its last buttons or sticks.
@@ -624,7 +650,19 @@ DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
 	g.sThumbLY = to_thumb(r.left_y);
 	g.sThumbRX = to_thumb(r.right_x);
 	g.sThumbRY = to_thumb(r.right_y);
+	const bool activity = pads.links.watch_input && uwp_pad_activity::nonneutral(g);
+	if (pads.links.watch_input)
+	{
+		uwp_pad_activity::note(user_index, uwp_pad_activity::polled);
+		if (activity) uwp_pad_activity::note(user_index, uwp_pad_activity::active);
+	}
 	filter(g);
+	if (activity)
+	{
+		const auto event = uwp_pad_activity::nonneutral(g) ? uwp_pad_activity::passed :
+			pads.gate.menu ? uwp_pad_activity::captured : uwp_pad_activity::held;
+		uwp_pad_activity::note(user_index, event);
+	}
 	// Only a Start that actually reaches the game can suggest a local
 	// user. Shell navigation and held resume buttons must not do so.
 	const bool menu = (g.wButtons & XINPUT_GAMEPAD_START) != 0;
@@ -722,8 +760,8 @@ bool uwp_couch::swap_controllers(unsigned a, unsigned b)
 	state.gate.require_release(a);
 	state.gate.require_release(b);
 	state.join_down[a] = state.join_down[b] = false;
-	uwp_profiles::connected(a, false, 0);
-	uwp_profiles::connected(b, false, 0);
+	uwp_profiles::connected(a, false, 0, false, state.links.ids[a]);
+	uwp_profiles::connected(b, false, 0, false, state.links.ids[b]);
 	uwp_profiles::clear_joins();
 	return true;
 }

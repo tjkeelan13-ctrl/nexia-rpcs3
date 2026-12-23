@@ -92,17 +92,45 @@ int main()
 		{
 			totals t{};
 			t.extended_game = edition;
+			uwp_work::mk9_claims.record(2'700'000, true);
+			uwp_work::mk9_claims.record(60'000, false);
 			row snap{}, sent{};
 			t.write(snap, {}, {});
 			t.write(sent, {}, {}, true);
 			assert(snap == sent && (sent[220] & totals::flags18) == totals::flags18);
 			assert(sent[523] == 0 && ((sent[127] >> 4) & 15) == edition);
 			assert(sent[175] == 800 && sent[177] == 100 && sent[179] == 600 && sent[181] == 75);
+			assert((sent[220] & totals::detail19) && sent[133] == (2u | 1u << 16) && sent[137] == 2'700'000);
+			assert(!totals::any(uwp_work::mk9_claims.snapshot(false)));
 			assert(!totals::any(peak.read(false)));
 			peak.observe(100, 800, 600, 75, 900);
 		}
 		uwp_window_detail::discard_pending();
 		assert(!totals::any(peak.read(false)));
+	}
+	{
+		using namespace uwp_pad_activity;
+		using totals = uwp_window_detail::totals;
+		totals t{};
+		uwp_gameplay::row r{}, sent{};
+		r[523] = sent[523] = 4;
+		note(1, attached);
+		note(1, polled);
+		note(1, active);
+		note(1, passed);
+		note(0, missing);
+		note(3, failed);
+		note(4, captured);
+		note(5, held);
+		note(8, active);
+		t.write(r, {}, {});
+		t.write(sent, {}, {}, true);
+		assert(r == sent && (r[220] & totals::detail19));
+		assert(r[133] == 0x02020202 && r[137] == 0x20100801);
+		assert(!totals::any(snapshot(false)));
+		note(0, active);
+		uwp_window_detail::discard_pending();
+		assert(!totals::any(snapshot(false)));
 	}
 	{
 		using totals = uwp_window_detail::totals;
@@ -1686,6 +1714,14 @@ int main()
 		assert(!clarity_720(std::span(pixels).first(pixels.size() - 1)));
 		assert(source == pixels);
 		assert(clarity_720(pixels));
+#if defined(__GNUC__) || defined(__clang__)
+		if (__builtin_cpu_supports("avx2"))
+		{
+			auto wide = source;
+			assert(!clarity_720(std::span(wide).subspan(1), true));
+			assert(clarity_720(wide, true) && wide == pixels);
+		}
+#endif
 		unsigned changed = 0;
 		for (unsigned i = 0; i < pixels.size(); ++i)
 		{

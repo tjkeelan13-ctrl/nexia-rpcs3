@@ -4,6 +4,7 @@
 #include "uwp_diagnostics.h"
 
 #include <array>
+#include <barrier>
 #include <cassert>
 #include <cstring>
 #include <optional>
@@ -788,6 +789,127 @@ static void test_pressure_release()
 	}
 }
 
+static void test_fight_priority()
+{
+	using namespace uwp_work;
+	static_assert(!fight_advancing(false, 0, 10, 10));
+	static_assert(!fight_advancing(true, 10, 10, 10));
+	static_assert(!fight_advancing(true, 10, 11, 10));
+	static_assert(fight_advancing(true, 10, 11, 110));
+	static_assert(!fight_advancing(true, 10, 11, 111));
+	for (unsigned lane = 0; lane < draw_lanes; ++lane)
+	for (bool mk9 : {false, true})
+	for (bool advancing : {false, true})
+	for (bool persistent : {false, true})
+	for (bool pressure : {false, true})
+	for (bool consecutive : {false, true})
+	for (unsigned age : {249'999u, 250'000u, 86'206'000u})
+	{
+		draw_priority p{};
+		p.advancing = advancing;
+		p.optimizing = true;
+		p.pressure = pressure;
+		p.normal = consecutive;
+		p.select(lane, 1, 0, age, 100'000'000, persistent, false, mk9);
+		assert(p.normal == (mk9 && advancing && persistent && !pressure &&
+			!consecutive && lane <= 2 && age >= 250'000));
+	}
+
+	// A normal opening claim shares the slot with overdue helper work.
+	// Once released, the next helper can receive it even if lane 0 is busy.
+	mk9_claims.snapshot(true);
+	scene_frame = 100;
+	draw_queue<unsigned> q;
+	draw_priority primary, helper;
+	helper.advancing = true;
+	std::optional<draw_flight> first{std::in_place};
+	q.submit(0, 1, std::make_shared<draw_demand>(), 0);
+	assert(*q.take(0, 2, &primary, &*first, true, true) == 0 && primary.normal);
+	const auto claim = [&](unsigned id, unsigned lane, bool stale, bool mk9)
+	{
+		auto demand = std::make_shared<draw_demand>();
+		q.submit(0, 3, demand, id);
+		++scene_frame;
+		demand->observe(false);
+		if (stale) scene_frame += 2;
+		draw_flight flight;
+		assert(*q.take(lane, 500'003 + id, &helper, &flight, true, mk9) == id);
+		return helper.normal;
+	};
+	assert(!claim(1, 1, false, true));
+	first.reset();
+	assert(!claim(2, 2, false, false));
+	assert(claim(3, 2, false, true));
+	assert(!claim(4, 2, false, true)); // forced low-priority turn
+	assert(!claim(5, 2, true, true));
+	assert(!q.running() && !q.pending());
+	const auto totals = q.clear();
+	assert(totals.promoted == 2 && totals.openings == 1 && totals.persistent == 3);
+	assert(totals.persistent_promoted == 1 && totals.persistent_wait_us == 500'004);
+	const std::array<std::uint32_t, 2> expected{3u | (1u << 16), 500'004u};
+	assert(mk9_claims.snapshot(false) == expected && mk9_claims.snapshot(true) == expected);
+	assert((mk9_claims.snapshot(false) == std::array<std::uint32_t, 2>{}));
+	persistent_claims saturated;
+	for (unsigned i = 0; i < 70'000; ++i) saturated.record(UINT64_MAX, true);
+	assert((saturated.snapshot(true) == std::array<std::uint32_t, 2>{UINT32_MAX, UINT32_MAX}));
+}
+
+static void test_fight_concurrency()
+{
+	using namespace uwp_work;
+	// Three workers compete for each wave. Keep the winning flight alive
+	// until every other worker has claimed its own job at low priority.
+	constexpr unsigned waves = 64, lanes = 3;
+	constexpr unsigned count = waves * lanes;
+	draw_queue<unsigned> q;
+	scene_frame = 230;
+	std::array<demand, count> materials;
+	for (unsigned i = 0; i < count; ++i)
+	{
+		materials[i] = std::make_shared<draw_demand>();
+		q.submit(i % lanes, 100, materials[i], i);
+	}
+	++scene_frame;
+	for (const auto& job : materials) job->observe(false);
+	mk9_claims.snapshot(true);
+	std::array<std::atomic<unsigned>, count> seen{};
+	std::array<std::atomic<unsigned>, waves> boosts{};
+	std::array<std::thread, lanes> workers;
+	std::barrier sync(lanes);
+	for (unsigned lane = 0; lane < lanes; ++lane)
+	{
+		workers[lane] = std::thread([&, lane]
+		{
+			draw_priority p;
+			p.advancing = true;
+			p.optimizing = true;
+			for (unsigned wave = 0; wave < waves; ++wave)
+			{
+				sync.arrive_and_wait();
+				draw_flight flight;
+				const auto now = 1'000'000u * (wave + 1);
+				auto job = q.take(lane, now, &p, &flight, true, true);
+				assert(job && !seen.at(*job).fetch_add(1));
+				if (p.normal)
+				{
+					assert(!boosts[wave].fetch_add(1));
+					p.finished(now);
+				}
+				sync.arrive_and_wait();
+				assert(boosts[wave] == 1);
+			}
+		});
+	}
+	for (auto& worker : workers) worker.join();
+	for (const auto& found : seen) assert(found == 1);
+	assert(!q.pending() && !q.running());
+	const auto stats = q.clear();
+	assert(stats.claimed == count && stats.persistent == count && stats.promoted == waves);
+	assert(stats.persistent_promoted == waves && stats.persistent_wait_us == waves * 1'000'000u - 100);
+	const auto window = mk9_claims.snapshot(true);
+	assert(window[0] == (count | (waves << 16)) && window[1] == stats.persistent_wait_us);
+}
+
 static void test_claim_timing()
 {
 	using namespace uwp_work;
@@ -862,6 +984,8 @@ static void test_fight_queue()
 
 int main()
 {
+	test_fight_priority();
+	test_fight_concurrency();
 	test_claim_timing();
 	test_pressure_release();
 	test_fight_queue();
