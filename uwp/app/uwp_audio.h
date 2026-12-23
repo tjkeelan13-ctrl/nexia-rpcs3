@@ -193,6 +193,13 @@ namespace uwp_audio
 		return true;
 	}
 
+	// The mixer and its port tests use the same per-scan state. The hint
+	// only applies to one polling writer and never authorizes a mix.
+	struct polling_lookahead
+	{
+		bool enabled{}, last_pair{};
+	};
+
 	// Inspect the last surround and front-right marks without advancing
 	// the tag reader. A never-used slot is initialized with positive zeros.
 	template<typename Sample>

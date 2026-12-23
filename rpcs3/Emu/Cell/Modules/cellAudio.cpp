@@ -640,7 +640,8 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 	m_uwp_started_mask = m_uwp_missing_mask = m_uwp_front_mask = 0;
 	m_uwp_ahead = 0;
 	m_uwp_near_wrap = false;
-	m_uwp_last_pair = false;
+	m_uwp_lookahead.last_pair = false;
+	audio_port* pending_pair = nullptr;
 #endif
 
 	for (u32 port_index = 0; port_index < ports.size(); port_index++)
@@ -667,11 +668,10 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 				cfg.uwp_lbp_media || port.active_counter >= port.num_blocks))
 			{
 				m_uwp_ahead |= 1u << port_index;
-				// Inspect one more marker under the same lock. Only the
-				// independent one-port path uses this hint, and only to
-				// reduce acceleration. Never authorize a mix from it.
-				if (m_uwp_check_pair && m_uwp_polling && active == 1 && port.num_blocks >= 4)
-					m_uwp_last_pair = !uwp_audio::slot_written(get_buffer(port, 2), port.block_size(), port.num_channels, true);
+				// Wait until all active ports are known before reading
+				// a third block. A second writer disqualifies this hint.
+				if (m_uwp_lookahead.enabled && m_uwp_polling && active == 1 && port.num_blocks >= 4)
+					pending_pair = &port;
 			}
 			if ((cfg.uwp_lbp_media || port.active_counter) && uwp_audio::slot_written(get_buffer(port, port.num_blocks - 1),
 				port.block_size(), port.num_channels, true)) m_uwp_near_wrap = true;
@@ -799,6 +799,13 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 		}
 	}
 
+#ifdef RPCS3_UWP
+	if (pending_pair && active == 1 && !m_uwp_near_wrap && !in_progress && !untouched && !incomplete)
+	{
+		m_uwp_lookahead.last_pair = !uwp_audio::slot_written(get_buffer(*pending_pair, 2),
+			pending_pair->block_size(), pending_pair->num_channels, true);
+	}
+#endif
 	return std::make_tuple(active, in_progress, untouched, incomplete);
 }
 
@@ -1159,7 +1166,7 @@ void cell_audio_thread::operator()()
 	uwp_recovery::event_gap events;
 	const bool lbp = uwp_lbp::supported(Emu.GetTitleID(), Emu.GetTitle());
 	const bool infamous = uwp_spu::is_infamous(Emu.GetTitleID());
-	m_uwp_check_pair = infamous;
+	m_uwp_lookahead.enabled = infamous;
 	const bool lbp2_reserve = lbp && Emu.GetTitleID() == "BCUS98372";
 	uwp_recovery::mix_reserve reserve;
 	uwp_recovery::steady_refill steady;
@@ -1724,7 +1731,7 @@ void cell_audio_thread::operator()()
 							m_dynamic_period = single.burst_period(port, proposed, cfg.audio_block_period,
 								enqueued_playtime, wrap, ahead, hazard);
 							m_dynamic_period = single.tail_period(port, m_dynamic_period, cfg.audio_block_period,
-								enqueued_playtime, wrap, ahead, m_uwp_last_pair, hazard);
+								enqueued_playtime, wrap, ahead, m_uwp_lookahead.last_pair, hazard);
 							burst_limited = m_dynamic_period > proposed;
 							const auto before_lead = m_dynamic_period;
 							m_dynamic_period = single.lead_period(port, before_lead, cfg.audio_block_period,
