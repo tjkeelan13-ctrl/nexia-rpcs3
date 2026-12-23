@@ -789,6 +789,92 @@ static void test_pressure_release()
 	}
 }
 
+static void test_lbp3_priority()
+{
+	using namespace uwp_work;
+	for (unsigned lane = 1; lane < draw_lanes; ++lane)
+	for (unsigned depth : {0u, 1u, 12u, 15u, 16u})
+	for (unsigned age : {99'999u, 100'000u, 3'462'000u})
+	for (bool live : {false, true})
+	for (bool optimizing : {false, true})
+	for (bool pressure : {false, true})
+	for (bool persistent : {false, true})
+	for (bool opening : {false, true})
+	{
+		draw_priority p{};
+		p.advancing = live;
+		p.optimizing = optimizing;
+		p.pressure = pressure;
+		p.select(lane, depth, 4, age, 4'000'000, persistent, opening, false, true);
+		const bool allowed = live && !optimizing && !pressure && lane < cold_lane && depth && depth < 16;
+		assert(p.normal == (allowed && (opening || (persistent && age >= 100'000))));
+	}
+
+	lbp3_claims.snapshot(true);
+	mk9_claims.snapshot(true);
+	// A helper got the first material after idle before the primary.
+	// A second worker cannot start another boost while it compiles.
+	draw_queue<unsigned> q;
+	draw_priority first, helper;
+	first.advancing = helper.advancing = true;
+	scene_frame = 20;
+	auto pass = std::make_shared<draw_demand>();
+	q.submit(0, 100, std::make_shared<draw_demand>(), 0);
+	q.submit(0, 101, pass, 1);
+	{
+		draw_flight opener;
+		assert(*q.take(1, 102, &first, &opener, true, false, true) == 0 && first.normal);
+		++scene_frame;
+		pass->observe(false);
+		draw_flight other;
+		assert(*q.take(0, 100'101, &helper, &other, true, false, true) == 1 && !helper.normal);
+	}
+	q.submit(1, 101'000, pass, 2);
+	{
+		draw_flight next;
+		assert(*q.take(1, 201'000, &helper, &next, true, false, true) == 2 && helper.normal);
+	}
+	assert(!q.running() && !q.pending() && q.clear().promoted == 2);
+	const std::array<std::uint32_t, 2> expected{2u | (1u << 16), 100'000u};
+	assert(lbp3_claims.snapshot(false) == expected && lbp3_claims.snapshot(true) == expected);
+	assert((lbp3_claims.snapshot(false) == std::array<std::uint32_t, 2>{}));
+	assert((mk9_claims.snapshot(false) == std::array<std::uint32_t, 2>{}));
+
+	// Match the peak 12-deep LBP3 burst. A once-per-frame material
+	// must get a turn without displacing the oldest stale FIFO claim.
+	for (bool lbp3 : {true, false})
+	for (bool pressure : {false, true})
+	for (unsigned age : {249'999u, 250'000u, 3'462'000u})
+	{
+		std::array<demand, 12> jobs;
+		scene_frame = 10;
+		for (unsigned i = 0; i < jobs.size(); ++i)
+		{
+			if (i == 1) scene_frame = 20;
+			jobs[i] = std::make_shared<draw_demand>();
+			q.submit(0, 199 + i, jobs[i], i);
+		}
+		++scene_frame;
+		for (unsigned i = 1; i < jobs.size(); ++i) jobs[i]->observe(i > 1);
+		std::array<bool, 12> done{};
+		draw_priority p{};
+		p.pressure = pressure;
+		p.advancing = true;
+		for (unsigned turn = 1; turn <= jobs.size(); ++turn)
+		{
+			draw_flight flight;
+			auto job = q.take(1, 200 + age, &p, &flight, true, false, lbp3);
+			assert(job && !done.at(*job));
+			done[*job] = true;
+			if (turn == 1) assert(*job > 1);
+			if (turn == 2) assert((*job == 1) == (lbp3 && !pressure && age >= 250'000));
+			if (turn == 4) assert(*job == 0);
+		}
+		assert(!q.pending() && !q.running() && q.clear().claimed == jobs.size());
+		assert(lbp3_claims.snapshot(true)[1] == (lbp3 ? age : 0));
+	}
+}
+
 static void test_fight_priority()
 {
 	using namespace uwp_work;
@@ -1006,6 +1092,66 @@ static void test_claim_timing()
 	assert((peak.read(true) == std::array<std::uint32_t, 4>{140, 23, 44, 50}));
 }
 
+static void test_fight_bursts()
+{
+	using namespace uwp_work;
+	burst_snapshot(true);
+	// A 71-job arena change. The stale job must still get its FIFO
+	// turn. Passes 1..3 appear once per frame, the rest eight times.
+	for (unsigned game : {0u, 1u, 2u, 3u, 4u, 5u, 6u})
+	for (unsigned age : {499'999u, 500'000u, 999'999u, 1'000'000u, 66'492'000u})
+	{
+		draw_queue<unsigned> q;
+		std::array<demand, 71> jobs;
+		scene_frame = 10;
+		for (unsigned i = 0; i < jobs.size(); ++i)
+		{
+			if (i == 1) scene_frame = 20;
+			jobs[i] = std::make_shared<draw_demand>();
+			q.submit(0, 100, jobs[i], i);
+		}
+		++scene_frame;
+		for (unsigned i = 1; i < jobs.size(); ++i)
+			for (unsigned hit = 0; hit < (i <= 3 ? 1u : 8u); ++hit) jobs[i]->observe(false);
+
+		const bool mk9 = uwp_impact::tracked(game);
+		const bool deadlines = mk9 && age >= 1'000'000;
+		std::array<bool, 71> seen{};
+		unsigned heavy = 4, light = 1;
+		for (unsigned turn = 1; turn <= jobs.size(); ++turn)
+		{
+			draw_flight flight;
+			auto job = q.take(turn % 4, 100 + age, nullptr, &flight, true, mk9, game == 3);
+			assert(job && !seen.at(*job));
+			seen[*job] = true;
+			if (turn < 8)
+			{
+				const bool deadline = (turn == 4 && age >= 500'000) ||
+					(deadlines && (turn == 2 || turn == 6));
+				assert(*job == (deadline ? light++ : heavy++));
+			}
+			if (turn == 8)
+			{
+				assert(*job == 0);
+				// Seven persistent, one stale, two extra deadline turns.
+				const unsigned expected = !mk9 ? 0u : deadlines ? 0xb9020708u : 0xb9000008u;
+				assert(burst_snapshot(false) == expected && burst_snapshot(true) == expected);
+				assert(!burst_snapshot(false));
+			}
+		}
+		// Only claims with at least 16 jobs still queued count.
+		assert((burst_snapshot(true) & 255u) == (mk9 ? 48u : 0u));
+		assert(!q.running() && !q.pending() && q.clear().claimed == jobs.size());
+	}
+	// Saturate each byte independently without corrupting its neighbor.
+	for (unsigned i = 0; i < 300; ++i) note_burst(false, false);
+	assert(burst_snapshot(false) == 0xb90000ffu);
+	for (unsigned i = 0; i < 300; ++i) note_burst(true, false);
+	assert(burst_snapshot(false) == 0xb900ffffu);
+	for (unsigned i = 0; i < 300; ++i) note_burst(true, true);
+	assert(burst_snapshot(true) == 0xb9ffffffu && !burst_snapshot(false));
+}
+
 static void test_fight_queue()
 {
 	using namespace uwp_work;
@@ -1055,12 +1201,14 @@ static void test_fight_queue()
 
 int main()
 {
+	test_lbp3_priority();
 	test_fight_priority();
 	test_fight_backlog();
 	test_fight_concurrency();
 	test_claim_timing();
 	test_pressure_release();
 	test_fight_queue();
+	test_fight_bursts();
 	test_shallow_priority();
 	test_attachment_state();
 	test_preload_variants();

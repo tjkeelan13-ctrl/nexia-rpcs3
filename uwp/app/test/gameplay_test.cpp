@@ -10,9 +10,188 @@
 #include <thread>
 #include "trophy_test.h"
 
+static void test_flash_probe()
+{
+	using probe = uwp_loading_probe::flash_probe;
+	probe scan{};
+	std::array<std::uint8_t, 12 * 8 * 4> image{};
+	uwp_window_detail::totals t{};
+	uwp_gameplay::counters counters{};
+	unsigned ms = 100;
+	const auto step = [&](unsigned cells, unsigned level, bool skip = false, unsigned epoch = 1)
+	{
+		image.fill(20);
+		std::fill_n(image.begin(), cells * 4, level);
+		ms += 33;
+		counters.flash = scan.sample(epoch, ms, 12, 8, image, skip);
+		t.count_extra({}, counters);
+		return counters.flash;
+	};
+	assert(step(0, 0) == probe::none);
+	assert(step(3, 200) == probe::none);
+	assert(step(0, 0) == probe::checked);
+	assert(step(0, 0) == probe::checked);
+	assert(step(4, 60, true) == probe::checked);
+	assert(step(0, 0) == probe::with_skip);
+	assert(step(0, 0) == probe::checked);
+	assert(step(96, 90) == probe::checked);
+	assert(step(96, 30) == probe::reversal);
+	assert(step(96, 60) == probe::checked);
+	ms += 200;
+	assert(step(96, 30) == probe::none);
+	assert(step(96, 85) == probe::none);
+	assert(step(96, 30, false, 2) == probe::none);
+	assert(scan.sample(2, ms, UINT32_MAX, 0, image, false) == probe::none);
+	assert(step(96, 85, false, 2) == probe::none);
+	uwp_gameplay::row r{};
+	r[523] = 3;
+	t.write(r, {}, {});
+	assert(uwp_window_detail::totals::has20(r[220]) && r[268] == 0xa0101008u);
+}
+
+static void test_picture_probe()
+{
+	using probe = uwp_loading_probe::picture_probe;
+	probe p{};
+	std::array<std::uint8_t, 24 * 14 * 4> image{};
+	const auto sample = [&](unsigned ms) { return p.sample(1, ms, 24, 14, image); };
+	assert(p.sample(1, 0, 23, 14, image) == probe::none);
+	assert(p.sample(1, 0, 24, 13, image) == probe::none);
+	assert(p.sample(1, 0, UINT32_MAX, UINT32_MAX, image) == probe::none);
+	assert(sample(10) == probe::none);
+	image.fill(12);
+	assert(sample(1009) == probe::none);
+	assert(p.sample(1, 1010, 24, 14, std::span(image).subspan(1)) == probe::none);
+	assert(sample(1010) == probe::still);
+	std::fill_n(image.begin(), 33 * 4, 25);
+	assert(sample(2010) == probe::local);
+	std::fill_n(image.begin(), 34 * 4, 64);
+	assert(sample(3010) == probe::broad);
+	for (unsigned i = 3; i < image.size(); i += 4) image[i] = 255;
+	assert(sample(4010) == probe::still); // Ignore alpha.
+	assert(sample(6510) == probe::still && sample(9011) == probe::none);
+	assert(sample(10) == probe::none); // Clock reset.
+	assert(p.sample(2, 1010, 24, 14, image) == probe::none);
+	std::array<std::uint8_t, 48 * 14 * 4> large{};
+	assert(p.sample(2, 2010, 48, 14, large) == probe::none);
+
+	// A dark scene and a bright scene with the same changes must produce
+	// identical reports, including every extended word.
+	const auto report = [](std::uint8_t level)
+	{
+		probe scan{};
+		std::array<std::uint8_t, 24 * 14 * 4> pixels{};
+		pixels.fill(level);
+		uwp_window_detail::totals detail{};
+		uwp_gameplay::counters c{};
+		for (unsigned i = 0; i < 4; ++i)
+		{
+			if (i == 2) pixels[1] += 48;
+			if (i == 3) pixels.fill(level + 32);
+			c.picture = scan.sample(7, i * 1000, 24, 14, pixels);
+			detail.count_extra({}, c);
+		}
+		uwp_gameplay::row row{};
+		row[523] = 3;
+		detail.write(row, {}, {});
+		assert((row[220] & uwp_window_detail::totals::extra_detail) && row[159] == 0xba010101u);
+		return row;
+	};
+	assert(report(3) == report(169));
+}
+
+static void test_title_reports()
+{
+	using totals = uwp_window_detail::totals;
+	using uwp_gameplay::row;
+	auto& audio = uwp_protected_park::audio_detail;
+	const auto observe = [&]
+	{
+		uwp_pad_activity::note_link(uwp_pad_activity::link::list);
+		uwp_pad_activity::note_link(uwp_pad_activity::link::p2);
+		uwp_pad_activity::note_link(uwp_pad_activity::link::learned);
+		uwp_pad_activity::note_link(uwp_pad_activity::link::accept);
+		uwp_pad_activity::note_link(uwp_pad_activity::link::timeout);
+		audio.batch(true, false);
+		audio.batch(true, false);
+		audio.batch(false, true);
+		uwp_work::note_burst(false, false);
+		uwp_work::note_burst(true, true);
+		uwp_work::lbp3_claims.record(30'001, true);
+		uwp_work::lbp3_claims.record(25'000, false);
+	};
+	uwp_window_detail::discard_pending();
+	// Quiet window. No picker or audio counter requires a .19 extension,
+	// but the LBP3 queue summary in .20 still needs it as a prerequisite.
+	{
+		totals t{};
+		row r{};
+		r[523] = 3;
+		for (unsigned i = 0; i < 260; ++i) uwp_work::lbp3_claims.record(UINT32_MAX, true);
+		t.write(r, {}, {}, true);
+		assert((r[220] & totals::detail19) && totals::has20(r[220]) && r[266] == 0xbfffffffu);
+		for (auto i : totals::pairs19) assert(r[i + 1] == 0);
+	}
+	for (unsigned game = 1; game <= 6; ++game)
+	for (bool legacy : {false, true})
+	{
+		totals t{};
+		t.pictures = {300, 4, 1};
+		t.comparisons = t.reversals = t.skipped_reversals = 5000;
+		if (game >= 5) t.extended_game = game;
+		row snap{}, sent{};
+		snap[523] = sent[523] = game <= 4 ? game : 0;
+		observe();
+		if (legacy)
+		{
+			audio.ring_returns = 7;
+			audio.funded_waits = 8;
+			audio.tagged_ends = 10;
+			audio.burst_limits = 9;
+		}
+		t.write(snap, {}, {});
+		t.write(sent, {}, {}, true);
+		assert(snap == sent && (sent[220] & totals::detail19));
+		assert(((sent[127] >> 4) & 15u) == game);
+		assert(sent[109] == (legacy ? 7u : game <= 3 ? 0xb7a48001u : game == 4 ? 0xc7001002u : 0xb9010102u));
+		assert(sent[266] == (legacy ? 8u : game == 3 ? 0xb0040102u : 0u));
+		assert(sent[268] == (legacy ? 10u : game == 3 ? 0xafffffffu : 0u));
+		assert(sent[159] == (legacy ? 9u : game == 3 ? 0xba0104ffu : 0u));
+		if (legacy || game == 3)
+			assert(totals::has20(sent[220]) && (sent[220] & totals::extra_detail));
+		assert(!uwp_pad_activity::links(false) && !uwp_work::burst_snapshot(false));
+		assert(!audio.recovery27(false) && !totals::any(uwp_work::lbp3_claims.snapshot(false)));
+	}
+	// Preserve original columns when neighboring measurements cannot be packed.
+	for (unsigned blocked : {108u, 158u, 265u, 199u})
+	{
+		observe();
+		totals t{};
+		t.pictures = {1, 2, 3};
+		row r{};
+		r[523] = 3;
+		r[blocked] = 65536;
+		r[109] = 23;
+		r[266] = 17;
+		r[159] = 12;
+		t.write(r, {}, {}, true);
+		assert(r[blocked] == 65536);
+		if (blocked == 108 || blocked == 199) assert(r[109] == 23 && !(r[220] & totals::detail19));
+		if (blocked != 158) assert(r[266] == 17 && !totals::has20(r[220]));
+		if (blocked == 158 || blocked == 199) assert(r[159] == 12 && !(r[220] & totals::extra_detail));
+	}
+	observe();
+	uwp_window_detail::discard_pending();
+	assert(!uwp_pad_activity::links(false) && !uwp_work::burst_snapshot(false));
+	assert(!audio.recovery27(false) && !totals::any(uwp_work::lbp3_claims.snapshot(false)));
+}
+
 int main()
 {
 	trophy_test();
+	test_flash_probe();
+	test_picture_probe();
+	test_title_reports();
 	{
 		using totals = uwp_window_detail::totals;
 		using uwp_gameplay::row;

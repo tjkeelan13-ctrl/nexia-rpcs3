@@ -10,6 +10,7 @@
 #include "uwp_impact.h"
 #include "uwp_couch.h"
 #include "uwp_profiles.h"
+#include "uwp_lbp_rejoin.h"
 
 #include "Emu/Io/pad_config.h"
 #include "Input/xinput_pad_handler.h"
@@ -276,7 +277,11 @@ namespace
 					uwp_input_log.notice("Controller %u disconnected", s + 1);
 					slots[s]->Release();
 					slots[s] = nullptr;
-					if (links.lbp && s) links.vacant[s] = true;
+					if (links.lbp && s)
+					{
+						links.vacant[s] = true;
+						uwp_pad_activity::note_link(uwp_pad_activity::link::dropped);
+					}
 					++packet[s];
 					gate.require_release(s);
 					if (!links.lbp && uwp_profiles::signed_in(s)) links.hold(s, now);
@@ -314,6 +319,16 @@ namespace
 					join_down[s] = false;
 					if (links.playing) gate.require_release(s);
 					links.hold_until[s] = 0;
+					if (links.lbp && s)
+					{
+						uwp_pad_activity::note_link(uwp_pad_activity::link::connected);
+						if (returning) uwp_pad_activity::note_link(uwp_pad_activity::link::exact);
+						if (by_slot) uwp_pad_activity::note_link(uwp_pad_activity::link::vacancy);
+						// A known different ID, an ambiguous replacement or a
+						// new slot needs a new manual selection.
+						if (!returning && (!by_slot || (replacement && !keys[i].empty())))
+							uwp_lbp_rejoin::changed(s);
+					}
 					if (links.lbp && links.ids[s].empty() && !keys[i].empty())
 						uwp_profiles::ambiguous_device(keys[i]);
 					uwp_profiles::connected(s, returning, uwp_profiles::now_ms(), replacement, links.ids[s], by_slot);
@@ -538,6 +553,11 @@ void uwp_input_session(bool playing, unsigned game)
 		}
 	}
 	pads.links.session(playing, pads.slots, game);
+	std::array<unsigned, uwp_couch::ports> mapping{};
+	if (pads.links.lbp)
+		for (unsigned i = 1; i < mapping.size(); ++i)
+			mapping[i] = uwp_couch::mapped_controller(i + 1);
+	uwp_lbp_rejoin::begin(pads.links.lbp, mapping);
 	uwp_profiles::reset_links(pads.links.lbp);
 	if (pads.links.lbp)
 	{
@@ -553,6 +573,7 @@ void uwp_input_menu_capture(bool open)
 	std::lock_guard lock(pads.mutex);
 	if (pads.gate.menu == open) return;
 	pads.gate.set_menu(open);
+	if (pads.links.lbp) uwp_lbp_rejoin::capture(open);
 	for (auto& packet : pads.packet) ++packet;
 	pads.join_down.fill(false);
 	uwp_profiles::clear_joins();
@@ -608,6 +629,8 @@ DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
 	gamepad_reading r{};
 	if (!pad || FAILED(pad->GetCurrentReading(&r)))
 	{
+		if (pads.links.lbp && user_index && pad)
+			uwp_pad_activity::note_link(uwp_pad_activity::link::read_failed);
 		if (pads.links.watch_input)
 			uwp_pad_activity::note(user_index, pad ? uwp_pad_activity::failed : uwp_pad_activity::missing);
 		if (pads.links.lbp || pads.links.ids[user_index].empty() || !uwp_profiles::signed_in(user_index) ||
@@ -668,6 +691,12 @@ DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
 	// Only a Start that actually reaches the game can suggest a local
 	// user. Shell navigation and held resume buttons must not do so.
 	const bool menu = (g.wButtons & XINPUT_GAMEPAD_START) != 0;
+	if (pads.links.lbp && user_index)
+	{
+		if (user_index == 1) uwp_pad_activity::note_link(uwp_pad_activity::link::p2);
+		if (menu) uwp_pad_activity::note_link(uwp_pad_activity::link::start);
+		if (uwp_pad_activity::nonneutral(g)) uwp_pad_activity::note_link(uwp_pad_activity::link::active);
+	}
 	if (menu && !pads.join_down[user_index] && !(g.wButtons & XINPUT_GAMEPAD_BACK))
 		uwp_profiles::start_pressed(user_index, uwp_profiles::now_ms());
 	pads.join_down[user_index] = menu;
@@ -769,6 +798,11 @@ bool uwp_couch::swap_controllers(unsigned a, unsigned b)
 	if (!state.slots[b]) state.links.ids[b].clear();
 	state.links.hold_until[a] = state.links.hold_until[b] = 0;
 	state.links.vacant[a] = state.links.vacant[b] = false;
+	if (state.links.lbp)
+	{
+		uwp_lbp_rejoin::changed(a);
+		uwp_lbp_rejoin::changed(b);
+	}
 	// Require a neutral reading before either swapped pad sends input.
 	state.gate.require_release(a);
 	state.gate.require_release(b);

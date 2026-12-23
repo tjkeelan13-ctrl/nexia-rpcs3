@@ -607,7 +607,9 @@ namespace vk
 			auto& draws = uwp_work::shared_draws<pipe_compiler_job>;
 			const unsigned lane = m_load.lane.load(std::memory_order_acquire);
 			const auto pending = draws.pending();
-			const bool mk9 = pending && uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed));
+			const auto game = pending ? uwp_diagnostics::game_code.load(std::memory_order_relaxed) : 0u;
+			const bool mk9 = uwp_impact::tracked(game);
+			const bool lbp3 = game == 3;
 			if (lane < uwp_work::private_lane && (draws.eligible(lane, pending, true) ||
 				(mk9 && draws.fight_backlog(lane, pending))))
 			{
@@ -623,17 +625,17 @@ namespace vk
 				// A lost claim must leave both alternation and cooldown intact.
 				// The seventh worker uses the pressure and heartbeat checks
 				// for admission only. Its compile stays at background priority.
-				const bool candidate = !lane || (mk9 && lane <= uwp_work::cold_lane);
+				const bool candidate = !lane || (mk9 && lane <= uwp_work::cold_lane) || (lbp3 && lane < uwp_work::cold_lane);
 				if (candidate)
 				{
 					priority.pressure = guest_draw_pressure();
 					priority.optimizing = optimizer_pressure();
 					priority.shallow_lbp2 = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
-					priority.advancing = mk9 && uwp_work::fight_advancing(uwp_pacing::active.load(std::memory_order_relaxed),
+					priority.advancing = (mk9 || lbp3) && uwp_work::fight_advancing(uwp_pacing::active.load(std::memory_order_relaxed),
 						initial_frame, uwp_diagnostics::frame_beat.read(), uwp_diagnostics::millis());
 				}
 				uwp_work::draw_flight flight;
-				if (auto job = draws.take(lane, [] { return get_system_time(); }, candidate ? &priority : nullptr, &flight, true, mk9))
+				if (auto job = draws.take(lane, [] { return get_system_time(); }, candidate ? &priority : nullptr, &flight, true, mk9, lbp3))
 				{
 					uwp_work::shader_pairs::lease claim(uwp_work::draw_pairs, lane);
 					// A single claim, never a private batch. Return to private

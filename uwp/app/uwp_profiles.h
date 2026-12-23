@@ -306,12 +306,14 @@ namespace uwp_profiles
 
 	inline void record_save(id user)
 	{
+		if (user && user != active.load()) uwp_pad_activity::note_link(uwp_pad_activity::link::save);
 		last_write = user;
 		++writes;
 		note(user, &activity::writes);
 	}
 	inline void record_load(id user)
 	{
+		if (user && user != active.load()) uwp_pad_activity::note_link(uwp_pad_activity::link::load);
 		last_read = user;
 		++reads;
 		note(user, &activity::reads);

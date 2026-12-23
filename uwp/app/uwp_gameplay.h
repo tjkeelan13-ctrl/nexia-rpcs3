@@ -88,6 +88,8 @@ namespace uwp_gameplay
 		std::array<word, 2> cube_cache{};
 		word filtered_frames{};
 		bool clarity{}, original{};
+		uwp_loading_probe::picture_probe::change picture{};
+		uwp_loading_probe::flash_probe::event flash{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)

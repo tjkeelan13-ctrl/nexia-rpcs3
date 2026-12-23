@@ -92,6 +92,24 @@ namespace uwp_protected_park
 
 		std::atomic<word> funded_waits{}, funded_returns{}, tagged_ends{}, covered_ends{};
 
+		// Count decisions on committed slots, never on the mixer's
+		// repeated tag scans. Keep the two counters in one snapshot.
+		std::atomic<us> batch_totals{};
+		void batch(bool paced, bool gap)
+		{
+			if (paced || gap)
+				batch_totals.fetch_add(us{paced} | (us{gap} << 32), std::memory_order_relaxed);
+		}
+
+		word recovery27(bool consume)
+		{
+			const auto value = consume ? batch_totals.exchange(0, std::memory_order_relaxed) :
+				batch_totals.load(std::memory_order_relaxed);
+			if (!value) return 0;
+			return 0xc7000000u | (std::min)(static_cast<word>(value), 4095u) |
+				((std::min)(static_cast<word>(value >> 32), 4095u) << 12);
+		}
+
 		std::array<word, 2> recovery20(bool consume)
 		{
 			const auto count = [consume](auto& value)

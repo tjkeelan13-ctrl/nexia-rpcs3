@@ -349,7 +349,7 @@ namespace uwp_graphics
 	{
 		us next_probe{}, evicted{};
 		word free_mib{}, capacity = 512;
-		bool keep_lbp2{}, keep_lbp1{};
+		bool keep_lbp2{}, keep_lbp1{}, keep_lbp3{};
 		word retained{};
 
 		template <typename Probe>
@@ -383,6 +383,16 @@ namespace uwp_graphics
 		{
 			const word reserve = (std::max)(reserve_mib, 1280u);
 			const word extra = free_mib > reserve ? free_mib - reserve : 0;
+			// A long LBP3 session recorded 1,030 live objects and 384
+			// retirements. Give that working set room only after linking.
+			// Leave the prediction ceiling and emergency trim unchanged.
+			if (keep_lbp3)
+			{
+				const bool room = retained ? extra >= 256 && video_free_mib >= 256 :
+					extra >= 768 && video_free_mib >= 512;
+				retained = automatic && normal_limit > 512 && room ? 1472u : 0u;
+				return retained ? retained : normal_limit;
+			}
 			// The first game lost every warm state it subsequently had
 			// to rebuild. Admit enough for its ~1,500-state route, with
 			// hysteresis on both heaps. Never raise speculative admission.

@@ -1,0 +1,363 @@
+#pragma once
+
+#include "uwp_couch.h"
+#include "uwp_lbp_rows.h"
+#include "uwp_pad_activity.h"
+#include <chrono>
+#include <mutex>
+#include <memory>
+
+namespace uwp_lbp_rejoin
+{
+	using uwp_lbp_rows::menu;
+	using uwp_lbp_rows::signature;
+	using uwp_lbp_rows::matches;
+	using uwp_couch::ports;
+	using ms = std::uint64_t;
+	using event = uwp_pad_activity::link;
+	using uwp_pad_activity::note_link;
+	enum class key : unsigned { none, release, up, down, cross };
+
+	// LBP draws the list itself. A route is a series of recognized rows,
+	// never a timestamped recording of the player's input. Only advance
+	// one step from a known row. Never confirm an unrecognized selection.
+	struct route
+	{
+		signature title{};
+		std::array<signature, 17> rows{};
+		std::array<key, 17> direction{};
+		unsigned count{}, actor = ports;
+
+		unsigned find(const signature& name) const
+		{
+			for (unsigned i = 0; i < count; ++i)
+				if (matches(name, rows[i])) return i;
+			return count;
+		}
+		void visit(const menu& view, key move)
+		{
+			const auto prior = find(view.name);
+			if (prior < count) { count = prior + 1; return; }
+			if (move == key::none || count == rows.size()) count = 0;
+			if (!count) title = view.heading;
+			else direction[count - 1] = move;
+			rows[count++] = view.name;
+		}
+	};
+	struct guest
+	{
+		bool online{}, pending{}, left{}, returning{};
+		route learned{};
+	};
+	struct dialog
+	{
+		menu last{};
+		route trail{};
+		unsigned stable{}, absent{}, owner{}, steps{};
+		key moving{}, next{};
+		bool automatic{}, sent{}, manual{}, stopped{}, awaiting_scroll{};
+		ms since{}, frame_at{}, issued{}, motion_at{};
+		unsigned actor = ports;
+		void stop(bool timeout = false)
+		{
+			if (!stopped) note_link(timeout ? event::timeout : event::fallback);
+			stopped = true;
+			automatic = false;
+			manual = sent = false;
+			next = key::none;
+		}
+	};
+
+	struct session
+	{
+		std::array<guest, ports> players{};
+		std::array<bool, ports> release{}, was_cross{};
+		std::array<key, ports> held{};
+		dialog screen{};
+		bool paused{};
+
+		void reset_dialog() { screen = {}; }
+		void pause(bool value)
+		{
+			paused = value;
+			reset_dialog();
+		}
+		void forget(unsigned p)
+		{
+			if (!p || p >= ports) return;
+			players[p] = {};
+			if (screen.owner == p || !screen.owner) reset_dialog();
+		}
+		void status(unsigned p, bool online)
+		{
+			if (!p || p >= ports) return;
+			auto& g = players[p];
+			if (online == g.online) return;
+			g.online = g.pending = online;
+			was_cross[p] = release[p] = false;
+			held[p] = key::none;
+			if (!online)
+			{
+				if (screen.manual && screen.owner == p && screen.absent) finish();
+				g.left = true;
+				g.returning = false;
+				note_link(event::gone);
+				if (screen.owner == p || !screen.owner) reset_dialog();
+			}
+			else
+			{
+				g.returning = g.left && g.learned.count;
+				if (g.left) note_link(event::back);
+				g.left = false;
+			}
+		}
+		// If a controller has already left and come back, choose only
+		// its own previously confirmed list. P1 can have operated that
+		// list, but only a single pending guest may claim a P1 choice.
+		unsigned pending(unsigned actor, bool returning) const
+		{
+			unsigned found = 0;
+			for (unsigned i = 1; i < ports; ++i)
+			{
+				const auto& g = players[i];
+				if (!g.pending || !g.online || (actor && actor != i) || (returning && !g.returning)) continue;
+				if (found) return 0;
+				found = i;
+			}
+			return found;
+		}
+		bool wanted() const
+		{
+			if (paused) return false;
+			for (const auto& g : players) if (g.pending) return true;
+			return false;
+		}
+		void finish()
+		{
+			auto& d = screen;
+			if (!d.stopped && d.owner && (d.sent || d.manual))
+			{
+				auto& g = players[d.owner];
+				if (d.manual && d.trail.count)
+				{
+					d.trail.actor = d.actor;
+					g.learned = d.trail;
+					note_link(event::learned);
+				}
+				g.pending = g.returning = false;
+			}
+			reset_dialog();
+		}
+		// Return true to keep the last gameplay frame visible while
+		// the guest is actually offline/rejoining inside LBP. This
+		// never stops guest rendering, input sampling or diagnostics.
+		bool observe(const menu& view, ms now)
+		{
+			if (!wanted()) return false;
+			auto& d = screen;
+			if (!view.found)
+			{
+				if (!d.since) return false;
+				d.stable = 0;
+				d.next = key::none;
+				++d.absent;
+				// Do not let a missing layer during a scroll leak the
+				// picker to the TV or issue a blind press during the gap.
+				if (d.automatic && !d.sent && now <= d.frame_at + 150 && now <= d.since + 2500)
+					return true;
+				if (d.absent >= 2) { finish(); return false; }
+				return d.automatic && d.sent;
+			}
+			if (!d.since)
+			{
+				note_link(event::menu);
+				d.since = now ? now : 1;
+				d.owner = pending(0, true);
+				d.automatic = d.owner && d.owner == pending(0, false);
+				if (!d.automatic) d.owner = 0;
+			}
+			d.absent = 0;
+			d.frame_at = now;
+			if (d.automatic && (now > d.since + 2500 || (d.issued && now > d.issued + 550)))
+				d.stop(true);
+			if ((d.manual || d.sent) && now > d.issued + 550) d.stop(true);
+			if (!view.ready)
+			{
+				d.stable = 0;
+				d.next = key::none;
+				if (d.automatic && !d.issued && now > d.since + 300) d.stop(true);
+				return d.automatic;
+			}
+			if (d.stable && matches(view.heading, d.last.heading) && matches(view.name, d.last.name))
+				++d.stable;
+			else
+			{
+				d.stable = 1;
+				d.next = key::none;
+				d.last = view;
+			}
+			if (d.stable < 2 || d.sent) return d.automatic;
+			if (d.manual)
+			{
+				// A fast press during animation can precede the next
+				// highlight. Never learn the row it just moved away from.
+				if (matches(view.heading, d.trail.title) && matches(view.name, d.trail.rows[d.trail.count - 1]))
+					return false;
+				d.stop();
+			}
+			note_link(event::stable);
+			if (d.trail.count && !matches(view.heading, d.trail.title))
+			{
+				d.stop();
+				d.trail.count = 0;
+			}
+			if (!d.trail.count || !matches(view.name, d.trail.rows[d.trail.count - 1]))
+			{
+				d.trail.visit(view, now <= d.motion_at + 600 ? d.moving : key::none);
+				d.awaiting_scroll = false;
+			}
+			if (!d.automatic) return false;
+			const auto& saved = players[d.owner].learned;
+			const unsigned cursor = saved.find(view.name);
+			if (!matches(view.heading, saved.title) || cursor == saved.count || d.owner != pending(0, false))
+			{
+				d.stop();
+				return false;
+			}
+			d.actor = saved.actor;
+			if (d.issued && cursor + 1 == d.steps) return true; // Same row, wait for the scroll.
+			if (d.issued && cursor != d.steps)
+			{
+				d.stop();
+				return false;
+			}
+			d.steps = cursor;
+			d.issued = 0;
+			d.next = cursor + 1 == saved.count ? key::cross : saved.direction[cursor];
+			note_link(event::candidate);
+			return true;
+		}
+
+		key input(unsigned p, bool cross, bool circle, bool up, bool down, bool other, ms now)
+		{
+			if (p >= ports) return key::none;
+			const bool previously_down = std::exchange(was_cross[p], cross);
+			const bool pressed = cross && !previously_down;
+			const key direction = up != down ? (up ? key::up : key::down) : key::none;
+			const bool motion = std::exchange(held[p], direction) != direction;
+			const bool lifting = std::exchange(release[p], false);
+			const key idle = lifting ? key::release : key::none;
+			auto& d = screen;
+			if (paused || !d.since || d.absent || now < d.frame_at || now > d.frame_at + 100) return idle;
+			if (p && !players[p].pending) return idle;
+			// The host may still be moving tools while the guest arrives.
+			// Leave their physical input alone. Only the controller that
+			// made the original choice can interrupt its own return.
+			if (d.automatic && d.owner && p != players[d.owner].learned.actor) return idle;
+			if (d.sent || (d.manual && !circle)) return idle;
+			// A held Start from the join gesture can span the first
+			// frame of the menu. Wait for a clean poll before assisting.
+			if (other && !circle && !up && !down && !cross) return idle;
+			if (circle || other || up || down || cross)
+			{
+				if (d.automatic) d.stop();
+				if (circle) { d.stop(); d.manual = false; return idle; }
+				if (up != down)
+				{
+					d.moving = direction;
+					d.motion_at = now;
+					if (motion) d.awaiting_scroll = true;
+				}
+				if (pressed && !other && !up && !down && !d.awaiting_scroll && d.stable >= 2 && d.trail.count &&
+					!d.sent && !d.manual && (d.owner = pending(p, false)))
+				{
+					d.actor = p;
+					d.manual = true;
+					d.stopped = false;
+					d.issued = now;
+					note_link(event::selected);
+				}
+				return idle;
+			}
+			if (lifting || !d.automatic || d.stopped || p != d.actor || d.next == key::none ||
+				!d.owner || d.owner != pending(0, false) || !players[d.owner].returning) return idle;
+			const auto action = std::exchange(d.next, key::none);
+			if (action == key::cross)
+			{
+				d.sent = true;
+				note_link(event::accept);
+			}
+			else
+			{
+				++d.steps;
+				note_link(event::step);
+			}
+			release[p] = true;
+			d.issued = now;
+			return action;
+		}
+	};
+
+	inline ms now_ms()
+	{
+		return std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
+	// The input, game and render threads never call into one another
+	// while holding this lock. Keep image analysis outside the lock.
+	inline std::mutex mutex;
+	inline std::unique_ptr<session> current;
+	inline std::atomic<bool> active{};
+	inline std::array<unsigned, ports> mapping{};
+	inline std::uint64_t generation{};
+
+	inline bool enabled() { return active.load(std::memory_order_acquire); }
+	inline void begin(bool lbp, const std::array<unsigned, ports>& controllers = {})
+	{
+		std::lock_guard lock(mutex);
+		++generation;
+		mapping = controllers;
+		current.reset();
+		if (lbp) current = std::make_unique<session>();
+		active.store(lbp, std::memory_order_release);
+	}
+	inline void capture(bool open)
+	{
+		std::lock_guard lock(mutex);
+		++generation;
+		if (current) current->pause(open);
+	}
+	inline void changed(unsigned physical)
+	{
+		std::lock_guard lock(mutex);
+		if (!current) return;
+		++generation;
+		for (unsigned p = 1; p < ports; ++p)
+			if (mapping[p] == physical + 1) current->forget(p);
+	}
+	inline void reported(unsigned port, bool connected)
+	{
+		std::lock_guard lock(mutex);
+		if (!current || !port || port >= ports || mapping[port] < 2 || mapping[port] > ports) return;
+		if (current->players[port].online != connected) ++generation;
+		current->status(port, connected);
+	}
+	inline key poll(unsigned port, bool cross, bool circle, bool up, bool down, bool other)
+	{
+		std::lock_guard lock(mutex);
+		return current ? current->input(port, cross, circle, up, down, other, now_ms()) : key::none;
+	}
+	inline bool frame(unsigned width, unsigned height, std::span<const std::uint8_t> bgra)
+	{
+		std::uint64_t epoch;
+		{
+			std::lock_guard lock(mutex);
+			if (!current || !current->wanted()) return false;
+			epoch = generation;
+		}
+		const auto view = uwp_lbp_rows::detect(width, height, bgra);
+		std::lock_guard lock(mutex);
+		return current && epoch == generation && current->observe(view, now_ms());
+	}
+}

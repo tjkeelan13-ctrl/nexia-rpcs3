@@ -626,7 +626,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		u32 video_budget = usage_frame.budget_mib;
 		u32 video_used = usage_frame.used_mib;
 		const bool keep_lbp1 = adjustable && budget.keep_lbp1;
-		if ((keep_lbp2 || keep_lbp1) && !video_budget)
+		if ((keep_lbp2 || keep_lbp1 || (adjustable && budget.keep_lbp3)) && !video_budget)
 		{
 			// Loading-dialog flips can precede the first texture-trim sample.
 			const auto& memory = m_device->get_memory_mapping();

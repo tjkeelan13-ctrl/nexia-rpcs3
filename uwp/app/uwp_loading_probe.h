@@ -2,6 +2,9 @@
 
 #include "uwp_guest_progress.h"
 #include <iterator>
+#include <cstdint>
+#include <array>
+#include <span>
 
 namespace uwp_loading_probe
 {
@@ -9,6 +12,85 @@ namespace uwp_loading_probe
 	using instant = std::uint64_t;
 	using sample = std::array<word, 3>;
 	using detail = std::array<word, 16>;
+
+	// A one-second comparison misses a draw disappearing for one flip.
+	// Look for an A-B-A luma change at the same locations. Keep only
+	// two tiny grids locally and report counts, never sample values.
+	struct flash_probe
+	{
+		enum event : word { none, checked, reversal, with_skip };
+		std::array<std::uint8_t, 12 * 8> older{}, prior{};
+		instant last{};
+		word session{}, w{}, h{}, history{};
+		bool prior_skip{};
+
+		event sample(word epoch, instant now, word width, word height, std::span<const std::uint8_t> bgra, bool skipped)
+		{
+			if (width < 12 || height < 8 || width > 8192 || height > 8192 ||
+				bgra.size() != instant{width} * height * 4)
+			{
+				history = 0;
+				return none;
+			}
+			if (session != epoch || width != w || height != h || now < last || now - last > 125)
+				history = 0;
+			session = epoch;
+			last = now;
+			w = width;
+			h = height;
+			unsigned changed = 0;
+			for (unsigned y = 0; y < 8; ++y)
+			for (unsigned x = 0; x < 12; ++x)
+			{
+				const auto offset = 4u * (((2*y + 1)*height / 16) * width + (2*x + 1)*width / 24);
+				const auto i = y * 12 + x;
+				const int c = (bgra[offset] + 2*bgra[offset+1] + bgra[offset+2]) / 4;
+				const int a = older[i], b = prior[i];
+				changed += (b >= a + 40 || b + 40 <= a) && c <= a + 12 && c + 12 >= a;
+				older[i] = prior[i];
+				prior[i] = static_cast<std::uint8_t>(c);
+			}
+			const auto result = changed < 4 ? checked : prior_skip ? with_skip : reversal;
+			prior_skip = skipped;
+			if (history < 2) { ++history; return none; }
+			return result;
+		}
+	};
+
+	// Animated loading screens can keep flipping at 30 Hz indefinitely.
+	// At most once per second, compare a sparse grid of luminance values
+	// against the previous frame sampled. Only the category is reported.
+	struct picture_probe
+	{
+		enum change : word { none, still, local, broad };
+		std::array<std::uint8_t, 24 * 14> prior{};
+		instant last{};
+		word session{}, w{}, h{};
+
+		change sample(word epoch, instant now, word width, word height, std::span<const std::uint8_t> bgra)
+		{
+			if (width < 24 || height < 14 || width > 8192 || height > 8192 ||
+				bgra.size() != instant{width} * height * 4) return none;
+			const bool same = session == epoch && width == w && height == h && now >= last;
+			if (same && now - last < 1000) return none;
+			const bool compare = same && now - last <= 2500;
+			last = now;
+			session = epoch;
+			w = width;
+			h = height;
+			unsigned changed = 0;
+			for (unsigned y = 0; y < 14; ++y)
+			for (unsigned x = 0; x < 24; ++x)
+			{
+				const auto offset = 4u * (((2*y + 1)*height / 28) * width + (2*x + 1)*width / 48);
+				const int luma = (bgra[offset] + 2*bgra[offset+1] + bgra[offset+2]) / 4;
+				auto& saved = prior[24*y + x];
+				changed += luma > saved + 12 || saved > luma + 12;
+				saved = static_cast<std::uint8_t>(luma);
+			}
+			return !compare ? none : !changed ? still : changed < 34 ? local : broad;
+		}
+	};
 
 	// Keep the first five minutes at 1 Hz, then continue at most once
 	// every two seconds so later animated level loads remain observable.

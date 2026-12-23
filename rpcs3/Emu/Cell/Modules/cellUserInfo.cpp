@@ -103,6 +103,9 @@ error_code cellUserInfoGetStat(u32 id, vm::ptr<CellUserInfoUserStat> stat)
 
 	if (stat)
 	{
+#ifdef RPCS3_UWP
+		if (id != Emu.GetUsrId()) uwp_pad_activity::note_link(uwp_pad_activity::link::stat);
+#endif
 		stat->id = id;
 		strcpy_trunc(stat->name, f.to_string());
 	}
@@ -399,6 +402,9 @@ error_code cellUserInfoGetList(vm::ptr<u32> listNum, vm::ptr<CellUserInfoUserLis
 
 	if (listBuf)
 	{
+#ifdef RPCS3_UWP
+		uwp_pad_activity::note_link(uwp_pad_activity::link::list);
+#endif
 		for (usz i = 0; i < CELL_USERINFO_USER_MAX; i++)
 		{
 			if (i < user_ids.size())

@@ -61,6 +61,57 @@ int main()
 {
 	{
 		using namespace uwp_polling_audio;
+		auto& detail = uwp_protected_park::audio_detail;
+		assert(!detail.recovery27(true));
+		constexpr us tick = 5333, fast = tick / 2, queued = 43'000;
+		stream s;
+		// One writer supplies a pair after two quick commits. Its next
+		// batch will be ready 14 ms after the previous commit.
+		const auto step = [&](const stream& state, us duration, us depth, bool ahead, bool pair)
+		{
+			return state.batch_period(1, duration, tick, depth, false, ahead, pair, 0);
+		};
+		s.commit(1, false, true, true, false, false, false, 0, {100'000, tick, false, false, false, true});
+		assert(step(s, fast, queued, true, true) == fast);
+		s.commit(1, false, true, true, false, false, true, 0, {100'000 + fast, tick, false, false, false, true});
+		const us first = step(s, fast, queued, true, true);
+		assert(first == tick - tick / 6 && first > fast && first < tick);
+		assert(step(s, fast, 39'999, true, true) == fast);
+		assert(step(s, fast, 65'000, true, true) == fast);
+		assert(step(s, fast, queued, true, false) == fast);
+		assert(step(s, tick + 50, queued, true, true) == tick + 50);
+		assert(s.batch_period(2, fast, tick, queued, false, true, true, 0) == fast);
+		assert(s.batch_period(1, fast, tick, queued, true, true, true, 0) == fast);
+		assert(s.batch_period(1, fast, tick, queued, false, true, true, 10'000) == fast);
+		auto stale = s;
+		stale.recent_refills = 4;
+		assert(step(stale, fast, queued, true, true) == fast);
+		stale = s;
+		stale.credit = 123;
+		assert(step(stale, fast, queued, true, true) == fast + 123);
+		assert(!detail.recovery27(false));
+		us now = 100'000 + fast + first;
+		s.commit(1, false, true, true, false, false, true, 0, {now, tick, false, false, false, true, true});
+		const us early_last = tick - tick / 6;
+		const us last = step(s, early_last, queued, false, false);
+		assert(last == tick && fast + early_last + tick < 14'000 && first + last + tick >= 14'000);
+		now += last;
+		s.commit(1, false, true, false, false, false, false, 0, {now, tick, false, false, false, true, true});
+		assert(detail.recovery27(false) == 0xc7000002);
+		auto returned = s;
+		for (unsigned i = 1; i <= 3; ++i)
+		{
+			const timing when{now + tick * i, tick, false, false, false, true};
+			s.commit(1, true, false, false, false, false, false, queued, when);
+			returned.commit(1, i == 3, i != 3, false, false, false, false, queued, when);
+		}
+		assert(detail.recovery27(false) == 0xc7001002 && detail.recovery27(true) == 0xc7001002);
+		assert(!detail.recovery27(true));
+		for (unsigned i = 0; i < 5000; ++i) detail.batch(true, true);
+		assert(detail.recovery27(true) == 0xc7ffffff);
+	}
+	{
+		using namespace uwp_polling_audio;
 		constexpr us tick = 5333;
 		// A late writer reappears after one eight-slot ring. Four audible
 		// commits follow, with just 1 ms earned during refill. A 4 ms late

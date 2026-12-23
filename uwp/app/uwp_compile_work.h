@@ -178,7 +178,26 @@ namespace uwp_work
 			return {static_cast<std::uint32_t>(value), static_cast<std::uint32_t>(value >> 32)};
 		}
 	};
-	inline persistent_claims mk9_claims;
+	inline persistent_claims mk9_claims, lbp3_claims;
+	// Saturating counts of large queue claims, recurring draws older
+	// than one second and those on the additional deadline turns.
+	inline std::atomic<std::uint32_t> mk9_bursts{};
+	inline void note_burst(bool overdue, bool served)
+	{
+		auto old = mk9_bursts.load(std::memory_order_relaxed);
+		for (;;)
+		{
+			const auto next = old + ((old & 255u) != 255u) +
+				(overdue && (old & 0xff00u) != 0xff00u ? 256u : 0u) +
+				(served && (old & 0xff0000u) != 0xff0000u ? 65536u : 0u);
+			if (next == old || mk9_bursts.compare_exchange_weak(old, next, std::memory_order_relaxed)) return;
+		}
+	}
+	inline std::uint32_t burst_snapshot(bool consume)
+	{
+		const auto n = consume ? mk9_bursts.exchange(0, std::memory_order_relaxed) : mk9_bursts.load(std::memory_order_relaxed);
+		return n ? 0xb9000000u | n : 0u;
+	}
 
 	inline constexpr bool assist(unsigned lane, unsigned free_mib, bool pressure = false)
 	{
@@ -332,8 +351,17 @@ namespace uwp_work
 		bool pressure = false;
 		bool optimizing{}, advancing{};
 
+		// A short burst in LBP3 can leave an effect missing for many
+		// frames even when the primary is occupied. Lend its priority
+		// slot to an existing worker only during live, uncongested play.
+		bool assist_lbp3(unsigned lane, unsigned depth) const
+		{
+			return lane < cold_lane && depth && depth < minimum_queue(cold_lane) &&
+				advancing && !optimizing && !pressure;
+		}
+
 		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now,
-			bool persistent = false, bool opening = false, bool mk9 = false)
+			bool persistent = false, bool opening = false, bool mk9 = false, bool lbp3 = false)
 		{
 			// Even the last item can still be missing on screen. Require
 			// consecutive frame demand for the small-queue exception.
@@ -351,9 +379,11 @@ namespace uwp_work
 			// a long burst. Only a repeatedly requested MK9 draw can borrow
 			// the slot then. Audio, memory and guest waits remain hard gates.
 			const bool fight = mk9 && advancing && lane < cold_lane && depth && persistent && age >= 250'000;
+			const bool material = lbp3 && assist_lbp3(lane, depth) &&
+				(opening || (persistent && age >= 100'000));
 			const bool primary = !optimizing && !lane &&
 				(opening || (age >= 33'333 && ((depth >= 3 && recent >= 2) || persistent)));
-			normal = !pressure && !normal && cooled && (primary || fight);
+			normal = !pressure && !normal && cooled && (primary || fight || material);
 		}
 
 		void finished(std::uint64_t now) { eligible = now + 350'000; }
@@ -489,7 +519,7 @@ namespace uwp_work
 
 		template<typename Time = std::uint64_t>
 		std::unique_ptr<Job> take(unsigned lane = private_lane, Time clock = {}, draw_priority* priority = nullptr,
-			draw_flight* flight = nullptr, bool prioritize_scene = false, bool mk9 = false)
+			draw_flight* flight = nullptr, bool prioritize_scene = false, bool mk9 = false, bool lbp3 = false)
 		{
 			std::lock_guard guard(lock);
 			const auto waiting_count = static_cast<unsigned>(waiting.size());
@@ -501,7 +531,9 @@ namespace uwp_work
 			// Reserve an oldest-first turn even under continuous demand.
 			// Give a moving scene seven of eight claims in deep bursts.
 			const bool scene = prioritize_scene && flight && lane < private_lane;
+			const bool short_lbp3 = scene && lbp3 && priority && priority->assist_lbp3(lane, waiting_count);
 			const unsigned fifo_period = scene && waiting_count >= 16 ? 8u : 4u;
+			bool fight_deadline = false;
 			if (!eligible(lane, waiting_count, flight != nullptr))
 			{
 				// One background helper may take the oldest independent effect
@@ -526,7 +558,14 @@ namespace uwp_work
 				// MK9 can still have seconds of work left below 16 jobs.
 				// Keep the midpoint turn for overdue visible draws as the
 				// queue shrinks. The oldest-first turn is always reserved.
-				const bool overdue_turn = (waiting_count >= 16 || mk9) && turn % fifo_period == fifo_period / 2;
+				// A 71-job arena change can strand low-frequency passes behind
+				// bursts of new geometry. Serve persistent, one-second-old
+				// effects on turns 2 and 6. Keep turn 4 for the usual deadline
+				// and turn 8 strictly oldest first, including off-screen jobs.
+				fight_deadline = scene && mk9 && waiting_count >= 16 && turn % 4 == 2;
+				const bool overdue_turn = fight_deadline ||
+					((waiting_count >= 16 || mk9 || short_lbp3) && turn % fifo_period == fifo_period / 2);
+				const auto overdue_age = fight_deadline ? 1'000'000u : short_lbp3 ? 250'000u : 500'000u;
 				const auto scan_time = overdue_turn && scene ? timestamp(clock) : 0;
 				// Compare with weighted hits during the same bounded scan.
 				const auto frame = scene_frame.load(std::memory_order_relaxed);
@@ -562,10 +601,10 @@ namespace uwp_work
 							// one-frame variant, even if its pair is already busy.
 							score.first = 4u + visible * 64u + std::bit_width(count);
 							// Halfway between forced FIFO claims, serve the oldest
-							// persistent material waiting over half a second. A single
+							// overdue persistent material. A single
 							// draw per frame can otherwise lose to every later batch.
 							if (overdue_turn && visible == 2 &&
-								scan_time >= it->queued && scan_time - it->queued >= 500'000)
+								scan_time >= it->queued && scan_time - it->queued >= overdue_age)
 								score = {192u, 0u};
 							if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
 							{
@@ -651,17 +690,22 @@ namespace uwp_work
 				best->misses->queue_us = age;
 			}
 			if (age > totals.longest_us) totals.longest_us = age;
-			if (priority || (scene && mk9))
+			if (priority || (scene && (mk9 || lbp3)))
 			{
 				// Include single-item and FIFO turns, which skip the score scan.
 				const auto frame = scene_frame.load(std::memory_order_relaxed);
 				const bool visible = flight && best->misses->persistent(frame);
+				if (scene && mk9 && waiting_count >= 16)
+				{
+					const bool overdue = visible && age >= 1'000'000;
+					note_burst(overdue, overdue && fight_deadline);
+				}
 				if (priority)
 				{
 					const bool first = scene && opening && now >= opening && now - opening < 33'333 &&
 						best->misses->visibility(frame);
-					priority->select(lane, waiting_count, active_hits, age, now, visible, first, scene && mk9);
-					if (scene && mk9 && priority->normal)
+					priority->select(lane, waiting_count, active_hits, age, now, visible, first, scene && mk9, scene && lbp3);
+					if (scene && (mk9 || lbp3) && priority->normal)
 					{
 						// An opening promotion on the primary shares this same
 						// lease. A competing worker still runs its job immediately.
@@ -670,7 +714,10 @@ namespace uwp_work
 					}
 					totals.promoted += priority->normal;
 					totals.openings += first && priority->normal;
+					if (lbp3 && first && priority->normal) opening = 0;
 				}
+				if (scene && lbp3 && visible)
+					lbp3_claims.record(age, priority && priority->normal);
 				if (scene && mk9 && visible)
 				{
 					const bool promoted = priority && priority->normal;

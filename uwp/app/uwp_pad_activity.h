@@ -6,6 +6,25 @@
 
 namespace uwp_pad_activity
 {
+	// LBP draws a second, game-owned profile menu. Observe its underlying
+	// APIs and the controller lifecycle independently of the PS3 dialog.
+	enum class link : std::uint32_t
+	{
+		list, stat, load, save, connected, dropped, gone, back,
+		exact, vacancy, menu, start, active, guest_read, read_failed, p2,
+		stable, selected, learned, candidate, step, accept, fallback, timeout
+	};
+	inline std::atomic<std::uint32_t> link_events{};
+	inline void note_link(link event)
+	{
+		const auto bit = 1u << static_cast<unsigned>(event);
+		if (!(link_events.load(std::memory_order_relaxed) & bit)) link_events.fetch_or(bit, std::memory_order_relaxed);
+	}
+	inline std::uint32_t links(bool consume)
+	{
+		const auto flags = consume ? link_events.exchange(0, std::memory_order_relaxed) : link_events.load(std::memory_order_relaxed);
+		return flags ? 0xb7000000u | flags : 0u;
+	}
 	// LBP picker outcomes only. Each counter occupies a saturating nibble
 	// and each flag describes an event somewhere in this report window.
 	enum class picker : unsigned { numbered, manual, matched, fallback };

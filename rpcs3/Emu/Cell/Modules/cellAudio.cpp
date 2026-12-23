@@ -1199,7 +1199,7 @@ void cell_audio_thread::operator()()
 	uwp_audio::partial_write_guard partial_write;
 	uwp_audio::output_admission output_gate;
 	uwp_audio::mix_comparison repeats;
-	bool limited = false, paced = false, burst_limited = false, lead_limited = false;
+	bool limited = false, paced = false, burst_limited = false, lead_limited = false, batch_paced = false;
 	u32 previous_missing = 0;
 	u32 restarted = 0;
 	const auto finish_media = [&](u32 sound, const float* audible_mix = nullptr)
@@ -1241,7 +1241,7 @@ void cell_audio_thread::operator()()
 			commit_time < m_last_period_end + cfg.audio_block_period;
 		single.commit(port, missing != 0, sound != 0, m_uwp_ahead != 0, held != 0,
 			held && writers.adaptive_single, early, port && missing ? ringbuffer->get_enqueued_playtime() : 0,
-			{commit_time, cfg.audio_block_period, held && writers.repaying, burst_limited, lead_limited, infamous});
+			{commit_time, cfg.audio_block_period, held && writers.repaying, burst_limited, lead_limited, infamous, batch_paced});
 		const bool capped = lbp && !starts && (event_group(commit_time) || polling_group(commit_time)) &&
 			group.finish(m_uwp_started_mask, missing, sound, !m_uwp_polling, writers.held);
 		bool repaid = false;
@@ -1673,7 +1673,7 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 			if (cfg.uwp_recovery_enabled)
 			{
-				burst_limited = lead_limited = false;
+				burst_limited = lead_limited = batch_paced = false;
 				const auto before = recovery.target;
 				grace.partial.observe(timestamp, time_since_last_period, before);
 				recovery.observe(timestamp, enqueued_playtime,
@@ -1737,6 +1737,10 @@ void cell_audio_thread::operator()()
 							m_dynamic_period = single.lead_period(port, before_lead, cfg.audio_block_period,
 								enqueued_playtime, wrap, ahead, hazard);
 							lead_limited = m_dynamic_period > before_lead;
+							const auto before_batch = m_dynamic_period;
+							m_dynamic_period = single.batch_period(port, before_batch, cfg.audio_block_period,
+								enqueued_playtime, wrap || uwp_pacing::signal_pending(), ahead, m_uwp_lookahead.last_pair, hazard);
+							batch_paced = m_dynamic_period > before_batch;
 						}
 					}
 					// A single polling port can also have a late producer.

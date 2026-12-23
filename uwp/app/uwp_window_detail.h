@@ -40,6 +40,9 @@ namespace uwp_window_detail
 	{
 		uwp_work::publication.read(true);
 		uwp_work::mk9_claims.snapshot(true);
+		uwp_work::lbp3_claims.snapshot(true);
+		uwp_work::burst_snapshot(true);
+		uwp_pad_activity::links(true);
 		uwp_pad_activity::snapshot(true);
 		uwp_pad_activity::selection(true);
 		uwp_protected_park::stats.read(true);
@@ -54,6 +57,7 @@ namespace uwp_window_detail
 		uwp_protected_park::audio_detail.recovery18(true);
 		uwp_protected_park::audio_detail.recovery19(true);
 		uwp_protected_park::audio_detail.recovery20(true);
+		uwp_protected_park::audio_detail.recovery27(true);
 		uwp_cube_cache::streaming.read(true);
 		uwp_queue_trace::receiver_peak.read(true);
 		uwp_read_peak::stats.read(true);
@@ -116,9 +120,9 @@ namespace uwp_window_detail
 		// Only extend a recognized .18 layout. Its selector also identifies
 		// whether the new four renderer words describe tile copies or cache use.
 		template<class Row>
-		static void pack19(Row& row, const measures19& sample)
+		static void pack19(Row& row, const measures19& sample, bool required = false)
 		{
-			if (!(row[220] & detail18) || !(row[220] & type18) || !any(sample)) return;
+			if (!(row[220] & detail18) || !(row[220] & type18) || (!required && !any(sample))) return;
 			const auto layout = row[220] & (0xfffe00u & ~(stream_detail | extra_flags | flags18));
 			if (layout != tag && layout != timing_tag) return;
 			for (auto i : pairs19)
@@ -269,6 +273,14 @@ namespace uwp_window_detail
 		word spaced{}, spaced_late{}, spaced_fence{};
 		word source_extent{}, filtered{}, selected{};
 		word smaller_views{}, full_views{};
+		std::array<word, 3> pictures{};
+		word comparisons{}, reversals{}, skipped_reversals{};
+		word picture_summary() const
+		{
+			if (!any(pictures)) return 0;
+			return 0xba000000u | (std::min)(255u, pictures[0]) |
+				((std::min)(255u, pictures[1]) << 8) | ((std::min)(255u, pictures[2]) << 16);
+		}
 		bool varied{}, original{};
 		word first_min{}, first_max{}, first_retired{};
 		word cap_min{}, cap_max{}, retired{};
@@ -290,6 +302,13 @@ namespace uwp_window_detail
 		template<class Counters>
 		void count_extra(const Counters& prev, const Counters& now)
 		{
+			if (now.picture && now.picture <= pictures.size()) ++pictures[now.picture - 1];
+			if (now.flash)
+			{
+				++comparisons;
+				reversals += now.flash == uwp_loading_probe::flash_probe::reversal;
+				skipped_reversals += now.flash == uwp_loading_probe::flash_probe::with_skip;
+			}
 			if (uwp_impact::tracked(extended_game))
 			{
 				const auto& view = now.rsx.graphics;
@@ -419,9 +438,13 @@ namespace uwp_window_detail
 			const auto materials = uwp_cube_cache::streaming.read(consume);
 			const auto pipeline = uwp_work::publication.read(consume);
 			const auto claims = uwp_work::mk9_claims.snapshot(consume);
+			const auto lbp3 = uwp_work::lbp3_claims.snapshot(consume);
+			const auto bursts = uwp_work::burst_snapshot(consume);
+			const auto links = uwp_pad_activity::links(consume);
 			const auto pads = uwp_pad_activity::snapshot(consume);
 			const auto picker = uwp_pad_activity::selection(consume);
 			const auto audio19 = uwp_protected_park::audio_detail.recovery19(consume);
+			const auto audio27 = uwp_protected_park::audio_detail.recovery27(consume);
 			const auto audio18 = uwp_protected_park::audio_detail.recovery18(consume);
 			const auto slots = uwp_manual_save::slots18(consume);
 			auto reasons = uwp_error_classes::errors.detail18(consume);
@@ -436,7 +459,9 @@ namespace uwp_window_detail
 			const word edges = uwp_protected_park::audio_detail.recovery14(consume);
 			const word recovery = uwp_protected_park::audio_detail.recovery15(consume);
 			const word probes = uwp_protected_park::audio_detail.recovery16(consume);
-			const word pacing = uwp_protected_park::audio_detail.recovery17(consume);
+			const auto title = (reasons[0] >> 4) & 15;
+			const word sound17 = uwp_protected_park::audio_detail.recovery17(consume);
+			const word pacing = !sound17 && title == 3 ? picture_summary() : sound17;
 			const word saves = uwp_manual_save::activity(consume);
 			const auto receiver = uwp_queue_trace::receiver_peak.read(consume);
 			const auto errors = uwp_error_classes::errors.read(consume);
@@ -537,17 +562,31 @@ namespace uwp_window_detail
 					quartet{fields19[0], fields19[1], launch.read_ms.load(), launch.link_ms.load()};
 				// Column 111 normally holds inFamous-only mixer information.
 				// Retain it if populated, even if titles transition mid-window.
-				const auto title = (reasons[0] >> 4) & 15;
 				word info = audio19[1];
 				if (!info && title >= 1 && title <= 3) info = picker;
 				if (!info && mk9 && title == extended_game && (smaller_views || full_views))
 					info = 0xd0000000u | (std::min)(smaller_views, 16383u) | ((std::min)(full_views, 16383u) << 14);
-				pack19(row, {audio19[0], info, draw19[0], draw19[1],
+				word extras = audio19[0];
+				if (!extras && title == 4) extras = audio27;
+				if (!extras && title >= 1 && title <= 3) extras = links;
+				if (!extras && mk9 && title == extended_game) extras = bursts;
+				pack19(row, {extras, info, draw19[0], draw19[1],
 					path19[0], path19[1], path19[2], path19[3],
-					startup[0], startup[1], startup[2], startup[3], startup[4], startup[5]});
+					startup[0], startup[1], startup[2], startup[3], startup[4], startup[5]}, title == 3 && (lbp3[0] || comparisons));
 				const auto path20 = type == 2 ? trace.detail20() :
 					quartet{materials[0], materials[1], materials[2], materials[3]};
-				pack20(row, {audio20[0], audio20[1], draw20[0], draw20[1],
+				// Keep tile counters and mixer measurements intact. The
+				// high nibble marks the 10 ms peak wait quantization.
+				word jobs = audio20[0];
+				if (!jobs && title == 3 && lbp3[0])
+					jobs = 0xb0000000u | (std::min)(255u, lbp3[0] & 65535u) |
+						((std::min)(255u, lbp3[0] >> 16) << 8) |
+						(static_cast<word>((std::min)(wide{4095}, (wide{lbp3[1]} + 9999) / 10000)) << 16);
+				word flashes = audio20[1];
+				if (!flashes && title == 3 && comparisons)
+					flashes = 0xa0000000u | (std::min)(4095u, comparisons) |
+						((std::min)(255u, reversals) << 12) | ((std::min)(255u, skipped_reversals) << 20);
+				pack20(row, {jobs, flashes, draw20[0], draw20[1],
 					path20[0], path20[1], path20[2], path20[3], materials[4], materials[5]});
 				if (type == 2) pack22(row, trace.detail22());
 				if (mk9)

@@ -197,6 +197,47 @@ static void test_first_retention()
 	assert(cap(0, 1000) == 1152 && cap(3000, 0) == 1152);
 }
 
+static void test_lbp3_retention()
+{
+	uwp_graphics::pipeline_budget b;
+	const auto limit = [&](unsigned free, unsigned video, unsigned normal = 1152, bool automatic = true)
+	{
+		b.free_mib = free;
+		return b.retention(automatic, normal, 1280, video);
+	};
+	assert(limit(3000, 1000) == 1152);
+	b.keep_lbp3 = true;
+	assert(limit(2047, 900) == 1152 && limit(2500, 511) == 1152);
+	assert(limit(2048, 512) == 1472 && limit(1536, 256, 1024) == 1472);
+	assert(limit(1535, 256, 1024) == 1024 && !b.retained);
+	assert(limit(3000, 800) == 1472 && limit(3000, 255) == 1152 && !b.retained);
+	assert(limit(3000, 800) == 1472 && limit(3000, 800, 512) == 512 && !b.retained);
+	assert(limit(3000, 800, 777, false) == 777 && !b.retained);
+	assert(limit(0, 800) == 1152 && limit(3000, 0) == 1152);
+
+	// After a warm launch the .26 route used 3,460 MiB and the
+	// renderer reported 1,030 live objects plus 384 retirements.
+	b.free_mib = 3000;
+	assert(b.retention(true, 1152, 1280, 800) == 1472);
+	const auto normal = b.normal(true, 512, 1, 1280, [](auto& cap)
+	{
+		cap = 5120ull << 20;
+		return 3460ull << 20;
+	});
+	assert(normal == 768); // prediction ceiling is independent
+	const auto warm = b.retention(true, normal, 1280, 539);
+	assert(warm == 1472);
+	struct program { std::atomic<std::uint64_t> uwp_last_use{}; };
+	std::unordered_map<unsigned, std::unique_ptr<program>> live;
+	for (unsigned i = 0; i < 1414; ++i) live[i] = std::make_unique<program>();
+	uwp_shader::pipeline_expiry expiry;
+	const auto* current = live.at(0).get();
+	const auto* previous = live.at(1).get();
+	assert(expiry.collect(live, warm, 10'000'000, 60'000'000, current, previous, 24).empty());
+	assert(b.retention(true, normal, 1536, 539) == normal);
+	assert(expiry.collect(live, normal, 10'000'000, 60'100'000, current, previous, 24).size() == 24);
+}
+
 static void test_lbp2_retention()
 {
 	uwp_graphics::pipeline_budget budget;
@@ -274,6 +315,7 @@ int main()
 	test_shutdown();
 	test_primary_window();
 	test_first_retention();
+	test_lbp3_retention();
 	test_lbp2_retention();
 	using cache = uwp_shader::driver_cache;
 	const auto hash = [](std::string_view path, auto& digest)

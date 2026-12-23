@@ -32,6 +32,7 @@
 #include "uwp_ppu_startup.h"
 #include "uwp_compile_work.h"
 #include "uwp_couch.h"
+#include "uwp_lbp_rejoin.h"
 #include "uwp_frame_timing.h"
 #include "uwp_present.h"
 #include "uwp_guest_progress.h"
@@ -3071,15 +3072,24 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 	{
 		g_frame_spare.assign(bytes, bytes + pixels * 4);
 	}
+	// Only withhold a recognized return dialog from the television.
+	// Always process the real frame and let the game continue running.
+	const bool rejoining = uwp_lbp_rejoin::enabled() && g_state == shell_state::running &&
+		!uwp_diagnostics::paused.load() && !uwp_diagnostics::suspended.load() &&
+		uwp_lbp_rejoin::frame(width, height, g_frame_spare);
 	{
 		std::lock_guard lock(g_frame_mutex);
-		g_frame_pixels.swap(g_frame_spare);
-		g_frame_width = width;
-		g_frame_height = height;
 		const bool original = uwp_output::original_720p.load(std::memory_order_relaxed);
-		g_frame_clarity = uwp_output::apply_clarity(uwp_diagnostics::game_code.load(std::memory_order_relaxed),
-			uwp_output::active.direct, source.graphics.direct, original);
-		g_frame_serial++;
+		const bool keep_display = rejoining && g_frame_serial && width == g_frame_width && height == g_frame_height;
+		if (!keep_display)
+		{
+			g_frame_pixels.swap(g_frame_spare);
+			g_frame_width = width;
+			g_frame_height = height;
+			g_frame_clarity = uwp_output::apply_clarity(uwp_diagnostics::game_code.load(std::memory_order_relaxed),
+				uwp_output::active.direct, source.graphics.direct, original);
+			g_frame_serial++;
+		}
 		if (g_state == shell_state::running && !uwp_diagnostics::paused.load() && !uwp_diagnostics::suspended.load())
 		{
 			const u64 now = get_system_time();
@@ -3090,6 +3100,18 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 				counts.filtered_frames = g_filtered_frames.load(order);
 				counts.clarity = g_frame_clarity;
 				counts.original = original;
+				if (uwp_diagnostics::game_code.load(order) == 3)
+				{
+					// The displayed copy is stable under g_frame_mutex. Never read
+					// the driver surface twice or sample an unpaired session.
+					static uwp_loading_probe::picture_probe picture;
+					static uwp_loading_probe::flash_probe flash;
+					const auto epoch = uwp_guest_progress::generation.load(order);
+					const auto ms = uwp_diagnostics::millis();
+					const auto& submitted = keep_display ? g_frame_spare : g_frame_pixels;
+					counts.picture = picture.sample(epoch, ms, width, height, submitted);
+					counts.flash = flash.sample(epoch, ms, width, height, submitted, source.graphics.skipped_draws != 0);
+				}
 				counts.polling = uwp_polling_audio::read();
 				counts.polling_extra = uwp_polling_audio::read_extra();
 				counts.cube_cache = uwp_cube_cache::read();

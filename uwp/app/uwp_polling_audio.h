@@ -36,7 +36,7 @@ namespace uwp_polling_audio
 	struct timing
 	{
 		us now{}, tick{};
-		bool repaid{}, burst_limited{}, lead_limited{}, infamous{};
+		bool repaid{}, burst_limited{}, lead_limited{}, infamous{}, batch_paced{};
 	};
 
 	// A late write to a slot just cleared by the mixer can cost a whole
@@ -47,6 +47,7 @@ namespace uwp_polling_audio
 		word port{}, lease{}, run{}, holes{}, thin{}, recent_refills{}, recent_limits{}, tail_blocks{};
 		us next{}, credit{};
 		bool limited_last{}, ring_return{};
+		word batch_watch{};
 
 		bool protect(word active) const
 		{
@@ -125,6 +126,22 @@ namespace uwp_polling_audio
 			}
 			else if (run >= 4) return proposed; // Already protected by period().
 			return proposed + (std::min)({tick - proposed, tick / 6, credit});
+		}
+
+		// A polling writer can have two ready slots but no third. During
+		// a refill that first slot could be consumed in half a period,
+		// leaving the writer behind before the next tag scan. Give back
+		// only earned lead on these last slots and keep refilling on
+		// the first. Never wait beyond the ordinary cadence.
+		us batch_period(word active, us proposed, us tick, us queued, bool blocked,
+			bool ahead, bool last_pair, us hazard) const
+		{
+			if (!active || port != active || run < 2 || !(recent_refills & 3u) || !credit ||
+				blocked || hazard || (ahead && !last_pair) || queued < 40'000 || queued >= 65'000 ||
+				!tick || tick >= queued - 30'000) return proposed;
+			const us limit = ahead ? tick - tick / 6 : tick;
+			if (proposed >= limit) return proposed;
+			return proposed + (std::min)({limit - proposed, credit, queued - 30'000 - tick});
 		}
 
 		// One polling writer, no event listener. Use the time already
@@ -212,6 +229,14 @@ namespace uwp_polling_audio
 			}
 			if (lease) --lease;
 			if (!lease || held || missing || !audible || !time.infamous) ring_return = false;
+			if (time.infamous)
+			{
+				const bool paced = time.batch_paced && !missing && audible;
+				uwp_protected_park::audio_detail.batch(paced, batch_watch && run && missing);
+				if (paced) batch_watch = 2;
+				else if (batch_watch) batch_watch = audible && !missing ? batch_watch - 1 : 0;
+			}
+			else batch_watch = 0;
 			if (limited_last && missing)
 				uwp_protected_park::audio_detail.lead_gaps.fetch_add(1, std::memory_order_relaxed);
 			limited_last = time.lead_limited && !missing && audible;

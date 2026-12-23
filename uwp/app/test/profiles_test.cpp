@@ -1,4 +1,5 @@
 #include "uwp_profile_store.h"
+#include "uwp_lbp_rejoin.h"
 #include "uwp_savedata.h"
 #include "uwp_manual_save.h"
 #include <cassert>
@@ -293,6 +294,140 @@ namespace pad_checks
 	}
 }
 
+static void test_lbp_respawn()
+{
+	namespace rejoin = uwp_lbp_rejoin;
+	using rejoin::key;
+	using rejoin::menu;
+	// A minimal 16:9 test card. No profile strings, game textures or
+	// controller IDs are stored in fixtures.
+	std::vector<std::uint8_t> pixels(1280 * 720 * 4);
+	const auto box = [&](unsigned x, unsigned y, unsigned w, unsigned h, unsigned rgb)
+	{
+		for (unsigned j = y; j < y + h; ++j)
+		for (unsigned i = x; i < x + w; ++i)
+		for (unsigned c = 0; c < 3; ++c)
+			pixels[(j * 1280 + i) * 4 + c] = static_cast<std::uint8_t>(rgb >> (8 * c));
+	};
+	const auto read = [&] { return uwp_lbp_rows::detect(1280, 720, pixels); };
+	assert(!read().found);
+	box(198, 141, 884, 3, 0xab4eda);
+	box(264, 285, 750, 74, 0x9fdc39);
+	assert(!read().found);
+	for (unsigned x = 340; x < 940; x += 15) box(x, 105, 9, 18, 0xffffff);
+	assert(read().found && !read().ready);
+	for (unsigned x = 450; x < 550; x += 12) box(x, 313, 6, 18, 0xffffff);
+	const menu a = read();
+	box(491, 313, 5, 18, 0xffffff);
+	const menu b = read();
+	box(521, 313, 6, 18, 0xffffff);
+	const menu c = read();
+	box(921, 105, 9, 18, 0xffffff);
+	const menu different = read();
+	assert(a.ready && b.ready && c.ready && different.ready);
+	assert(!rejoin::matches(a.name, b.name) && !rejoin::matches(b.name, c.name));
+	assert(!rejoin::matches(c.heading, different.heading));
+	assert(!uwp_lbp_rows::detect(1280, 720, std::span(pixels).subspan(1)).found);
+	assert(!uwp_lbp_rows::detect(0, 0, {}).found);
+	box(440, 300, 130, 43, 0x9fdc39);
+	for (unsigned x = 461; x < 550; x += 12) box(x, 313, 6, 18, 0xffffff);
+	const auto clean = read();
+	box(412, 301, 45, 42, 0xffffff);
+	assert(clean.ready && rejoin::matches(read().name, clean.name));
+
+	auto state = std::make_unique<rejoin::session>();
+	auto& s = *state;
+	rejoin::ms now = 100;
+	const auto view = [&](const menu& m) { return s.observe(m, now += 33); };
+	const auto pad = [&](unsigned p, key k = key::none)
+	{
+		return s.input(p, k == key::cross, false, k == key::up, k == key::down, false, now);
+	};
+	const auto leave = [&]
+	{
+		s.status(1, false);
+		assert(!s.players[1].online && !s.wanted());
+		assert(pad(1) == key::none);
+		now += 60'000;
+		s.status(1, true);
+		assert(s.players[1].returning);
+	};
+	// P2 really chooses the third row once, using the game's own UI.
+	s.status(1, true);
+	assert(!view(a) && !view(a));
+	assert(pad(1, key::down) == key::none && !view(b) && !view(b));
+	assert(pad(1, key::down) == key::none && !view(c) && !view(c));
+	assert(pad(1, key::cross) == key::none && !view({}) && !view({}));
+	assert(!s.wanted() && s.players[1].learned.count == 3);
+	assert(!view(c) && !view(c) && pad(1) == key::none);
+	for (unsigned i = 0; i < 50; ++i)
+	{
+		leave();
+		if (!(i % 2))
+		{
+			for (const auto& row : {a, b})
+			{
+				assert(view(row) && pad(1) == key::none && view(row));
+				assert(pad(0, key::up) == key::none);
+				assert(pad(1) == key::down && pad(1) == key::release);
+				assert(view(row) && pad(1) == key::none);
+				assert(view({}) && pad(1) == key::none);
+			}
+		}
+		assert(view(c) && view(c));
+		assert(s.input(1, false, false, false, false, true, now) == key::none);
+		assert(pad(0) == key::none && pad(1) == key::cross);
+		assert(pad(1) == key::release && view(c) && pad(1) == key::none);
+		assert(view({}) && !view({}) && !s.wanted());
+	}
+
+	// A different heading, a moved row, an interrupted menu or an
+	// unrelated press must never turn into a confirmation.
+	leave();
+	assert(view(different) && !view(different) && pad(1) == key::none);
+	leave();
+	assert(view(a) && view(a) && pad(1) == key::down && pad(1) == key::release);
+	assert(view(c) && !view(c) && pad(1) == key::none);
+	leave();
+	assert(view(c) && view(c));
+	s.pause(true);
+	assert(pad(1) == key::none && !view(c));
+	s.pause(false);
+	assert(view(c) && view(c));
+	assert(pad(1, key::up) == key::none && pad(1) == key::none && !view(c));
+	leave();
+	assert(view(c) && view(c));
+	now += 150;
+	assert(pad(1) == key::none);
+	assert(!view({}) && !view({}) && pad(1) == key::none);
+	leave();
+	assert(view(a) && view(a) && pad(1) == key::down && pad(1) == key::release);
+	now += 600;
+	assert(!view(a) && pad(1) == key::none);
+	leave();
+	s.forget(1);
+	s.status(1, true);
+	assert(!view(a) && !view(a) && pad(1, key::down) == key::none);
+	assert(pad(1, key::cross) == key::none && !view(b) && !view(b));
+	assert(!view({}) && !view({}) && !s.players[1].learned.count);
+	assert(pad(1) == key::none);
+	assert(!view(c) && !view(c) && pad(1) == key::none);
+	assert(pad(0, key::cross) == key::none && !view({}) && !view({}));
+	leave();
+	assert(view(c) && view(c) && pad(1) == key::none && pad(0) == key::cross);
+	assert(pad(0) == key::release && view({}) && !view({}));
+	leave();
+	s.status(2, true);
+	assert(!view(c) && !view(c) && pad(0) == key::none && pad(1) == key::none);
+	rejoin::begin(true, {1, 2, 3, 4, 5, 6});
+	assert(rejoin::enabled());
+	rejoin::reported(1, true);
+	assert(!rejoin::frame(1280, 720, pixels));
+	rejoin::begin(false);
+	assert(!rejoin::enabled() && !rejoin::current && !rejoin::frame(1280, 720, pixels));
+	uwp_pad_activity::links(true);
+}
+
 static void test_returning_controllers()
 {
 	using namespace uwp_profiles;
@@ -393,6 +528,7 @@ static void test_returning_controllers()
 static void test_lbp_prompts()
 {
 	using uwp_profiles::lbp_controller_number;
+	static_assert(lbp_controller_number("Select Profile for Wireless Controller #2") == 2);
 	static_assert(lbp_controller_number("Select profile for wireless controller 2") == 2);
 	static_assert(lbp_controller_number("  Please SELECT a Profile for the\nWIRELESS Controller ( 4 ).  ") == 4);
 	static_assert(lbp_controller_number("Wireless Controller 2.") == 2);
@@ -644,6 +780,7 @@ int main()
 	pad_checks::player_one();
 	pad_checks::release_controls();
 	test_lbp_session();
+	test_lbp_respawn();
 	test_returning_controllers();
 	{
 		using namespace uwp_manual_save;
