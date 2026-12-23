@@ -136,6 +136,7 @@ struct cell_audio_thread
 	u32 m_uwp_open_mask{}, m_uwp_sound_mask{}, m_uwp_started_mask{}, m_uwp_missing_mask{}, m_uwp_front_mask{},
 		m_uwp_ahead{};
 	bool m_uwp_polling{}, m_uwp_near_wrap{};
+	bool m_uwp_check_pair{}, m_uwp_last_pair{};
 	u64 m_counter = 100, m_last_period_end = get_system_time();
 	struct key_info
 	{
@@ -854,6 +855,27 @@ int main()
 #ifndef TEST_PREVIOUS
 	test_committed_tags(t);
 	test_phrase_meter(t);
+	// Exercise the production lookahead with a single polling port.
+	// A silent but written third block must clear the last-pair hint.
+	assert(!cellAudioPortStop(t.ppu, 0));
+	for (u32 channels : {2u, 8u})
+	{
+		a.open(2, channels, 8);
+		assert(!cellAudioPortStart(2));
+		const auto pos = p.cur_pos;
+		t.fill(0, 1000);
+		t.fill(1, 1256);
+		a.count_port_buffer_tags();
+		assert(a.m_uwp_polling && a.m_uwp_ahead == 4 && !a.m_uwp_last_pair);
+		a.m_uwp_check_pair = true;
+		a.count_port_buffer_tags();
+		assert(a.m_uwp_last_pair && p.cur_pos == pos);
+		std::fill_n(a.get_buffer(p, 2), p.block_size(), 0.f);
+		a.count_port_buffer_tags();
+		assert(!a.m_uwp_last_pair && p.cur_pos == pos);
+		a.m_uwp_check_pair = false;
+		assert(!cellAudioPortStop(t.ppu, 2));
+	}
 #endif
 #else
 	assert(start_loss == 29184 && restart_loss == 29184 && !control_loss && stale == 10 && bad_time == 10 &&
