@@ -218,9 +218,10 @@ namespace uwp_graphics
 	{
 		word scale = 100, used_mib{}, budget_mib{}, draws{}, batches{};
 		us trim_us{};
-		bool direct{}, trimmed{};
+		bool direct{}, trimmed{}, spaced_geometry{};
 		bool overlapped{}, padded{};
 		word fallback{};
+		word source_extent{};
 		word skipped_draws{}, pipeline_requests{}, spare_jobs{}, free_mib{};
 		bool queued{}, rgba{}, idle_overlay{};
 		us handoff_us{};
@@ -429,7 +430,7 @@ namespace uwp_graphics
 		us previous_submit{}, previous_idle{};
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
 		word costly_frames{}, dense_pressure{}, geometry_pressure{};
-		bool query_pressure{}, previous_prefix{};
+		bool query_pressure{}, previous_prefix{}, infamous{};
 		word lead_frames{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
 		// with otherwise fast frames. Only arm on a late, busy stream. A
@@ -697,6 +698,17 @@ namespace uwp_graphics
 				((dense_frames >= 2 && previous_draws >= 8192) || current.draws >= 4096);
 		}
 
+		// In a sustained inFamous pass the early pressure submission
+		// and 3/4 deadline can leave most draws in one recording. Reuse
+		// the same two slots, near 1/3 and 7/8. Never postpone a stream,
+		// a late readback, or the normal absolute work limit.
+		bool space_geometry(std::uint64_t units) const
+		{
+			return infamous && !remaining && dense_pressure >= 2 && geometry_pressure >= 2 &&
+				previous_draws >= 8192 && previous_draws < 10'240 && !current.batches &&
+				current.host_upload_bytes < (512u << 10) && !current.stream_leads && units < (4u << 20);
+		}
+
 		// Only the upload action can send transfer-only work. The other
 		// actions use the same guarded post-clause geometry path.
 		enum class clause_action { none, upload, dense, lead, pressure, paced };
@@ -705,11 +717,13 @@ namespace uwp_graphics
 		{
 			if (!pending || batch.feedback || !batch.same_recording(recording)) return clause_action::none;
 			const bool upload = upload_ready(true);
+			const bool space = space_geometry(batch.units) && !upload;
+			const word first = space ? previous_draws / 3 : 0;
 			// Preserve the second slot for a late stream. In a dense but
 			// otherwise smooth pass the original first submission could
 			// have picked up new assets as late as draw 8192.
 			const bool pressure = !remaining && dense_pressure >= 2 && current.dense_splits < 2 &&
-				(!current.dense_splits || current.geometry_draws >= 8192);
+				current.geometry_draws >= (current.dense_splits ? 8192u : first);
 			const bool dense = batch.ready(current, dense_frames, remaining || pressure, previous_draws);
 			const bool lead = streamed_geometry(recording, batch.draws);
 			// Retain the normal first two slots, including the stream
@@ -723,8 +737,9 @@ namespace uwp_graphics
 				current.host_upload_bytes < stream_bytes && batch.draws >= 2048 &&
 				batch.units >= (384u << 10))
 			{
-				const word tail = (std::min)(previous_draws - previous_draws / 4, 7680u);
-				paced = !current.dense_splits || current.geometry_draws >= tail;
+				const word tail = space ? (std::min)(previous_draws - previous_draws / 8, 8192u) :
+					(std::min)(previous_draws - previous_draws / 4, 7680u);
+				paced = current.geometry_draws >= (current.dense_splits ? tail : first);
 			}
 			if (!upload && !dense && !lead && !paced) return clause_action::none;
 			const bool open = pass_open();

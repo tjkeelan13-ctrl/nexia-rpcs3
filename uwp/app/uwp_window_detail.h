@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_loading_probe.h"
+#include "uwp_impact.h"
 #include "uwp_pipeline_activity.h"
 #include "uwp_cube_cache.h"
 #include "uwp_quit_progress.h"
@@ -158,6 +159,25 @@ namespace uwp_window_detail
 			}
 		}
 
+		// Both automatic signatures set bit 14. Clear it last, only on
+		// a recognized renderer layout with two lossless counter pairs.
+		static constexpr word legacy22 = 1u << 14;
+		template<class Row>
+		static void pack22(Row& row, const std::array<word, 2>& sample)
+		{
+			const auto flags = row[220];
+			if (!(flags & detail18) || (flags & type18) < (2u << 20) || !any(sample)) return;
+			const auto layout = flags & (0xfffe00u & ~(stream_detail | extra_flags | flags18 | detail19));
+			const auto base = has20(flags) ? layout | legacy_bit : layout;
+			if (base != tag && base != timing_tag) return;
+			if ((row[104] | row[105] | row[114] | row[115]) > 65535u) return;
+			row[104] |= row[105] << 16;
+			row[114] |= row[115] << 16;
+			row[105] = sample[0];
+			row[115] = sample[1];
+			row[220] &= ~legacy22;
+		}
+
 		// Automatic reports only. A marker is set only if the original
 		// eight continuity counts can be reconstructed exactly.
 		template<class Row>
@@ -241,6 +261,9 @@ namespace uwp_window_detail
 		std::array<word, 2> cube_checks{}, cube_cache{}, query_tail{}, layouts{}, draw_reuse{}, stream{};
 		std::array<word, 6> queries{};
 		std::array<word, 2> draw17{}, draw18{}, draw19{}, draw20{};
+		word spaced{}, spaced_late{}, spaced_fence{};
+		word source_extent{}, filtered{}, selected{};
+		bool varied{}, original{};
 		word first_min{}, first_max{}, first_retired{};
 		word cap_min{}, cap_max{}, retired{};
 
@@ -261,6 +284,18 @@ namespace uwp_window_detail
 		template<class Counters>
 		void count_extra(const Counters& prev, const Counters& now)
 		{
+			if (uwp_impact::tracked(extended_game))
+			{
+				const auto extent = now.rsx.graphics.source_extent;
+				if (extent)
+				{
+					varied |= source_extent && source_extent != extent;
+					source_extent = extent;
+				}
+				filtered += now.filtered_frames - prev.filtered_frames;
+				selected += now.clarity;
+				original = now.original;
+			}
 			for (unsigned i = 0; i < polling_extra.size(); ++i)
 				polling_extra[i] += now.polling_extra[i] - prev.polling_extra[i];
 			for (unsigned i = 0; i < cube_cache.size(); ++i)
@@ -299,9 +334,15 @@ namespace uwp_window_detail
 		}
 
 		template<class Counters>
-		void add(const Counters& c)
+		void add(const Counters& c, wide elapsed = 0, wide fence = 0)
 		{
 			const auto& g = c.rsx.graphics;
+			if (g.spaced_geometry)
+			{
+				++spaced;
+				spaced_late += elapsed > 50'000;
+				spaced_fence += static_cast<word>((std::min)(fence, wide{UINT32_MAX - spaced_fence}));
+			}
 			render.record(g.host_upload_bytes, g.texture_bind_us, g.first_report_late, g.query_lead, g.entry_lead);
 			sum(guest, c.guest_detail);
 			sum(sky, c.rsx.graphics.sky);
@@ -462,7 +503,8 @@ namespace uwp_window_detail
 				// Unlike the older layout, this tag has its own renderer
 				// selector even if the regular tile columns were occupied.
 				const auto& trace = uwp_rsx::scanout.tiles;
-				const word type = cap_max ? 1 : trace.lbp3() ? 2 : 3;
+				const bool mk9 = uwp_impact::tracked(extended_game);
+				const word type = mk9 ? 3 : cap_max ? 1 : trace.lbp3() ? 2 : 3;
 				const auto path = type == 1 ? uwp_shader::lbp2_preload.read() :
 					type == 2 ? trace.detail18() : pipeline;
 				pack18(row, type, {audio18[0], audio18[1], io18[0], io18[1], slots, reasons[0],
@@ -479,6 +521,15 @@ namespace uwp_window_detail
 					quartet{materials[0], materials[1], materials[2], materials[3]};
 				pack20(row, {audio20[0], audio20[1], draw20[0], draw20[1],
 					path20[0], path20[1], path20[2], path20[3], materials[4], materials[5]});
+				if (type == 2) pack22(row, trace.detail22());
+				if (mk9)
+				{
+					const word picture = (std::min)(filtered, 65535u) | ((std::min)(selected, 16383u) << 16) |
+						(word{varied} << 30) | (word{original} << 31);
+					pack22(row, {source_extent, picture});
+				}
+				else if (type == 3 && spaced && spaced <= 65535u)
+					pack22(row, {spaced | (spaced_late << 16), spaced_fence});
 			}
 			const bool idle_queries = !any(queries);
 			const bool sky_window = (row[220] & cubes) != 0;

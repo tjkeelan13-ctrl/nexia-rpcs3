@@ -1602,3 +1602,19 @@ Paired MK9 sessions keep a fixed, best-effort 40-byte record in LocalState/diagn
 ### Automatic pipeline timings in 1.4.0.21
 
 When the detail18 flag is present and bits 20–21 of column 220 are 3, columns 175, 177, 179 and 181 describe a single completed automatic pipeline request in microseconds. They hold total request-to-publication time, time before queue submission, time queued and time inside Vulkan pipeline creation. Other work, including shader preparation and callback scheduling, can account for the remainder. The driver uses a separate monotonic clock. The longest sampled request wins. A checkpoint reads the same sample without consuming it. No sample is guaranteed for a pending or rejected request. Selectors 1 and 2 retain the cache and tile data.
+
+## Xbox beta 1.4.0.22
+
+- **Mortal Kombat (2011) and Komplete Edition.** After audio or SPU work eases, overdue graphics can regain priority sooner. The shader queue now measures the time a job actually spends waiting. No extra Vulkan attempts are issued.
+- **MK9 picture and crash reports.** Paired reports can show the source picture size and how many frames received the Clarity filter. A crash early in a launch can retain the last MK9 event even before the first full checkpoint. This build keeps the Safe SPU default and the same sharpening strength. The first-hit crash still needs console testing.
+- **LittleBigPlanet 3.** Selected single-region color conversions can use aligned temporary rows. The visible pixels and dimensions stay the same. Reports count eligible transfers and time the slowest conversion.
+- **inFamous.** Sustained busy scenes with little texture traffic can spread the same two GPU submissions more evenly. Resolution, frame limits and the skybox path are unchanged.
+- **Xbox test.** Update in place and keep your caches. Try the same MK9 arena and fighters, then land a normal hit. If the dashboard appears, reopen Nexia so it can recover the interrupted run. If the fight continues, compare a rematch and try Settings → MK9 picture → Original. For LBP3 and inFamous, compare the same busy level or route.
+
+## Reading the optional 1.4.0.22 measurements
+
+Use zero-based columns on automatic gameplay windows. Require the detail18 flag (bit 19 of column 220), selector 2 or 3 in bits 20–21, and bit 14 **clear**. When present, columns 104 and 114 hold their original values in the low halves and the original values of 105 and 115 in the high halves. If a pair would overflow or the layout is unavailable, the original columns are preserved and there is no extension.
+
+- **Selector 2, LBP3.** Column 105 counts padded and already aligned eligible single conversions in its low and high halves. Column 115 is peak CPU time in microseconds for one single-region conversion, including fallback paths. All three values are cumulative per launch.
+- **Selector 3, MK9.** Require a title code of 5 or 6 in bits 4–7 of column 127. Column 105 gives the last nonempty source width and height in its low and high halves before output scaling. This measures the final source rectangle. Individual effects may use smaller intermediate surfaces. Column 115 gives completed filter passes in bits 0–15, frames selected for Clarity in bits 16–29, a change in source size in bit 30 and the latest Original preference in bit 31. Counts saturate. Display and delivery run on separate threads, so a pass can finish in the following window. No pixel data is collected.
+- **Selector 3, inFamous.** Column 105 counts frames that reached the second adjusted submission in its low half and how many of those had a delivery interval over 50 ms in its high half. Column 115 sums their display fence times in microseconds. These measurements are per window. Comparing different scenes cannot establish a speedup.

@@ -86,6 +86,8 @@ namespace uwp_gameplay
 		uwp_loading_probe::detail guest_detail{};
 		uwp_window_detail::quartet source_detail{}, mixer_detail{}, polling{}, polling_extra{};
 		std::array<word, 2> cube_cache{};
+		word filtered_frames{};
+		bool clarity{}, original{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -539,7 +541,7 @@ namespace uwp_gameplay
 			diagnostics.extended_game = uwp_impact::tracked(game) ? game : 0;
 			time += us;
 			audio.add(time, us, prev, now);
-			diagnostics.add(now);
+			diagnostics.add(now, us, fence);
 			diagnostics.count_polling(prev.polling, now.polling);
 			diagnostics.count_extra(prev, now);
 			measure_progress(prev, now);

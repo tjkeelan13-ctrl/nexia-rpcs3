@@ -14,6 +14,66 @@ int main()
 {
 	trophy_test();
 	{
+		using totals = uwp_window_detail::totals;
+		using uwp_gameplay::row;
+		for (auto base : {totals::tag, totals::timing_tag})
+		for (unsigned type : {1, 2, 3})
+		for (unsigned version : {18, 19, 20})
+		{
+			row original{};
+			original[220] = base | totals::extra_flags | totals::stream_detail | totals::activity_detail | 511u;
+			for (unsigned i : {104, 105, 114, 115}) original[i] = 65535 - (i - 104);
+			totals::pack18(original, type, {1});
+			if (version >= 19) totals::pack19(original, {1});
+			if (version >= 20) totals::pack20(original, {1});
+			for (unsigned i : {104, 105, 114, 115})
+			{
+				auto overflow = original;
+				overflow[i] = 65536;
+				auto test = overflow;
+				totals::pack22(test, {1, 2});
+				assert(test == overflow);
+			}
+			auto test = original;
+			totals::pack22(test, {});
+			assert(test == original);
+			totals::pack22(test, {12, UINT32_MAX});
+			if (type == 1) { assert(test == original); continue; }
+			assert(!(test[220] & totals::legacy22) && test[105] == 12 && test[115] == UINT32_MAX);
+			assert(totals::has20(test[220]) == (version == 20));
+			totals::pack22(test, {3, 4});
+			assert(test[105] == 12 && test[115] == UINT32_MAX);
+			for (unsigned i : {104, 114})
+			{
+				test[i + 1] = test[i] >> 16;
+				test[i] &= 65535;
+			}
+			test[220] |= totals::legacy22;
+			assert(test == original);
+		}
+		totals t{};
+		uwp_gameplay::counters c{};
+		c.rsx.graphics.spaced_geometry = true;
+		t.add(c, 50'000, 4500);
+		t.add(c, 50'001, 1000);
+		c.rsx.graphics.spaced_geometry = false;
+		t.add(c, 60'000, 8000);
+		row frame{};
+		frame[523] = 4;
+		t.write(frame, {}, {});
+		assert(!(frame[220] & totals::legacy22) && frame[105] == 65538 && frame[115] == 5500);
+		auto& trace = uwp_rsx::scanout.tiles;
+		trace.begin(true);
+		trace.aligned_singles = 7;
+		trace.padded_singles = 9;
+		trace.observe_single(345);
+		row tile{};
+		tile[523] = 3;
+		t.write(tile, {}, {});
+		assert(!(tile[220] & totals::legacy22) && tile[105] == (9u | 7u << 16) && tile[115] == 345);
+		trace.begin(false);
+	}
+	{
 		// Durations come from the same job, even if a faster job had a
 		// longer driver call. Ignore private work and inconsistent clocks.
 		using totals = uwp_window_detail::totals;
@@ -1593,13 +1653,22 @@ int main()
 	{
 		uwp_gameplay::window game{};
 		uwp_diagnostics::game_code = code;
-		game.add(33'333, 0, 0, {}, {});
+		uwp_gameplay::counters before{}, a{}, b{};
+		before.filtered_frames = UINT32_MAX;
+		a.rsx.graphics.source_extent = 1280 | (720u << 16);
+		a.clarity = true;
+		game.add(33'333, 0, 0, before, a);
+		b.rsx.graphics.source_extent = 1024 | (576u << 16);
+		b.original = true;
+		game.add(33'333, 0, 0, a, b);
 		uwp_diagnostics::game_code = 4; // delayed serialization after a game switch
 		auto r = game.summarize(4);
 		r[26] = 720;
 		game.automatic(r);
 		assert(!r[523] && (r[220] & uwp_window_detail::totals::detail18) && ((r[127] >> 4) & 15) == code);
-		assert(uwp_diagnostics::valid(uwp_diagnostics::encode_gameplay(std::string(32, 'a'), "1.4.0.21", r)));
+		assert(!(r[220] & uwp_window_detail::totals::legacy22));
+		assert(r[105] == b.rsx.graphics.source_extent && r[115] == 0xc0010001u);
+		assert(uwp_diagnostics::valid(uwp_diagnostics::encode_gameplay(std::string(32, 'a'), "1.4.0.22", r)));
 		uwp_diagnostics::game_code = 0;
 	}
 	static_assert(uwp_output::choose(true, false).height == 720);
@@ -1614,9 +1683,9 @@ int main()
 		for (unsigned i = 0; i < pixels.size(); ++i)
 			pixels[i] = static_cast<std::uint8_t>((i * 1337u + (i >> 13)) ^ (i >> 7));
 		const auto source = pixels;
-		clarity_720(std::span(pixels).first(pixels.size() - 1));
+		assert(!clarity_720(std::span(pixels).first(pixels.size() - 1)));
 		assert(source == pixels);
-		clarity_720(pixels);
+		assert(clarity_720(pixels));
 		unsigned changed = 0;
 		for (unsigned i = 0; i < pixels.size(); ++i)
 		{

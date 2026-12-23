@@ -13,11 +13,11 @@ namespace uwp_output
 	// The composition panel stretches native 720p frames after readback.
 	// Restore mild edge contrast on the presentation thread. Never amplify
 	// isolated extrema, change alpha or write to a guest surface.
-	inline void clarity_720(std::span<std::uint8_t> pixels)
+	inline bool clarity_720(std::span<std::uint8_t> pixels)
 	{
 #if defined(__x86_64__) || defined(_M_X64)
 		constexpr unsigned pitch = 1280 * 4;
-		if (pixels.size() != pitch * 720) return;
+		if (pixels.size() != pitch * 720) return false;
 		std::array<std::uint8_t, pitch> rows[2];
 		std::memcpy(rows[0].data(), pixels.data(), pitch);
 		const auto load = [](const std::uint8_t* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); };
@@ -45,8 +45,10 @@ namespace uwp_output
 				if (x == pitch - 20) break;
 			}
 		}
+		return true;
 #else
 		(void)pixels;
+		return false;
 #endif
 	}
 }

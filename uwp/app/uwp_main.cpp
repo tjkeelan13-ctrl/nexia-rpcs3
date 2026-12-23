@@ -190,6 +190,7 @@ namespace
 	std::mutex g_frame_spare_mutex; // only the emulator side; guards g_frame_spare
 	u32 g_frame_width = 0, g_frame_height = 0;
 	bool g_frame_clarity = false; // Same serial and lock as g_frame_pixels.
+	std::atomic<u32> g_filtered_frames{}; // Monotonic across launches, sampled as a delta.
 	u64 g_frame_serial = 0;
 	// Protected by g_frame_mutex. An in-app stop can be shorter than one UI tick.
 	u64 g_display_generation = 0;
@@ -2252,8 +2253,8 @@ namespace
 			return {};
 		// Filter only the new, privately owned display copy. Repeated
 		// presents reuse it without a second pass or a held frame lock.
-		if (clarity)
-			uwp_output::clarity_720(shown_pixels);
+		if (clarity && uwp_output::clarity_720(shown_pixels))
+			g_filtered_frames.fetch_add(1, std::memory_order_relaxed);
 		if (upload && frame_tex)
 			ctx->UpdateSubresource(frame_tex, 0, nullptr, shown_pixels.data(), uwp_output::active.width * 4, 0);
 
@@ -3068,8 +3069,9 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 		g_frame_pixels.swap(g_frame_spare);
 		g_frame_width = width;
 		g_frame_height = height;
+		const bool original = uwp_output::original_720p.load(std::memory_order_relaxed);
 		g_frame_clarity = uwp_output::apply_clarity(uwp_diagnostics::game_code.load(std::memory_order_relaxed),
-			uwp_output::active.direct, source.graphics.direct, uwp_output::original_720p.load(std::memory_order_relaxed));
+			uwp_output::active.direct, source.graphics.direct, original);
 		g_frame_serial++;
 		if (g_state == shell_state::running && !uwp_diagnostics::paused.load() && !uwp_diagnostics::suspended.load())
 		{
@@ -3078,6 +3080,9 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 			if (uwp_diagnostics::paired())
 			{
 				constexpr auto order = std::memory_order_relaxed;
+				counts.filtered_frames = g_filtered_frames.load(order);
+				counts.clarity = g_frame_clarity;
+				counts.original = original;
 				counts.polling = uwp_polling_audio::read();
 				counts.polling_extra = uwp_polling_audio::read_extra();
 				counts.cube_cache = uwp_cube_cache::read();

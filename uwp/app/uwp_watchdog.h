@@ -717,24 +717,44 @@ namespace uwp_diagnostics
 		}
 		return false;
 	}
-	// The caller has matched the launch ID. Keep the original checkpoint
-	// unless it was captured during play and names the same edition.
+	// The caller has matched the launch ID. A path launch may acquire
+	// its game code only at on_run, after begin() or a monitor poll.
+	// Never overwrite another game, a join index or an exit checkpoint.
 	inline bool recover_impact(std::string& body, number v)
 	{
 		if (!uwp_impact::tagged(v) || !valid(body) || body.front() != '4') return false;
 		const auto start = body.find_last_of("|;") + 1;
 		const std::string_view last = std::string_view(body).substr(start);
-		if (std::count(last.begin(), last.end(), ',') != 65) return false;
-		auto index = start;
-		for (unsigned i = 0; i < 43; ++i) index = body.find(',', index) + 1;
-		const auto from = body.find(',', index) + 1;
-		const auto to = body.find(',', from);
-		number step{}, prior{};
-		std::from_chars(body.data() + index, body.data() + from - 1, step);
-		std::from_chars(body.data() + from, body.data() + to, prior);
-		if ((step >> 4) || !uwp_impact::tagged(prior) || ((prior ^ v) & 3)) return false;
+		const auto width = std::count(last.begin(), last.end(), ',') + 1;
+		if (width != 27 && width != 66) return false;
+		const auto column = [&](unsigned n)
+		{
+			auto pos = start;
+			for (unsigned i = 0; i < n; ++i) pos = body.find(',', pos) + 1;
+			return pos;
+		};
 		auto updated = body;
-		updated.replace(from, to - from, std::to_string(v));
+		if (width == 27)
+		{
+			// Only the single, unpaused zero-time/zero-frame boot sample.
+			if (body[start - 1] != '|' || !last.starts_with("0,0,") || body[column(18)] != '0') return false;
+			site_sample sites{};
+			sites[17] = v;
+			for (const auto value : sites) updated += ',' + std::to_string(value);
+		}
+		else
+		{
+			if (body[column(59)] != '0') return false;
+			const auto index = column(43);
+			const auto from = body.find(',', index) + 1;
+			const auto to = body.find(',', from);
+			number step{}, prior{};
+			std::from_chars(body.data() + index, body.data() + from - 1, step);
+			std::from_chars(body.data() + from, body.data() + to, prior);
+			if ((step >> 4) || (prior && (!uwp_impact::tagged(prior) || ((prior ^ v) & 3)))) return false;
+			if (!prior && body[column(18)] != '0') return false;
+			updated.replace(from, to - from, std::to_string(v));
+		}
 		if (!valid(updated)) return false;
 		body.swap(updated);
 		return true;

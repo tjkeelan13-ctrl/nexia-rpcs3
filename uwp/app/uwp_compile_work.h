@@ -254,6 +254,7 @@ namespace uwp_work
 		bool normal = false;
 		std::uint64_t eligible = 0;
 		bool shallow_lbp2 = false;
+		bool pressure = false;
 
 		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now,
 			bool persistent = false, bool opening = false, bool mk9 = false)
@@ -262,7 +263,7 @@ namespace uwp_work
 			// consecutive frame demand for the small-queue exception.
 			// Under prolonged visible demand, let the primary recover after
 			// 100 ms instead of 350 ms. It still alternates with low priority,
-			// and the caller disallows promotion under guest or mixer pressure.
+			// including a low claim forced by guest or mixer pressure.
 			// A persistent LBP2 state can wait over half a second even
 			// with only one or two jobs queued. Share the deep-queue
 			// cooldown for those claims. MK9 retains that cooldown while
@@ -270,7 +271,7 @@ namespace uwp_work
 			const bool overdue = persistent && age >= 500'000 &&
 				(depth >= 16 || (shallow_lbp2 && depth && depth <= 2) || (mk9 && depth));
 			const bool cooled = now >= eligible || (overdue && eligible - now <= 250'000);
-			normal = !normal && lane == 0 && cooled &&
+			normal = !pressure && !normal && lane == 0 && cooled &&
 				(opening || (age >= 33'333 && ((depth >= 3 && recent >= 2) || persistent)));
 		}
 
@@ -318,6 +319,15 @@ namespace uwp_work
 	private:
 		stats totals{};
 
+		// Live workers pass a clock. Sample inside the lock so a delayed
+		// worker cannot claim a job before its recorded submission time.
+		// Fixed timestamps also support the mailbox and deterministic tests.
+		static std::uint64_t timestamp(const auto& source)
+		{
+			if constexpr (requires { source(); }) return source();
+			else return source;
+		}
+
 	public:
 		// Nominal lanes support load balancing and diagnostics. No worker
 		// owns a queued job. An idle helper can take the next one even when
@@ -350,8 +360,8 @@ namespace uwp_work
 				(automatic && short_burst(lane, waiting_count, running()));
 		}
 
-		template<typename... Args>
-		unsigned submit(unsigned lane, std::uint64_t now, demand misses, Args&&... args)
+		template<typename Time, typename... Args>
+		unsigned submit(unsigned lane, Time clock, demand misses, Args&&... args)
 		{
 			auto next = std::make_unique<Job>(std::forward<Args>(args)...);
 			std::lock_guard guard(lock);
@@ -365,6 +375,7 @@ namespace uwp_work
 				}
 				return 0;
 			}
+			const auto now = timestamp(clock);
 			if (lane < private_lane && waiting.empty() && !running())
 				opening = !last_request || (now >= last_request && now - last_request >= 500'000) ? now : 0;
 			last_request = now;
@@ -383,7 +394,8 @@ namespace uwp_work
 			submit(private_lane, 0, std::move(misses), std::forward<Args>(args)...);
 		}
 
-		std::unique_ptr<Job> take(unsigned lane = private_lane, std::uint64_t now = 0, draw_priority* priority = nullptr,
+		template<typename Time = std::uint64_t>
+		std::unique_ptr<Job> take(unsigned lane = private_lane, Time clock = {}, draw_priority* priority = nullptr,
 			draw_flight* flight = nullptr, bool prioritize_scene = false, bool mk9 = false)
 		{
 			std::lock_guard guard(lock);
@@ -403,6 +415,7 @@ namespace uwp_work
 				// Keep the midpoint turn for overdue visible draws as the
 				// queue shrinks. The oldest-first turn is always reserved.
 				const bool overdue_turn = (waiting_count >= 16 || mk9) && turn % fifo_period == fifo_period / 2;
+				const auto scan_time = overdue_turn && scene ? timestamp(clock) : 0;
 				// Compare with weighted hits during the same bounded scan.
 				const auto frame = scene_frame.load(std::memory_order_relaxed);
 				auto by_hits = best;
@@ -440,7 +453,7 @@ namespace uwp_work
 							// persistent material waiting over half a second. A single
 							// draw per frame can otherwise lose to every later batch.
 							if (overdue_turn && visible == 2 &&
-								now >= it->queued && now - it->queued >= 500'000)
+								scan_time >= it->queued && scan_time - it->queued >= 500'000)
 								score = {192u, 0u};
 							if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
 							{
@@ -518,6 +531,7 @@ namespace uwp_work
 			totals.cold_claims += lane == cold_lane;
 			totals.final_claims += lane == 7;
 			totals.deep += deep;
+			const auto now = timestamp(clock);
 			const auto age = now >= best->queued ? now - best->queued : 0;
 			if (flight && lane < private_lane && best->lane < private_lane)
 			{

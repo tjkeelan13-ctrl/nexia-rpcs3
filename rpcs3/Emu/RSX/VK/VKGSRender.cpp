@@ -1776,8 +1776,9 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 #ifdef RPCS3_UWP
 	m_uwp_arrays.invalidate();
 	m_uwp_arrays.lbp3 = ctx && uwp_rsx::is_lbp3(Emu.GetTitleID());
+	m_uwp_graphics.infamous = ctx && uwp_spu::is_infamous(Emu.GetTitleID());
 	m_uwp_arrays.enabled = m_uwp_arrays.lbp3 || (ctx &&
-		(uwp_spu::is_infamous(Emu.GetTitleID()) || uwp_spu::mk9_edition(Emu.GetTitleID())));
+		(m_uwp_graphics.infamous || uwp_spu::mk9_edition(Emu.GetTitleID())));
 	m_uwp_sampler_checks = {};
 	m_uwp_geometry = {};
 	m_uwp_graphics.previous_stream = false;
@@ -2374,6 +2375,9 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 				if (next == action::lead) m_uwp_graphics.current.stream_leads = 1;
 				if (next == action::pressure) m_uwp_graphics.current.stream_dense = 1;
 				if (next == action::paced) m_uwp_graphics.current.dense17 = 1;
+				if (m_uwp_graphics.current.dense_splits == 1 && (next == action::paced || next == action::pressure) &&
+					m_uwp_graphics.space_geometry(m_uwp_geometry.units) && !m_uwp_graphics.upload_ready(true))
+					m_uwp_graphics.current.spaced_geometry = true;
 				if (m_uwp_geometry.front_loaded(m_uwp_graphics.current, m_uwp_graphics.dense_frames, m_uwp_graphics.remaining))
 					++m_uwp_graphics.current.early_dense;
 				if (m_uwp_graphics.upload_ready()) ++m_uwp_graphics.current.mixed_dense;

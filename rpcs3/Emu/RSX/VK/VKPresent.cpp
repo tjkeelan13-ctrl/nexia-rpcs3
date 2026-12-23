@@ -1129,6 +1129,9 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		const bool calibrate = !use_full_rgb_range_output || !rsx::fcmp(avconfig.gamma, 1.f) || avconfig.stereo_enabled;
 #ifdef RPCS3_UWP
 		const bool rgba = image_to_flip->format() == VK_FORMAT_R8G8B8A8_UNORM;
+		// The logical source rectangle before panel scaling, excluding pitch padding.
+		if (buffer_width && buffer_height && (buffer_width | buffer_height) <= 65535u)
+			m_uwp_graphics.current.source_extent = buffer_width | (buffer_height << 16);
 		const bool effects = has_overlay || g_cfg.video.debug_overlay || need_media_capture ||
 			m_output_scaling == output_scaling_mode::fsr;
 		const bool exact = uwp_graphics::direct_copy(true, true, false, buffer_width, buffer_height,

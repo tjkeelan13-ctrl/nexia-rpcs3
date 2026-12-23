@@ -535,7 +535,11 @@ namespace vk
 			elapsed.fetch_add(end - start, std::memory_order_relaxed);
 			if (path) path->fetch_add(end - start, std::memory_order_relaxed);
 			auto& trace = uwp_rsx::scanout.tiles;
-			if (multi && path == &trace.typeless_us) trace.multi_conversion_us.fetch_add(end - start, std::memory_order_relaxed);
+			if (path == &trace.typeless_us)
+			{
+				if (multi) trace.multi_conversion_us.fetch_add(end - start, std::memory_order_relaxed);
+				else trace.observe_single(end - start);
+			}
 			if (merged) trace.merged_us.fetch_add(end - start, std::memory_order_relaxed);
 		}
 	};
@@ -547,12 +551,15 @@ namespace vk
 	static bool copy_converted_color(vk::command_buffer& cmd, vk::image* dst, const Region* regions, u32 count)
 	{
 		using plan = uwp_rsx::color_conversion;
-		if (count < 2 || count > plan::limit || !regions[0].src || !cmd.is_recording() ||
+		if (!count || count > plan::limit || !regions[0].src || !cmd.is_recording() ||
 			dst->current_layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL || dst->samples() != 1 ||
 			dst->aspect() != VK_IMAGE_ASPECT_COLOR_BIT || !(dst->info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
 			(dst->type() != VK_IMAGE_TYPE_3D && dst->type() != VK_IMAGE_TYPE_2D)) return false;
 
 		const auto first = regions[0].src;
+		if (count == 1 && (dst->type() != VK_IMAGE_TYPE_2D || dst->layers() != 1 || first->layers() != 1 ||
+			(dst->current_queue_family != VK_QUEUE_FAMILY_IGNORED && dst->current_queue_family != cmd.get_queue_family())))
+			return false;
 		if (first->aspect() != VK_IMAGE_ASPECT_COLOR_BIT || formats_are_bitcast_compatible(dst, first)) return false;
 		const auto from = vk::get_format_convert_flags(first->format());
 		const auto to = vk::get_format_convert_flags(dst->format());
@@ -593,9 +600,22 @@ namespace vk
 				if (sx != x || sw != w || sy != s.src_y || sh != s.src_h) return false;
 			}
 
-			u32 offset, pitch;
+			u32 offset = 0, pitch;
 			const auto mip = [&](u32 n) { return (std::max)(1u, n >> s.level); };
-			if (!scratch.append(regions, i, mip(dst->width()), mip(dst->height()),
+			if (count == 1)
+			{
+				// Tight rows already aligned for D3D12 need no padding.
+				// Both image extents stay unchanged even when the two
+				// formats express the same byte pitch in different texels.
+				pitch = scratch.single_pitch(s, dst->width(), dst->height(), w * a, s.dst_w * b);
+				if (!pitch) return false;
+				if (pitch == w * a)
+				{
+					uwp_rsx::scanout.tiles.aligned_singles.fetch_add(1, std::memory_order_relaxed);
+					return false;
+				}
+			}
+			else if (!scratch.append(regions, i, mip(dst->width()), mip(dst->height()),
 				volume ? mip(dst->depth()) : dst->layers(), w * a, s.dst_w * b, offset, pitch)) return false;
 			input[i] = VkBufferImageCopy{offset, pitch / a, 0,
 				{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -657,13 +677,20 @@ namespace vk
 			auto& trace = uwp_rsx::scanout.tiles;
 			const auto count = static_cast<u32>(sections_to_transfer.size());
 			section_time.record(count, trace.direct_us);
-			if (count > 1 && copy_converted_color(cmd, dst, sections_to_transfer.data(), count))
+			if (copy_converted_color(cmd, dst, sections_to_transfer.data(), count))
 			{
 				section_time.path = &trace.typeless_us;
-				section_time.merged = true;
 				trace.color_regions.fetch_add(count, std::memory_order_relaxed);
-				trace.merged_regions.fetch_add(count, std::memory_order_relaxed);
-				trace.merged_calls.fetch_add(1, std::memory_order_relaxed);
+				if (count == 1)
+				{
+					trace.padded_singles.fetch_add(1, std::memory_order_relaxed);
+				}
+				else
+				{
+					section_time.merged = true;
+					trace.merged_regions.fetch_add(count, std::memory_order_relaxed);
+					trace.merged_calls.fetch_add(1, std::memory_order_relaxed);
+				}
 				return;
 			}
 		}

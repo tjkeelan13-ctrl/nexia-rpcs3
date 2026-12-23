@@ -211,6 +211,63 @@ int main()
 		auto restored = boot;
 		assert(recover_impact(restored, bytes()) && valid(restored) && restored != boot);
 		assert(restored == encode(event::interrupted, id, "1.4.0.21", 2048, 0, startup));
+		{
+			// A launch by path may not be identified until on_run, after the
+			// initial checkpoint or a source poll has already been saved.
+			game_code = 0;
+			detector initial;
+			initial.tick(0, {}, false, false);
+			const auto unknown = encode(event::interrupted, id, "1.4.0.21", 0, 0, initial);
+			assert(valid(unknown) && std::count(unknown.begin(), unknown.end(), ',') == 26);
+			const auto unchanged = [&](const std::string& original, std::string_view raw)
+			{
+				auto copy = original;
+				assert(!recover_impact(copy, raw) && copy == original);
+			};
+			unchanged(unknown, bytes().substr(0, 39));
+			unchanged(unknown, std::string(bytes()) + '0');
+			unchanged("", bytes());
+			unchanged(unknown + ",x", bytes());
+			unchanged(unknown + ";" + unknown.substr(unknown.rfind('|') + 1), bytes());
+			unchanged(encode(event::interrupted, std::string(32, 'a'), "1.4.0.21", 0, 0, initial), bytes());
+			unchanged(encode(event::failure, id, "1.4.0.21", fatal, 0, initial), bytes());
+			unchanged(encode(event::interrupted, id, "0.1.35.25", 0, 0, startup), bytes());
+			initial.current[18] = 1;
+			unchanged(encode(event::interrupted, id, "1.4.0.21", 0, 0, initial), bytes());
+			initial.current[18] = 0;
+			auto recovered = unknown;
+			assert(recover_impact(recovered, bytes()));
+			assert(valid(recovered) && std::count(recovered.begin(), recovered.end(), ',') == 65);
+			game_code = 6;
+			assert(recovered == encode(event::interrupted, id, "1.4.0.21", 0, 0, initial));
+			std::string fallback;
+			recover_signal(fallback, unknown, native_fault::none);
+			assert(fallback.empty());
+			const auto suffix = fatal_suffix(fatal, 0);
+			assert(recover_signal(fallback, unknown + std::string(suffix.data(), suffix.size()), native_fault::none).bits == fatal);
+			assert(recover_impact(fallback, bytes()) && fallback == recovered);
+			auto restart = with_faults(unknown, fatal, native_fault::access);
+			assert(recover_impact(restart, v) && restart == with_faults(recovered, fatal, native_fault::access));
+			site_sample unlabelled{};
+			unlabelled[0] = (1u << 24) | (2u << 16) | 56u;
+			unlabelled[16] = 7; // active cache saver, still running
+			const auto checkpoint = [&] { return encode(event::interrupted, id, "1.4.0.21", 0, 0, startup, &unlabelled); };
+			initial.current[18] = 1;
+			unchanged(encode(event::interrupted, id, "1.4.0.21", 0, 0, initial, &unlabelled), bytes());
+			auto polled = checkpoint();
+			assert(recover_impact(polled, bytes()));
+			unlabelled[17] = 7; // not a free join slot
+			unchanged(checkpoint(), bytes());
+			unlabelled[17] = v;
+			assert(polled == checkpoint());
+			unlabelled[16] = unsigned(exit_step::confirmed) << 4;
+			unchanged(checkpoint(), bytes());
+			unlabelled[16] = 0;
+			unlabelled[32] = 3; // a pre-existing title wins even if the tag matches
+			unchanged(checkpoint(), bytes());
+			unlabelled[17] = 0;
+			unchanged(checkpoint(), bytes());
+		}
 		assert(!recover_impact(boot, bytes().substr(1)));
 		marker.value ^= 1;
 		assert(!recover_impact(boot, bytes()));
@@ -282,6 +339,32 @@ int main()
 	assert(with_faults(old, fatal).find("|0.1.35.24|1|0|") != std::string::npos);
 	assert(with_faults("4|bad", 1) == "4|bad");
 	assert(with_faults(body, 1) == body);
+	{
+		// Exercise the full incident size bound after adding a signature,
+		// native marker, STOP and SPURS bits to an already dense history.
+		detector dense;
+		dense.current.fill(UINT32_MAX);
+		dense.current[17] = 2;
+		dense.current[18] = 1;
+		for (unsigned i = 12; i; --i)
+		{
+			auto row = dense.current;
+			row[0] -= i;
+			dense.remember(row);
+		}
+		dense.current[11] = dense.current[12] = 0;
+		site_sample full{};
+		full.fill(UINT32_MAX);
+		std::fill_n(full.begin(), 16, (11u << 24) | 0xffffffu);
+		full[16] = 239;
+		full[18] = full[22] = full[33] = 255;
+		full[20] = full[21] = 10;
+		full[32] = full[38] = 4;
+		full[34] = 2;
+		const auto packed = encode(event::interrupted, id, "65535.65535.65535.65535", 0, UINT32_MAX, dense, &full);
+		const auto expanded = with_faults(packed, report_mask, native_fault::guard, zero_stop_seen | spurs_seen);
+		assert(valid(expanded) && expanded.size() == 4049 && std::count(expanded.begin(), expanded.end(), ';') == 12);
+	}
 	assert(incident_version(v25) == "0.1.35.25");
 	assert(incident_version("bad").empty());
 	assert(incident_version(encode(event::test, id, "0.1.35.62", 0, 0, detector{})).empty());

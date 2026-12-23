@@ -601,22 +601,26 @@ namespace vk
 					thread_ctrl::wait_on_custom<1>([&](auto& list) { list.template set<0>(m_work_queue); }, delay);
 					continue;
 				}
-				// Only one primary can run at normal priority. Leave the
-				// previous cooldown intact if the mixer or LLVM needs time.
-				const bool promote = lane == 0 && !draw_pressure();
-				if (promote) priority.shallow_lbp2 = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+				// A low-priority claim under pressure counts for alternation.
+				// A lost claim must leave both alternation and cooldown intact.
+				const bool primary = lane == 0;
+				if (primary)
+				{
+					priority.pressure = draw_pressure();
+					if (!priority.pressure) priority.shallow_lbp2 = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+				}
 				const bool mk9 = uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed));
 				uwp_work::draw_flight flight;
-				if (auto job = draws.take(lane, get_system_time(), promote ? &priority : nullptr, &flight, true, mk9))
+				if (auto job = draws.take(lane, [] { return get_system_time(); }, primary ? &priority : nullptr, &flight, true, mk9))
 				{
 					uwp_work::shader_pairs::lease claim(uwp_work::draw_pairs, lane);
 					// A single claim, never a private batch. Return to private
 					// work and check shutdown and memory before each next draw.
 					m_load.reserve();
 					uwp_work::pipeline_load::running account(m_load);
-					run(*job, promote && priority.normal);
+					run(*job, primary && priority.normal);
 					claim.complete();
-					if (promote && priority.normal) priority.finished(get_system_time());
+					if (primary && priority.normal) priority.finished(get_system_time());
 					continue;
 				}
 			}
@@ -877,7 +881,7 @@ namespace vk
 		const unsigned lane = m_load.lane.load(std::memory_order_acquire);
 		if (misses && lane < uwp_work::private_lane)
 		{
-			const auto depth = uwp_work::shared_draws<pipe_compiler_job>.submit(lane, get_system_time(),
+			const auto depth = uwp_work::shared_draws<pipe_compiler_job>.submit(lane, [] { return get_system_time(); },
 				std::move(misses), create_info, modules, vs_inputs, fs_inputs, flags, std::move(callback));
 			wake_draw_workers(lane, depth, uwp_work::shared_draws<pipe_compiler_job>.running());
 			return {};
@@ -916,7 +920,7 @@ namespace vk
 		const unsigned lane = m_load.lane.load(std::memory_order_acquire);
 		if (misses && lane < uwp_work::private_lane)
 		{
-			const auto depth = uwp_work::shared_draws<pipe_compiler_job>.submit(lane, get_system_time(),
+			const auto depth = uwp_work::shared_draws<pipe_compiler_job>.submit(lane, [] { return get_system_time(); },
 				std::move(misses), create_info, shaders, vs_inputs, fs_inputs, flags, std::move(callback));
 			wake_draw_workers(lane, depth, uwp_work::shared_draws<pipe_compiler_job>.running());
 			return {};

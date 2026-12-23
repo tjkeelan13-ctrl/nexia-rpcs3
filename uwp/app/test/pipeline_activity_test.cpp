@@ -258,9 +258,10 @@ static void test_opening()
 		q.submit(0, now, std::make_shared<draw_demand>(), 11);
 		if (stale) scene_frame += 2;
 		draw_flight flight;
-		auto job = q.take(0, now + 1, pressure ? nullptr : &priority, &flight, true);
+		priority.pressure = pressure;
+		auto job = q.take(0, now + 1, &priority, &flight, true);
 		assert(job && *job == 11);
-		if (pressure || !priority.normal) return false;
+		if (!priority.normal) return false;
 		priority.finished(now + 2);
 		return true;
 	};
@@ -679,10 +680,77 @@ static void test_shallow_priority()
 		++scene_frame;
 		material->observe(false);
 		draw_flight primary;
-		assert(*queue.take(0, 1'148'000, i ? &p : nullptr, &primary, true) == static_cast<int>(i));
+		p.pressure = i == 0;
+		assert(*queue.take(0, 1'148'000, &p, &primary, true) == static_cast<int>(i));
 		assert(p.normal == (i == 1));
 	}
 	assert(queue.clear().promoted == 1);
+}
+
+static void test_pressure_release()
+{
+	using namespace uwp_work;
+	for (bool mk9 : {false, true})
+	for (bool low_claim : {false, true})
+	for (unsigned elapsed : {99'999u, 100'000u, 349'999u, 350'000u})
+	{
+		draw_queue<unsigned> q;
+		draw_priority primary;
+		const auto enqueue = [&]
+		{
+			auto pass = std::make_shared<draw_demand>();
+			q.submit(0, 100'000, pass, 1);
+			++scene_frame;
+			pass->observe(false);
+		};
+		const auto take = [&](unsigned now)
+		{
+			draw_flight flight;
+			return q.take(0, now, &primary, &flight, true, mk9);
+		};
+		enqueue();
+		assert(take(800'000) && primary.normal);
+		primary.finished(1'000'000);
+		primary.pressure = true;
+		// A lost claim under pressure cannot reset alternation.
+		assert(!take(1'010'000) && primary.normal);
+		if (low_claim)
+		{
+			enqueue();
+			assert(take(1'020'000) && !primary.normal);
+		}
+		assert(primary.eligible == 1'350'000);
+		primary.pressure = false;
+		enqueue();
+		const bool promoted = low_claim && elapsed >= (mk9 ? 100'000u : 350'000u);
+		assert(take(1'000'000 + elapsed) && primary.normal == promoted);
+		assert(q.clear().promoted == 1u + promoted);
+	}
+}
+
+static void test_claim_timing()
+{
+	using namespace uwp_work;
+	struct timed_job
+	{
+		std::uint64_t& now;
+		explicit timed_job(std::uint64_t& time) : now(time) { now += 23; }
+		void uwp_claim_shader(unsigned) const { now += 37; }
+	};
+	std::uint64_t now = 100;
+	const auto clock = [&] { return now; };
+	draw_queue<timed_job> q;
+	auto pass = std::make_shared<draw_demand>();
+	pass->requested = now;
+	q.submit(0, clock, pass, now);
+	now += 7;
+	draw_flight flight;
+	assert(q.take(0, clock, nullptr, &flight, true, true));
+	// Job construction precedes submission. Selection is part of queue time.
+	assert(pass->claimed == 167 && pass->queue_us == 44);
+	publication_peak peak;
+	peak.observe(pass->requested, pass->claimed, pass->queue_us, 50, 240);
+	assert((peak.read(true) == std::array<std::uint32_t, 4>{140, 23, 44, 50}));
 }
 
 static void test_fight_queue()
@@ -719,8 +787,8 @@ static void test_fight_queue()
 		}
 		assert(!q.pending() && !q.running() && q.clear().claimed == jobs.size());
 	}
-	// A manual mailbox claim has no automatic queue timing. A worker
-	// sampled before a concurrent insertion cannot report negative time.
+	// A manual mailbox claim has no automatic queue timing. A backwards
+	// clock reading cannot report negative time.
 	draw_queue<unsigned> q;
 	auto manual = std::make_shared<draw_demand>();
 	q.push(manual, 1);
@@ -734,6 +802,8 @@ static void test_fight_queue()
 
 int main()
 {
+	test_claim_timing();
+	test_pressure_release();
 	test_fight_queue();
 	test_shallow_priority();
 	test_attachment_state();

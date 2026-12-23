@@ -305,15 +305,78 @@ static void test_temporary_views()
 	const auto conversion = trace.detail20();
 	assert(conversion[0] == (17u | 1u << 16) && conversion[1] == (15u | 9u << 16));
 	assert(conversion[2] == (6u | 12u << 16) && conversion[3] == (12u | 1u << 16));
+	trace.padded_singles = 245;
+	trace.aligned_singles = 1490;
+	trace.observe_single(1138);
+	trace.observe_single(1137);
+	assert(trace.detail22()[0] == (245u | 1490u << 16) && trace.detail22()[1] == 1138);
+	assert(trace.detail20() == conversion);
+	trace.padded_singles = trace.aligned_singles = UINT32_MAX;
+	trace.observe_single(UINT64_MAX);
+	for (auto word : trace.detail22()) assert(word == UINT32_MAX);
 	trace.color_regions = trace.depth_regions = trace.merged_regions = trace.merged_calls = UINT32_MAX;
 	trace.merged_us = trace.multi_conversion_us = UINT64_MAX;
 	trace.remapped = trace.protected_masks = UINT32_MAX;
 	for (auto word : trace.detail20()) assert(word == UINT32_MAX);
 	trace.begin(false);
+	for (auto word : trace.detail22()) assert(!word);
 	for (auto word : trace.detail20()) assert(!word);
 	for (auto word : trace.detail19()) assert(!word);
 	for (auto word : trace.detail18()) assert(!word);
 	assert(!trace.detail17()[0] && !trace.detail17()[1]);
+}
+
+static void test_single_conversion()
+{
+	using plan = uwp_rsx::color_conversion;
+	struct region
+	{
+		unsigned dst_x, dst_y, dst_w, dst_h, dst_z{}, level{};
+	};
+	// Simulate the image reads, the existing word permutations and the
+	// image writes. The padded footprint must match a tight copy even
+	// when the two image formats have different texel widths.
+	for (unsigned row : {128u, 252u, 260u, 1276u, 5116u})
+	for (unsigned a : {1u, 2u, 4u})
+	for (unsigned b : {1u, 2u, 4u})
+	{
+		constexpr unsigned rows = 7;
+		region r{3, 5, row / b, rows};
+		plan scratch;
+		const auto pitch = scratch.single_pitch(r, r.dst_x + r.dst_w, r.dst_y + rows, (row / a) * a, r.dst_w * b);
+		assert(pitch > row && pitch - row < 256 && !(pitch & 255u));
+		assert(scratch.bytes == pitch * rows);
+		const auto in_length = pitch / a, out_length = pitch / b;
+		std::vector<std::uint8_t> tight(row * rows), padded(scratch.bytes, 0x5a);
+		for (unsigned i = 0; i < tight.size(); ++i) tight[i] = static_cast<std::uint8_t>(i * 73 + (i >> 8));
+		for (unsigned y = 0; y < rows; ++y)
+			std::memcpy(padded.data() + y * in_length * a, tight.data() + y * row, row);
+		for (unsigned mask : {0u, 1u, 2u, 3u})
+		{
+			for (unsigned y = 0; y < rows; ++y)
+				for (unsigned x = 0; x < row; ++x)
+					assert(padded[(y * out_length * b + x) ^ mask] == tight[(y * row + x) ^ mask]);
+		}
+	}
+
+	plan scratch;
+	const auto trial = [&](region r, unsigned src, unsigned dst)
+	{
+		return scratch.single_pitch(r, 1280, 1024, src, dst);
+	};
+	assert(!trial({0, 0, 31, 3}, 124, 124)); // Too narrow.
+	assert(!trial({0, 0, 1279, 1}, 5116, 5116));
+	assert(!trial({0, 0, 1279, 2}, 5112, 5116));
+	assert(!trial({0, 0, 1279, 2}, 2558, 2558)); // Partial shuffle word.
+	assert(!trial({0, 0, 1279, 2, 0, 1}, 5116, 5116));
+	assert(!trial({0, 0, 1279, 2, 1}, 5116, 5116));
+	assert(!trial({2, 0, 1279, 2}, 5116, 5116));
+	assert(!trial({0, 0, 1278, 820}, 5112, 5112)); // Padding exceeds 4 MiB.
+	assert(!scratch.bytes);
+	assert(trial({0, 0, 1280, 720}, 5120, 5120) == 5120); // Already aligned.
+	assert(!trial({0, 0, 1279, 2}, 5116, 5116)); // Storage already claimed.
+	scratch = {};
+	assert(trial({0, 0, 1023, 1024}, 4092, 4092) == 4096 && scratch.bytes == plan::capacity);
 }
 
 static void test_converted_regions()
@@ -366,7 +429,7 @@ static void test_converted_regions()
 		struct { int x, y, z; } imageOffset;
 		struct { unsigned width, height, depth; } imageExtent;
 	};
-	for (unsigned n = 2; n <= 64; ++n)
+	for (unsigned n = 1; n <= 64; ++n)
 	{
 		copy input[64]{}, output[64]{};
 		for (unsigned i = 0; i < n; ++i)
@@ -448,6 +511,7 @@ static void test_color_snapshot()
 
 int main()
 {
+	test_single_conversion();
 	test_converted_regions();
 	test_color_snapshot();
 	test_temporary_views();

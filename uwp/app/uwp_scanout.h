@@ -391,6 +391,19 @@ namespace uwp_rsx
 			bytes = offset + h * pitch;
 			return true;
 		}
+
+		// A lone 2D copy can use the same placed footprint. Keep small
+		// rows on the original path and bound the extra work to at most
+		// one row's worth of padding per row. Only whole shuffle words
+		// may separate live texels from padding.
+		template<class Region>
+		word single_pitch(const Region& s, word width, word height, word src_bytes, word dst_bytes)
+		{
+			word offset, pitch;
+			if (bytes || s.level || s.dst_h < 2 || src_bytes < 128 ||
+				!append(&s, 0, width, height, 1, src_bytes, dst_bytes, offset, pitch)) return 0;
+			return pitch;
+		}
 	};
 
 	// Additional LBP3 masks outside the small one-level watch. Bound the
@@ -419,6 +432,7 @@ namespace uwp_rsx
 		std::atomic<word> input_regions{}, saved_commands{}, multi_calls{}, batched_calls{};
 		std::atomic<word> color_regions{}, depth_regions{}, merged_regions{}, merged_calls{};
 		std::atomic<std::uint64_t> merged_us{}, multi_conversion_us{};
+		std::atomic<word> padded_singles{}, aligned_singles{}, peak_single_us{};
 		std::atomic<word> remapped{}, protected_masks{};
 		std::atomic<word> misses{}, backgrounds{}, compact_loads{};
 		std::atomic<std::uint64_t> compact_bytes{};
@@ -438,6 +452,7 @@ namespace uwp_rsx
 			input_regions = saved_commands = multi_calls = batched_calls = 0;
 			color_regions = depth_regions = merged_regions = merged_calls = 0;
 			merged_us = multi_conversion_us = 0;
+			padded_singles = aligned_singles = peak_single_us = 0;
 			remapped = protected_masks = 0;
 			misses = backgrounds = compact_loads = 0;
 			compact_bytes = 0;
@@ -519,6 +534,24 @@ namespace uwp_rsx
 				pair(merged_regions.load(order) / 16, merged_calls.load(order)),
 				pair(merged_us.load(order) / 1000, multi_conversion_us.load(order) / 1000),
 				pair(remapped.load(order), protected_masks.load(order))};
+		}
+
+		void observe_single(std::uint64_t elapsed)
+		{
+			constexpr auto order = std::memory_order_relaxed;
+			const word us = elapsed > UINT32_MAX ? UINT32_MAX : static_cast<word>(elapsed);
+			word prior = peak_single_us.load(order);
+			while (prior < us && !peak_single_us.compare_exchange_weak(prior, us, order)) {}
+		}
+
+		// Per launch. The peak covers all single-region conversions,
+		// including those which used the original path.
+		std::array<word, 2> detail22() const
+		{
+			constexpr auto order = std::memory_order_relaxed;
+			const auto limited = [](word n) { return n < 65535u ? n : 65535u; };
+			return {limited(padded_singles.load(order)) | (limited(aligned_singles.load(order)) << 16),
+				peak_single_us.load(order)};
 		}
 
 		void encode(word rows, bool partial, bool pitch_matches)

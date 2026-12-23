@@ -1259,6 +1259,80 @@ static void test_scene_pressure()
 	assert(!s.geometry_pressure);
 }
 
+static void test_infamous_spacing()
+{
+	using scheduler = uwp_graphics::scheduler;
+	using action = scheduler::clause_action;
+	const auto warm = [](scheduler& s, unsigned draws = 9216)
+	{
+		s.current.draws = s.current.geometry_draws = draws;
+		s.current.geometry_units = draws * 320u;
+		s.current.setup_us = 9900;
+		s.current.vertex_us = 6200;
+		s.observe_submission(s.previous_submit + 36'000, s.previous_idle + 300);
+		s.next_frame(true, false);
+	};
+	scheduler s{};
+	s.infamous = true;
+	s.observe_submission(1, 0);
+	warm(s);
+	assert(!s.space_geometry(1000));
+	warm(s);
+	assert(s.space_geometry(1000));
+	const auto replay = [](scheduler x, unsigned draws)
+	{
+		std::array<unsigned, 2> kicks{};
+		uwp_draw::geometry_batch b{};
+		unsigned recording = 1;
+		for (unsigned i = 1; i <= draws; ++i)
+		{
+			++x.pending;
+			++x.current.draws;
+			uwp_draw::geometry_work work{};
+			work.add(320);
+			b.record(x.current, recording, false, work);
+			assert(x.after_clause(b, recording + 1, []{ return true; }) == action::none);
+			assert(x.after_clause(b, recording, []{ return false; }) == action::none);
+			const auto a = x.after_clause(b, recording, []{ return true; });
+			if (a == action::none) continue;
+			assert(a == action::pressure || a == action::paced || a == action::dense);
+			assert(x.current.dense_splits < kicks.size());
+			kicks[x.current.dense_splits++] = i;
+			x.submitted();
+			++recording;
+		}
+		return kicks;
+	};
+	const auto plan = replay(s, 9216);
+	assert(plan[0] == 3072 && plan[1] == 8064);
+	auto ordinary = s;
+	ordinary.infamous = false;
+	const auto previous = replay(ordinary, 9216);
+	assert(previous[0] == 1024 && previous[1] == 6912);
+	assert(plan[1] - plan[0] < previous[1] - previous[0]);
+	assert(9216 - plan[1] == (9216 - previous[1]) / 2);
+	assert(!s.space_geometry(4u << 20));
+	for (unsigned reject = 0; reject < 8; ++reject)
+	{
+		auto x = s;
+		if (!reject) x.current.host_upload_bytes = 512u << 10;
+		if (reject == 1) x.current.batches = 1;
+		if (reject == 2) x.current.stream_leads = 1;
+		if (reject == 3) x.remaining = 1;
+		if (reject == 4) x.geometry_pressure = 1;
+		if (reject == 5) x.dense_pressure = 1;
+		if (reject == 6) warm(x, 10'240);
+		if (reject == 7) warm(x, 8191);
+		assert(!x.space_geometry(1024));
+	}
+	warm(s, 10'239);
+	assert(replay(s, 10'239)[1] == 8192);
+	warm(s, 8192);
+	assert(replay(s, 8192)[1] == 7168);
+	s.next_frame(false, true);
+	assert(!s.space_geometry(1024));
+}
+
 static void test_sampler_resolution()
 {
 	using uwp_graphics::sampler_checks;
@@ -1309,6 +1383,7 @@ int main()
 	}
 	test_compiled_transforms();
 	test_scene_pressure();
+	test_infamous_spacing();
 	test_pass_hint();
 	test_array_layout();
 	test_moving_layout();
