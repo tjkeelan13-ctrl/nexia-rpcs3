@@ -4,12 +4,45 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 
 namespace uwp_work
 {
 	// The Series X automatic playback pool can reuse all eight preload
 	// workers. The mailbox-only sentinel must stay outside the slot array.
 	inline constexpr unsigned draw_lanes = 8;
+
+	// Keep all four timings from a single completed automatic draw job.
+	// A renderer worker must never wait for the report reader.
+	class publication_peak
+	{
+		using wide = std::uint64_t;
+		using sample = std::array<std::uint32_t, 4>;
+		std::mutex gate;
+		sample peak{};
+
+	public:
+		void observe(wide requested, wide claimed, wide queue_us, wide driver_us, wide published)
+		{
+			if (!claimed || claimed < requested || published < claimed || queue_us > claimed - requested) return;
+			const auto total = published - requested;
+			if (!total || total > UINT32_MAX || driver_us > UINT32_MAX) return;
+			std::unique_lock lock(gate, std::try_to_lock);
+			if (!lock || peak[0] >= total) return;
+			peak = {static_cast<std::uint32_t>(total),
+				static_cast<std::uint32_t>(claimed - requested - queue_us),
+				static_cast<std::uint32_t>(queue_us), static_cast<std::uint32_t>(driver_us)};
+		}
+
+		sample read(bool consume)
+		{
+			std::lock_guard lock(gate);
+			const auto value = peak;
+			if (consume) peak = {};
+			return value;
+		}
+	};
+	inline publication_peak publication;
 
 	// Only the graphics driver call is timed. GLSL compilation, time
 	// waiting for a worker, compute pipelines and callbacks are separate.

@@ -1776,7 +1776,8 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 #ifdef RPCS3_UWP
 	m_uwp_arrays.invalidate();
 	m_uwp_arrays.lbp3 = ctx && uwp_rsx::is_lbp3(Emu.GetTitleID());
-	m_uwp_arrays.enabled = m_uwp_arrays.lbp3 || (ctx && uwp_spu::is_infamous(Emu.GetTitleID()));
+	m_uwp_arrays.enabled = m_uwp_arrays.lbp3 || (ctx &&
+		(uwp_spu::is_infamous(Emu.GetTitleID()) || uwp_spu::mk9_edition(Emu.GetTitleID())));
 	m_uwp_sampler_checks = {};
 	m_uwp_geometry = {};
 	m_uwp_graphics.previous_stream = false;

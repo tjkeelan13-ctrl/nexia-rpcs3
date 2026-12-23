@@ -235,6 +235,7 @@ namespace vk
 			// Last lookup time (us), for evicting programs that have not been used for a while (Xbox memory budget).
 			std::atomic<u64> uwp_last_use{};
 			u64 uwp_hint{}; // Immutable after publication. Never a key for drawing.
+			u64 uwp_driver_us{}; // Duration of this program's graphics pipeline call.
 			bool uwp_observed{}, uwp_predicted{}, uwp_returned{}; // RSX producer only after publication.
 #endif
 		private:

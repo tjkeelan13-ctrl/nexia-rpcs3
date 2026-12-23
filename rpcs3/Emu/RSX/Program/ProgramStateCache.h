@@ -600,7 +600,9 @@ public:
 #ifdef RPCS3_UWP
 					if (auto pending = m_pending_draws.find(&slot); pending != m_pending_draws.end())
 					{
-						uwp_work::record_ready(pending->second->requested, published);
+						const auto& job = *pending->second;
+						uwp_work::record_ready(job.requested, published);
+						uwp_work::publication.observe(job.requested, job.claimed, job.queue_us, ready->uwp_driver_us, published);
 						m_pending_draws.erase(pending);
 					}
 #endif

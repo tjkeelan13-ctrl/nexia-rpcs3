@@ -1,4 +1,5 @@
 #include "uwp_watchdog.h"
+#include "uwp_error_classes.h"
 #include "uwp_rsx_transfer.h"
 #include <cassert>
 #include <iostream>
@@ -173,6 +174,8 @@ int main()
 		static_assert(identify_game("BLUS30522", "") == 5);
 		static_assert(identify_game("BLES01508", "") == 6);
 		static_assert(!identify_game("BLUS30522X", "Mortal Kombat"));
+		static_assert(uwp_error_classes::counts::impact_family("UWPInput", "Gamepad statics unavailable") == 24);
+		static_assert(uwp_error_classes::counts::impact_family("UWPInputOther", "") != 24);
 		using namespace uwp_impact;
 		game_code = 6;
 		auto boot = encode(event::interrupted, id, "1.4.0.21", 2048, 0, startup);
@@ -182,9 +185,19 @@ int main()
 		const auto bytes = [&] { return std::string_view(reinterpret_cast<const char*>(&marker), sizeof(marker)); };
 		events.begin(&marker, 6, 1, 1);
 		assert((events.read() & 63) == (2 | 4 | 16));
+		events.guest_request(false);
+		assert(((events.read() >> 6) & 7) == unsigned(motor::idle));
+		events.guest_request(true);
+		assert(((events.read() >> 6) & 7) == 7 && uwp_impact::unpack(marker, id) == events.read());
+		events.frame(events.active(), false, false, false);
+		events.guest_request(false);
+		assert(((events.read() >> 9) & 15) == 1);
+		events.guest_request(true);
+		assert(((events.read() >> 9) & 15) == 0);
 		assert(!events.request(0, false) && !events.request(32, true));
 		const auto ticket = events.request(0, true);
 		assert(ticket && !events.request(1, false));
+		events.guest_request(true);
 		assert(((events.read() >> 6) & 7) == unsigned(motor::starting));
 		events.returned(ticket, true);
 		assert(((events.read() >> 6) & 7) == unsigned(motor::applied));
@@ -212,8 +225,11 @@ int main()
 		assert(quit[17] == 17 && !quit[32]);
 		auto exit = encode(event::interrupted, id, "1.4.0.21", 0, 0, startup, &quit);
 		assert(!recover_impact(exit, bytes()));
+		assert(!recover_impact(exit, events.read()));
 		auto stopping = events.request(0, false);
 		assert(stopping && !events.request(1, false));
+		events.guest_request(true);
+		assert(((events.read() >> 6) & 7) == unsigned(motor::stopping));
 		events.returned(stopping, false);
 		for (int i = 0; i < 20; ++i) events.frame(ticket, false, true, false);
 		assert(((events.read() >> 6) & 7) == unsigned(motor::stop_failed));
@@ -222,12 +238,25 @@ int main()
 		events.freeze();
 		events.shell(unsigned(shell_phase::idle));
 		events.error(2);
+		events.guest_request(true);
 		assert(!events.request(0, true) && events.read() == before_fault);
 		assert(events.detach() == &marker && !events.active() && !events.read());
 		game_code = 5;
 		events.begin(nullptr, 5, 2, 2); // map unavailable
 		auto different = encode(event::interrupted, id, "1.4.0.21", 0, 0, startup);
 		assert(!recover_impact(different, bytes()));
+		// In-process restart before the next checkpoint, without a mapping.
+		events.guest_request(true);
+		events.freeze();
+		assert(!recover_impact(boot, events.read()));
+		auto restarted = with_faults(different, fatal);
+		assert(!recover_impact(restarted, 0u));
+		assert(recover_impact(restarted, events.read()));
+		restarted.front() = static_cast<char>('0' + number(event::failure));
+		assert(valid(restarted) && restarted == encode(event::failure, id, "1.4.0.21", fatal, 0, startup));
+		assert(!recover_impact(restarted, events.read()));
+		events.detach();
+		events.begin(nullptr, 5, 2, 2);
 		assert(events.request(1, true) != ticket);
 		events.returned(ticket, true); // old call cannot complete in a new session
 		assert(((events.read() >> 6) & 7) == unsigned(motor::starting));
@@ -235,7 +264,8 @@ int main()
 		assert(((events.read() >> 6) & 7) == unsigned(motor::rejected));
 		events.detach();
 		game_code = 0;
-		assert(!events.request(1, true));
+		events.guest_request(true);
+		assert(!events.request(1, true) && !events.read());
 	}
 	const auto v25 = encode(event::interrupted, id, "0.1.35.25", 2048, 0, startup);
 	const auto old = "4|" + id + "|0.1.35.24|0|0|75,541,0,61,0,0,0,2345,5120,0,104,0,0,19,19,0,0,0,0";

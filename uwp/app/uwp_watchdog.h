@@ -717,15 +717,11 @@ namespace uwp_diagnostics
 		}
 		return false;
 	}
-	// Recover only a complete, matching record. Preserve the older
-	// checkpoint if the OS did not persist this optional last update.
-	inline bool recover_impact(std::string& body, std::string_view bytes)
+	// The caller has matched the launch ID. Keep the original checkpoint
+	// unless it was captured during play and names the same edition.
+	inline bool recover_impact(std::string& body, number v)
 	{
-		if (bytes.size() != sizeof(uwp_impact::record) || !valid(body) || body.front() != '4') return false;
-		uwp_impact::record r{};
-		std::memcpy(&r, bytes.data(), sizeof(r));
-		const auto v = uwp_impact::unpack(r, std::string_view(body).substr(2, 32));
-		if (!v) return false;
+		if (!uwp_impact::tagged(v) || !valid(body) || body.front() != '4') return false;
 		const auto start = body.find_last_of("|;") + 1;
 		const std::string_view last = std::string_view(body).substr(start);
 		if (std::count(last.begin(), last.end(), ',') != 65) return false;
@@ -742,6 +738,16 @@ namespace uwp_diagnostics
 		if (!valid(updated)) return false;
 		body.swap(updated);
 		return true;
+	}
+
+	// On dashboard recovery the OS may not have persisted the last update.
+	// Accept only a complete, checked record for this exact launch.
+	inline bool recover_impact(std::string& body, std::string_view bytes)
+	{
+		if (bytes.size() != sizeof(uwp_impact::record) || body.size() < 34) return false;
+		uwp_impact::record r{};
+		std::memcpy(&r, bytes.data(), sizeof(r));
+		return recover_impact(body, uwp_impact::unpack(r, std::string_view(body).substr(2, 32)));
 	}
 
 	// A receipt is only meaningful for an actual incident, not a gameplay

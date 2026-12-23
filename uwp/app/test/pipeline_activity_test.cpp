@@ -655,13 +655,14 @@ static void test_shallow_priority()
 	for (const auto elapsed : {99999u, 100000u, 349999u, 350000u})
 	for (const bool consecutive : {false, true})
 	for (const bool lbp2 : {false, true})
+	for (const bool mk9 : {false, true})
 	{
 		draw_priority p{};
 		p.normal = consecutive;
 		p.shallow_lbp2 = lbp2;
 		p.finished(1'000'000);
-		p.select(lane, depth, 1, age, 1'000'000 + elapsed, visible);
-		const bool overdue = age >= 500000 && (depth >= 16 || (lbp2 && depth <= 2));
+		p.select(lane, depth, 1, age, 1'000'000 + elapsed, visible, false, mk9);
+		const bool overdue = age >= 500000 && (depth >= 16 || (lbp2 && depth <= 2) || mk9);
 		assert(p.normal == (lane == 0 && !consecutive && visible && elapsed >= (overdue ? 100000u : 350000u)));
 	}
 
@@ -684,8 +685,56 @@ static void test_shallow_priority()
 	assert(queue.clear().promoted == 1);
 }
 
+static void test_fight_queue()
+{
+	using namespace uwp_work;
+	// A stale job, a once-per-frame pass and ten heavily repeated passes.
+	// Both helpers and primary workers should honor the same deadlines.
+	for (auto game : {0u, 2u, 4u, 5u, 6u})
+	for (auto age : {499'999u, 500'000u, 12'000'000u})
+	{
+		draw_queue<unsigned> q;
+		std::array<demand, 12> jobs;
+		scene_frame = 10;
+		for (unsigned i = 0; i < jobs.size(); ++i)
+		{
+			if (i == 1) scene_frame = 20;
+			jobs[i] = std::make_shared<draw_demand>();
+			jobs[i]->requested = 100;
+			q.submit(0, 199 + i, jobs[i], i);
+		}
+		++scene_frame;
+		for (unsigned i = 1; i < jobs.size(); ++i) jobs[i]->observe(i > 1);
+		std::array<bool, 12> done{};
+		for (unsigned turn = 1; turn <= jobs.size(); ++turn)
+		{
+			draw_flight flight;
+			const auto job = q.take(turn == 2 ? 2 : 0, 200 + age, nullptr, &flight, true, uwp_impact::tracked(game));
+			assert(job && !done.at(*job));
+			done[*job] = true;
+			assert(jobs[*job]->claimed == 200 + age && jobs[*job]->queue_us == age + 1 - *job);
+			if (turn == 1) assert(*job > 1);
+			if (turn == 2) assert((*job == 1) == (game >= 5 && age >= 500'000));
+			if (turn == 4) assert(*job == 0);
+		}
+		assert(!q.pending() && !q.running() && q.clear().claimed == jobs.size());
+	}
+	// A manual mailbox claim has no automatic queue timing. A worker
+	// sampled before a concurrent insertion cannot report negative time.
+	draw_queue<unsigned> q;
+	auto manual = std::make_shared<draw_demand>();
+	q.push(manual, 1);
+	assert(*q.take() == 1 && !manual->claimed && !manual->queue_us);
+	auto fresh = std::make_shared<draw_demand>();
+	q.submit(0, 101, fresh, 2);
+	draw_flight flight;
+	assert(*q.take(0, 100, nullptr, &flight, true, true) == 2);
+	assert(fresh->claimed == 100 && !fresh->queue_us);
+}
+
 int main()
 {
+	test_fight_queue();
 	test_shallow_priority();
 	test_attachment_state();
 	test_preload_variants();

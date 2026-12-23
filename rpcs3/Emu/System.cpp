@@ -4516,7 +4516,7 @@ game_boot_result Emulator::Restart(bool graceful, bool reset_path)
 #ifdef RPCS3_UWP
 		// The previous session has stopped. This path bypasses the shell's
 		// BootGame call, so arm the crash checkpoint before attempting Load.
-		uwp_diagnostics::begin();
+		uwp_diagnostics::begin(uwp_diagnostics::identify_game(m_title_id, {}));
 #endif
 		// Reset boot path in case of ISO
 		if (m_path.starts_with(iso_device::virtual_device_name))

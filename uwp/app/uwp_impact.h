@@ -32,7 +32,7 @@ namespace uwp_impact
 		return std::string_view(r.id, 32) == id && checked(v) == r.value && tagged(v) ? v : 0;
 	}
 
-	enum class motor : word { idle, starting, applied, rejected, stopping, stopped, stop_failed };
+	enum class motor : word { idle, starting, applied, rejected, stopping, stopped, stop_failed, guest_requested };
 	struct sample
 	{
 		word config{}, ports{}, age{}, error{}, since_error{}, work{}, display{};
@@ -126,6 +126,19 @@ namespace uwp_impact
 		void frame(word ticket, bool pending, bool optimizing, bool pipeline)
 		{
 			update(ticket, [&](sample& s) { s.frame(pending, optimizing, pipeline); return true; });
+		}
+		// The host pad thread rate-limits vibration writes. Record a validated
+		// guest request immediately without claiming a host call took place.
+		void guest_request(bool on)
+		{
+			if (!on) return;
+			update<true>(active(), [](sample& s)
+			{
+				if (s.feedback == motor::starting || s.feedback == motor::stopping) return false;
+				s.feedback = motor::guest_requested;
+				s.age = 0;
+				return true;
+			});
 		}
 		word request(word slot, bool on)
 		{

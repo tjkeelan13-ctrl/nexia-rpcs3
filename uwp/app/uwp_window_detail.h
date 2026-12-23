@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_loading_probe.h"
+#include "uwp_pipeline_activity.h"
 #include "uwp_cube_cache.h"
 #include "uwp_quit_progress.h"
 #include "uwp_queue_trace.h"
@@ -34,6 +35,7 @@ namespace uwp_window_detail
 
 	inline void discard_pending()
 	{
+		uwp_work::publication.read(true);
 		uwp_protected_park::stats.read(true);
 		uwp_protected_park::audio_detail.read(true);
 		uwp_protected_park::audio_detail.recovery14(true);
@@ -360,6 +362,7 @@ namespace uwp_window_detail
 			const auto io = uwp_read_peak::stats.read(consume, &delay, &io18);
 			const auto audio20 = uwp_protected_park::audio_detail.recovery20(consume);
 			const auto materials = uwp_cube_cache::streaming.read(consume);
+			const auto pipeline = uwp_work::publication.read(consume);
 			const auto audio19 = uwp_protected_park::audio_detail.recovery19(consume);
 			const auto audio18 = uwp_protected_park::audio_detail.recovery18(consume);
 			const auto slots = uwp_manual_save::slots18(consume);
@@ -461,7 +464,7 @@ namespace uwp_window_detail
 				const auto& trace = uwp_rsx::scanout.tiles;
 				const word type = cap_max ? 1 : trace.lbp3() ? 2 : 3;
 				const auto path = type == 1 ? uwp_shader::lbp2_preload.read() :
-					type == 2 ? trace.detail18() : quartet{};
+					type == 2 ? trace.detail18() : pipeline;
 				pack18(row, type, {audio18[0], audio18[1], io18[0], io18[1], slots, reasons[0],
 					draw18[0], draw18[1], path[0], path[1], path[2], path[3],
 					reasons[1], reasons[2], reasons[3], reasons[4]});

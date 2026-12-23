@@ -112,7 +112,7 @@ namespace uwp_error_classes
 		{
 			const auto group = category(name);
 			if (group != other) return group;
-			if (name.starts_with("cellPad") || name == "sys_io" || name == "XInput") return 24;
+			if (name.starts_with("cellPad") || name == "sys_io" || name == "XInput" || name == "UWPInput") return 24;
 			if (name.starts_with("LLVM") || name == "JIT") return 25;
 			if (name.starts_with("D3D") || name == "Vulkan") return 26;
 			if (name.starts_with("cellSnd") || name.starts_with("cellSurMixer") || name == "sys_audio") return 27;

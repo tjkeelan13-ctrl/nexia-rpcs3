@@ -1131,6 +1131,9 @@ namespace uwp_diagnostics
 				if (valid(prior) && prior.front() == '4' && prior.compare(2, 32, active_id) == 0)
 				{
 					auto body = with_faults(prior, flags.load(), native_fault(native_failure.load()), fatal_detail.load());
+					// A restart can beat the next monitor tick. The checked launch
+					// still owns the recorder even if the mapping was unavailable.
+					recover_impact(body, uwp_impact::events.read());
 					body.front() = static_cast<char>('0' + number(event::failure));
 					enqueue(body);
 				}

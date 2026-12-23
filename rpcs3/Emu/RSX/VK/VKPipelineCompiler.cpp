@@ -605,8 +605,9 @@ namespace vk
 				// previous cooldown intact if the mixer or LLVM needs time.
 				const bool promote = lane == 0 && !draw_pressure();
 				if (promote) priority.shallow_lbp2 = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+				const bool mk9 = uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed));
 				uwp_work::draw_flight flight;
-				if (auto job = draws.take(lane, get_system_time(), promote ? &priority : nullptr, &flight, true))
+				if (auto job = draws.take(lane, get_system_time(), promote ? &priority : nullptr, &flight, true, mk9))
 				{
 					uwp_work::shader_pairs::lease claim(uwp_work::draw_pairs, lane);
 					// A single claim, never a private batch. Return to private

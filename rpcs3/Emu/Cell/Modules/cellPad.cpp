@@ -8,6 +8,9 @@
 #include "Input/pad_thread.h"
 #include "Input/product_info.h"
 #include "cellPad.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_impact.h"
+#endif
 
 error_code sys_config_start(ppu_thread& ppu);
 error_code sys_config_stop(ppu_thread& ppu);
@@ -883,7 +886,11 @@ error_code cellPadSetActDirect(u32 port_no, vm::ptr<CellPadActParam> param)
 	if (!(pad->m_device_capability & CELL_PAD_CAPABILITY_ACTUATOR))
 		return CELL_PAD_ERROR_UNSUPPORTED_GAMEPAD;
 
-	handler->SetRumble(port_no, param->motor[1], param->motor[0]);
+	const u8 large_motor = param->motor[1], small_motor = param->motor[0];
+#ifdef RPCS3_UWP
+	uwp_impact::events.guest_request(large_motor || small_motor);
+#endif
+	handler->SetRumble(port_no, large_motor, small_motor);
 
 	return CELL_OK;
 }

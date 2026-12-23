@@ -13,6 +13,37 @@ int main()
 {
 	trophy_test();
 	{
+		// Durations come from the same job, even if a faster job had a
+		// longer driver call. Ignore private work and inconsistent clocks.
+		using totals = uwp_window_detail::totals;
+		using uwp_gameplay::row;
+		auto& peak = uwp_work::publication;
+		peak.observe(100, 0, 0, 1, 900);
+		peak.observe(100, 99, 0, 1, 900);
+		peak.observe(100, 800, 701, 1, 900);
+		peak.observe(100, 800, 0, 1, 799);
+		peak.observe(100, 800, 0, 1, std::uint64_t{UINT32_MAX} + 101);
+		assert(!totals::any(peak.read(false)));
+		peak.observe(100, 200, 50, 500, 750);
+		peak.observe(100, 800, 600, 75, 900);
+		peak.observe(100, 201, 35, 550, 760);
+		for (unsigned edition : {5u, 6u})
+		{
+			totals t{};
+			t.extended_game = edition;
+			row snap{}, sent{};
+			t.write(snap, {}, {});
+			t.write(sent, {}, {}, true);
+			assert(snap == sent && (sent[220] & totals::flags18) == totals::flags18);
+			assert(sent[523] == 0 && ((sent[127] >> 4) & 15) == edition);
+			assert(sent[175] == 800 && sent[177] == 100 && sent[179] == 600 && sent[181] == 75);
+			assert(!totals::any(peak.read(false)));
+			peak.observe(100, 800, 600, 75, 900);
+		}
+		uwp_window_detail::discard_pending();
+		assert(!totals::any(peak.read(false)));
+	}
+	{
 		using totals = uwp_window_detail::totals;
 		using uwp_gameplay::row;
 		totals::measures20 samples{};

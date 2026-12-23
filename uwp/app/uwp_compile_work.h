@@ -53,6 +53,9 @@ namespace uwp_work
 		std::atomic<std::uint32_t> hits{};
 		std::atomic<std::uint64_t> seen{scene_frame.load(std::memory_order_relaxed)};
 		std::uint64_t requested{};
+		// The automatic worker that claims this job also runs its callback.
+		// Keep its queue time separate from setup before submission.
+		std::uint64_t claimed{}, queue_us{};
 		bool speculative = false; // Immutable once handed to a worker.
 		std::atomic<bool> superseded{}; // Exact key now requested by a real draw.
 
@@ -253,7 +256,7 @@ namespace uwp_work
 		bool shallow_lbp2 = false;
 
 		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now,
-			bool persistent = false, bool opening = false)
+			bool persistent = false, bool opening = false, bool mk9 = false)
 		{
 			// Even the last item can still be missing on screen. Require
 			// consecutive frame demand for the small-queue exception.
@@ -262,9 +265,10 @@ namespace uwp_work
 			// and the caller disallows promotion under guest or mixer pressure.
 			// A persistent LBP2 state can wait over half a second even
 			// with only one or two jobs queued. Share the deep-queue
-			// cooldown for those claims only. Do not promote helpers.
+			// cooldown for those claims. MK9 retains that cooldown while
+			// the fight's queue drains through the intermediate depths.
 			const bool overdue = persistent && age >= 500'000 &&
-				(depth >= 16 || (shallow_lbp2 && depth && depth <= 2));
+				(depth >= 16 || (shallow_lbp2 && depth && depth <= 2) || (mk9 && depth));
 			const bool cooled = now >= eligible || (overdue && eligible - now <= 250'000);
 			normal = !normal && lane == 0 && cooled &&
 				(opening || (age >= 33'333 && ((depth >= 3 && recent >= 2) || persistent)));
@@ -380,7 +384,7 @@ namespace uwp_work
 		}
 
 		std::unique_ptr<Job> take(unsigned lane = private_lane, std::uint64_t now = 0, draw_priority* priority = nullptr,
-			draw_flight* flight = nullptr, bool prioritize_scene = false)
+			draw_flight* flight = nullptr, bool prioritize_scene = false, bool mk9 = false)
 		{
 			std::lock_guard guard(lock);
 			const auto waiting_count = static_cast<unsigned>(waiting.size());
@@ -392,8 +396,13 @@ namespace uwp_work
 			// Reserve an oldest-first turn even under continuous demand.
 			// Give a moving scene seven of eight claims in deep bursts.
 			const bool scene = prioritize_scene && flight && lane < private_lane;
-			if (++turn % (scene && waiting_count >= 16 ? 8u : 4u) && waiting.size() > 1)
+			const unsigned fifo_period = scene && waiting_count >= 16 ? 8u : 4u;
+			if (++turn % fifo_period && waiting.size() > 1)
 			{
+				// MK9 can still have seconds of work left below 16 jobs.
+				// Keep the midpoint turn for overdue visible draws as the
+				// queue shrinks. The oldest-first turn is always reserved.
+				const bool overdue_turn = (waiting_count >= 16 || mk9) && turn % fifo_period == fifo_period / 2;
 				// Compare with weighted hits during the same bounded scan.
 				const auto frame = scene_frame.load(std::memory_order_relaxed);
 				auto by_hits = best;
@@ -430,7 +439,7 @@ namespace uwp_work
 							// Halfway between forced FIFO claims, serve the oldest
 							// persistent material waiting over half a second. A single
 							// draw per frame can otherwise lose to every later batch.
-							if ((turn & 7u) == 4 && waiting_count >= 16 && visible == 2 &&
+							if (overdue_turn && visible == 2 &&
 								now >= it->queued && now - it->queued >= 500'000)
 								score = {192u, 0u};
 							if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
@@ -510,6 +519,11 @@ namespace uwp_work
 			totals.final_claims += lane == 7;
 			totals.deep += deep;
 			const auto age = now >= best->queued ? now - best->queued : 0;
+			if (flight && lane < private_lane && best->lane < private_lane)
+			{
+				best->misses->claimed = now;
+				best->misses->queue_us = age;
+			}
 			if (age > totals.longest_us) totals.longest_us = age;
 			if (priority)
 			{
@@ -518,7 +532,7 @@ namespace uwp_work
 				const bool visible = flight && best->misses->persistent(frame);
 				const bool first = scene && opening && now >= opening && now - opening < 33'333 &&
 					best->misses->visibility(frame);
-				priority->select(lane, waiting_count, active_hits, age, now, visible, first);
+				priority->select(lane, waiting_count, active_hits, age, now, visible, first, scene && mk9);
 				totals.promoted += priority->normal;
 				totals.openings += first && priority->normal;
 			}
