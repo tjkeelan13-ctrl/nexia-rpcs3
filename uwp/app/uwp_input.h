@@ -19,6 +19,7 @@ void uwp_input_attach_view();
 // Synchronously suppress guest gamepads while the shell owns input.
 // Re-enable only after a fresh neutral reading per controller.
 void uwp_input_menu_capture(bool open);
+void uwp_input_session(bool playing);
 
 // Seed the default pad layout on first use and extend the original stock layout.
 void uwp_input_default_config();

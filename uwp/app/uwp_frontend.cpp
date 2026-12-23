@@ -4958,12 +4958,14 @@ namespace uwp_frontend
 
 	void on_emulation_started()
 	{
+		uwp_input_session(true);
 		uwp_input_menu_capture(false);
 		g_in_game = true;
 	}
 
 	void on_emulation_stopped()
 	{
+		uwp_input_session(false);
 		uwp_input_menu_capture(false);
 		g_paused_by_menu = false;
 		g_paused_by_suspend = false;
@@ -5658,7 +5660,7 @@ namespace uwp_frontend
 			gs.cfg->from_string(g_cfg.to_string());
 			if (uwp_rsx::scanout_stats::tiled_default(gs.title_id))
 				gs.cfg->video.handle_tiled_memory.set(true);
-			if (uwp_spu::mk9_edition(gs.title_id))
+			if (uwp_spu::safe_blocks(gs.title_id))
 				gs.cfg->core.spu_block_size.set(spu_block_size_type::safe);
 			if (from_file && !gs.own_file && fs::is_file(gs.path)) gs.online_editable = false;
 			if (gs.own.size() && !gs.cfg->from_string(yaml_text(gs.own)))
@@ -6127,7 +6129,7 @@ namespace uwp_frontend
 		bool inherit = global && global->to_string() == value;
 		if (item.node == &gs.cfg->video.handle_tiled_memory && uwp_rsx::scanout_stats::tiled_default(gs.title_id))
 			inherit = value == "true";
-		else if (item.node == &gs.cfg->core.spu_block_size && uwp_spu::mk9_edition(gs.title_id))
+		else if (item.node == &gs.cfg->core.spu_block_size && uwp_spu::safe_blocks(gs.title_id))
 			inherit = gs.cfg->core.spu_block_size.get() == spu_block_size_type::safe;
 		if (inherit)
 			yaml_remove(gs.own, names, 0);

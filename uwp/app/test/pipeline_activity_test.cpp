@@ -39,6 +39,48 @@ static void test_live_ages()
 	assert(!live.active && !live.oldest_ms && live.completed == calls.size() && live.peak == calls.size());
 }
 
+static void test_optimizer_titles()
+{
+	using namespace uwp_work;
+	for (const auto title : {"BLUS30522", "BLES01132", "NPUB30668", "NPEB00847", "BLUS30902", "BLES01508"})
+	{
+		const auto automatic = optimizer_for(title, true);
+		const auto manual = optimizer_for(title, false);
+		assert(!automatic.lbp2 && automatic.watch_stalls && automatic.share_cpu);
+		assert(!manual.lbp2 && !manual.watch_stalls && !manual.share_cpu);
+		assert(!manual.prioritize_live(true, 128));
+		assert(!automatic.prioritize_live(false, 128)); // Standard or pre-boot
+		assert(!automatic.prioritize_live(true, 63) && automatic.prioritize_live(true, 64));
+		// Keep progress through a large burst, then restore all slots on
+		// the very next frame. Ignore a heartbeat from the preceding boot.
+		const auto budget = [&](std::uint64_t last, unsigned jobs, unsigned gpu)
+		{
+			return optimizer_budget(4, automatic.share_cpu ? gpu : 0, false, false,
+				automatic.watch_stalls && stalled_burst(jobs, 100, last, 1000, false));
+		};
+		assert(budget(100, 128, 0) == 4);
+		assert(budget(900, 128, 0) == 2);
+		assert(budget(901, 128, 0) == 4);
+		assert(budget(901, 128, 4) == 3);
+		assert(budget(900, 63, 0) == 4);
+	}
+	for (const auto title : {"", "MK9", "BLES01508X", "BCUS98362", "BLUS00000"})
+	{
+		const auto next = optimizer_for(title, true);
+		assert(!next.lbp2 && !next.watch_stalls && !next.share_cpu);
+	}
+	for (bool automatic : {false, true})
+	{
+		const auto lbp2 = optimizer_for("BCUS98372", automatic);
+		assert(lbp2.lbp2 && lbp2.watch_stalls && lbp2.share_cpu == automatic);
+		for (const auto title : {"BCUS98148", "BCUS98119"})
+		{
+			const auto old = optimizer_for(title, automatic);
+			assert(!old.lbp2 && !old.watch_stalls && old.share_cpu == automatic);
+		}
+	}
+}
+
 static void test_live_pressure()
 {
 	uwp_work::pipeline_activity activity;
@@ -69,6 +111,24 @@ static void test_live_pressure()
 	assert(!spare.delay_us(3, true, 64, 2, 10, 900, 1602, activity)); // pressure lifted
 	activity.leave(b, 1603);
 	activity.leave(c, 1604);
+
+	// A burst during a fight, before any frame has actually stalled.
+	const auto one = activity.enter(2100);
+	const auto two = activity.enter(2150);
+	for (unsigned lane : {0u, 1u, 2u, 6u, 7u})
+		assert(!spare.delay_us(lane, true, 100, 3, 10, 2195, 2200, activity, true));
+	assert(!spare.delay_us(3, false, 100, 3, 10, 2195, 2200, activity, true));
+	assert(!spare.delay_us(3, true, 100, 3, 10, 2195, 2200, activity, false));
+	assert(!spare.delay_us(3, true, 100, 3, 10, 2195, 2199, activity, true));
+	assert(!spare.delay_us(3, true, 100, 3, 2195, 2195, 2200, activity, true));
+	assert(!spare.delay_us(3, true, 63, 3, 10, 2195, 2200, activity, true));
+	assert(!spare.delay_us(3, true, 64, 1, 10, 2195, 2200, activity, true));
+	assert(spare.delay_us(3, true, 64, 2, 10, 2195, 2200, activity, true) == 16'000);
+	assert(spare.delay_us(3, true, 64, 2, 10, 2440, 2449, activity, true) == 1000);
+	assert(!spare.delay_us(3, true, 64, 2, 10, 2440, 2450, activity, true));
+	activity.leave(one, 2451);
+	assert(!spare.delay_us(3, true, 64, 2, 10, 2440, 2452, activity, true));
+	activity.leave(two, 2453);
 }
 
 static void test_visible_queue()
@@ -811,6 +871,7 @@ int main()
 	test_strip_stage_identity();
 	test_sustained_burst();
 	test_live_ages();
+	test_optimizer_titles();
 	test_live_pressure();
 	test_visible_queue();
 	test_short_bursts();

@@ -488,6 +488,7 @@ public:
 	u32 m_uwp_queue_pressure{};
 	u32 m_uwp_ahead{};
 	bool m_uwp_near_wrap{}, m_uwp_polling{};
+	bool m_uwp_check_pair{}, m_uwp_last_pair{};
 #endif
 
 	// Periods since each port last moved one of its buffer tags, saturating. Tells a port that fills only

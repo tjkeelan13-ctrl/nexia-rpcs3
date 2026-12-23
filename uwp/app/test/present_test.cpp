@@ -91,6 +91,11 @@ int main()
 	static_assert(uwp_present::hold_picture(3984ms, true, true));
 	static_assert(uwp_present::hold_picture(4999ms, true, true));
 	static_assert(!uwp_present::hold_picture(5000ms, true, true));
+	static_assert(uwp_present::hold_picture(1000ms, true, false, true));
+	static_assert(uwp_present::hold_picture(4999ms, true, false, true));
+	static_assert(!uwp_present::hold_picture(1000ms, false, false, true));
+	static_assert(!uwp_present::hold_picture(5000ms, true, false, true));
+	static_assert(!uwp_present::hold_picture(5000ms, true, true, true));
 	const auto now = [] { return std::uint64_t{123}; };
 	const auto ignore = [](unsigned) {};
 	// The first image must arrive on its own, only after its fence. Simulate a

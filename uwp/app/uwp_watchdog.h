@@ -14,6 +14,40 @@ namespace uwp_diagnostics
 {
 	using number = std::uint32_t;
 	enum class event : number { none, stall, recovery, failure, interrupted, previous, test, gameplay };
+	// An interrupted run can have no live draw at all. Sample independent
+	// compiler and display activity on the monitor, including while frames
+	// stop arriving. Preserve the normal draw, previous sequence and quit
+	// extensions. The tag occupies the otherwise idle vertex count.
+	struct work_sample
+	{
+		static constexpr number tag = 0x574b2300;
+		number config{}, pending{}, active{}, readbacks{}, retries{}, throttled{};
+		uwp_work::pipeline_sample driver{};
+		instant render{};
+
+		static constexpr number pair(number lo, number hi)
+		{
+			return (std::min)(lo, 65535u) | ((std::min)(hi, 65535u) << 16);
+		}
+
+		void annotate(site_sample& sites, instant now) const
+		{
+			if ((sites[16] >> 4) || sites[20] || sites[23] || sites[26] ||
+				(sites[32] != 3 && !uwp_impact::tagged(sites[17]))) return;
+			const auto when = render >> 4;
+			const auto age = when && when <= now ? (std::min)(now - when, instant{0xfffffff}) : 0;
+			sites[23] = tag | (config & 15u);
+			sites[24] = pair(pending, active);
+			sites[28] = driver.oldest_ms;
+			sites[29] = pair(driver.queued, driver.active);
+			sites[30] = driver.longest_ms;
+			sites[31] = when && when <= now ? static_cast<number>((age << 4) | (render & 15u)) : 0u;
+			sites[35] = pair(readbacks, retries);
+			sites[36] = driver.deferred;
+			sites[37] = throttled;
+		}
+	};
+
 	// A long gap between observations can make a single heartbeat look
 	// healthy. Record the interval and its longest measured section. Any
 	// section can include scheduler delays. This timer runs on the monitor.

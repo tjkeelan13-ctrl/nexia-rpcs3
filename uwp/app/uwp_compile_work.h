@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_pipeline_activity.h"
+#include "uwp_spu_defaults.h"
 
 #include <atomic>
 #include <bit>
@@ -8,6 +9,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <utility>
 #include <cstdint>
 
@@ -173,11 +175,31 @@ namespace uwp_work
 		return 0;
 	}
 
-	// LBP2 can queue hundreds of blocks on a scene change even with no
-	// pipeline jobs. Require a live queue and either an active event retry
-	// or three missed 30 Hz intervals after this game's first frame. Never
-	// extrapolate a backlog from lifetime success counters or a prior game.
 	inline constexpr unsigned burst_threshold = 64;
+	struct optimizer_policy
+	{
+		bool lbp2{}, share_cpu{}, watch_stalls{};
+
+		constexpr bool prioritize_live(bool adaptive, std::size_t queued) const
+		{
+			return share_cpu && adaptive && queued >= burst_threshold;
+		}
+	};
+
+	// Resolve the serial once for this dispatcher. The live pacing flag
+	// still gates all changes, including while the game is starting.
+	inline constexpr optimizer_policy optimizer_for(std::string_view id, bool automatic)
+	{
+		const bool lbp2 = id == "BCUS98372";
+		const bool mk9 = uwp_spu::mk9_edition(id) != 0;
+		const bool share = automatic && (mk9 || lbp2 || id == "BCUS98148" || uwp_spu::is_infamous(id));
+		return {lbp2, share, lbp2 || (mk9 && automatic)};
+	}
+
+	// LBP2 and MK9 can queue hundreds of blocks at a scene change.
+	// Require a live queue and either an active event retry or 100 ms
+	// without a frame after this game's first delivery. A previous
+	// launch's final frame must not count against a new game.
 	inline constexpr bool stalled_burst(std::size_t queued, std::uint64_t initial_frame, std::uint64_t last_frame,
 		std::uint64_t now_ms, bool retrying)
 	{
@@ -193,14 +215,21 @@ namespace uwp_work
 	{
 		std::uint64_t since = 0;
 
-		unsigned delay_us(unsigned lane, bool playing_lbp2, unsigned pending_spu, unsigned active_spu,
-			std::uint64_t initial_frame, std::uint64_t frame, std::uint64_t now, pipeline_activity& activity)
+		unsigned delay_us(unsigned lane, bool playing, unsigned pending_spu, unsigned active_spu,
+			std::uint64_t initial_frame, std::uint64_t frame, std::uint64_t now, pipeline_activity& activity,
+			bool mk9 = false)
 		{
-			if (playing_lbp2 && lane >= 3 && lane < cold_lane && active_spu &&
-				stalled_burst(pending_spu, initial_frame, frame, now, false))
+			// Short MK9 effects can enqueue SPU and shader work while frames
+			// still advance. Ease only the optional helpers when two or more
+			// optimizers compete with already slow, concurrent driver calls.
+			const bool competing = mk9 && active_spu >= 2 && frame > initial_frame && now >= frame;
+			const bool stalled = stalled_burst(pending_spu, initial_frame, frame, now, false);
+			if (playing && lane >= 3 && lane < cold_lane && active_spu && pending_spu >= burst_threshold &&
+				(stalled || competing))
 			{
 				const auto live = activity.snapshot(now);
-				if (live.active >= 3 && live.oldest_ms >= 250)
+				if ((stalled && live.active >= 3 && live.oldest_ms >= 250) ||
+					(competing && live.active >= 2 && live.oldest_ms >= 100))
 				{
 					// Even if the frame never advances, periodically admit a
 					// job. Stagger the three helpers to avoid a joint restart.

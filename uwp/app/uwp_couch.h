@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <string>
 #include <utility>
 
 namespace uwp_couch
@@ -38,6 +39,92 @@ namespace uwp_couch
 	};
 
 	using pads = std::array<pad, ports>;
+
+	// A wireless reconnect can produce a different IUnknown. Match the
+	// app-local controller IDs before giving any new pad a vacant port.
+	// Keys stay in memory and never enter profiles, saves or diagnostics.
+	struct reconnect
+	{
+		using key = std::wstring;
+		std::array<key, ports> ids{};
+		std::array<std::uint64_t, ports> hold_until{};
+		bool playing{};
+
+		template<class Slots>
+		void session(bool active, const Slots& slots)
+		{
+			playing = active;
+			hold_until = {};
+			for (unsigned i = 0; i < ports; ++i)
+				if (!slots[i]) ids[i].clear();
+		}
+
+		// Briefly keep a returning guest signed in with a neutral virtual
+		// pad. P1 must still get the game's normal disconnect handling.
+		bool hold(unsigned port, std::uint64_t now)
+		{
+			if (!playing || !port || port >= ports || ids[port].empty()) return false;
+			if (!hold_until[port]) hold_until[port] = now + 30'000;
+			return now < hold_until[port];
+		}
+
+		struct placement { unsigned port = ports; bool returning{}, replacement{}; };
+		template<class Slots, std::size_t N>
+		std::array<placement, N> place(const Slots& slots, const std::array<bool, N>& fresh,
+			const std::array<key, N>& incoming, std::uint64_t now)
+		{
+			std::array<placement, N> out{};
+			std::array<bool, ports> used{};
+			for (unsigned p = 0; p < ports; ++p)
+			{
+				used[p] = !!slots[p];
+				if (!playing && !used[p]) ids[p].clear();
+			}
+			// Never associate a duplicate ID with either device, even on
+			// a later reconnect after one of the two has disappeared.
+			std::array<bool, N> unique{};
+			for (unsigned i = 0; i < N; ++i)
+			{
+				if (!fresh[i] || incoming[i].empty()) continue;
+				unique[i] = true;
+				for (unsigned j = 0; j < N; ++j)
+					if (j != i && fresh[j] && incoming[j] == incoming[i]) unique[i] = false;
+				for (unsigned p = 0; p < ports; ++p)
+					if (used[p] && ids[p] == incoming[i]) unique[i] = false;
+			}
+			for (unsigned i = 0; i < N; ++i)
+			{
+				if (!fresh[i] || incoming[i].empty()) continue;
+				for (unsigned p = 0; p < ports; ++p)
+				{
+					if (ids[p] != incoming[i]) continue;
+					if (!unique[i]) { ids[p].clear(); continue; }
+					out[i] = {p, true};
+					used[p] = true;
+					break;
+				}
+			}
+			for (unsigned i = 0; i < N; ++i)
+			{
+				if (!fresh[i] || out[i].returning) continue;
+				// Prefer unreserved ports. If all six have been used, a
+				// replacement can take a free one with no automatic login.
+				unsigned free = ports;
+				for (unsigned p = 0; p < ports; ++p)
+				{
+					if (used[p] || hold_until[p] > now) continue;
+					if (free == ports) free = p;
+					if (ids[p].empty()) { free = p; break; }
+				}
+				if (free == ports) continue;
+				used[free] = true;
+				out[i].replacement = !ids[free].empty();
+				ids[free] = unique[i] ? incoming[i] : key{};
+				out[i].port = free;
+			}
+			return out;
+		}
+	};
 
 	// A shortcut belongs to a physical slot. Never combine two players'
 	// buttons or transfer a partially held shortcut to another slot.

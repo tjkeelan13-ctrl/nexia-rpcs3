@@ -640,6 +640,7 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 	m_uwp_started_mask = m_uwp_missing_mask = m_uwp_front_mask = 0;
 	m_uwp_ahead = 0;
 	m_uwp_near_wrap = false;
+	m_uwp_last_pair = false;
 #endif
 
 	for (u32 port_index = 0; port_index < ports.size(); port_index++)
@@ -663,7 +664,15 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 			// A decoder can therefore have supplied a silent successor or
 			// filled the ring before its very first index change.
 			if (uwp_audio::slot_written(get_buffer(port, 1), port.block_size(), port.num_channels,
-				cfg.uwp_lbp_media || port.active_counter >= port.num_blocks)) m_uwp_ahead |= 1u << port_index;
+				cfg.uwp_lbp_media || port.active_counter >= port.num_blocks))
+			{
+				m_uwp_ahead |= 1u << port_index;
+				// Inspect one more marker under the same lock. Only the
+				// independent one-port path uses this hint, and only to
+				// reduce acceleration. Never authorize a mix from it.
+				if (m_uwp_check_pair && m_uwp_polling && active == 1 && port.num_blocks >= 4)
+					m_uwp_last_pair = !uwp_audio::slot_written(get_buffer(port, 2), port.block_size(), port.num_channels, true);
+			}
 			if ((cfg.uwp_lbp_media || port.active_counter) && uwp_audio::slot_written(get_buffer(port, port.num_blocks - 1),
 				port.block_size(), port.num_channels, true)) m_uwp_near_wrap = true;
 		}
@@ -1150,6 +1159,7 @@ void cell_audio_thread::operator()()
 	uwp_recovery::event_gap events;
 	const bool lbp = uwp_lbp::supported(Emu.GetTitleID(), Emu.GetTitle());
 	const bool infamous = uwp_spu::is_infamous(Emu.GetTitleID());
+	m_uwp_check_pair = infamous;
 	const bool lbp2_reserve = lbp && Emu.GetTitleID() == "BCUS98372";
 	uwp_recovery::mix_reserve reserve;
 	uwp_recovery::steady_refill steady;
@@ -1713,6 +1723,8 @@ void cell_audio_thread::operator()()
 							const auto proposed = m_dynamic_period;
 							m_dynamic_period = single.burst_period(port, proposed, cfg.audio_block_period,
 								enqueued_playtime, wrap, ahead, hazard);
+							m_dynamic_period = single.tail_period(port, m_dynamic_period, cfg.audio_block_period,
+								enqueued_playtime, wrap, ahead, m_uwp_last_pair, hazard);
 							burst_limited = m_dynamic_period > proposed;
 							const auto before_lead = m_dynamic_period;
 							m_dynamic_period = single.lead_period(port, before_lead, cfg.audio_block_period,

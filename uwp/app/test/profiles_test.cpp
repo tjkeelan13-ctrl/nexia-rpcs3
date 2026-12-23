@@ -206,8 +206,106 @@ static void test_savedata(const std::string& root)
 	assert(read(progress) == "first" && read(group + "-hold/2/PLAY.DAT") == "second");
 }
 
+static void test_returning_controllers()
+{
+	using namespace uwp_profiles;
+	using uwp_couch::ports;
+	using uwp_couch::reconnect;
+	reconnect pads{};
+	std::array<bool, ports> live{true, false, false, true, false, false};
+	pads.ids = {L"first", L"two", L"three", L"four", L"five", L"six"};
+	pads.playing = true;
+	assert(!pads.hold(0, 100) && !pads.hold(ports, 100));
+	assert(pads.hold(2, 100) && pads.hold(2, 30099) && !pads.hold(2, 30100));
+	// Reconnect simultaneous pads out of order. A new device listed
+	// first cannot claim the original port of a later exact match.
+	const std::array<bool, 4> all{true, true, true, true};
+	const auto plan = pads.place(live, all, {L"new", L"six", L"two", L"three"}, 30110);
+	assert(plan[0].port == 4 && plan[0].replacement && !plan[0].returning && pads.ids[4] == L"new");
+	assert(plan[1].port == 5 && plan[2].port == 1 && plan[3].port == 2);
+	assert(plan[1].returning && plan[2].returning && plan[3].returning);
+	assert(pads.ids[0] == L"first" && pads.ids[3] == L"four");
+	pads.ids[2].clear();
+	const std::array<bool, 1> one{true};
+	const auto spare = pads.place(live, one, {L"spare"}, 30111);
+	assert(spare[0].port == 2 && !spare[0].returning && pads.ids[1] == L"two");
+	auto copy = pads;
+	const auto ambiguous = copy.place(live, all, {L"six", L"six", L"first", L""}, 30112);
+	for (const auto result : ambiguous) assert(!result.returning);
+	for (const auto& key : copy.ids) assert(key.empty() || key == L"four");
+	assert(!copy.hold(2, 1));
+	pads.session(false, live);
+	assert(!pads.hold(2, 200) && pads.ids[2].empty() && !pads.hold_until[2]);
+	assert(!pads.place(live, one, {L"two"}, 30113)[0].returning);
+	pads.session(true, live);
+	live.fill(true);
+	assert(pads.place(live, one, {L"extra"}, 30114)[0].port == ports);
+	live[3] = false;
+	assert(pads.hold(3, 30114));
+	assert(pads.place(live, one, {L"extra"}, 30115)[0].port == ports);
+	assert(pads.place(live, one, {L"four"}, 30116)[0].returning);
+
+	const bindings roster{1, 2, 3, 4, 5, 6};
+	uwp_profiles::begin(roster);
+	// A guest configured in the shell can return even if the game
+	// skipped the PS3 chooser during the initial join.
+	connected(2, true, 1);
+	const auto configured = choose(0, roster, 2);
+	assert(configured.automatic && configured.focus == 3);
+	assert(complete_choice(configured, 3));
+	start_pressed(2, 3);
+	assert(!complete_choice(choose(0, roster, 4), 0)); // explicit cancel
+	connected(2, true, 5);
+	assert(!choose(0, roster, 6).automatic && !signed_in(2));
+	const auto first = [&](unsigned p)
+	{
+		connected(p, false, 10);
+		start_pressed(p, 11);
+		const auto pick = choose(0, roster, 12);
+		assert(pick.focus == roster[p] && !pick.automatic);
+		assert(complete_choice(pick, pick.focus));
+		assert(!complete_choice(pick, pick.focus));
+	};
+	first(1);
+	first(5);
+	clear_join(5);
+	connected(5, true, 100);
+	const auto again = choose(0, roster, 101);
+	assert(again.automatic && again.focus == 6 && again.port == 5 && active == 1);
+	assert(!choose(0, roster, 102).automatic);
+	assert(complete_choice(again, 6));
+	for (unsigned trial = 0; trial < 7; ++trial)
+	{
+		clear_join(1);
+		connected(1, true, 100);
+		if (trial == 0) start_pressed(0, 101);
+		if (trial == 1) connected(5, true, 101);
+		if (trial == 2) clear_joins();
+		if (trial == 3) clear_join(1);
+		const auto p = choose(trial == 4 ? 3u : 0u, trial == 5 ? bindings{1, 3} : roster, trial == 6 ? 8101 : 102);
+		assert(!p.automatic && p.focus == (trial == 4 ? 3u : 0u));
+	}
+	connected(1, true, 200);
+	start_pressed(1, 201);
+	const auto rejoin = choose(UINT32_MAX, roster, 202);
+	assert(rejoin.automatic && rejoin.focus == 2);
+	refresh_guests({1, 0, 3, 4, 5, 6});
+	assert(!signed_in(1) && !complete_choice(rejoin, 2));
+	connected(1, true, 204);
+	assert(!choose(0, roster, 205).automatic);
+	connected(5, false, 206, true); // new physical pad replaced a departed player
+	connected(5, true, 207);
+	assert(!choose(0, roster, 207).automatic);
+	first(5);
+	reset_links();
+	connected(5, false, 208);
+	assert(!choose(0, roster, 209).automatic);
+	assert(active == 1 && !writes && !reads && !selections);
+}
+
 int main()
 {
+	test_returning_controllers();
 	{
 		using namespace uwp_manual_save;
 		for (int n = 0; n <= 128; ++n)

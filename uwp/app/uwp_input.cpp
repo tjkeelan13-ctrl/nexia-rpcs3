@@ -95,6 +95,22 @@ namespace
 		virtual HRESULT STDMETHODCALLTYPE get_Gamepads(IGamepadVectorView** value) = 0;
 	};
 
+	struct IRawGameControllerStatics : IInspectable
+	{
+		virtual HRESULT STDMETHODCALLTYPE add_RawGameControllerAdded(IUnknown*, INT64*) = 0;
+		virtual HRESULT STDMETHODCALLTYPE remove_RawGameControllerAdded(INT64) = 0;
+		virtual HRESULT STDMETHODCALLTYPE add_RawGameControllerRemoved(IUnknown*, INT64*) = 0;
+		virtual HRESULT STDMETHODCALLTYPE remove_RawGameControllerRemoved(INT64) = 0;
+		virtual HRESULT STDMETHODCALLTYPE get_RawGameControllers(IInspectable**) = 0;
+		virtual HRESULT STDMETHODCALLTYPE FromGameController(IInspectable*, IInspectable**) = 0;
+	};
+
+	struct IRawGameController2 : IInspectable
+	{
+		virtual HRESULT STDMETHODCALLTYPE get_SimpleHapticsControllers(IInspectable**) = 0;
+		virtual HRESULT STDMETHODCALLTYPE get_NonRoamableId(HSTRING*) = 0;
+	};
+
 	struct IBackRequestedEventArgs : IInspectable
 	{
 		virtual HRESULT STDMETHODCALLTYPE get_Handled(boolean* value) = 0;
@@ -120,6 +136,9 @@ namespace
 
 	// {8bbce529-d49c-39e9-9560-e47dde96b7c8}
 	constexpr GUID IID_IGamepadStatics{0x8bbce529, 0xd49c, 0x39e9, {0x95, 0x60, 0xe4, 0x7d, 0xde, 0x96, 0xb7, 0xc8}};
+	constexpr GUID IID_IGameController{0x1baf6522, 0x5f64, 0x42c5, {0x82, 0x67, 0xb9, 0xfe, 0x22, 0x15, 0xbf, 0xbd}};
+	constexpr GUID IID_IRawGameControllerStatics{0xeb8d0792, 0xe95a, 0x4b19, {0xaf, 0xc7, 0x0a, 0x59, 0xf8, 0xbf, 0x75, 0x9e}};
+	constexpr GUID IID_IRawGameController2{0x43c0c035, 0xbb73, 0x4756, {0xa7, 0x87, 0x3e, 0xd6, 0xbe, 0xa6, 0x17, 0xbd}};
 	// {dc52b5ce-bee0-4305-8c54-68228ed683b5}
 	constexpr GUID IID_ISystemNavigationManagerStatics{0xdc52b5ce, 0xbee0, 0x4305, {0x8c, 0x54, 0x68, 0x22, 0x8e, 0xd6, 0x83, 0xb5}};
 	// {ca821060-002b-526d-8122-982630d7cdbe}
@@ -148,6 +167,8 @@ namespace
 	{
 		std::mutex mutex;
 		IGamepadStatics* statics = nullptr;
+		IRawGameControllerStatics* raw = nullptr;
+		uwp_couch::reconnect links{};
 		bool init_done = false;
 		std::array<IGamepad*, uwp_couch::ports> slots{};
 		std::array<DWORD, uwp_couch::ports> packet{};
@@ -155,6 +176,32 @@ namespace
 		uwp_couch::input_gate gate;
 		std::array<UINT64, uwp_couch::ports> last_timestamp{};
 		u64 last_refresh = 0;
+
+		// Only queried on attachment. A missing interface or ID leaves
+		// ordinary pad input available without automatic user selection.
+		std::wstring device_id(IGamepad* pad) const
+		{
+			if (!raw) return {};
+			IInspectable* controller = nullptr;
+			IInspectable* device = nullptr;
+			IRawGameController2* details = nullptr;
+			HSTRING value = nullptr;
+			std::wstring key;
+			if (SUCCEEDED(pad->QueryInterface(IID_IGameController, reinterpret_cast<void**>(&controller))) && controller &&
+				SUCCEEDED(raw->FromGameController(controller, &device)) && device &&
+				SUCCEEDED(device->QueryInterface(IID_IRawGameController2, reinterpret_cast<void**>(&details))) && details &&
+				SUCCEEDED(details->get_NonRoamableId(&value)) && value)
+			{
+				UINT32 size = 0;
+				const auto* data = WindowsGetStringRawBuffer(value, &size);
+				if (data && size) key.assign(data, size);
+			}
+			if (value) WindowsDeleteString(value);
+			if (details) details->Release();
+			if (device) device->Release();
+			if (controller) controller->Release();
+			return key;
+		}
 
 		// Matches the controller list to the slots, at most every 250 ms. Caller holds the mutex.
 		void refresh()
@@ -171,6 +218,7 @@ namespace
 				}
 				else
 				{
+					get_factory(L"Windows.Gaming.Input.RawGameController", IID_IRawGameControllerStatics, &raw);
 					uwp_input_log.notice("Windows.Gaming.Input ready");
 				}
 			}
@@ -226,12 +274,17 @@ namespace
 					uwp_input_log.notice("Controller %u disconnected", s + 1);
 					slots[s]->Release();
 					slots[s] = nullptr;
+					++packet[s];
+					gate.require_release(s);
+					if (uwp_profiles::signed_in(s)) links.hold(s, now);
 					join_down[s] = false;
 					uwp_profiles::clear_join(s);
 				}
 			}
 
-			// Give new controllers the first free slot.
+			std::array<bool, 8> fresh{};
+			std::array<std::wstring, 8> keys{};
+			bool changed = false;
 			for (UINT32 i = 0; i < n; i++)
 			{
 				if (!current[i])
@@ -241,25 +294,29 @@ namespace
 				for (IGamepad* slot : slots)
 					known = known || (slot && identity(slot) == identity(current[i]));
 
-				if (!known)
-				{
-					for (u32 s = 0; s < slots.size(); s++)
-					{
-						if (!slots[s])
-						{
-							slots[s] = current[i];
-							last_timestamp[s] = 0;
-							++packet[s];
-							current[i] = nullptr;
-							uwp_input_log.notice("Controller %u connected", s + 1);
-							break;
-						}
-					}
-				}
-
-				if (current[i])
-					current[i]->Release();
+				if (known) continue;
+				fresh[i] = changed = true;
+				keys[i] = device_id(current[i]);
 			}
+			if (changed)
+			{
+				const auto plan = links.place(slots, fresh, keys, now);
+				for (UINT32 i = 0; i < n; ++i)
+				{
+					const auto [s, returning, replacement] = plan[i];
+					if (s >= slots.size()) continue;
+					slots[s] = std::exchange(current[i], nullptr);
+					last_timestamp[s] = 0;
+					++packet[s];
+					join_down[s] = false;
+					if (links.playing) gate.require_release(s);
+					links.hold_until[s] = 0;
+					uwp_profiles::connected(s, returning, uwp_profiles::now_ms(), replacement);
+					uwp_input_log.notice("Controller %u connected, same session match %u", s + 1, unsigned(returning));
+				}
+			}
+			for (auto* pad : current)
+				if (pad) pad->Release();
 		}
 
 		IGamepad* get(DWORD index)
@@ -450,6 +507,14 @@ void uwp_input_load_script(const std::string& path)
 	uwp_input_log.notice("autopress: %u scripted presses on controller 1 (%s)", s_script.presses.size(), path);
 }
 
+void uwp_input_session(bool playing)
+{
+	auto& pads = get_gamepads();
+	std::lock_guard lock(pads.mutex);
+	pads.links.session(playing, pads.slots);
+	uwp_profiles::reset_links();
+}
+
 void uwp_input_menu_capture(bool open)
 {
 	auto& pads = get_gamepads();
@@ -513,12 +578,21 @@ DWORD WINAPI uwp_xinput_get_state(DWORD user_index, XINPUT_STATE* state)
 		return ERROR_SUCCESS;
 	}
 
-	if (!pad || !state)
-		return ERROR_DEVICE_NOT_CONNECTED;
-
+	if (!state || user_index >= pads.slots.size()) return ERROR_DEVICE_NOT_CONNECTED;
 	gamepad_reading r{};
-	if (FAILED(pad->GetCurrentReading(&r)))
-		return ERROR_DEVICE_NOT_CONNECTED;
+	if (!pad || FAILED(pad->GetCurrentReading(&r)))
+	{
+		if (pads.links.ids[user_index].empty() || !uwp_profiles::signed_in(user_index) ||
+			!pads.links.hold(user_index, GetTickCount64())) return ERROR_DEVICE_NOT_CONNECTED;
+		// The physical device may already be unreadable before refresh()
+		// reports its removal. Never replay its last buttons or sticks.
+		pads.gate.require_release(user_index);
+		pads.join_down[user_index] = false;
+		*state = {};
+		state->dwPacketNumber = ++pads.packet[user_index];
+		return ERROR_SUCCESS;
+	}
+	pads.links.hold_until[user_index] = 0;
 
 	if (r.timestamp != pads.last_timestamp[user_index])
 	{
@@ -641,10 +715,15 @@ bool uwp_couch::swap_controllers(unsigned a, unsigned b)
 	std::lock_guard lock(state.mutex);
 	state.refresh();
 	if (!swap_slots(state.slots, state.packet, state.last_timestamp, a, b)) return false;
+	std::swap(state.links.ids[a], state.links.ids[b]);
+	if (!state.slots[b]) state.links.ids[b].clear();
+	state.links.hold_until[a] = state.links.hold_until[b] = 0;
 	// Require a neutral reading before either swapped pad sends input.
 	state.gate.require_release(a);
 	state.gate.require_release(b);
 	state.join_down[a] = state.join_down[b] = false;
+	uwp_profiles::connected(a, false, 0);
+	uwp_profiles::connected(b, false, 0);
 	uwp_profiles::clear_joins();
 	return true;
 }

@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "uwp_watchdog.h"
+#include "uwp_present.h"
 #include "uwp_rsx_transfer.h"
 #include "uwp_storage.h"
 #include "uwp_tls.h"
@@ -945,6 +946,16 @@ namespace uwp_diagnostics
 				sites = last_sites(first ? site_sample{} : sites, rsx::g_uwp_rsx_where.observe());
 				const auto [quitting, hold, exit_changed] = monitor_snapshot(sites, previous_exit, paused, suspended);
 				const auto trace = enabled ? &sites : nullptr;
+				if (trace && !quitting && !hold && (sites[32] == 3 || uwp_impact::tagged(sites[17])))
+				{
+					constexpr auto order = std::memory_order_relaxed;
+					const auto stamp = millis();
+					const work_sample work{spu_config.load(order), uwp_spu::live_pending.load(order),
+						uwp_spu::live_active.load(order), uwp_present::pending_readbacks.load(order),
+						event_retries.load(order), uwp_spu::live_stall_deferred.load(order),
+						uwp_work::graphics.snapshot(stamp), render_beat.read()};
+					work.annotate(sites, stamp);
+				}
 				if (trace && quitting && (sites[16] >> 4) >= static_cast<number>(exit_step::objects))
 					uwp_quit_progress::annotate(sites, uwp_teardown::read(), uwp_quit_progress::read());
 				// Keep a real device-removal reason authoritative. A prior
@@ -1220,6 +1231,7 @@ namespace uwp_diagnostics
 		std::lock_guard session_guard(session_mutex);
 		if (!active) return;
 		if (game && game <= 6) game_code.store(game, std::memory_order_relaxed);
+		spu_config.store((block & 3u) | ((decoder & 3u) << 2), std::memory_order_relaxed);
 		const auto code = game_code.load(std::memory_order_relaxed);
 		if (!uwp_impact::tracked(code) || !started) return;
 		std::lock_guard lock(queue_mutex);

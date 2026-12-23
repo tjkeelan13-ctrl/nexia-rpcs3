@@ -61,6 +61,68 @@ int main()
 {
 	{
 		using namespace uwp_polling_audio;
+		constexpr us tick = 5333, fast = tick / 2, depth = 55'000, slip = 12'000;
+		const auto pair = [&](const stream& s)
+		{
+			return s.tail_period(1, fast, tick, depth, false, true, true, slip);
+		};
+		stream s;
+		s.commit(1, false, true, false, false, false, false, 0);
+		assert(pair(s) == fast);
+		auto other = s;
+		other.commit(1, true, false, false, false, false, false, depth);
+		assert(pair(other) == fast);
+		s.commit(1, true, false, false, false, false, false, depth, {100'000, tick, false, false, false, true});
+		assert(pair(s) == tick - tick / 3);
+		assert(s.tail_period(1, fast, tick, 65'000, false, true, true, slip) == tick - tick / 6);
+		assert(s.tail_period(1, fast, tick, 46'999, false, true, true, slip) == fast);
+		assert(s.tail_period(1, fast, tick, 100'000, false, true, true, slip) == fast);
+		assert(s.tail_period(1, fast, tick, depth, false, true, false, slip) == fast);
+		assert(s.tail_period(1, fast, tick, depth, true, true, true, slip) == fast);
+		assert(s.tail_period(2, fast, tick, depth, false, true, true, slip) == fast);
+		assert(s.tail_period(1, fast, tick, depth, false, true, true, depth - tick - 26'000) == pair(s));
+		assert(s.tail_period(1, fast, tick, depth, false, true, true, depth - tick - 25'999) == fast);
+		assert(s.tail_period(1, tick + 1, tick, depth, false, true, true, slip) == tick + 1);
+		assert(s.tail_period(1, fast, tick, depth, false, false, false, slip) == tick);
+		// The old two-block refill outruns a 14 ms writer after a late wake.
+		// With just one successor, keep a shorter refill and wait no longer
+		// than three normal periods for the next guest slot.
+		const auto early_last = tick - tick / 6;
+		const auto first = pair(s);
+		const auto last = s.tail_period(1, early_last, tick, depth, false, false, false, slip);
+		assert(fast + early_last + tick < 14'000 && first + last + tick >= 14'000 && first + last < 2 * tick);
+		for (us queued = 47'000; queued < 100'000; queued += 500)
+		for (us hazard = 0; hazard <= 80'000; hazard += 1000)
+		{
+			const auto step = s.tail_period(1, fast, tick, queued, false, true, true, hazard);
+			assert(step >= fast && step < tick);
+			if (step > fast) assert(queued >= 26'000 + tick + hazard);
+		}
+		// Rechecking markers cannot arm or spend recovery. A changed
+		// port, written silence or prolonged absence invalidates it.
+		assert(s.tail_blocks == 8);
+		auto reset = s;
+		reset.commit(2, false, true, false, false, false, false, 0);
+		assert(!reset.tail_blocks);
+		reset = s;
+		reset.commit(1, false, false, false, false, false, false, 0);
+		assert(!reset.tail_blocks);
+		reset = s;
+		for (int i = 0; i < 8; ++i)
+			reset.commit(1, true, false, false, false, false, false, depth);
+		assert(!reset.tail_blocks);
+		for (int i = 0; i < 8; ++i)
+			s.commit(1, false, true, true, false, false, false, 0);
+		assert(!s.tail_blocks && pair(s) == fast);
+		// A sustained burst can also earn protection without a prior gap.
+		s.commit(1, false, true, true, false, false, false, 0, {200'000, tick});
+		s.commit(1, false, true, true, false, false, true, 0, {200'000 + fast, tick});
+		assert(pair(s) == fast);
+		s.commit(1, false, true, true, false, false, true, 0, {200'000 + fast * 2, tick});
+		assert(s.credit && pair(s) == first);
+	}
+	{
+		using namespace uwp_polling_audio;
 		using uwp_continuity::writer_guard;
 		constexpr us tick = 5333;
 		auto& detail = uwp_protected_park::audio_detail;

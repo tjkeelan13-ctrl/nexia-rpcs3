@@ -455,7 +455,9 @@ namespace vk
 		const auto delay = uwp_work::assist_delay(lane, available, uwp_work::memory_waiters.load(std::memory_order_relaxed) != 0,
 			lane >= 4 && uwp_pacing::audio_pending(get_system_time()), true, uwp_work::graphics.queued_calls() >= 16);
 		if (delay || lane < 3) return delay;
-		if (lane < uwp_work::cold_lane && !uwp_pacing::assist_lbp2.load(std::memory_order_relaxed)) return 0;
+		const bool mk9 = uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed)) &&
+			uwp_pacing::active.load(std::memory_order_relaxed);
+		if (lane < uwp_work::cold_lane && !mk9 && !uwp_pacing::assist_lbp2.load(std::memory_order_relaxed)) return 0;
 		const bool playing = !uwp_diagnostics::paused.load(std::memory_order_relaxed) &&
 			!uwp_diagnostics::suspended.load(std::memory_order_relaxed);
 		const auto pending = uwp_spu::live_pending.load(std::memory_order_relaxed);
@@ -473,7 +475,7 @@ namespace vk
 			}
 			return 0;
 		}
-		return relief.delay_us(lane, playing, pending, active, initial_frame, frame, now, uwp_work::graphics);
+		return relief.delay_us(lane, playing, pending, active, initial_frame, frame, now, uwp_work::graphics, mk9);
 	}
 
 	static void wake_draw_workers(unsigned lane, unsigned depth, unsigned running)

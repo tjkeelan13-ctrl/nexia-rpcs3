@@ -9573,11 +9573,9 @@ struct spu_llvm
 #ifdef RPCS3_UWP
 		// The same compile gate protects every game. Always keep at least
 		// one worker. Respect Standard pacing and the existing Classic switch.
-		const bool lbp2 = Emu.GetTitleID() == "BCUS98372";
-		const bool share_cpu = !g_cfg.video.shader_compiler_threads_count &&
-			(lbp2 || Emu.GetTitleID() == "BCUS98148" || uwp_spu::is_infamous(Emu.GetTitleID()));
+		const auto policy = uwp_work::optimizer_for(Emu.GetTitleID(), !g_cfg.video.shader_compiler_threads_count);
 		u64 deferred = 0, audio_deferred = 0, stall_deferred = 0;
-		const auto adapt_workers = [lbp2]
+		const auto adapt_workers = [lbp2 = policy.lbp2]
 		{
 			return (lbp2 ? uwp_pacing::assist_lbp2 : uwp_pacing::active).load(std::memory_order_relaxed);
 		};
@@ -9757,13 +9755,13 @@ struct spu_llvm
 			// profiler can still reprioritize the queue. Recheck actual pipeline
 			// activity at dispatch time, independently of the 250 ms memory probe.
 			bool stalled = false;
-			if (lbp2 && adaptive && slots > 2 && enqueued.size() >= uwp_work::burst_threshold &&
+			if (policy.watch_stalls && adaptive && slots > 2 && enqueued.size() >= uwp_work::burst_threshold &&
 				!uwp_diagnostics::paused.load(std::memory_order_relaxed) && !uwp_diagnostics::suspended.load(std::memory_order_relaxed))
 			{
 				stalled = uwp_work::stalled_burst(enqueued.size(), initial_frame, uwp_diagnostics::frame_beat.read(),
 					uwp_diagnostics::millis(), uwp_diagnostics::event_retries.load(std::memory_order_relaxed) != 0);
 			}
-			const u32 pipelines = share_cpu && adaptive && slots > 1 ? uwp_work::busy.load(std::memory_order_relaxed) : 0;
+			const u32 pipelines = policy.share_cpu && adaptive && slots > 1 ? uwp_work::busy.load(std::memory_order_relaxed) : 0;
 			const bool audio = pipelines >= 3 && uwp_pacing::audio_pending(get_system_time());
 			const bool writer = pipelines >= 3 && uwp_pacing::signal_pending();
 			const u32 limit = uwp_work::optimizer_budget(slots, pipelines, writer, audio, stalled);
@@ -9787,7 +9785,7 @@ struct spu_llvm
 				continue;
 			}
 			worker_index = available;
-			const auto item = enqueued.take(share_cpu && adaptive && enqueued.size() >= uwp_work::burst_threshold);
+			const auto item = enqueued.take(policy.prioritize_live(adaptive, enqueued.size()));
 			const spu_program& func = item->data;
 			const spu_function_t _old = item->compiled;
 #else

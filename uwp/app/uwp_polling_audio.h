@@ -36,7 +36,7 @@ namespace uwp_polling_audio
 	struct timing
 	{
 		us now{}, tick{};
-		bool repaid{}, burst_limited{}, lead_limited{}, keep_lead{};
+		bool repaid{}, burst_limited{}, lead_limited{}, infamous{};
 	};
 
 	// A late write to a slot just cleared by the mixer can cost a whole
@@ -44,7 +44,7 @@ namespace uwp_polling_audio
 	// empty slots. Only a single independent polling writer qualifies.
 	struct stream
 	{
-		word port{}, lease{}, run{}, holes{}, thin{}, recent_refills{}, recent_limits{};
+		word port{}, lease{}, run{}, holes{}, thin{}, recent_refills{}, recent_limits{}, tail_blocks{};
 		us next{}, credit{};
 		bool limited_last{};
 
@@ -88,6 +88,23 @@ namespace uwp_polling_audio
 		{
 			if (!lease || port != active || !thin || wrap || hazard ||
 				queued < 47'000 || queued >= 75'000 || proposed >= tick) return proposed;
+			if (!ahead) return tick;
+			return (std::max)(proposed, tick - tick / (queued < 65'000 ? 3 : 6));
+		}
+
+		// A lone inFamous writer may deliver just two blocks between
+		// gaps. A single ready successor can otherwise trigger half-period
+		// consumption even after a recent late wake. Keep the usual fast
+		// refill when two successors are ready. For a short recovery or
+		// two consecutive early commits, spend at most the normal period
+		// on the last block, with room for the observed wake to recur.
+		us tail_period(word active, us proposed, us tick, us queued, bool wrap,
+			bool ahead, bool last_pair, us hazard) const
+		{
+			if (!active || port != active || wrap || (ahead && !last_pair) || !tick || proposed >= tick ||
+				queued < 47'000 || queued >= 100'000 || tick > queued - 26'000 ||
+				hazard > queued - 26'000 - tick) return proposed;
+			if (!tail_blocks && !(run >= 2 && credit && (recent_refills & 3u) == 3u)) return proposed;
 			if (!ahead) return tick;
 			return (std::max)(proposed, tick - tick / (queued < 65'000 ? 3 : 6));
 		}
@@ -204,6 +221,9 @@ namespace uwp_polling_audio
 			{
 				if (run)
 				{
+					// Guard only the next few supplied blocks after a real
+					// interruption. Long outages and written silence reset it.
+					if (time.infamous) tail_blocks = 8;
 					if (queued < 65'000) totals[low_onsets].fetch_add(1, std::memory_order_relaxed);
 					if (recent_refills) totals[refill_onsets].fetch_add(1, std::memory_order_relaxed);
 					if (queued < 47'000) extra[very_low_onsets].fetch_add(1, std::memory_order_relaxed);
@@ -211,11 +231,13 @@ namespace uwp_polling_audio
 				}
 				if (run || holes) holes = (std::min)(holes + 1, 9u);
 				run = 0;
+				if (holes > 8) tail_blocks = 0;
 				if (held || holes > 8) lease = 0;
 			}
 			else if (audible)
 			{
 				if (held || holes == 8) lease = 188; // About one second of audio
+				if (tail_blocks) --tail_blocks;
 				holes = 0;
 				run = (std::min)(run + 1, 4u);
 			}
@@ -223,7 +245,7 @@ namespace uwp_polling_audio
 			{
 				// Written silence breaks an episode even when a prior
 				// phrase demonstrated a useful same-index return.
-				lease = holes = run = 0;
+				lease = holes = run = tail_blocks = 0;
 			}
 			if (!ahead || missing) thin = 4;
 			else if (thin) --thin;
@@ -236,7 +258,7 @@ namespace uwp_polling_audio
 			// existing credit when its successor was missing. Preserve
 			// that time without granting any new second-block credit.
 			const us cap = ahead && protect(active) && credit >= time.tick ? 2 * time.tick :
-				time.keep_lead && protect(active) ? (std::max)(time.tick, credit) : time.tick;
+				time.infamous && protect(active) ? (std::max)(time.tick, credit) : time.tick;
 			credit = run > 1 && recent_refills && !held && time.tick && next > time.now &&
 				next - time.now <= time.tick + credit ?
 				(std::min)(next - time.now, early ? cap : credit) : 0;

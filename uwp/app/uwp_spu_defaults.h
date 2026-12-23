@@ -14,6 +14,21 @@ namespace uwp_spu
 		return 0;
 	}
 
+	inline constexpr bool lbp3_release(std::string_view serial)
+	{
+		constexpr std::string_view ids[] = {"BCUS98362", "NPUA81116", "BCES02068", "NPEA00515",
+			"BCJS30095", "NPJA00123"};
+		for (auto id : ids) if (serial == id) return true;
+		return false;
+	}
+
+	// Applied before any explicit game settings. Keep the decoder and
+	// verification policy independent of the recompiler block size.
+	inline constexpr bool safe_blocks(std::string_view serial)
+	{
+		return mk9_edition(serial) || lbp3_release(serial);
+	}
+
 	inline constexpr bool is_infamous(std::string_view serial)
 	{
 		// Only full-game serials. The demo, sequel and Festival of Blood

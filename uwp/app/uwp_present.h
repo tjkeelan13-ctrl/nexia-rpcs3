@@ -20,10 +20,14 @@ namespace uwp_present
 	// replacement is underway, keep the compositor's copy instead of
 	// uploading stale pixels into the same busy adapter. A safety refresh
 	// still probes Present for device loss if the readback stops progressing.
-	inline constexpr bool hold_picture(std::chrono::steady_clock::duration age, bool playing, bool pending)
+	// A burst of effect compilation can also hold up the next frame
+	// *before* it reaches readback. Only defer a duplicate image, and
+	// retain the same five-second device-health probe in both cases.
+	inline constexpr bool hold_picture(std::chrono::steady_clock::duration age, bool playing, bool pending,
+		bool compiling_effect = false)
 	{
 		return age < std::chrono::seconds(1) ||
-			(playing && pending && age < std::chrono::seconds(5));
+			(playing && (pending || compiling_effect) && age < std::chrono::seconds(5));
 	}
 
 	struct frame

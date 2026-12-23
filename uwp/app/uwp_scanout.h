@@ -1,5 +1,7 @@
 #pragma once
 
+#include "uwp_spu_defaults.h"
+
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -15,10 +17,7 @@ namespace uwp_rsx
 	// name match is useful for classifying reports, never for overrides.
 	inline constexpr bool is_lbp3(std::string_view title)
 	{
-		constexpr std::string_view ids[] = {"BCUS98362", "NPUA81116", "BCES02068", "NPEA00515",
-			"BCJS30095", "NPJA00123"};
-		for (auto id : ids) if (title == id) return true;
-		return false;
+		return uwp_spu::lbp3_release(title);
 	}
 
 	// A forced background load normally transfers the whole guest image

@@ -2723,8 +2723,13 @@ namespace
 				if (g_frame_serial != game.serial) continue;
 				const bool playing = st == shell_state::running && game.have_frame &&
 					!uwp_diagnostics::paused.load(std::memory_order_relaxed) && !uwp_diagnostics::suspended.load(std::memory_order_relaxed);
-				if (uwp_present::hold_picture(std::chrono::steady_clock::now() - last_present, playing,
-					uwp_present::pending_readbacks.load(std::memory_order_relaxed) != 0))
+				const auto image_age = std::chrono::steady_clock::now() - last_present;
+				const bool compiling_effect = playing && image_age >= std::chrono::seconds(1) &&
+					uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed)) &&
+					(uwp_work::busy.load(std::memory_order_relaxed) ||
+						uwp_spu::live_pending.load(std::memory_order_relaxed) >= uwp_work::burst_threshold);
+				if (uwp_present::hold_picture(image_age, playing,
+					uwp_present::pending_readbacks.load(std::memory_order_relaxed) != 0, compiling_effect))
 				{
 					enter_shell(shell_phase::waiting_frame);
 					uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 79, __LINE__ + 1);
@@ -2744,7 +2749,8 @@ namespace
 				// retained CPU frame also covers the periodic idle redraw.
 				if (uwp_output::active.direct)
 				{
-					uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 81, __LINE__ + 1);
+					uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main,
+						!new_game && presented_serial == display_serial ? 85 : 81, __LINE__ + 1);
 					g.ctx->UpdateSubresource(target, 0, nullptr, game.pixels, uwp_output::active.width * 4, 0);
 				}
 				else

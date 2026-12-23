@@ -129,7 +129,20 @@ namespace uwp_profiles
 	}
 
 	inline std::array<std::atomic<id>, uwp_couch::ports> guests{};
-	inline std::array<std::atomic<std::uint64_t>, uwp_couch::ports> pending_join{};
+	// Only the local native picker and physical controller changes touch
+	// this table. A stale dialog cannot relink a replaced controller.
+	struct join_state
+	{
+		std::uint64_t pressed{}, returned{};
+		id selected{};
+		unsigned generation{};
+		// Games can rely on the configured guest without ever opening a
+		// native list. An explicit cancellation suppresses that fallback.
+		id linked(id configured) const { return selected == UINT32_MAX ? 0 : selected ? selected : configured; }
+		void reset() { *this = {0, 0, 0, generation + 1}; }
+	};
+	inline std::mutex join_mutex;
+	inline std::array<join_state, uwp_couch::ports> joins{};
 	inline std::atomic<id> last_write{}, writes{}, last_read{}, reads{}, last_selected{}, selections{};
 
 	// These are observations of real PS3 calls, not ownership overrides.
@@ -154,11 +167,42 @@ namespace uwp_profiles
 	}
 	inline void clear_joins()
 	{
-		for (auto& join : pending_join) join = 0;
+		std::lock_guard lock(join_mutex);
+		for (auto& join : joins)
+		{
+			join.pressed = join.returned = 0;
+			++join.generation;
+		}
 	}
 	inline void clear_join(unsigned index)
 	{
-		if (index < pending_join.size()) pending_join[index] = 0;
+		std::lock_guard lock(join_mutex);
+		if (index >= joins.size()) return;
+		auto& join = joins[index];
+		join.pressed = join.returned = 0;
+		++join.generation;
+	}
+	inline void reset_links()
+	{
+		std::lock_guard lock(join_mutex);
+		for (auto& join : joins) join.reset();
+	}
+	inline void connected(unsigned index, bool same, std::uint64_t now, bool replacement = false)
+	{
+		std::lock_guard lock(join_mutex);
+		if (index >= joins.size()) return;
+		auto& join = joins[index];
+		if (!same)
+		{
+			join.reset();
+			if (replacement) join.selected = UINT32_MAX;
+		}
+		else if (index && join.linked(guests[index].load())) join.returned = now + 1;
+	}
+	inline bool signed_in(unsigned index)
+	{
+		std::lock_guard lock(join_mutex);
+		return index && index < joins.size() && joins[index].linked(guests[index].load());
 	}
 
 	inline std::uint64_t now_ms()
@@ -169,14 +213,19 @@ namespace uwp_profiles
 
 	inline void refresh_guests(const bindings& slots)
 	{
-		clear_joins();
+		std::lock_guard lock(join_mutex);
+		for (auto& join : joins) join.pressed = join.returned = 0;
 		for (unsigned i = 1; i < slots.size(); ++i)
-			guests[i] = slots[i] == active.load() ? 0 : slots[i];
+		{
+			const id next = slots[i] == active.load() ? 0 : slots[i];
+			if (guests[i].exchange(next) != next) joins[i].reset();
+		}
 	}
 
 	inline void begin(const bindings& slots)
 	{
 		active = slots[0];
+		reset_links();
 		writes = reads = selections = 0;
 		last_write = last_read = last_selected = 0;
 		{
@@ -214,28 +263,66 @@ namespace uwp_profiles
 
 	inline void start_pressed(unsigned index, std::uint64_t now)
 	{
-		if (index < pending_join.size()) pending_join[index] = now + 1;
+		std::lock_guard lock(join_mutex);
+		if (index < joins.size()) joins[index].pressed = now + 1;
+	}
+
+	struct choice
+	{
+		id focus{};
+		unsigned port = uwp_couch::ports, generation{};
+		bool automatic{};
+	};
+
+	template <typename List>
+	choice choose(id requested, const List& allowed, std::uint64_t now)
+	{
+		std::lock_guard lock(join_mutex);
+		const auto fresh = [now](std::uint64_t stamp)
+		{
+			return stamp && stamp - 1 <= now && now - (stamp - 1) <= 8000;
+		};
+		choice result{requested};
+		unsigned recent = 0;
+		for (unsigned port = 0; port < joins.size(); ++port)
+		{
+			auto& join = joins[port];
+			const bool pressed = fresh(std::exchange(join.pressed, 0));
+			const bool returned = fresh(std::exchange(join.returned, 0));
+			if (!pressed && !returned) continue;
+			// A title does not expose which controller requested this
+			// picker. Two simultaneous presses are ambiguous, including P1.
+			++recent;
+			if (!port) continue;
+			result.port = port;
+			result.generation = join.generation;
+			const id user = returned ? join.linked(guests[port].load()) : guests[port].load();
+			if (!user || user == active || std::find(allowed.begin(), allowed.end(), user) == allowed.end()) continue;
+			if (!requested || requested == UINT32_MAX) result.focus = user;
+			if (returned && result.focus == user)
+			{
+				result.automatic = true;
+				for (unsigned p = 1; p < joins.size(); ++p)
+					if (p != port && (guests[p] == user || joins[p].selected == user)) result.automatic = false;
+			}
+		}
+		return recent == 1 ? result : choice{requested};
+	}
+
+	inline bool complete_choice(choice token, id user)
+	{
+		std::lock_guard lock(join_mutex);
+		if (!token.port || token.port >= joins.size()) return false;
+		auto& join = joins[token.port];
+		if (join.generation != token.generation) return false;
+		++join.generation;
+		join.selected = user && user <= max_id && user != active ? user : UINT32_MAX;
+		return user && user <= max_id && user == join.selected;
 	}
 
 	template <typename List>
 	id preferred(id requested, const List& allowed, std::uint64_t now)
 	{
-		id suggestion = 0;
-		unsigned recent = 0;
-		for (unsigned port = 0; port < pending_join.size(); ++port)
-		{
-			const auto stamp = pending_join[port].exchange(0);
-			if (!stamp || stamp - 1 > now || now - (stamp - 1) > 8000) continue;
-			// A title does not expose which controller requested this
-			// picker. Two simultaneous presses are ambiguous, including P1.
-			++recent;
-			if (!port) continue;
-			const id user = guests[port].load();
-			if (user && user != active && std::find(allowed.begin(), allowed.end(), user) != allowed.end())
-				suggestion = user;
-		}
-		// Never override a specific focus supplied by the game, or auto
-		// suggest one friend when another could have requested the dialog.
-		return recent == 1 && suggestion && (!requested || requested == UINT32_MAX) ? suggestion : requested;
+		return choose(requested, allowed, now).focus;
 	}
 }

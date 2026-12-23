@@ -19,7 +19,7 @@ namespace uwp_diagnostics
 	inline counter flags{}, gpu_error{}, completed_geometry{};
 	// Fixed categories in the private numeric inbox. Never transmit a
 	// guest string, path or serial. Zero is deliberately unclassified.
-	inline counter game_code{};
+	inline counter game_code{}, spu_config{};
 	inline constexpr unsigned identify_game(std::string_view serial, std::string_view title)
 	{
 		if (uwp_spu::is_infamous(serial)) return 4;
@@ -197,6 +197,7 @@ namespace uwp_diagnostics
 	inline draw_probe live_call;
 	inline void clear_sites() noexcept
 	{
+		spu_config = 0;
 		for (auto& slot : locations) slot.value.store(0, std::memory_order_relaxed);
 		join_index = 0;
 		first_vk_site = 0;

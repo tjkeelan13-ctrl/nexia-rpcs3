@@ -109,6 +109,42 @@ int main()
 	assert(d.tick(450, o, false, false) == event::none);
 	assert(d.current[2] == 150 && d.current[11] == 2 && d.current[12] == 1);
 	const std::string id(32, 'b');
+	{
+		work_sample work{5, 90, 3, 2, 1, 7, {2, 4, 350, 810, 24, 8, 3, 9}, (1200u << 4) | 13u};
+		site_sample s{};
+		s[32] = 3;
+		s[19] = 110;
+		s[25] = 125;
+		s[27] = 41;
+		work.annotate(s, 1500);
+		assert(s[23] == (work_sample::tag | 5u) && s[24] == (90u | 3u << 16));
+		assert(s[19] == 110 && s[25] == 125 && s[27] == 41);
+		assert(s[28] == 350 && s[29] == (3u | 2u << 16) && s[30] == 810 && s[31] == ((300u << 4) | 13u));
+		assert(s[35] == (2u | 1u << 16) && s[36] == 8 && s[37] == 7);
+		assert(valid(encode(event::failure, id, "1.4.0.23", fatal | spu, 0, d, &s)));
+		work.annotate(s, 1800);
+		assert(s[31] == ((300u << 4) | 13u));
+		for (unsigned i : {16u, 20u, 23u, 26u})
+		{
+			site_sample busy{};
+			busy[32] = 3;
+			busy[i] = 16;
+			const auto original = busy;
+			work.annotate(busy, 1500);
+			assert(busy == original);
+		}
+		site_sample mk9{};
+		work.annotate(mk9, 0);
+		assert(!mk9[23]);
+		mk9[17] = uwp_impact::tag | 2u;
+		work.pending = work.active = UINT32_MAX;
+		work.annotate(mk9, 1100);
+		assert(mk9[24] == UINT32_MAX && !mk9[31] && !mk9[32] && mk9[17] == (uwp_impact::tag | 2u));
+		assert(valid(encode(event::interrupted, id, "1.4.0.23", 0, 0, d, &mk9)));
+		spu_config = 6;
+		clear_sites();
+		assert(!spu_config.load());
+	}
 	const auto body = encode(event::stall, id, "0.1.35.23", 0, 0, d);
 	assert(valid(body) && d.history.size() == 12);
 	assert(!valid(body + "\n"));

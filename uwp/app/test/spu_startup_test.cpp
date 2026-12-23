@@ -14,6 +14,11 @@ namespace
 	static_assert(mk9_edition("BLUS30902") == 2 && mk9_edition("BLES01508") == 2);
 	static_assert(!mk9_edition("BLUS30902X") && !mk9_edition("blus30902") && !mk9_edition(""));
 	static_assert(!mk9_edition("NPUB30902") && !mk9_edition("BCUS98119") && !mk9_edition("BCUS98362"));
+	static_assert(safe_blocks("BLUS30522") && safe_blocks("BLES01508"));
+	static_assert(safe_blocks("BCUS98362") && safe_blocks("NPUA81116") && safe_blocks("BCES02068"));
+	static_assert(safe_blocks("NPEA00515") && safe_blocks("BCJS30095") && safe_blocks("NPJA00123"));
+	static_assert(!safe_blocks("BCUS98148") && !safe_blocks("BCUS98372") && !safe_blocks("BCUS98119"));
+	static_assert(!safe_blocks("BCUS98362X") && !safe_blocks("bcus98362") && !safe_blocks(""));
 
 	static_assert(is_infamous("BCUS98119") && is_infamous("NPUA80480"));
 	static_assert(is_infamous("BCES00609") && is_infamous("NPEA00252"));

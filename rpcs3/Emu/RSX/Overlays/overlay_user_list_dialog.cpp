@@ -196,7 +196,8 @@ namespace rsx
 			const std::string home_dir = rpcs3::utils::get_hdd0_dir() + "home/";
 			s32 selected_index = 0;
 #ifdef RPCS3_UWP
-			focused = uwp_profiles::preferred(focused, user_ids, uwp_profiles::now_ms());
+			const auto choice = uwp_profiles::choose(focused, user_ids, uwp_profiles::now_ms());
+			focused = choice.focus;
 #endif
 
 			for (const auto& id : user_ids)
@@ -219,6 +220,28 @@ namespace rsx
 				}
 			}
 
+#ifdef RPCS3_UWP
+			// Reuse the normal PS3 completion callback only when this
+			// controller previously signed in, the game offers that user,
+			// and the user's file still exists. No synthetic Start or Cross.
+			if (choice.automatic && on_close &&
+				std::find(m_entry_ids.begin(), m_entry_ids.end(), focused) != m_entry_ids.end() &&
+				uwp_profiles::complete_choice(choice, focused))
+			{
+				this->on_close = std::move(on_close);
+				return_code = static_cast<s32>(focused);
+				close(true, false);
+				return CELL_OK;
+			}
+			if (on_close && choice.port < uwp_couch::ports)
+			{
+				on_close = [choice, finish = std::move(on_close)](s32 status)
+				{
+					uwp_profiles::complete_choice(choice, status > 0 ? static_cast<u32>(status) : 0);
+					finish(status);
+				};
+			}
+#endif
 			for (auto& entry : entries)
 			{
 				m_list->add_entry(entry);
