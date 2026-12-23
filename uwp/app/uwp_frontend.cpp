@@ -3166,6 +3166,8 @@ namespace uwp_frontend
 				{"Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "100 ms absorbs short delays in speech and music. Try 150 ms for persistent cuts or 34 ms for lower latency."},
 				local_choice("Xbox output", uwp_output::prefer_1080p, "output_1080p", "720p", "1080p",
 					"Restart Nexia to apply. 720p reduces frame transfers. Internal resolution is unchanged."),
+				local_choice("MK9 picture", uwp_output::original_720p, "original_720p", "Clarity", "Original",
+					"Clarity adds mild contrast to soft edges on direct 720p frames in Mortal Kombat (2011). Original keeps the unfiltered image."),
 				{"Resolution scale", &g_cfg.video.resolution_scale_percent, {"50", "75", "100", "150", "200", "300"}, "Internal rendering resolution in percent of 720p."},
 				{"Frame limit", &g_cfg.video.frame_limit, {}, "Auto follows the game's refresh rate."},
 				{"VSync", &g_cfg.video.vsync, {}, {}},

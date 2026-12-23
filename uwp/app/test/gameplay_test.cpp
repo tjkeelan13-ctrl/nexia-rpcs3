@@ -3,6 +3,7 @@
 #include "uwp_trace_upload.h"
 #include "uwp_frame_timing.h"
 #include "uwp_output.h"
+#include "uwp_clarity.h"
 #include "uwp_viewport_timing.h"
 #include <cassert>
 #include <cstdio>
@@ -1602,6 +1603,42 @@ int main()
 		uwp_diagnostics::game_code = 0;
 	}
 	static_assert(uwp_output::choose(true, false).height == 720);
+	{
+		using namespace uwp_output;
+		for (unsigned game = 0; game <= 7; ++game)
+		for (unsigned mask = 0; mask < 8; ++mask)
+			assert(apply_clarity(game, mask & 1, mask & 2, mask & 4) == (mask == 3 && (game == 5 || game == 6)));
+#if defined(__x86_64__) || defined(_M_X64)
+		constexpr unsigned stride = 1280 * 4;
+		std::vector<std::uint8_t> pixels(stride * 720);
+		for (unsigned i = 0; i < pixels.size(); ++i)
+			pixels[i] = static_cast<std::uint8_t>((i * 1337u + (i >> 13)) ^ (i >> 7));
+		const auto source = pixels;
+		clarity_720(std::span(pixels).first(pixels.size() - 1));
+		assert(source == pixels);
+		clarity_720(pixels);
+		unsigned changed = 0;
+		for (unsigned i = 0; i < pixels.size(); ++i)
+		{
+			const int c = source[i];
+			int expected = c;
+			if (i % 4 != 3 && i >= stride && i < pixels.size() - stride && i % stride >= 4 && i % stride < stride - 4)
+			{
+				const int l = source[i-4], r = source[i+4], u = source[i-stride], d = source[i+stride];
+				const int mean = ((l+r+1)/2 + (u+d+1)/2 + 1)/2;
+				const int delta = (c - mean + (c > mean ? 1 : -1)) / 2;
+				expected = std::clamp(c + delta, std::max(c-8, std::min({c,l,r,u,d})),
+					std::min(c+8, std::max({c,l,r,u,d})));
+			}
+			assert(pixels[i] == expected);
+			changed += pixels[i] != c;
+		}
+		assert(changed);
+		std::fill(pixels.begin(), pixels.end(), 64);
+		clarity_720(pixels);
+		assert(std::all_of(pixels.begin(), pixels.end(), [](auto c) { return c == 64; }));
+#endif
+	}
 	static_assert(!uwp_output::choose(true, true).direct && !uwp_output::choose(false, false).direct);
 	uwp_audio::totals.target_ms = 100;
 	counters before{{1'000, 100, 200, 300}};

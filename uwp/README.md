@@ -1579,6 +1579,7 @@ The 568-column row keeps its zero-based game code at 523. The following addition
 ## Xbox beta 1.4.0.21
 
 - **Mortal Kombat (2011) and Komplete Edition.** Safe SPU blocks now apply by default on six supported releases to help fights load. Existing per-game choices still take priority. Keep the LLVM decoder enabled.
+- **MK9 picture.** Direct 720p frames get a light sharpening pass before the Xbox scales the picture for the TV. This changes edge contrast and preserves the original pixel count. To compare, choose **Settings → MK9 picture → Original**. The filter skips 1080p output, FSR and other games.
 - **Fight graphics.** As the compiler queue drains, overdue effects that are still visible get an earlier turn. The renderer can reuse matching vertex layouts and skip redundant texture checks. Resolution, frame limits and the number of Vulkan pipeline attempts are unchanged.
 - **Crash reports.** Paired reports distinguish a vibration request from the Xbox response and retain more information about rendering and compilation during an interrupted fight. The cause of the first-hit dashboard exit is still under investigation.
 - **Xbox test.** Keep your caches, fighters and arena the same. Let the arena appear, then land one normal hit. If Nexia closes, open it again to send the recovery report. If the fight continues, compare a rematch for missing effects and stutter.

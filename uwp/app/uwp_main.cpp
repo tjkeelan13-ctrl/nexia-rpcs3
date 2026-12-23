@@ -44,6 +44,7 @@
 #include "uwp_guest_trace.h"
 #include "Emu/RSX/uwp_rsx_sampler.h"
 #include "uwp_output.h"
+#include "uwp_clarity.h"
 #include "uwp_spu_images.h"
 #include "uwp_audio.h"
 #include "uwp_recovery.h"
@@ -188,6 +189,7 @@ namespace
 	std::vector<u8> g_frame_pixels, g_frame_spare;
 	std::mutex g_frame_spare_mutex; // only the emulator side; guards g_frame_spare
 	u32 g_frame_width = 0, g_frame_height = 0;
+	bool g_frame_clarity = false; // Same serial and lock as g_frame_pixels.
 	u64 g_frame_serial = 0;
 	// Protected by g_frame_mutex. An in-app stop can be shorter than one UI tick.
 	u64 g_display_generation = 0;
@@ -2184,7 +2186,7 @@ namespace
 		static ID3D11Texture2D* frame_tex = nullptr;
 		static std::vector<u8> shown_pixels;
 		const bool presenting = st == shell_state::running || st == shell_state::booting;
-		bool have_frame = false, upload = false, trim = false;
+		bool have_frame = false, upload = false, trim = false, clarity = false;
 		u64 serial = 0;
 		{
 			uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 30, __LINE__ + 1);
@@ -2223,6 +2225,7 @@ namespace
 				if ((uwp_output::active.direct || frame_tex) && shown_serial != g_frame_serial)
 				{
 					g_frame_pixels.swap(shown_pixels);
+					clarity = g_frame_clarity;
 					shown_serial = g_frame_serial;
 					upload = true;
 				}
@@ -2247,6 +2250,10 @@ namespace
 		}
 		if (!presenting)
 			return {};
+		// Filter only the new, privately owned display copy. Repeated
+		// presents reuse it without a second pass or a held frame lock.
+		if (clarity)
+			uwp_output::clarity_720(shown_pixels);
 		if (upload && frame_tex)
 			ctx->UpdateSubresource(frame_tex, 0, nullptr, shown_pixels.data(), uwp_output::active.width * 4, 0);
 
@@ -3061,6 +3068,8 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 		g_frame_pixels.swap(g_frame_spare);
 		g_frame_width = width;
 		g_frame_height = height;
+		g_frame_clarity = uwp_output::apply_clarity(uwp_diagnostics::game_code.load(std::memory_order_relaxed),
+			uwp_output::active.direct, source.graphics.direct, uwp_output::original_720p.load(std::memory_order_relaxed));
 		g_frame_serial++;
 		if (g_state == shell_state::running && !uwp_diagnostics::paused.load() && !uwp_diagnostics::suspended.load())
 		{
@@ -3174,6 +3183,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 	// earlier builds instead (a way back while the XAML shell is new on the console).
 	const auto local = get_local_state_dir();
 	uwp_output::prefer_1080p = fs::is_file(local + "output_1080p");
+	uwp_output::original_720p = fs::is_file(local + "original_720p");
 	if (!fs::is_file(local + "legacy_ui"))
 	{
 		uwp_output::active = uwp_output::choose(true, uwp_output::prefer_1080p.load());
