@@ -1712,9 +1712,15 @@ int main()
 		uwp_gameplay::counters before{}, a{}, b{};
 		before.filtered_frames = UINT32_MAX;
 		a.rsx.graphics.source_extent = 1280 | (720u << 16);
+		a.rsx.graphics.observe_view(512, 288, 1000);
+		a.rsx.graphics.observe_view(1024, 1024, 1000);
+		assert(!a.rsx.graphics.smaller_draws && !a.rsx.graphics.full_draws);
+		a.rsx.graphics.observe_view(1024, 576, 63);
+		a.rsx.graphics.observe_view(1280, 720, 1);
 		a.clarity = true;
 		game.add(33'333, 0, 0, before, a);
 		b.rsx.graphics.source_extent = 1024 | (576u << 16);
+		b.rsx.graphics.observe_view(1280, 720, 1200);
 		b.original = true;
 		game.add(33'333, 0, 0, a, b);
 		uwp_diagnostics::game_code = 4; // delayed serialization after a game switch
@@ -1724,6 +1730,8 @@ int main()
 		assert(!r[523] && (r[220] & uwp_window_detail::totals::detail18) && ((r[127] >> 4) & 15) == code);
 		assert(!(r[220] & uwp_window_detail::totals::legacy22));
 		assert(r[105] == b.rsx.graphics.source_extent && r[115] == 0xc0010001u);
+		assert((r[220] & uwp_window_detail::totals::detail19) && r[111] == 0xd0004001u);
+		assert(uwp_diagnostics::valid(uwp_diagnostics::encode_gameplay(std::string(32, 'a'), "1.4.0.26", r)));
 		assert(uwp_diagnostics::valid(uwp_diagnostics::encode_gameplay(std::string(32, 'a'), "1.4.0.22", r)));
 		uwp_diagnostics::game_code = 0;
 	}
@@ -1759,7 +1767,7 @@ int main()
 			{
 				const int l = source[i-4], r = source[i+4], u = source[i-stride], d = source[i+stride];
 				const int mean = ((l+r+1)/2 + (u+d+1)/2 + 1)/2;
-				const int delta = (c - mean + (c > mean ? 1 : -1)) / 2;
+				const int delta = c > mean ? c - mean - 1 : c < mean ? c - mean + 1 : 0;
 				expected = std::clamp(c + delta, std::max(c-8, std::min({c,l,r,u,d})),
 					std::min(c+8, std::max({c,l,r,u,d})));
 			}
@@ -1770,6 +1778,19 @@ int main()
 		std::fill(pixels.begin(), pixels.end(), 64);
 		clarity_720(pixels);
 		assert(std::all_of(pixels.begin(), pixels.end(), [](auto c) { return c == 64; }));
+		// A soft edge receives greater contrast, while a one-level
+		// difference beside a slope remains unchanged.
+		for (unsigned y = 0; y < 720; ++y)
+		{
+			pixels[y*stride + 16] = 80;
+			pixels[y*stride + 20] = 124;
+			pixels[y*stride + 24] = 140;
+			pixels[y*stride + 40] = 68;
+			pixels[y*stride + 44] = 76;
+		}
+		assert(clarity_720(pixels));
+		assert(pixels[stride + 16] == 74 && pixels[stride + 20] == 130);
+		assert(pixels[stride + 40] == 68);
 #endif
 	}
 	static_assert(!uwp_output::choose(true, true).direct && !uwp_output::choose(false, false).direct);

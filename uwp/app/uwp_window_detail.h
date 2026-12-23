@@ -268,6 +268,7 @@ namespace uwp_window_detail
 		std::array<word, 2> draw17{}, draw18{}, draw19{}, draw20{};
 		word spaced{}, spaced_late{}, spaced_fence{};
 		word source_extent{}, filtered{}, selected{};
+		word smaller_views{}, full_views{};
 		bool varied{}, original{};
 		word first_min{}, first_max{}, first_retired{};
 		word cap_min{}, cap_max{}, retired{};
@@ -291,7 +292,15 @@ namespace uwp_window_detail
 		{
 			if (uwp_impact::tracked(extended_game))
 			{
-				const auto extent = now.rsx.graphics.source_extent;
+				const auto& view = now.rsx.graphics;
+				const auto extent = view.source_extent;
+				// Exclude light UI/video frames and ties. Count each frame
+				// once so that a single heavy pass cannot skew a whole minute.
+				if (wide{view.smaller_draws} + view.full_draws >= 64)
+				{
+					smaller_views += view.smaller_draws > view.full_draws;
+					full_views += view.full_draws > view.smaller_draws;
+				}
 				if (extent)
 				{
 					varied |= source_extent && source_extent != extent;
@@ -529,8 +538,11 @@ namespace uwp_window_detail
 				// Column 111 normally holds inFamous-only mixer information.
 				// Retain it if populated, even if titles transition mid-window.
 				const auto title = (reasons[0] >> 4) & 15;
-				const word picker_or_audio = title >= 1 && title <= 3 && !audio19[1] ? picker : audio19[1];
-				pack19(row, {audio19[0], picker_or_audio, draw19[0], draw19[1],
+				word info = audio19[1];
+				if (!info && title >= 1 && title <= 3) info = picker;
+				if (!info && mk9 && title == extended_game && (smaller_views || full_views))
+					info = 0xd0000000u | (std::min)(smaller_views, 16383u) | ((std::min)(full_views, 16383u) << 14);
+				pack19(row, {audio19[0], info, draw19[0], draw19[1],
 					path19[0], path19[1], path19[2], path19[3],
 					startup[0], startup[1], startup[2], startup[3], startup[4], startup[5]});
 				const auto path20 = type == 2 ? trace.detail20() :

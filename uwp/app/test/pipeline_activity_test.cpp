@@ -812,7 +812,7 @@ static void test_fight_priority()
 		p.normal = consecutive;
 		p.select(lane, 1, 0, age, 100'000'000, persistent, false, mk9);
 		assert(p.normal == (mk9 && advancing && persistent && !pressure &&
-			!consecutive && lane <= 2 && age >= 250'000));
+			!consecutive && lane < cold_lane && age >= 250'000));
 	}
 
 	// A normal opening claim shares the slot with overdue helper work.
@@ -854,12 +854,83 @@ static void test_fight_priority()
 	assert((saturated.snapshot(true) == std::array<std::uint32_t, 2>{UINT32_MAX, UINT32_MAX}));
 }
 
+static void test_fight_backlog()
+{
+	using namespace uwp_work;
+	struct stage
+	{
+		unsigned id;
+		bool uwp_inflight_shader() const { return id == 1; }
+	};
+	// Ten queued effects are below the usual seventh-worker threshold.
+	// Hold six claims open and model a stale pass, an occupied translation,
+	// a visible effect and seven draws with no second-frame demand.
+	for (unsigned title : {2u, 3u, 4u, 5u, 6u})
+	{
+		const bool mk9 = uwp_impact::tracked(title);
+		draw_queue<stage> q;
+		std::array<std::optional<draw_flight>, cold_lane> busy;
+		scene_frame = 9;
+		for (unsigned i = 0; i < busy.size(); ++i)
+		{
+			q.submit(0, 100, std::make_shared<draw_demand>(), stage{10+i});
+			assert(q.take(i, 101, nullptr, &busy[i].emplace(), true, mk9)->id == 10+i);
+		}
+		assert(!q.fight_backlog(cold_lane, 0));
+		std::array<demand, 10> passes;
+		for (unsigned i = 0; i < passes.size(); ++i)
+		{
+			if (i == 1) scene_frame = 20;
+			passes[i] = std::make_shared<draw_demand>();
+			q.submit(0, 200, passes[i], stage{i});
+		}
+		++scene_frame;
+		passes[1]->observe(true);
+		passes[2]->observe(false);
+		assert(q.fight_backlog(cold_lane, 10) && !q.fight_backlog(7, 10));
+		draw_priority p;
+		draw_flight spare;
+		const auto take = [&](unsigned now)
+		{
+			return q.take(cold_lane, now, &p, &spare, true, mk9);
+		};
+		assert(!take(100'200)); // frames stopped
+		p.advancing = true;
+		p.pressure = true;
+		assert(!take(100'200));
+		p.pressure = false;
+		p.optimizing = true;
+		assert(!take(100'200));
+		p.optimizing = false;
+		assert(!take(199) && !take(100'199));
+		assert(!q.take(7, 100'200, &p, &spare, true, mk9));
+		assert(!q.take(cold_lane, 100'200, &p, &spare, false, mk9));
+		assert(q.pending() == 10 && q.running() == 6);
+		auto job = take(100'200);
+		assert(bool(job) == mk9);
+		if (mk9)
+		{
+			assert(job->id == 2 && passes[2]->queue_us == 100'000 && !p.normal);
+			assert(q.running() == 7 && q.pending() == 9 && !take(1'000'000));
+		}
+		busy[0].reset();
+		draw_flight other;
+		assert(!q.take(cold_lane, 1'000'000, &p, &other, true, mk9));
+		busy[1].reset();
+		assert(!q.fight_backlog(cold_lane, q.pending()));
+		std::array<unsigned, 10> seen{};
+		if (job) ++seen.at(job->id);
+		while (auto rest = q.take(0, 1'000'000)) ++seen.at(rest->id);
+		for (auto n : seen) assert(n == 1);
+	}
+}
+
 static void test_fight_concurrency()
 {
 	using namespace uwp_work;
-	// Three workers compete for each wave. Keep the winning flight alive
+	// Six workers compete for each wave. Keep the winning flight alive
 	// until every other worker has claimed its own job at low priority.
-	constexpr unsigned waves = 64, lanes = 3;
+	constexpr unsigned waves = 64, lanes = cold_lane;
 	constexpr unsigned count = waves * lanes;
 	draw_queue<unsigned> q;
 	scene_frame = 230;
@@ -985,6 +1056,7 @@ static void test_fight_queue()
 int main()
 {
 	test_fight_priority();
+	test_fight_backlog();
 	test_fight_concurrency();
 	test_claim_timing();
 	test_pressure_release();

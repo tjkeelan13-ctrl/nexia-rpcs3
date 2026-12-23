@@ -1658,3 +1658,18 @@ For automatic reports with bits 19 and 23 set and selector 3 in bits 20–21 of 
 ## Reading the 1.4.0.25 guest selection counters
 
 On paired LBP1–3 automatic reports, require bits 19 and 23 in column 220 and a title code of 1–3 in bits 4–7 of column 127. If column 111 has high byte 0xA5, it contains a guest picker summary. The existing inFamous audio word takes priority when present. Four saturating 4-bit counts from bit 0 give recognized numbered requests, manual confirmations, automatic matches and automatic vacant-slot matches. Bits 16–23 indicate an unnumbered request, missing ID, unavailable guest, stale callback, Controller 2, uncertain port, missing local profile file and changed ID. These are per-window observations. No prompt text, controller identifiers or user names are sent.
+
+## Xbox beta 1.4.0.26
+
+- **Mortal Kombat (2011) and Komplete Edition.** With automatic compilation, a seventh worker can help when six workers are busy and an independent effect keeps getting requested for at least 100 ms. The six regular workers can share one priority boost for overdue effects. The memory, audio and frame progress checks stay in place. Vulkan still gets one attempt per pipeline.
+- **MK9 picture.** Clarity adds contrast to soft edges on direct 720p frames and leaves one-level variations alone. The eight-level limit, Original option and render resolution are unchanged. New measurements distinguish small render passes from the final display image.
+- **inFamous audio.** When a stream has recently returned after eight empty slots, the mixer can wait up to one audio block past the next expected arrival if the output queue has enough sound. Playback speed and the output buffer target are unchanged.
+- **inFamous controller.** Diagnostics can now tell whether the emulated PS3 requested Player 1 data, received movement or button activity, or encountered an input block. This is a diagnostic change. The LittleBigPlanet guest handling from .25 remains in place.
+- **Console check.** Update in place and keep your caches. Try the same MK9 fighters and arena twice, including Johnny Cage's forceball. In inFamous, try Start and movement before a busy fight, then listen for interruptions.
+
+## Automatic measurements in 1.4.0.26
+
+Require bits 19 and 23 set and selector 3 in bits 20–21 of column 220. The title code is bits 4–7 of column 127. These per-window observations contain no button values, coordinates or controller IDs.
+
+- **MK9, codes 5 and 6.** When the high nibble of column 111 is 0xD, bits 0–13 and 14–27 count frames dominated by smaller and full-size guest clip rectangles respectively. Each count saturates at 16,383. Count draws at least 640 by 360 with aspect ratio between 1.5 and 2. Full size requires both dimensions at least 1280 by 720. Skip tied frames and frames with fewer than 64 qualifying draws. A smaller pass can be an effect. These counts alone cannot establish scene resolution or texture quality. Existing mixer data takes priority.
+- **inFamous, code 4.** The low six bits of each byte in columns 133 and 137 retain the .24 Xbox observations. In bit order 6, 7, 14, 15, 22, 23, 30, 31, column 133 reports P1 listed, absent, requested, no change, payload, activity, digital activity and stick movement. Column 137 reports uninitialized, invalid request, fake pad, missing from reported status, disconnected handler, interception, ignored input and disallowed input. Each flag means at least once during the window. Flags can refer to separate reads and cannot establish what the game did with an input.

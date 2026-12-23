@@ -42,6 +42,45 @@ namespace uwp_pad_activity
 		if (!(observed.load(std::memory_order_relaxed) & bit)) observed.fetch_or(bit, std::memory_order_relaxed);
 	}
 
+	// The other two bits per byte describe P1 at the PS3 read boundary.
+	// These are independent observations, not a sequence or a count.
+	enum class guest : std::uint64_t
+	{
+		listed = 1ull << 6, absent = 1ull << 7,
+		requested = 1ull << 14, unchanged = 1ull << 15,
+		payload = 1ull << 22, activity = 1ull << 23,
+		digital = 1ull << 30, stick = 1ull << 31,
+		uninitialized = 1ull << 38, invalid = 1ull << 39,
+		fake = 1ull << 46, unreported = 1ull << 47,
+		disconnected = 1ull << 54, intercepted = 1ull << 55,
+		ignored = 1ull << 62, disallowed = 1ull << 63
+	};
+	inline constexpr bool watch_guest(unsigned game, unsigned port)
+	{
+		return game == 4 && port == 0;
+	}
+	inline void observe(guest event)
+	{
+		const auto bit = static_cast<std::uint64_t>(event);
+		if (!(observed.load(std::memory_order_relaxed) & bit)) observed.fetch_or(bit, std::memory_order_relaxed);
+	}
+	inline void request(bool initialized, bool valid)
+	{
+		observe(guest::requested);
+		if (!initialized) observe(guest::uninitialized);
+		else if (!valid) observe(guest::invalid);
+	}
+	inline void packet(bool digital, unsigned lx, unsigned ly, unsigned rx, unsigned ry)
+	{
+		// Approximate the XInput movement threshold on the 0..255 PS3 scale.
+		const auto moved = [](unsigned v) { return v < 92 || v > 163; };
+		const bool stick = moved(lx) || moved(ly) || moved(rx) || moved(ry);
+		observe(guest::payload);
+		if (digital || stick) observe(guest::activity);
+		if (digital) observe(guest::digital);
+		if (stick) observe(guest::stick);
+	}
+
 	inline std::array<std::uint32_t, 2> snapshot(bool reset)
 	{
 		const auto value = reset ? observed.exchange(0, std::memory_order_relaxed) : observed.load(std::memory_order_relaxed);

@@ -3167,7 +3167,7 @@ namespace uwp_frontend
 				local_choice("Xbox output", uwp_output::prefer_1080p, "output_1080p", "720p", "1080p",
 					"Restart Nexia to apply. 720p reduces frame transfers. Internal resolution is unchanged."),
 				local_choice("MK9 picture", uwp_output::original_720p, "original_720p", "Clarity", "Original",
-					"Clarity adds mild contrast to soft edges on direct 720p frames in Mortal Kombat (2011). Original keeps the unfiltered image."),
+					"Clarity sharpens soft edges on direct 720p frames in Mortal Kombat (2011) while leaving tiny variations alone. Original keeps the unfiltered image."),
 				{"Resolution scale", &g_cfg.video.resolution_scale_percent, {"50", "75", "100", "150", "200", "300"}, "Internal rendering resolution in percent of 720p."},
 				{"Frame limit", &g_cfg.video.frame_limit, {}, "Auto follows the game's refresh rate."},
 				{"VSync", &g_cfg.video.vsync, {}, {}},

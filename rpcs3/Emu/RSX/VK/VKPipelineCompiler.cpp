@@ -606,7 +606,10 @@ namespace vk
 #ifdef RPCS3_UWP
 			auto& draws = uwp_work::shared_draws<pipe_compiler_job>;
 			const unsigned lane = m_load.lane.load(std::memory_order_acquire);
-			if (lane < uwp_work::private_lane && draws.eligible(lane, draws.pending(), true))
+			const auto pending = draws.pending();
+			const bool mk9 = pending && uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed));
+			if (lane < uwp_work::private_lane && (draws.eligible(lane, pending, true) ||
+				(mk9 && draws.fight_backlog(lane, pending))))
 			{
 				if (thread_ctrl::state() == thread_state::aborting) return;
 				if (const auto delay = lane >= 2 ? draw_assist_delay(lane, relief, initial_frame) : 0u)
@@ -618,8 +621,9 @@ namespace vk
 				}
 				// A low-priority claim under pressure counts for alternation.
 				// A lost claim must leave both alternation and cooldown intact.
-				const bool mk9 = uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed));
-				const bool candidate = !lane || (mk9 && lane <= 2);
+				// The seventh worker uses the pressure and heartbeat checks
+				// for admission only. Its compile stays at background priority.
+				const bool candidate = !lane || (mk9 && lane <= uwp_work::cold_lane);
 				if (candidate)
 				{
 					priority.pressure = guest_draw_pressure();

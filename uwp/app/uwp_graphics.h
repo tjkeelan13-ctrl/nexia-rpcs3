@@ -270,6 +270,18 @@ namespace uwp_graphics
 		std::array<word, 4> sky_detail{};
 		std::array<word, 4> cube_paths{}; // temporary views, dimension conflicts, interpreter references, skipped clauses
 
+		// The final 1280x720 scanout can follow smaller render passes.
+		// Count widescreen draws separately from square maps and tiny
+		// thumbnails. This describes the workload, not texture quality.
+		word smaller_draws{}, full_draws{};
+		void observe_view(word width, word height, word count)
+		{
+			if (width < 640 || height < 360 || width > 4096 || height > 4096 ||
+				width * 2 < height * 3 || width > height * 2) return;
+			auto& draws_at_size = width < 1280 || height < 720 ? smaller_draws : full_draws;
+			draws_at_size += (std::min)(count, UINT32_MAX - draws_at_size);
+		}
+
 		void finish_query(us elapsed, us fence, us publication, word guest_draws, bool split,
 			std::array<word, 2> tail = {})
 		{
@@ -430,7 +442,7 @@ namespace uwp_graphics
 		us previous_submit{}, previous_idle{};
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
 		word costly_frames{}, dense_pressure{}, geometry_pressure{};
-		bool query_pressure{}, previous_prefix{}, infamous{};
+		bool query_pressure{}, previous_prefix{}, infamous{}, mk9{};
 		word lead_frames{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
 		// with otherwise fast frames. Only arm on a late, busy stream. A

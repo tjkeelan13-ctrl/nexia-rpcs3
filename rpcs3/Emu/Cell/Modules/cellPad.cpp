@@ -10,6 +10,22 @@
 #include "cellPad.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_impact.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_pad_activity.h"
+
+static bool watch_pad_read(u32 port)
+{
+	return uwp_pad_activity::watch_guest(uwp_diagnostics::game_code.load(std::memory_order_relaxed), port);
+}
+
+static void observe_pad_packet(const CellPadData& data)
+{
+	// Inspect only the host state copied to the guest. Never read back
+	// a guest buffer, which can contain stale input after an empty reply.
+	uwp_pad_activity::packet(data.button[CELL_PAD_BTN_OFFSET_DIGITAL1] != 0 || data.button[CELL_PAD_BTN_OFFSET_DIGITAL2] != 0,
+		data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X], data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y],
+		data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X], data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y]);
+}
 #endif
 
 error_code sys_config_start(ppu_thread& ppu);
@@ -344,6 +360,13 @@ void pad_get_data(u32 port_no, CellPadData* data, bool get_periph_data = false)
 
 	if (rinfo.system_info & CELL_PAD_INFO_INTERCEPTED)
 	{
+#ifdef RPCS3_UWP
+		if (watch_pad_read(port_no))
+		{
+			uwp_pad_activity::observe(uwp_pad_activity::guest::intercepted);
+			uwp_pad_activity::observe(uwp_pad_activity::guest::unchanged);
+		}
+#endif
 		data->len = CELL_PAD_LEN_NO_CHANGE;
 		return;
 	}
@@ -352,9 +375,18 @@ void pad_get_data(u32 port_no, CellPadData* data, bool get_periph_data = false)
 	bool btnChanged = false;
 
 	CellPadData& output = pad->data;
+#ifdef RPCS3_UWP
+	const bool watch = watch_pad_read(port_no);
+	bool cleared = false;
+#endif
 
 	if (rinfo.ignore_input || !is_input_allowed())
 	{
+#ifdef RPCS3_UWP
+		cleared = true;
+		if (watch) uwp_pad_activity::observe(rinfo.ignore_input ?
+			uwp_pad_activity::guest::ignored : uwp_pad_activity::guest::disallowed);
+#endif
 		// Needed for Hotline Miami and Ninja Gaiden Sigma after dialogs were closed and buttons are still pressed.
 		// Gran Turismo 6 would keep registering the Start button during OSK Dialogs if this wasn't cleared and if we'd return with len as CELL_PAD_LEN_NO_CHANGE.
 		pad->clear_buffer();
@@ -366,6 +398,9 @@ void pad_get_data(u32 port_no, CellPadData* data, bool get_periph_data = false)
 		else
 			data->len = (setting & CELL_PAD_SETTING_PRESS_ON) ? CELL_PAD_LEN_CHANGE_PRESS_ON : CELL_PAD_LEN_CHANGE_DEFAULT;
 		std::memcpy(data->button, pad->ldd_data.button, data->len * sizeof(u16));
+#ifdef RPCS3_UWP
+		if (watch) uwp_pad_activity::observe(uwp_pad_activity::guest::payload);
+#endif
 		return;
 	}
 	else
@@ -576,7 +611,17 @@ void pad_get_data(u32 port_no, CellPadData* data, bool get_periph_data = false)
 			constexpr u32 copy_size = (static_cast<u32>(CELL_PAD_LEN_CHANGE_SENSOR_ON) - static_cast<u32>(CELL_PAD_BTN_OFFSET_SENSOR_X)) * sizeof(u16);
 			std::memcpy(&data->button[CELL_PAD_BTN_OFFSET_SENSOR_X], &output.button[CELL_PAD_BTN_OFFSET_SENSOR_X], copy_size);
 		}
+#ifdef RPCS3_UWP
+		if (watch)
+		{
+			if (cleared) uwp_pad_activity::observe(uwp_pad_activity::guest::payload);
+			else observe_pad_packet(output);
+		}
+#endif
 	}
+#ifdef RPCS3_UWP
+	else if (watch) uwp_pad_activity::observe(uwp_pad_activity::guest::unchanged);
+#endif
 
 	if (!get_periph_data || data->len <= CELL_PAD_LEN_CHANGE_SENSOR_ON)
 	{
@@ -683,6 +728,10 @@ error_code cellPadGetData(u32 port_no, vm::ptr<CellPadData> data)
 
 	auto& config = g_fxo->get<pad_info>();
 
+#ifdef RPCS3_UWP
+	const bool watch = watch_pad_read(port_no);
+	if (watch) uwp_pad_activity::request(!!config.max_connect, !!data && port_no < config.get_max_connect());
+#endif
 	if (!config.max_connect)
 		return CELL_PAD_ERROR_UNINITIALIZED;
 
@@ -697,7 +746,13 @@ error_code cellPadGetData(u32 port_no, vm::ptr<CellPadData> data)
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
+	{
+#ifdef RPCS3_UWP
+		if (watch) uwp_pad_activity::observe(pad->is_fake_pad ? uwp_pad_activity::guest::fake :
+			!config.is_reportedly_connected(port_no) ? uwp_pad_activity::guest::unreported : uwp_pad_activity::guest::disconnected);
+#endif
 		return not_an_error(CELL_PAD_ERROR_NO_DEVICE);
+	}
 
 	pad_get_data(port_no, data.get_ptr());
 
@@ -755,6 +810,10 @@ error_code cellPadPeriphGetInfo(vm::ptr<CellPadPeriphInfo> info)
 		now_connect++;
 	}
 
+#ifdef RPCS3_UWP
+	if (watch_pad_read(0)) uwp_pad_activity::observe(config.is_reportedly_connected(0) ?
+		uwp_pad_activity::guest::listed : uwp_pad_activity::guest::absent);
+#endif
 	info->now_connect = now_connect;
 
 	return CELL_OK;
@@ -768,6 +827,10 @@ error_code cellPadPeriphGetData(u32 port_no, vm::ptr<CellPadPeriphData> data)
 
 	auto& config = g_fxo->get<pad_info>();
 
+#ifdef RPCS3_UWP
+	const bool watch = watch_pad_read(port_no);
+	if (watch) uwp_pad_activity::request(!!config.max_connect, !!data && port_no < config.get_max_connect());
+#endif
 	if (!config.max_connect)
 		return CELL_PAD_ERROR_UNINITIALIZED;
 
@@ -783,7 +846,13 @@ error_code cellPadPeriphGetData(u32 port_no, vm::ptr<CellPadPeriphData> data)
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
+	{
+#ifdef RPCS3_UWP
+		if (watch) uwp_pad_activity::observe(pad->is_fake_pad ? uwp_pad_activity::guest::fake :
+			!config.is_reportedly_connected(port_no) ? uwp_pad_activity::guest::unreported : uwp_pad_activity::guest::disconnected);
+#endif
 		return not_an_error(CELL_PAD_ERROR_NO_DEVICE);
+	}
 
 	pad_get_data(port_no, &data->cellpad_data, true);
 
@@ -936,6 +1005,10 @@ error_code cellPadGetInfo(vm::ptr<CellPadInfo> info)
 		now_connect++;
 	}
 
+#ifdef RPCS3_UWP
+	if (watch_pad_read(0)) uwp_pad_activity::observe(config.is_reportedly_connected(0) ?
+		uwp_pad_activity::guest::listed : uwp_pad_activity::guest::absent);
+#endif
 	info->now_connect = now_connect;
 	return CELL_OK;
 }
@@ -985,6 +1058,10 @@ error_code cellPadGetInfo2(vm::ptr<CellPadInfo2> info)
 		now_connect++;
 	}
 
+#ifdef RPCS3_UWP
+	if (watch_pad_read(0)) uwp_pad_activity::observe(config.is_reportedly_connected(0) ?
+		uwp_pad_activity::guest::listed : uwp_pad_activity::guest::absent);
+#endif
 	info->now_connect = now_connect;
 	return CELL_OK;
 }

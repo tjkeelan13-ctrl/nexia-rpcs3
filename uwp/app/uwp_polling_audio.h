@@ -46,7 +46,7 @@ namespace uwp_polling_audio
 	{
 		word port{}, lease{}, run{}, holes{}, thin{}, recent_refills{}, recent_limits{}, tail_blocks{};
 		us next{}, credit{};
-		bool limited_last{};
+		bool limited_last{}, ring_return{};
 
 		bool protect(word active) const
 		{
@@ -127,22 +127,33 @@ namespace uwp_polling_audio
 			return proposed + (std::min)({tick - proposed, tick / 6, credit});
 		}
 
-		// One polling writer, no event listener. Let it use only time
-		// already gained by consuming its previous blocks early. Most
+		// One polling writer, no event listener. Use the time already
+		// gained by consuming its previous blocks early. Most
 		// gaps use one period. Two full periods require a measured lead
 		// from a sustained burst and four callbacks plus a block left.
 		// A thinner queue permits only a half-period recheck and only
 		// directly after acceleration. A recent long wake disables both.
 		us deadline(word active, us now, us tick, us queued, us hazard) const
 		{
-			if (!protect(active) || !recent_refills || !credit || next <= now ||
-				queued < 40'000 || queued >= 65'000) return 0;
+			if (!protect(active) || !recent_refills || !tick || queued < 40'000 || queued >= 65'000) return 0;
 			const bool thin_queue = queued < 47'000;
 			if (thin_queue && (hazard || !(recent_refills & 3u))) return 0;
 			const us floor = (std::max)((thin_queue ? 30'000 : 40'000) + tick, 26'000 + hazard);
 			if (queued <= floor) return 0;
 			const us limit = thin_queue ? tick / 2 : !hazard && queued >= 55'000 ? 2 * tick : tick;
-			const us left = (std::min)({next - now, credit, limit, queued - floor});
+			us available = next > now ? (std::min)(next - now, credit) : 0;
+			// An inFamous writer that returned after eight empty slots can
+			// miss the same index again just after its earned lead expires.
+			// For its first subsequent hole allow one block from the nominal
+			// due time, even if acceleration earned only a fraction of it.
+			// This never stacks with earned time or moves with each poll.
+			if (ring_return && !thin_queue && !hazard && next >= credit)
+			{
+				const us due = next - credit;
+				const us late = now > due ? now - due : 0;
+				if (late < tick) available = (std::max)(available, tick - late);
+			}
+			const us left = (std::min)({available, limit, queued - floor});
 			return left >= 500 ? now + left : 0;
 		}
 
@@ -200,6 +211,7 @@ namespace uwp_polling_audio
 				if (audible) extra[short_returns].fetch_add(1, std::memory_order_relaxed);
 			}
 			if (lease) --lease;
+			if (!lease || held || missing || !audible || !time.infamous) ring_return = false;
 			if (limited_last && missing)
 				uwp_protected_park::audio_detail.lead_gaps.fetch_add(1, std::memory_order_relaxed);
 			limited_last = time.lead_limited && !missing && audible;
@@ -236,6 +248,7 @@ namespace uwp_polling_audio
 			}
 			else if (audible)
 			{
+				if (time.infamous && holes == 8) ring_return = true;
 				if (held || holes == 8) lease = 188; // About one second of audio
 				if (tail_blocks) --tail_blocks;
 				holes = 0;

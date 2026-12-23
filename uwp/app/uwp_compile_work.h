@@ -321,7 +321,7 @@ namespace uwp_work
 	}
 
 	// The primary can borrow normal priority for the start of a scene or
-	// a persistent miss. During a fight the first two supporting workers
+	// a persistent miss. During a fight any of the six regular workers
 	// can share this slot for overdue visible work. Each worker still
 	// alternates and fast cache hits cannot retrigger a promotion.
 	struct draw_priority
@@ -350,7 +350,7 @@ namespace uwp_work
 			// Optional SPU optimization used to veto every promotion through
 			// a long burst. Only a repeatedly requested MK9 draw can borrow
 			// the slot then. Audio, memory and guest waits remain hard gates.
-			const bool fight = mk9 && advancing && lane <= 2 && depth && persistent && age >= 250'000;
+			const bool fight = mk9 && advancing && lane < cold_lane && depth && persistent && age >= 250'000;
 			const bool primary = !optimizing && !lane &&
 				(opening || (age >= 33'333 && ((depth >= 3 && recent >= 2) || persistent)));
 			normal = !pressure && !normal && cooled && (primary || fight);
@@ -444,6 +444,15 @@ namespace uwp_work
 				(automatic && short_burst(lane, waiting_count, running()));
 		}
 
+		// A fight can keep all six regular workers occupied for seconds
+		// without ever reaching the seventh worker's usual 16-job threshold.
+		// Its normal 100 ms idle poll is enough to notice this case.
+		bool fight_backlog(unsigned lane, unsigned waiting_count) const
+		{
+			return lane == cold_lane && waiting_count && waiting_count < minimum_queue(lane) &&
+				running() == cold_lane;
+		}
+
 		template<typename Time, typename... Args>
 		unsigned submit(unsigned lane, Time clock, demand misses, Args&&... args)
 		{
@@ -484,7 +493,7 @@ namespace uwp_work
 		{
 			std::lock_guard guard(lock);
 			const auto waiting_count = static_cast<unsigned>(waiting.size());
-			if ((flight && flight->count) || !eligible(lane, waiting_count, flight != nullptr)) return {};
+			if (flight && flight->count) return {};
 			auto best = waiting.begin();
 			bool deep = false;
 			unsigned active_hits = 0;
@@ -493,7 +502,26 @@ namespace uwp_work
 			// Give a moving scene seven of eight claims in deep bursts.
 			const bool scene = prioritize_scene && flight && lane < private_lane;
 			const unsigned fifo_period = scene && waiting_count >= 16 ? 8u : 4u;
-			if (++turn % fifo_period && waiting.size() > 1)
+			if (!eligible(lane, waiting_count, flight != nullptr))
+			{
+				// One background helper may take the oldest independent effect
+				// still missing on consecutive frames. Never displace a FIFO
+				// turn, consume speculative work or relax any pressure checks.
+				if (!scene || !mk9 || !priority || !priority->advancing || priority->pressure ||
+					priority->optimizing || !fight_backlog(lane, waiting_count)) return {};
+				const auto frame = scene_frame.load(std::memory_order_relaxed);
+				const auto now = timestamp(clock);
+				for (; best != waiting.end(); ++best)
+				{
+					if (now < best->queued || now - best->queued < 100'000) return {};
+					if (!best->misses->persistent(frame)) continue;
+					if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
+						if (best->job->uwp_inflight_shader()) continue;
+					break;
+				}
+				if (best == waiting.end()) return {};
+			}
+			else if (++turn % fifo_period && waiting.size() > 1)
 			{
 				// MK9 can still have seconds of work left below 16 jobs.
 				// Keep the midpoint turn for overdue visible draws as the

@@ -1668,6 +1668,11 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	auto& progress = m_uwp_graphics.current;
 	if (emitted.draws)
 	{
+		if (m_uwp_graphics.mk9)
+		{
+			const auto& guest_view = m_ctx->draw_state.viewport;
+			progress.observe_view(guest_view.clip_width, guest_view.clip_height, emitted.draws);
+		}
 		const unsigned primitive = static_cast<unsigned>(draw_call.primitive);
 		if (primitive && primitive <= progress.primitives.size()) ++progress.primitives[primitive - 1];
 		if (fan)

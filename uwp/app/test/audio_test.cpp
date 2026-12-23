@@ -61,6 +61,62 @@ int main()
 {
 	{
 		using namespace uwp_polling_audio;
+		constexpr us tick = 5333;
+		// A late writer reappears after one eight-slot ring. Four audible
+		// commits follow, with just 1 ms earned during refill. A 4 ms late
+		// write should be audible without a second trip around the ring.
+		const auto model = [&](bool infamous, unsigned holes)
+		{
+			stream s;
+			us now = 100'000;
+			const auto commit = [&](bool missing, bool early)
+			{
+				now += tick - (early ? 1000 : 0);
+				s.commit(1, missing, !missing, false, false, false, early, 55'000,
+					{now, tick, false, false, false, infamous});
+			};
+			commit(false, false);
+			for (unsigned i = 0; i < holes; ++i) commit(true, false);
+			for (unsigned i = 0; i < 4; ++i) commit(false, i == 2);
+			return s;
+		};
+		auto s = model(true, 8);
+		assert(s.ring_return && s.credit == 1000);
+		const us due = s.next - s.credit;
+		assert(!model(true, 7).ring_return && !model(true, 9).ring_return);
+		assert(model(false, 8).deadline(1, due, tick, 55'000, 0) == due + 1000);
+		const auto until = s.deadline(1, due, tick, 55'000, 0);
+		assert(until == due + tick);
+		assert(s.deadline(1, due + 4000, tick, 55'000, 0) == until);
+		assert(!s.deadline(1, until, tick, 55'000, 0));
+		assert(s.deadline(1, due, tick, 47'000, 0) == due + 1667);
+		assert(!s.deadline(1, due + 1500, tick, 46'999, 0));
+		assert(!s.deadline(1, due + 1500, tick, 55'000, 10'000));
+		assert(!s.deadline(1, due, tick, 65'000, 0) && !s.deadline(2, due, tick, 55'000, 0));
+		uwp_continuity::counters stats;
+		uwp_continuity::writer_guard w;
+		for (unsigned i = 4; i; --i) w.finish(due - i * tick, 1, 0, 1, stats);
+		auto backed_off = w;
+		backed_off.lanes[0].retry = until;
+		assert(!backed_off.check_single(due, 55'000, 1, 1, 0, false, false, stats, true, until, tick));
+		assert(!w.check_single(due, 55'000, 1, 1, 0, false, true, stats, true, until, tick));
+		assert(!w.check_single(due, 55'000, 1, 1, 1, false, false, stats, true, until, tick));
+		assert(!w.check_single(due, 55'000, 1, 1, 0, true, false, stats, true, until, tick));
+		assert(w.check_single(due, 55'000, 1, 1, 0, false, false, stats, true, until, tick));
+		assert(w.check_single(due + 3500, 55'000, 1, 1, 0, false, false, stats, true, until, tick));
+		assert(!w.check_single(due + 4000, 55'000, 1, 0, 0, false, false, stats, true, until, tick));
+		w.finish(due + 4000, 1, 0, 1, stats);
+		assert(stats.n[uwp_continuity::returned_sound] == 1);
+		for (unsigned i = 0; i < 4; ++i)
+		{
+			auto ended = s;
+			ended.commit(i == 3 ? 2 : 1, i == 0, i >= 2, false, i == 2, false, false, 55'000,
+				{due + 4000, tick, false, false, false, true});
+			assert(!ended.ring_return);
+		}
+	}
+	{
+		using namespace uwp_polling_audio;
 		constexpr us tick = 5333, fast = tick / 2, depth = 55'000, slip = 12'000;
 		const auto pair = [&](const stream& s)
 		{

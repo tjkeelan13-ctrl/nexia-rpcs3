@@ -599,8 +599,46 @@ static void test_numbered_rejoin()
 	assert(!uwp_pad_activity::selection(false));
 }
 
+static void test_p1_read_observations()
+{
+	using namespace uwp_pad_activity;
+	snapshot(true);
+	for (unsigned game = 0; game < 7; ++game)
+		for (unsigned port = 0; port <= 6; ++port)
+			assert(watch_guest(game, port) == (game == 4 && !port));
+
+	// Neutral and unchanged reports cannot indicate returned controls.
+	request(true, true);
+	observe(guest::unchanged);
+	packet(false, 127, 128, 92, 163);
+	assert(snapshot(true)[0] == 0x0040c000u);
+	packet(true, 127, 128, 127, 128);
+	assert(snapshot(true)[0] == 0x40c00000u);
+	packet(false, 127, 164, 128, 127);
+	assert(snapshot(true)[0] == 0x80c00000u);
+	request(false, false);
+	assert(snapshot(true)[1] == 0x40u);
+	request(true, false);
+	assert(snapshot(true)[1] == 0x80u);
+
+	for (unsigned port = 0; port < 7; ++port)
+		for (auto e : {attached, polled, active, passed, missing, failed, captured, held}) note(port, e);
+	const auto ports = snapshot(false);
+	assert(ports[0] == 0x3f3f3f3fu && ports[1] == 0x3f3f3f3fu);
+	for (auto why : {guest::listed, guest::absent, guest::unchanged, guest::fake, guest::unreported,
+		guest::disconnected, guest::intercepted, guest::ignored, guest::disallowed}) observe(why);
+	request(false, false);
+	request(true, false);
+	packet(true, 91, 128, 128, 127);
+	const auto combined = snapshot(false);
+	assert(combined[0] == UINT32_MAX && combined[1] == UINT32_MAX);
+	assert(snapshot(true) == combined);
+	assert(!snapshot(false)[0] && !snapshot(false)[1]);
+}
+
 int main()
 {
+	test_p1_read_observations();
 	test_lbp_prompts();
 	test_numbered_rejoin();
 	pad_checks::player_one();
