@@ -22,6 +22,7 @@
 #ifdef RPCS3_UWP
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/IdManager.h"
+#include "uwp/app/uwp_shell_recovery.h"
 #endif
 #include "Emu/Cell/timers.hpp"
 #include "Emu/Cell/lv2/sys_event.h"
@@ -1188,6 +1189,11 @@ namespace rsx
 		{
 			Emu.Resume();
 		}
+#ifdef RPCS3_UWP
+		// Only a replacement requested by the tracked VK loss can
+		// publish readiness. The shell must still observe fresh frames.
+		if (device_lost) uwp_shell_recovery::backend.resumed();
+#endif
 	}
 
 	void thread::create_backend_resources()

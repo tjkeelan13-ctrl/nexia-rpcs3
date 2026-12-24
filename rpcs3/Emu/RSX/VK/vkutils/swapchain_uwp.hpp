@@ -53,9 +53,18 @@ namespace vk
 				{
 					++waits;
 					uwp_rsx::activity waiting(uwp_rsx::readback_waits);
+					// Preserve the failing fence operation before the handoff
+					// reports it through the shared rejection handler. Ordinary
+					// wait slices and not-ready polls are not driver failures.
 					uwp_diagnostics::at(uwp_diagnostics::lane::transfer, uwp_diagnostics::unit::swapchain, 59, __LINE__ + 1);
-					return uwp_vk::recheck_timeout(vkWaitForFences(dev, 1, &m_fences[job.image], VK_TRUE, 1'000'000'000ull),
-						VK_NOT_READY, VK_TIMEOUT, [&] { return vkGetFenceStatus(dev, m_fences[job.image]); });
+					const auto waited = vkWaitForFences(dev, 1, &m_fences[job.image], VK_TRUE, 1'000'000'000ull);
+					if (waited < 0) uwp_diagnostics::renderer_failure(static_cast<int>(waited), __LINE__ - 1, false);
+					return uwp_vk::recheck_timeout(waited, VK_NOT_READY, VK_TIMEOUT, [&]
+					{
+						const auto polled = vkGetFenceStatus(dev, m_fences[job.image]);
+						if (polled < 0) uwp_diagnostics::renderer_failure(static_cast<int>(polled), __LINE__ - 1, false);
+						return polled;
+					});
 				}, VK_TIMEOUT);
 			}, [&]
 			{
@@ -183,6 +192,7 @@ namespace vk
 			// Fence behind this frame's work (queue order: signals once the copy is done).
 			if (const auto result = vkResetFences(dev, 1, &m_fences[image]); result != VK_SUCCESS)
 			{
+				uwp_diagnostics::renderer_failure(static_cast<int>(result), __LINE__ - 2, false);
 				uwp_reject_submission(result);
 				return result;
 			}
@@ -194,7 +204,9 @@ namespace vk
 				submitted = dev.uwp_submits.issue([&]
 				{
 					uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::swapchain, 63, __LINE__ + 1);
-					return vkQueueSubmit(dev.get_graphics_queue(), 0, nullptr, m_fences[image]);
+					const auto status = vkQueueSubmit(dev.get_graphics_queue(), 0, nullptr, m_fences[image]);
+					if (status < 0) uwp_diagnostics::renderer_failure(static_cast<int>(status), __LINE__ - 1, false);
+					return status;
 				});
 				release_global_submit_lock();
 			}

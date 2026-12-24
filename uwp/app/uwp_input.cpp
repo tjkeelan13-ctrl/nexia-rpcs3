@@ -281,6 +281,7 @@ namespace
 					{
 						links.vacant[s] = true;
 						uwp_pad_activity::note_link(uwp_pad_activity::link::dropped);
+						uwp_lbp_rejoin::physical(s, false);
 					}
 					++packet[s];
 					gate.require_release(s);
@@ -328,6 +329,7 @@ namespace
 						// new slot needs a new manual selection.
 						if (!returning && (!by_slot || (replacement && !keys[i].empty())))
 							uwp_lbp_rejoin::changed(s);
+						uwp_lbp_rejoin::physical(s, true);
 					}
 					if (links.lbp && links.ids[s].empty() && !keys[i].empty())
 						uwp_profiles::ambiguous_device(keys[i]);
@@ -563,7 +565,11 @@ void uwp_input_session(bool playing, unsigned game)
 	{
 		const auto now = uwp_profiles::now_ms();
 		for (unsigned i = 1; i < pads.slots.size(); ++i)
-			if (pads.slots[i]) uwp_profiles::connected(i, false, now, false, pads.links.ids[i]);
+			if (pads.slots[i])
+			{
+				uwp_lbp_rejoin::physical(i, true);
+				uwp_profiles::connected(i, false, now, false, pads.links.ids[i]);
+			}
 	}
 }
 

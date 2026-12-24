@@ -409,6 +409,9 @@ namespace vk
 		if (stats.persistent)
 			rsx_log.notice("UWP: MK9 persistent pipeline claims %u, normal priority %u, longest queue wait %.1f ms",
 				stats.persistent, stats.persistent_promoted, stats.persistent_wait_us / 1000.);
+		if (stats.fight_peak)
+			rsx_log.notice("UWP: MK9 peak concurrent gameplay graphics jobs %u, second priority slot used %u times",
+				stats.fight_peak, stats.fight_extra);
 	}
 
 	// scoped_priority restores normal on destruction, so nesting it would
@@ -504,7 +507,8 @@ namespace vk
 		}
 		thread_ctrl::notify(workers[0]);
 		thread_ctrl::notify(workers[1]);
-		for (unsigned i = 2; i < uwp_work::draw_lanes; ++i)
+		const bool mk9 = uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed));
+		for (unsigned i = 2; i < uwp_work::gameplay_workers(mk9); ++i)
 			if (uwp_work::wake_helper(i, lane, depth, running, true)) thread_ctrl::notify(workers[i]);
 	}
 #endif
@@ -610,8 +614,7 @@ namespace vk
 			const auto game = pending ? uwp_diagnostics::game_code.load(std::memory_order_relaxed) : 0u;
 			const bool mk9 = uwp_impact::tracked(game);
 			const bool lbp3 = game == 3;
-			if (lane < uwp_work::private_lane && (draws.eligible(lane, pending, true) ||
-				(mk9 && draws.fight_backlog(lane, pending))))
+			if (lane < uwp_work::gameplay_workers(mk9) && draws.eligible(lane, pending, true))
 			{
 				if (thread_ctrl::state() == thread_state::aborting) return;
 				if (const auto delay = lane >= 2 ? draw_assist_delay(lane, relief, initial_frame) : 0u)
@@ -623,9 +626,7 @@ namespace vk
 				}
 				// A low-priority claim under pressure counts for alternation.
 				// A lost claim must leave both alternation and cooldown intact.
-				// The seventh worker uses the pressure and heartbeat checks
-				// for admission only. Its compile stays at background priority.
-				const bool candidate = !lane || (mk9 && lane <= uwp_work::cold_lane) || (lbp3 && lane < uwp_work::cold_lane);
+				const bool candidate = !lane || ((mk9 || lbp3) && lane < uwp_work::cold_lane);
 				if (candidate)
 				{
 					priority.pressure = guest_draw_pressure();

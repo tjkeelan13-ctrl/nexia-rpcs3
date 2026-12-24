@@ -883,6 +883,16 @@ static void test_fight_priority()
 	static_assert(!fight_advancing(true, 10, 11, 10));
 	static_assert(fight_advancing(true, 10, 11, 110));
 	static_assert(!fight_advancing(true, 10, 11, 111));
+	for (unsigned lane = 1; lane < draw_lanes; ++lane)
+	for (unsigned age : {99'999u, 100'000u})
+	for (bool pressure : {false, true})
+	{
+		draw_priority p{};
+		p.advancing = true;
+		p.pressure = pressure;
+		p.select(lane, 9, 0, age, 1'000'000, true, false, true);
+		assert(p.normal == (lane < cold_lane && age >= 100'000 && !pressure));
+	}
 	for (unsigned lane = 0; lane < draw_lanes; ++lane)
 	for (bool mk9 : {false, true})
 	for (bool advancing : {false, true})
@@ -943,79 +953,104 @@ static void test_fight_priority()
 static void test_fight_backlog()
 {
 	using namespace uwp_work;
-	struct stage
-	{
-		unsigned id;
-		bool uwp_inflight_shader() const { return id == 1; }
-	};
-	// Ten queued effects are below the usual seventh-worker threshold.
-	// Hold six claims open and model a stale pass, an occupied translation,
-	// a visible effect and seven draws with no second-frame demand.
-	for (unsigned title : {2u, 3u, 4u, 5u, 6u})
+	// Match the nine queued jobs in the crash window and cross both
+	// thresholds used by the two borrowed workers in other titles.
+	for (unsigned title : {0u, 2u, 3u, 4u, 5u, 6u})
+	for (unsigned depth : {1u, 9u, 16u, 32u, 71u})
 	{
 		const bool mk9 = uwp_impact::tracked(title);
-		draw_queue<stage> q;
+		assert(gameplay_workers(mk9) == (title >= 5 ? 6u : 8u));
+		draw_queue<unsigned> q;
 		std::array<std::optional<draw_flight>, cold_lane> busy;
 		scene_frame = 9;
 		for (unsigned i = 0; i < busy.size(); ++i)
 		{
-			q.submit(0, 100, std::make_shared<draw_demand>(), stage{10+i});
-			assert(q.take(i, 101, nullptr, &busy[i].emplace(), true, mk9)->id == 10+i);
+			q.submit(0, 100, std::make_shared<draw_demand>(), 10+i);
+			assert(*q.take(i, 101, nullptr, &busy[i].emplace(), true, mk9) == 10+i);
 		}
-		assert(!q.fight_backlog(cold_lane, 0));
-		std::array<demand, 10> passes;
-		for (unsigned i = 0; i < passes.size(); ++i)
+		std::array<demand, 71> passes;
+		for (unsigned i = 0; i < depth; ++i)
 		{
-			if (i == 1) scene_frame = 20;
 			passes[i] = std::make_shared<draw_demand>();
-			q.submit(0, 200, passes[i], stage{i});
+			q.submit(0, 200, passes[i], i);
 		}
 		++scene_frame;
-		passes[1]->observe(true);
-		passes[2]->observe(false);
-		assert(q.fight_backlog(cold_lane, 10) && !q.fight_backlog(7, 10));
-		draw_priority p;
-		draw_flight spare;
-		const auto take = [&](unsigned now)
+		for (unsigned i = 0; i < depth; ++i) passes[i]->observe(false);
+		std::array<unsigned, 71> seen{};
+		for (unsigned lane : {7u, cold_lane})
 		{
-			return q.take(cold_lane, now, &p, &spare, true, mk9);
-		};
-		assert(!take(100'200)); // frames stopped
-		p.advancing = true;
-		p.pressure = true;
-		assert(!take(100'200));
-		p.pressure = false;
-		p.optimizing = true;
-		assert(!take(100'200));
-		p.optimizing = false;
-		assert(!take(199) && !take(100'199));
-		assert(!q.take(7, 100'200, &p, &spare, true, mk9));
-		assert(!q.take(cold_lane, 100'200, &p, &spare, false, mk9));
-		assert(q.pending() == 10 && q.running() == 6);
-		auto job = take(100'200);
-		assert(bool(job) == mk9);
-		if (mk9)
-		{
-			assert(job->id == 2 && passes[2]->queue_us == 100'000 && !p.normal);
-			assert(q.running() == 7 && q.pending() == 9 && !take(1'000'000));
+			draw_priority p;
+			p.advancing = true;
+			draw_flight extra;
+			auto job = q.take(lane, 1'000'200, &p, &extra, true, mk9);
+			assert(bool(job) == (!mk9 && depth >= minimum_queue(lane)));
+			if (job) ++seen.at(*job);
+			assert(q.running() == (job ? 7u : 6u));
 		}
+		if (mk9) assert(q.pending() == depth);
 		busy[0].reset();
-		draw_flight other;
-		assert(!q.take(cold_lane, 1'000'000, &p, &other, true, mk9));
-		busy[1].reset();
-		assert(!q.fight_backlog(cold_lane, q.pending()));
-		std::array<unsigned, 10> seen{};
-		if (job) ++seen.at(job->id);
-		while (auto rest = q.take(0, 1'000'000)) ++seen.at(rest->id);
-		for (auto n : seen) assert(n == 1);
+		while (q.pending())
+		{
+			draw_flight flight;
+			auto rest = q.take(0, 1'000'200, nullptr, &flight, true, mk9);
+			assert(rest && !seen.at(*rest)++);
+		}
+		for (unsigned i = 0; i < depth; ++i) assert(seen[i] == 1);
+		for (auto& job : busy) job.reset();
+		assert(!q.running() && q.clear().fight_peak == (mk9 ? 6u : 0u));
 	}
 }
 
-static void test_fight_concurrency()
+static void test_fight_boost_limits()
 {
 	using namespace uwp_work;
-	// Six workers compete for each wave. Keep the winning flight alive
-	// until every other worker has claimed its own job at low priority.
+	struct stage
+	{
+		bool busy;
+		bool uwp_inflight_shader() const { return busy; }
+		void uwp_claim_shader(unsigned) { busy = true; }
+	};
+	for (bool advancing : {false, true})
+	for (bool optimizing : {false, true})
+	for (bool pressure : {false, true})
+	for (bool busy : {false, true})
+	for (bool persistent : {false, true})
+	for (unsigned age : {499'999u, 500'000u})
+	{
+		draw_queue<stage> q;
+		// A helper can claim the opening boost once. Keep it occupied
+		// throughout the second claim and simulate a busy shader pair.
+		scene_frame = 8;
+		q.submit(0, 100, std::make_shared<draw_demand>(), stage{false});
+		draw_flight opener, other;
+		draw_priority first, next;
+		first.advancing = true;
+		assert(q.take(1, 101, &first, &opener, true, true) && first.normal);
+		std::array<demand, 3> jobs;
+		for (auto& pass : jobs)
+		{
+			pass = std::make_shared<draw_demand>();
+			q.submit(0, 102, pass, stage{busy});
+		}
+		++scene_frame;
+		if (persistent) for (auto& pass : jobs) pass->observe(false);
+		next.advancing = advancing;
+		next.optimizing = optimizing;
+		next.pressure = pressure;
+		assert(q.take(2, 102 + age, &next, &other, true, true));
+		const bool second = advancing && !optimizing && !pressure && !busy && persistent && age >= 500'000;
+		assert(next.normal == second);
+		const auto stats = q.clear();
+		assert(stats.openings == 1 && stats.fight_extra == unsigned(second));
+	}
+}
+
+static void test_fight_concurrency(bool optimizing)
+{
+	using namespace uwp_work;
+	// Hold each wave open until every worker has a job. A second
+	// concurrent boost is allowed only without optimizer pressure.
+	const unsigned limit = optimizing ? 1u : 2u;
 	constexpr unsigned waves = 64, lanes = cold_lane;
 	constexpr unsigned count = waves * lanes;
 	draw_queue<unsigned> q;
@@ -1039,7 +1074,7 @@ static void test_fight_concurrency()
 		{
 			draw_priority p;
 			p.advancing = true;
-			p.optimizing = true;
+			p.optimizing = optimizing;
 			for (unsigned wave = 0; wave < waves; ++wave)
 			{
 				sync.arrive_and_wait();
@@ -1049,11 +1084,11 @@ static void test_fight_concurrency()
 				assert(job && !seen.at(*job).fetch_add(1));
 				if (p.normal)
 				{
-					assert(!boosts[wave].fetch_add(1));
+					assert(boosts[wave].fetch_add(1) < limit);
 					p.finished(now);
 				}
 				sync.arrive_and_wait();
-				assert(boosts[wave] == 1);
+				assert(boosts[wave] == limit);
 			}
 		});
 	}
@@ -1061,10 +1096,11 @@ static void test_fight_concurrency()
 	for (const auto& found : seen) assert(found == 1);
 	assert(!q.pending() && !q.running());
 	const auto stats = q.clear();
-	assert(stats.claimed == count && stats.persistent == count && stats.promoted == waves);
-	assert(stats.persistent_promoted == waves && stats.persistent_wait_us == waves * 1'000'000u - 100);
+	assert(stats.claimed == count && stats.persistent == count && stats.promoted == waves * limit);
+	assert(stats.fight_peak == lanes && stats.fight_extra == waves * (limit - 1));
+	assert(stats.persistent_promoted == waves * limit && stats.persistent_wait_us == waves * 1'000'000u - 100);
 	const auto window = mk9_claims.snapshot(true);
-	assert(window[0] == (count | (waves << 16)) && window[1] == stats.persistent_wait_us);
+	assert(window[0] == (count | (waves * limit << 16)) && window[1] == stats.persistent_wait_us);
 }
 
 static void test_claim_timing()
@@ -1158,7 +1194,7 @@ static void test_fight_queue()
 	// A stale job, a once-per-frame pass and ten heavily repeated passes.
 	// Both helpers and primary workers should honor the same deadlines.
 	for (auto game : {0u, 2u, 4u, 5u, 6u})
-	for (auto age : {499'999u, 500'000u, 12'000'000u})
+	for (auto age : {249'999u, 250'000u, 499'999u, 500'000u, 12'000'000u})
 	{
 		draw_queue<unsigned> q;
 		std::array<demand, 12> jobs;
@@ -1181,7 +1217,7 @@ static void test_fight_queue()
 			done[*job] = true;
 			assert(jobs[*job]->claimed == 200 + age && jobs[*job]->queue_us == age + 1 - *job);
 			if (turn == 1) assert(*job > 1);
-			if (turn == 2) assert((*job == 1) == (game >= 5 && age >= 500'000));
+			if (turn == 2) assert((*job == 1) == (game >= 5 && age >= 250'000));
 			if (turn == 4) assert(*job == 0);
 		}
 		assert(!q.pending() && !q.running() && q.clear().claimed == jobs.size());
@@ -1204,7 +1240,9 @@ int main()
 	test_lbp3_priority();
 	test_fight_priority();
 	test_fight_backlog();
-	test_fight_concurrency();
+	test_fight_boost_limits();
+	test_fight_concurrency(true);
+	test_fight_concurrency(false);
 	test_claim_timing();
 	test_pressure_release();
 	test_fight_queue();

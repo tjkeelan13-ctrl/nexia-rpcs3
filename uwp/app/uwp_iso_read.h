@@ -2,12 +2,53 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <new>
 
 namespace uwp_iso
 {
+	// Restrict large speculative transfers to the calling guest read.
+	struct stream_scope
+	{
+		static inline thread_local bool enabled{};
+		bool previous;
+		explicit stream_scope(bool allow) : previous(enabled) { enabled = allow; }
+		~stream_scope() { enabled = previous; }
+		stream_scope(const stream_scope&) = delete;
+		stream_scope& operator=(const stream_scope&) = delete;
+	};
+
+	struct stream_stats
+	{
+		using wide = std::uint64_t;
+		using word = std::uint32_t;
+		std::atomic<wide> requests{}, hits{}, batches{}, usec{};
+		void record_read(wide elapsed, bool batched)
+		{
+			usec.fetch_add(elapsed, std::memory_order_relaxed);
+			if (batched) batches.fetch_add(1, std::memory_order_relaxed);
+		}
+		std::array<word, 2> snapshot(bool consume)
+		{
+			const auto take = [consume](std::atomic<wide>& v)
+			{
+				return consume ? v.exchange(0, std::memory_order_relaxed) : v.load(std::memory_order_relaxed);
+			};
+			const auto pack = [](word marker, wide a, wide b) -> word
+			{
+				return a || b ? marker | word((std::min)(a, wide{16383})) |
+					(word((std::min)(b, wide{16383})) << 14) : 0;
+			};
+			return {pack(0xd0000000u, take(requests), take(hits)),
+				pack(0xe0000000u, take(batches), take(usec) / 10000)};
+		}
+	};
+	inline stream_stats stats;
+
 	// Owned by a single read-only image handle that excludes writers.
 	// Directory parsing and game streaming both issue reads by byte offset.
 	class read_ahead
@@ -19,6 +60,41 @@ namespace uwp_iso
 		const offset_t length;
 		offset_t first{}, next{};
 		unsigned valid{}, stride{};
+		static constexpr unsigned stream_limit = 512 * 1024;
+		std::unique_ptr<unsigned char[]> stream;
+		offset_t start{}, expected{};
+		unsigned available{}, step{};
+
+		template <class Read>
+		bool serve_stream(offset_t offset, void* out, unsigned count, Read& read)
+		{
+			const bool consecutive = expected == offset && count == step;
+			expected = offset + count;
+			step = count;
+			if (count <= available && offset >= start && offset - start <= available - count)
+			{
+				std::memcpy(out, stream.get() + (offset - start), count);
+				stats.hits.fetch_add(1, std::memory_order_relaxed);
+				return true;
+			}
+			if (!consecutive) return false;
+			const bool consumed = available && offset >= start && offset - start == available;
+			const unsigned target = (std::min)(stream_limit, count * (consumed ? 4u : 2u));
+			const unsigned amount = static_cast<unsigned>((std::min)(length - offset, offset_t{target}));
+			if (amount <= count) return false;
+			if (!stream) stream.reset(new (std::nothrow) unsigned char[stream_limit]);
+			if (!stream) return false;
+			available = 0;
+			if (!read(stream.get(), amount))
+			{
+				expected = 0;
+				return false;
+			}
+			start = offset;
+			available = amount;
+			std::memcpy(out, stream.get(), count);
+			return true;
+		}
 
 	public:
 		explicit read_ahead(offset_t size) : length(size) {}
@@ -28,10 +104,17 @@ namespace uwp_iso
 		template <class Read>
 		bool serve(offset_t offset, void* out, unsigned count, Read read)
 		{
-			if (!count || count > capacity / 4 || offset >= length || count > length - offset)
+			if (!count || offset >= length || count > length - offset)
 				return false;
+			const bool large = count > capacity / 4;
+			if (large)
+			{
+				if (!stream_scope::enabled || count > stream_limit / 2) return false;
+				stats.requests.fetch_add(1, std::memory_order_relaxed);
+			}
 			std::unique_lock lock(mutex, std::try_to_lock);
 			if (!lock) return false;
+			if (large) return serve_stream(offset, out, count, read);
 
 			const bool adjacent = next && offset == next;
 			next = offset + count;

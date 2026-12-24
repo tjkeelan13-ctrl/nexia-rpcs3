@@ -25,6 +25,25 @@ namespace uwp_pad_activity
 		const auto flags = consume ? link_events.exchange(0, std::memory_order_relaxed) : link_events.load(std::memory_order_relaxed);
 		return flags ? 0xb7000000u | flags : 0u;
 	}
+	// Separate physical, guest and visible-menu checkpoints. Never include
+	// controller IDs, selected row numbers, labels or screenshot data.
+	enum class stage : unsigned
+	{
+		direct_slot, configured, conflict, physical_on, physical_off, guest_on, guest_off,
+		stale, scanning, incomplete, label, changed_device, wrong_heading, wrong_row,
+		unsettled, no_owner, rearmed, delivered, scrolling, missing_intermediate
+	};
+	inline std::atomic<std::uint32_t> stages{};
+	inline void checkpoint(stage where)
+	{
+		const auto bit = 1u << static_cast<unsigned>(where);
+		if (!(stages.load(std::memory_order_relaxed) & bit)) stages.fetch_or(bit, std::memory_order_relaxed);
+	}
+	inline std::uint32_t rejoin(bool consume)
+	{
+		const auto bits = consume ? stages.exchange(0, std::memory_order_relaxed) : stages.load(std::memory_order_relaxed);
+		return bits ? 0xbc000000u | bits : 0u;
+	}
 	// LBP picker outcomes only. Each counter occupies a saturating nibble
 	// and each flag describes an event somewhere in this report window.
 	enum class picker : unsigned { numbered, manual, matched, fallback };

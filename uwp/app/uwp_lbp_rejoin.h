@@ -16,16 +16,19 @@ namespace uwp_lbp_rejoin
 	using ms = std::uint64_t;
 	using event = uwp_pad_activity::link;
 	using uwp_pad_activity::note_link;
+	using uwp_pad_activity::stage;
+	using uwp_pad_activity::checkpoint;
 	enum class key : unsigned { none, release, up, down, cross };
 
 	// LBP draws the list itself. A route is a series of recognized rows,
 	// never a timestamped recording of the player's input. Only advance
-	// one step from a known row. Never confirm an unrecognized selection.
+	// one row at a time. Never confirm an unrecognized selection.
 	struct route
 	{
 		signature title{};
 		std::array<signature, 17> rows{};
 		std::array<key, 17> direction{};
+		std::array<bool, 17> skipped{};
 		unsigned count{}, actor = ports;
 
 		unsigned find(const signature& name) const
@@ -34,13 +37,17 @@ namespace uwp_lbp_rejoin
 				if (matches(name, rows[i])) return i;
 			return count;
 		}
-		void visit(const menu& view, key move)
+		void visit(const menu& view, key move, bool gap)
 		{
 			const auto prior = find(view.name);
 			if (prior < count) { count = prior + 1; return; }
 			if (move == key::none || count == rows.size()) count = 0;
 			if (!count) title = view.heading;
-			else direction[count - 1] = move;
+			else
+			{
+				direction[count - 1] = move;
+				skipped[count - 1] = gap;
+			}
 			rows[count++] = view.name;
 		}
 	};
@@ -56,7 +63,9 @@ namespace uwp_lbp_rejoin
 		unsigned stable{}, absent{}, owner{}, steps{};
 		key moving{}, next{};
 		bool automatic{}, sent{}, manual{}, stopped{}, awaiting_scroll{};
-		ms since{}, frame_at{}, issued{}, motion_at{};
+		bool gap{}, bridge{};
+		unsigned extra{};
+		ms since{}, frame_at{}, issued{}, motion_at{}, heading_at{};
 		unsigned actor = ports;
 		void stop(bool timeout = false)
 		{
@@ -107,6 +116,7 @@ namespace uwp_lbp_rejoin
 			else
 			{
 				g.returning = g.left && g.learned.count;
+				if (g.returning) checkpoint(stage::rearmed);
 				if (g.left) note_link(event::back);
 				g.left = false;
 			}
@@ -157,7 +167,18 @@ namespace uwp_lbp_rejoin
 			auto& d = screen;
 			if (!view.found)
 			{
-				if (!d.since) return false;
+				if (!d.since)
+				{
+					const auto owner = pending(0, true);
+					if (view.heading.ink && owner && owner == pending(0, false) &&
+						matches(view.heading, players[owner].learned.title))
+					{
+						if (!d.heading_at) d.heading_at = now;
+						return now <= d.heading_at + 250;
+					}
+					d.heading_at = 0;
+					return false;
+				}
 				d.stable = 0;
 				d.next = key::none;
 				++d.absent;
@@ -183,6 +204,7 @@ namespace uwp_lbp_rejoin
 			if ((d.manual || d.sent) && now > d.issued + 550) d.stop(true);
 			if (!view.ready)
 			{
+				checkpoint(stage::incomplete);
 				d.stable = 0;
 				d.next = key::none;
 				if (d.automatic && !d.issued && now > d.since + 300) d.stop(true);
@@ -192,8 +214,14 @@ namespace uwp_lbp_rejoin
 				++d.stable;
 			else
 			{
+				// While the stick is held, a row can be visible for just
+				// one frame. Remember the gap, never that unstable label.
+				if (!d.automatic && d.stable == 1 && d.trail.count && d.moving != key::none &&
+					matches(d.last.heading, d.trail.title) && !matches(d.last.name, d.trail.rows[d.trail.count - 1]))
+					d.gap = true;
 				d.stable = 1;
 				d.next = key::none;
+				d.bridge = false;
 				d.last = view;
 			}
 			if (d.stable < 2 || d.sent) return d.automatic;
@@ -206,6 +234,7 @@ namespace uwp_lbp_rejoin
 				d.stop();
 			}
 			note_link(event::stable);
+			checkpoint(stage::label);
 			if (d.trail.count && !matches(view.heading, d.trail.title))
 			{
 				d.stop();
@@ -213,14 +242,34 @@ namespace uwp_lbp_rejoin
 			}
 			if (!d.trail.count || !matches(view.name, d.trail.rows[d.trail.count - 1]))
 			{
-				d.trail.visit(view, now <= d.motion_at + 600 ? d.moving : key::none);
+				d.trail.visit(view, now <= d.motion_at + 600 ? d.moving : key::none, d.gap);
+				d.gap = false;
 				d.awaiting_scroll = false;
 			}
+			if (d.awaiting_scroll && d.stable >= 4 && now >= d.motion_at + 250)
+				d.awaiting_scroll = false; // Tried to scroll at the end of the list.
 			if (!d.automatic) return false;
 			const auto& saved = players[d.owner].learned;
 			const unsigned cursor = saved.find(view.name);
+			// Only walk past a new intermediate label when the original
+			// navigation skipped a row on this exact leg. The same heading,
+			// owner and an exact match for the destination are still required.
+			if (cursor == saved.count && d.issued && d.steps && d.steps < saved.count &&
+				saved.skipped[d.steps - 1] && matches(view.heading, saved.title) && d.owner == pending(0, false))
+			{
+				if (d.stable == 2)
+				{
+					if (d.extra >= 16) { d.stop(); return false; }
+					checkpoint(stage::missing_intermediate);
+					d.bridge = true;
+					d.next = saved.direction[d.steps - 1];
+				}
+				return true;
+			}
 			if (!matches(view.heading, saved.title) || cursor == saved.count || d.owner != pending(0, false))
 			{
+				checkpoint(!matches(view.heading, saved.title) ? stage::wrong_heading :
+					cursor == saved.count ? stage::wrong_row : stage::no_owner);
 				d.stop();
 				return false;
 			}
@@ -264,9 +313,14 @@ namespace uwp_lbp_rejoin
 				if (circle) { d.stop(); d.manual = false; return idle; }
 				if (up != down)
 				{
+					checkpoint(stage::scrolling);
 					d.moving = direction;
 					d.motion_at = now;
-					if (motion) d.awaiting_scroll = true;
+					if (motion)
+					{
+						if (d.awaiting_scroll) d.gap = true;
+						d.awaiting_scroll = true;
+					}
 				}
 				if (pressed && !other && !up && !down && !d.awaiting_scroll && d.stable >= 2 && d.trail.count &&
 					!d.sent && !d.manual && (d.owner = pending(p, false)))
@@ -277,6 +331,7 @@ namespace uwp_lbp_rejoin
 					d.issued = now;
 					note_link(event::selected);
 				}
+				else if (pressed) checkpoint(stage::unsettled);
 				return idle;
 			}
 			if (lifting || !d.automatic || d.stopped || p != d.actor || d.next == key::none ||
@@ -289,7 +344,8 @@ namespace uwp_lbp_rejoin
 			}
 			else
 			{
-				++d.steps;
+				if (d.bridge) ++d.extra;
+				else ++d.steps;
 				note_link(event::step);
 			}
 			release[p] = true;
@@ -310,6 +366,11 @@ namespace uwp_lbp_rejoin
 	inline std::unique_ptr<session> current;
 	inline std::atomic<bool> active{};
 	inline std::array<unsigned, ports> mapping{};
+	struct connection
+	{
+		bool known{}, attached{}, confirmed{};
+	};
+	inline std::array<connection, ports> physical_state{};
 	inline std::uint64_t generation{};
 
 	inline bool enabled() { return active.load(std::memory_order_acquire); }
@@ -317,9 +378,28 @@ namespace uwp_lbp_rejoin
 	{
 		std::lock_guard lock(mutex);
 		++generation;
-		mapping = controllers;
+		mapping = {};
+		physical_state = {};
 		current.reset();
-		if (lbp) current = std::make_unique<session>();
+		if (lbp)
+		{
+			current = std::make_unique<session>();
+			// on_run can precede the loaded XInput configuration. Reserve
+			// explicit assignments first, then fill unclaimed stock ports.
+			std::array<unsigned, ports + 1> uses{};
+			for (auto slot : controllers) if (slot >= 2 && slot <= ports) ++uses[slot];
+			for (unsigned p = 1; p < ports; ++p)
+			{
+				const unsigned slot = controllers[p];
+				if (slot >= 2 && slot <= ports)
+				{
+					if (uses[slot] == 1) mapping[p] = slot;
+				}
+				else if (slot != 1 && !uses[p + 1]) mapping[p] = p + 1;
+				checkpoint(!mapping[p] ? stage::conflict :
+					mapping[p] == slot ? stage::configured : stage::direct_slot);
+			}
+		}
 		active.store(lbp, std::memory_order_release);
 	}
 	inline void capture(bool open)
@@ -334,12 +414,44 @@ namespace uwp_lbp_rejoin
 		if (!current) return;
 		++generation;
 		for (unsigned p = 1; p < ports; ++p)
-			if (mapping[p] == physical + 1) current->forget(p);
+			if (mapping[p] == physical + 1)
+			{
+				if (current->players[p].learned.count) checkpoint(stage::changed_device);
+				physical_state[p] = {};
+				current->forget(p);
+			}
+	}
+	// A game may stop polling an absent PS3 pad entirely. Windows still
+	// delivers both edges. Never keep the emulated pad connected here.
+	inline void physical(unsigned slot, bool attached)
+	{
+		if (!slot || slot >= ports) return;
+		std::lock_guard lock(mutex);
+		if (!current) return;
+		for (unsigned p = 1; p < ports; ++p)
+		{
+			if (mapping[p] != slot + 1) continue;
+			auto& s = physical_state[p];
+			if (s.known && s.attached == attached) return;
+			++generation;
+			s = {true, attached, false};
+			checkpoint(attached ? stage::physical_on : stage::physical_off);
+			current->status(p, attached);
+			return;
+		}
 	}
 	inline void reported(unsigned port, bool connected)
 	{
 		std::lock_guard lock(mutex);
 		if (!current || !port || port >= ports || mapping[port] < 2 || mapping[port] > ports) return;
+		checkpoint(connected ? stage::guest_on : stage::guest_off);
+		auto& s = physical_state[port];
+		if (s.known && (!s.attached || (!connected && !s.confirmed)))
+		{
+			if (s.attached != connected) checkpoint(stage::stale);
+			return;
+		}
+		s.confirmed = connected;
 		if (current->players[port].online != connected) ++generation;
 		current->status(port, connected);
 	}
@@ -354,6 +466,7 @@ namespace uwp_lbp_rejoin
 		{
 			std::lock_guard lock(mutex);
 			if (!current || !current->wanted()) return false;
+			checkpoint(stage::scanning);
 			epoch = generation;
 		}
 		const auto view = uwp_lbp_rows::detect(width, height, bgra);

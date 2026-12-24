@@ -13,6 +13,7 @@
 #include "uwp_error_classes.h"
 #include "uwp_protected_park.h"
 #include "uwp_read_peak.h"
+#include "uwp_iso_read.h"
 #include "uwp_render_cost.h"
 #include "uwp_manual_save.h"
 #include "uwp_scanout.h"
@@ -39,12 +40,14 @@ namespace uwp_window_detail
 	inline void discard_pending()
 	{
 		uwp_work::publication.read(true);
+		uwp_iso::stats.snapshot(true);
 		uwp_work::mk9_claims.snapshot(true);
 		uwp_work::lbp3_claims.snapshot(true);
 		uwp_work::burst_snapshot(true);
 		uwp_pad_activity::links(true);
 		uwp_pad_activity::snapshot(true);
 		uwp_pad_activity::selection(true);
+		uwp_pad_activity::rejoin(true);
 		uwp_protected_park::stats.read(true);
 		uwp_protected_park::audio_detail.read(true);
 		uwp_protected_park::audio_detail.recovery14(true);
@@ -435,6 +438,7 @@ namespace uwp_window_detail
 			std::array<word, 2> io18{};
 			const auto io = uwp_read_peak::stats.read(consume, &delay, &io18);
 			const auto audio20 = uwp_protected_park::audio_detail.recovery20(consume);
+			const auto disc = uwp_iso::stats.snapshot(consume);
 			const auto materials = uwp_cube_cache::streaming.read(consume);
 			const auto pipeline = uwp_work::publication.read(consume);
 			const auto claims = uwp_work::mk9_claims.snapshot(consume);
@@ -443,6 +447,7 @@ namespace uwp_window_detail
 			const auto links = uwp_pad_activity::links(consume);
 			const auto pads = uwp_pad_activity::snapshot(consume);
 			const auto picker = uwp_pad_activity::selection(consume);
+			const auto rejoin = uwp_pad_activity::rejoin(consume);
 			const auto audio19 = uwp_protected_park::audio_detail.recovery19(consume);
 			const auto audio27 = uwp_protected_park::audio_detail.recovery27(consume);
 			const auto audio18 = uwp_protected_park::audio_detail.recovery18(consume);
@@ -564,6 +569,7 @@ namespace uwp_window_detail
 				// Retain it if populated, even if titles transition mid-window.
 				word info = audio19[1];
 				if (!info && title >= 1 && title <= 3) info = picker;
+				if (!info && title >= 1 && title <= 3) info = rejoin;
 				if (!info && mk9 && title == extended_game && (smaller_views || full_views))
 					info = 0xd0000000u | (std::min)(smaller_views, 16383u) | ((std::min)(full_views, 16383u) << 14);
 				word extras = audio19[0];
@@ -572,17 +578,20 @@ namespace uwp_window_detail
 				if (!extras && mk9 && title == extended_game) extras = bursts;
 				pack19(row, {extras, info, draw19[0], draw19[1],
 					path19[0], path19[1], path19[2], path19[3],
-					startup[0], startup[1], startup[2], startup[3], startup[4], startup[5]}, title == 3 && (lbp3[0] || comparisons));
+					startup[0], startup[1], startup[2], startup[3], startup[4], startup[5]},
+					(title == 3 && (lbp3[0] || comparisons)) || (mk9 && title == extended_game && (disc[0] || disc[1])));
 				const auto path20 = type == 2 ? trace.detail20() :
 					quartet{materials[0], materials[1], materials[2], materials[3]};
 				// Keep tile counters and mixer measurements intact. The
 				// high nibble marks the 10 ms peak wait quantization.
 				word jobs = audio20[0];
+				if (!jobs && mk9 && title == extended_game) jobs = disc[0];
 				if (!jobs && title == 3 && lbp3[0])
 					jobs = 0xb0000000u | (std::min)(255u, lbp3[0] & 65535u) |
 						((std::min)(255u, lbp3[0] >> 16) << 8) |
 						(static_cast<word>((std::min)(wide{4095}, (wide{lbp3[1]} + 9999) / 10000)) << 16);
 				word flashes = audio20[1];
+				if (!flashes && mk9 && title == extended_game) flashes = disc[1];
 				if (!flashes && title == 3 && comparisons)
 					flashes = 0xa0000000u | (std::min)(4095u, comparisons) |
 						((std::min)(255u, reversals) << 12) | ((std::min)(255u, skipped_reversals) << 20);

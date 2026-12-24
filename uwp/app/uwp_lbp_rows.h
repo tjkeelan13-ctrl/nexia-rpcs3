@@ -55,7 +55,7 @@ namespace uwp_lbp_rows
 	// identifies a user or port until compared with a manual selection.
 	inline menu detect(unsigned w, unsigned h, std::span<const std::uint8_t> bgra)
 	{
-		if (w < 640 || w > 4096 || h < 360 || h > 2304 || w * 9 != h * 16 || bgra.size() != w * h * 4)
+		if (w < 640 || w > 4096 || h < 360 || h > 2304 || w * 3 < h * 4 || w > h * 2 || bgra.size() != w * h * 4)
 			return {};
 
 		const auto pixel = [&](unsigned x, unsigned y)
@@ -65,45 +65,62 @@ namespace uwp_lbp_rows
 		const auto purple = [&](unsigned x, unsigned y)
 		{
 			const auto p = pixel(x, y);
-			return p[2] > p[1] + 14 && p[0] > p[1] + 36 && p[0] + 16 > p[2] && p[0] + p[2] > 210;
+			// The red and blue channels can arrive in either order.
+			return p[2] > p[1] + 12 && p[0] > p[1] + 12 &&
+				p[0] + p[2] > 210 && p[0] + p[2] > 2 * p[1] + 60;
 		};
 		const auto green = [&](unsigned x, unsigned y)
 		{
 			const auto p = pixel(x, y);
-			return p[1] > 132 && p[1] > p[2] + 18 && p[1] > p[0] + 30;
+			return p[1] > 120 && p[1] > p[2] + 12 && p[1] > p[0] + 12 &&
+				2 * p[1] > p[0] + p[2] + 60;
 		};
 
 		// Thin purple rule on both sides of the centre scroll arrow. Most
 		// gameplay frames exit after a single narrow vertical probe.
 		unsigned first = 0, last = 0;
-		for (unsigned y = 106; y <= 178; ++y)
+		for (unsigned y = 92; y <= 194; ++y)
 		{
-			if (!purple(250, y) || !purple(1030, y)) continue;
+			if (!purple(300, y) || !purple(980, y)) continue;
 			unsigned hits = 0;
 			for (unsigned x = 218; x <= 1062; x += 32)
 				hits += purple(x, y);
-			if (hits < 21 || purple(140, y) || purple(1140, y)) continue;
+			if (hits < 21 || purple(110, y) || purple(1170, y)) continue;
 			if (!first) first = y;
 			last = y;
 		}
 		if (!first || last - first > 13) return {};
 		const unsigned rule = (first + last) / 2;
+		// Scale the label search from the menu's own bounds. This
+		// also covers the safe-area inset and anamorphic scanouts.
+		const auto in_bar = [&](unsigned x)
+		{
+			for (unsigned y = first; y <= last; ++y)
+				if (purple(x, y)) return true;
+			return false;
+		};
+		unsigned bar_left = 110, bar_right = 1170;
+		while (bar_left < 300 && !(in_bar(bar_left) && in_bar(bar_left + 1) && in_bar(bar_left + 2))) ++bar_left;
+		while (bar_right > 980 && !(in_bar(bar_right) && in_bar(bar_right - 1) && in_bar(bar_right - 2))) --bar_right;
+		if (bar_right < bar_left + 770 || bar_right > bar_left + 1030 ||
+			bar_left + bar_right < 1220 || bar_left + bar_right > 1340) return {};
+		const unsigned label = bar_left + (bar_right - bar_left) * 28 / 100;
 
 		// A single broad lime band, with room for text and a player icon.
 		first = last = 0;
 		unsigned lines = 0;
-		for (unsigned y = rule + 4; y < 550; y += 3)
+		for (unsigned y = rule + 4; y < 602; y += 3)
 		{
-			if (!green(315, y) || !green(965, y)) continue;
+			if (!green(356, y) || !green(924, y)) continue;
 			unsigned hits = 0;
 			for (unsigned x = 295; x <= 985; x += 28)
 				hits += green(x, y);
-			if (hits < 16 || green(204, y) || green(1076, y)) continue;
+			if (hits < 16 || green(178, y) || green(1102, y)) continue;
 			++lines;
 			if (!first) first = y;
 			last = y;
 		}
-		if (!first || last - first < 30 || last - first > 90 || 4 * lines < last - first) return {};
+		const bool band = first && last - first >= 30 && last - first <= 99 && 4 * lines >= last - first;
 		const unsigned row = (first + last) / 2;
 
 		menu out{};
@@ -112,6 +129,18 @@ namespace uwp_lbp_rows
 			// Collapse only the white glyphs into vertical stroke samples.
 			// Exclude the icon on the left and highlights along the edges.
 			std::array<std::uint64_t, 736> mask{};
+			// Keep the stroke mask stable as the panel fades in.
+			// Use only the label region to estimate text brightness.
+			unsigned peak = 0;
+			for (unsigned y = y0 + 4; y + 4 < y1; y += 2)
+			for (unsigned x = title ? x0 : label + 8; x < x1; x += 2)
+			{
+				const auto p = pixel(x, y);
+				const unsigned rb = p[0] + p[2];
+				if (rb > peak && 3u * p[1] >= rb) peak = rb;
+			}
+			if (peak < 298) return false;
+			const unsigned threshold = (peak * 349 + 255) / 510;
 			unsigned left = x1, right = 0, top = y1, bottom = 0;
 			for (unsigned y = y0; y < y1; ++y)
 			{
@@ -120,7 +149,11 @@ namespace uwp_lbp_rows
 					// The optional scroll arrow can touch the middle of the heading.
 					if (title && y + 18 > rule && x >= 605 && x < 675) continue;
 					const auto p = pixel(x, y);
-					if (p[0] < 185 || p[1] < 185 || p[2] < 185) continue;
+					// White letters can be cool blue or antialiased
+					// over a translucent backdrop. Keep green out of the
+					// mask even when a bright scene shines through it.
+					if (3u * p[1] < peak || 5u * p[0] < peak || 5u * p[2] < peak ||
+						unsigned(p[0] + p[2]) < threshold || (p[0] + 22 < p[1] && p[2] + 22 < p[1])) continue;
 					mask[x - x0] |= std::uint64_t{1} << (y - y0);
 					if (x < left) left = x;
 					if (x > right) right = x;
@@ -132,11 +165,11 @@ namespace uwp_lbp_rows
 			// On some layouts a sliver of the white avatar border
 			// reaches into the label. Ignore only an over-height
 			// leading run separated from the text by a real gap.
-			if (!title && bottom - top + 1 > 32 && left <= 460)
+			if (!title && bottom - top + 1 > 32 && left <= label + 16)
 			{
 				unsigned edge = left;
 				bool border = false;
-				while (edge <= 464 && mask[edge - x0])
+				while (edge <= label + 22 && mask[edge - x0])
 				{
 					border |= std::popcount(mask[edge - x0]) > 32;
 					++edge;
@@ -157,7 +190,7 @@ namespace uwp_lbp_rows
 			{
 				if (width < 430 || width > 720 || left + right < 1240 || left + right > 1320) return false;
 			}
-			else if (left > 472 || width < 10 || width > 392) return false;
+			else if (left > label + 24 || width < 10 || width > 392) return false;
 
 			unsigned ink = 0, gaps = 0, blank = 0;
 			// Keep each name pixel. Only the wider heading uses a two-pixel
@@ -189,8 +222,11 @@ namespace uwp_lbp_rows
 		};
 
 		if (!read_text(out.heading, 272, 1008, rule - 49, rule - 10, true)) return {};
+		// During entry the heading can precede the animated highlight.
+		// It can identify a transition, never a selectable profile.
+		if (!band) return out;
 		out.found = true;
-		out.ready = read_text(out.name, 448, 924, row - 20, row + 21, false);
+		out.ready = read_text(out.name, label - 8, 924, row - 20, row + 21, false);
 		return out;
 	}
 }

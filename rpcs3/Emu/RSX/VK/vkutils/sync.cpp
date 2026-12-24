@@ -181,7 +181,10 @@ namespace vk
 	{
 #ifdef RPCS3_UWP
 		if (const auto status = vkResetFences(owner, 1, &handle); status != VK_SUCCESS)
+		{
+			uwp_diagnostics::renderer_failure(static_cast<int>(status), __LINE__ - 2, false);
 			uwp_reject_submission(status);
+		}
 #else
 		vkResetFences(owner, 1, &handle);
 #endif

@@ -102,6 +102,13 @@ namespace uwp_work
 	// Only enroll the full pool after automatic startup has finished.
 	inline constexpr unsigned cold_lane = 6;
 	inline constexpr unsigned private_lane = draw_lanes;
+	// Keep the two borrowed compilers out of MK9 gameplay. These
+	// workers can still service their own preload and manual mailboxes.
+	inline constexpr unsigned gameplay_workers(bool mk9)
+	{
+		return mk9 ? cold_lane : draw_lanes;
+	}
+
 	inline constexpr bool shared_pool(bool automatic, unsigned active, std::size_t pool)
 	{
 		return automatic && active == 2 && pool >= draw_lanes;
@@ -339,10 +346,8 @@ namespace uwp_work
 		return adaptive && frame > initial && now >= frame && now - frame < 100;
 	}
 
-	// The primary can borrow normal priority for the start of a scene or
-	// a persistent miss. During a fight any of the six regular workers
-	// can share this slot for overdue visible work. Each worker still
-	// alternates and fast cache hits cannot retrigger a promotion.
+	// A regular worker can win the opening draw ahead of the primary.
+	// Each worker still alternates and fast hits cannot retrigger a boost.
 	struct draw_priority
 	{
 		bool normal = false;
@@ -378,7 +383,8 @@ namespace uwp_work
 			// Optional SPU optimization used to veto every promotion through
 			// a long burst. Only a repeatedly requested MK9 draw can borrow
 			// the slot then. Audio, memory and guest waits remain hard gates.
-			const bool fight = mk9 && advancing && lane < cold_lane && depth && persistent && age >= 250'000;
+			const bool fight = mk9 && advancing && lane < cold_lane && depth &&
+				((opening && !optimizing) || (persistent && age >= (optimizing ? 250'000u : 100'000u)));
 			const bool material = lbp3 && assist_lbp3(lane, depth) &&
 				(opening || (persistent && age >= 100'000));
 			const bool primary = !optimizing && !lane &&
@@ -415,7 +421,7 @@ namespace uwp_work
 		unsigned turn{};
 		std::atomic<unsigned> queued[private_lane]{};
 		std::atomic<unsigned> depth{}, in_flight{};
-		std::atomic<bool> promotion{};
+		std::atomic<bool> promotion{}, fight_promotion{};
 		pipeline_activity* const activity = nullptr;
 
 	public:
@@ -426,7 +432,7 @@ namespace uwp_work
 		{
 			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{}, cold_claims{}, final_claims{}, early_helpers{}, scene_claims{}, openings{};
 			std::uint64_t longest_us{};
-			unsigned persistent{}, persistent_promoted{};
+			unsigned persistent{}, persistent_promoted{}, fight_extra{}, fight_peak{};
 			std::uint64_t persistent_wait_us{};
 		};
 
@@ -472,15 +478,6 @@ namespace uwp_work
 		{
 			return waiting_count >= minimum_queue(lane) ||
 				(automatic && short_burst(lane, waiting_count, running()));
-		}
-
-		// A fight can keep all six regular workers occupied for seconds
-		// without ever reaching the seventh worker's usual 16-job threshold.
-		// Its normal 100 ms idle poll is enough to notice this case.
-		bool fight_backlog(unsigned lane, unsigned waiting_count) const
-		{
-			return lane == cold_lane && waiting_count && waiting_count < minimum_queue(lane) &&
-				running() == cold_lane;
 		}
 
 		template<typename Time, typename... Args>
@@ -534,26 +531,9 @@ namespace uwp_work
 			const bool short_lbp3 = scene && lbp3 && priority && priority->assist_lbp3(lane, waiting_count);
 			const unsigned fifo_period = scene && waiting_count >= 16 ? 8u : 4u;
 			bool fight_deadline = false;
-			if (!eligible(lane, waiting_count, flight != nullptr))
-			{
-				// One background helper may take the oldest independent effect
-				// still missing on consecutive frames. Never displace a FIFO
-				// turn, consume speculative work or relax any pressure checks.
-				if (!scene || !mk9 || !priority || !priority->advancing || priority->pressure ||
-					priority->optimizing || !fight_backlog(lane, waiting_count)) return {};
-				const auto frame = scene_frame.load(std::memory_order_relaxed);
-				const auto now = timestamp(clock);
-				for (; best != waiting.end(); ++best)
-				{
-					if (now < best->queued || now - best->queued < 100'000) return {};
-					if (!best->misses->persistent(frame)) continue;
-					if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
-						if (best->job->uwp_inflight_shader()) continue;
-					break;
-				}
-				if (best == waiting.end()) return {};
-			}
-			else if (++turn % fifo_period && waiting.size() > 1)
+			if (scene && lane >= gameplay_workers(mk9)) return {};
+			if (!eligible(lane, waiting_count, flight != nullptr)) return {};
+			if (++turn % fifo_period && waiting.size() > 1)
 			{
 				// MK9 can still have seconds of work left below 16 jobs.
 				// Keep the midpoint turn for overdue visible draws as the
@@ -565,7 +545,8 @@ namespace uwp_work
 				fight_deadline = scene && mk9 && waiting_count >= 16 && turn % 4 == 2;
 				const bool overdue_turn = fight_deadline ||
 					((waiting_count >= 16 || mk9 || short_lbp3) && turn % fifo_period == fifo_period / 2);
-				const auto overdue_age = fight_deadline ? 1'000'000u : short_lbp3 ? 250'000u : 500'000u;
+				const bool shallow = short_lbp3 || (mk9 && waiting_count < 16);
+				const auto overdue_age = fight_deadline ? 1'000'000u : shallow ? 250'000u : 500'000u;
 				const auto scan_time = overdue_turn && scene ? timestamp(clock) : 0;
 				// Compare with weighted hits during the same bounded scan.
 				const auto frame = scene_frame.load(std::memory_order_relaxed);
@@ -672,6 +653,14 @@ namespace uwp_work
 				if (top.first > 2 && by_hits != best && best->misses->persistent(frame) && !by_hits->misses->persistent(frame))
 					scene_promotions.fetch_add(1, std::memory_order_relaxed);
 			}
+			// Check before registering the new pair so a draw cannot
+			// collide with itself on a single-item or FIFO turn.
+			bool independent = true;
+			if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
+			{
+				if (scene && mk9 && priority && promotion.load(std::memory_order_relaxed))
+					independent = !best->job->uwp_inflight_shader();
+			}
 			if constexpr (requires(const Job& job) { job.uwp_claim_shader(lane); })
 			{
 				if (lane < private_lane) best->job->uwp_claim_shader(lane);
@@ -707,14 +696,23 @@ namespace uwp_work
 					priority->select(lane, waiting_count, active_hits, age, now, visible, first, scene && mk9, scene && lbp3);
 					if (scene && (mk9 || lbp3) && priority->normal)
 					{
-						// An opening promotion on the primary shares this same
-						// lease. A competing worker still runs its job immediately.
-						if (promotion.exchange(true, std::memory_order_acq_rel)) priority->normal = false;
-						else flight->promotion = &promotion;
+						// A slow driver call may occupy the first slot for seconds.
+						// Lend a second slot to an existing worker for an independent,
+						// recurring MK9 effect only while frames keep advancing.
+						if (!promotion.exchange(true, std::memory_order_acq_rel))
+							flight->promotion = &promotion;
+						else if (mk9 && priority->advancing && !priority->optimizing && independent &&
+							visible && age >= 500'000 && waiting_count + running() >= 4 &&
+							!fight_promotion.exchange(true, std::memory_order_acq_rel))
+						{
+							flight->promotion = &fight_promotion;
+							++totals.fight_extra;
+						}
+						else priority->normal = false;
 					}
 					totals.promoted += priority->normal;
 					totals.openings += first && priority->normal;
-					if (lbp3 && first && priority->normal) opening = 0;
+					if ((mk9 || lbp3) && first && priority->normal) opening = 0;
 				}
 				if (scene && lbp3 && visible)
 					lbp3_claims.record(age, priority && priority->normal);
@@ -731,7 +729,8 @@ namespace uwp_work
 			if (flight)
 			{
 				flight->count = &in_flight;
-				in_flight.fetch_add(1, std::memory_order_relaxed);
+				const auto active = in_flight.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (scene && mk9 && active > totals.fight_peak) totals.fight_peak = active;
 				totals.early_helpers += waiting_count < minimum_queue(lane);
 			}
 			auto job = std::move(best->job);

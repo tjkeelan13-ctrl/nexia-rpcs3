@@ -55,14 +55,15 @@ namespace uwp_read_peak
 		bool readonly_hdd{}, write{}, flush{}, concurrent{}, staged{}, batched{};
 		wide host_us{};
 		word calls{};
+		bool fight_disc{};
 	};
 
 	// Keep protected destinations behind the normal guest copy. Batch
-	// only large, checked ranges on ordinary read-only HDD descriptors.
+	// only checked, regular read-only HDD or selected fight disc ranges.
 	template<class Fetch, class Copy, class Clock>
 	wide staged_read(wide bytes, waits* trace, bool checked, Fetch fetch, Copy copy, Clock now)
 	{
-		const bool batch = checked && trace && trace->readonly_hdd && bytes >= (128u << 10);
+		const bool batch = checked && trace && (trace->readonly_hdd || trace->fight_disc) && bytes >= (128u << 10);
 		if (trace)
 		{
 			trace->staged = true;

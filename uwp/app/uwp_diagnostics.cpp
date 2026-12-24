@@ -946,7 +946,7 @@ namespace uwp_diagnostics
 				sites = last_sites(first ? site_sample{} : sites, rsx::g_uwp_rsx_where.observe());
 				const auto [quitting, hold, exit_changed] = monitor_snapshot(sites, previous_exit, paused, suspended);
 				const auto trace = enabled ? &sites : nullptr;
-				if (trace && !quitting && !hold && (sites[32] == 3 || uwp_impact::tagged(sites[17])))
+				if (trace && work_sample::needed(sites, quitting, hold, crash))
 				{
 					constexpr auto order = std::memory_order_relaxed;
 					const auto stamp = millis();
@@ -960,15 +960,19 @@ namespace uwp_diagnostics
 					uwp_quit_progress::annotate(sites, uwp_teardown::read(), uwp_quit_progress::read());
 				// Keep a real device-removal reason authoritative. A prior
 				// PSO rejection need not explain an unrelated later fatal.
-				if (trace && !gpu_error && !driver_result &&
+				const number device_result = gpu_error.load();
+				const bool fight_loss = crash && uwp_impact::tagged(sites[17]) &&
+					(device_result == 0x887a0005u || device_result == 0x887a0007u);
+				if (trace && (!device_result || fight_loss) && !driver_result &&
 					((!checked_driver && first_vk_site.load()) || (crash && (flags.load() & graphics))))
 				{
 					checked_driver = true;
 					driver_result = driver_error(driver_evidence);
 				}
 				if (trace && driver_evidence && !sites[13]) sites[13] = driver_evidence;
-				const number device_result = gpu_error.load();
-				const number incident_gpu = device_result ? device_result : driver_result;
+				if (trace && fight_loss && !sites[13]) sites[13] = work_sample::driver_site(driver_result);
+				const number latest_device_result = gpu_error.load();
+				const number incident_gpu = latest_device_result ? latest_device_result : driver_result;
 				timer.mark(poll_stage::probe);
 				current.finish_poll(timer, first || hold || held);
 				const auto elapsed = static_cast<number>(std::chrono::duration_cast<std::chrono::seconds>(timer.cursor - start).count());

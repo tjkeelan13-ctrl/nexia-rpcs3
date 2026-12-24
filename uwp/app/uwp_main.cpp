@@ -35,6 +35,7 @@
 #include "uwp_lbp_rejoin.h"
 #include "uwp_frame_timing.h"
 #include "uwp_present.h"
+#include "uwp_shell_recovery.h"
 #include "uwp_guest_progress.h"
 #include "uwp_loading_probe.h"
 #include "uwp_stall_calls.h"
@@ -193,8 +194,9 @@ namespace
 	bool g_frame_clarity = false; // Same serial and lock as g_frame_pixels.
 	std::atomic<u32> g_filtered_frames{}; // Monotonic across launches, sampled as a delta.
 	u64 g_frame_serial = 0;
-	// Protected by g_frame_mutex. An in-app stop can be shorter than one UI tick.
-	u64 g_display_generation = 0;
+	// Updated under g_frame_mutex. The parked display and the UI may
+	// also check for a stop without touching the frame or taking a lock.
+	std::atomic<u64> g_display_generation{};
 
 	void save_screenshot(std::vector<u8> data, u32 width, u32 height, bool is_bgra);
 
@@ -1045,6 +1047,7 @@ namespace
 				g_frame_width = g_frame_height = 0;
 				g_frame_serial = 0;
 				++g_display_generation;
+				uwp_shell_recovery::backend.state = uwp_shell_recovery::renderer::original;
 			}
 			g_frame_ready.notify_all();
 			uwp_graphics::slow_readback = false;
@@ -2178,6 +2181,7 @@ namespace
 		ID3D11Texture2D* texture = nullptr;
 		u64 serial = 0; // Last submitted image observed under g_frame_mutex.
 		const u8* pixels = nullptr; // Owned by the render thread until its next update.
+		u64 generation = 0;
 	};
 
 	game_frame update_game_frame(ID3D11Device* dev, ID3D11DeviceContext* ctx, shell_state st)
@@ -2263,7 +2267,7 @@ namespace
 		static auto last_new_frame = std::chrono::steady_clock::now();
 		if (upload)
 			last_new_frame = std::chrono::steady_clock::now();
-		return {have_frame, have_frame && std::chrono::steady_clock::now() - last_new_frame < std::chrono::seconds(1), frame_tex, serial, shown_pixels.data()};
+		return {have_frame, have_frame && std::chrono::steady_clock::now() - last_new_frame < std::chrono::seconds(1), frame_tex, serial, shown_pixels.data(), generation};
 	}
 
 	// While a game boots without a frame (first boots compile PPU code for minutes), or while
@@ -2613,7 +2617,19 @@ namespace
 		ID3D11DeviceContext* ctx = nullptr;
 		IDXGISwapChain1* sc = nullptr;
 		ID3D11RenderTargetView* rtv = nullptr;
+
+		// UI thread only. On replacement the render thread has parked,
+		// and the old panel and its scale-transform reference are gone.
+		void release()
+		{
+			if (rtv) rtv->Release();
+			if (sc) sc->Release();
+			if (ctx) ctx->Release();
+			if (dev) dev->Release();
+			*this = {};
+		}
 	} g_xaml_gfx;
+	uwp_shell_recovery::handoff g_rebind;
 
 	// Written by the render thread, read by the XAML shell's tick.
 	atomic_t<bool> g_xaml_have_frame{false}, g_xaml_frame_live{false};
@@ -2629,19 +2645,23 @@ namespace
 	IDXGISwapChain1* create_xaml_swap_chain()
 	{
 		xaml_gfx& g = g_xaml_gfx;
+		if (g.dev)
+		{
+			if (g_rebind.state.load() != uwp_shell_recovery::phase::building) return nullptr;
+			g.release();
+		}
 		const D3D_FEATURE_LEVEL fls[] = {D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
 		D3D_FEATURE_LEVEL got_fl{};
-		const HRESULT hr_dev = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 4, D3D11_SDK_VERSION, &g.dev, &got_fl, &g.ctx);
-		sys_log.notice("UWP: D3D11CreateDevice: 0x%08x, feature level 0x%x", static_cast<u32>(hr_dev), static_cast<u32>(got_fl));
-		if (FAILED(hr_dev))
-			return nullptr;
+		HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 4, D3D11_SDK_VERSION, &g.dev, &got_fl, &g.ctx);
+		sys_log.notice("UWP: D3D11CreateDevice: 0x%08x, feature level 0x%x", static_cast<u32>(hr), static_cast<u32>(got_fl));
 
 		IDXGIDevice* dxdev = nullptr;
 		IDXGIAdapter* adapter = nullptr;
 		IDXGIFactory2* factory = nullptr;
-		g.dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxdev));
-		dxdev->GetAdapter(&adapter);
-		adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory));
+		ID3D11Texture2D* backbuffer = nullptr;
+		if (SUCCEEDED(hr) && g.dev && g.ctx) hr = g.dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxdev));
+		if (SUCCEEDED(hr) && dxdev) hr = dxdev->GetAdapter(&adapter);
+		if (SUCCEEDED(hr) && adapter) hr = adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory));
 		DXGI_SWAP_CHAIN_DESC1 desc{};
 		desc.Width = uwp_output::active.width;
 		desc.Height = uwp_output::active.height;
@@ -2652,21 +2672,78 @@ namespace
 		desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 		desc.Scaling = DXGI_SCALING_STRETCH;
 		desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-		const HRESULT hr_sc = factory->CreateSwapChainForComposition(g.dev, &desc, nullptr, &g.sc);
-		sys_log.notice("UWP: XAML output %ux%u", desc.Width, desc.Height);
-		sys_log.notice("UWP: CreateSwapChainForComposition: 0x%08x", static_cast<u32>(hr_sc));
-		if (SUCCEEDED(hr_sc))
+		if (SUCCEEDED(hr) && factory) hr = factory->CreateSwapChainForComposition(g.dev, &desc, nullptr, &g.sc);
+		if (SUCCEEDED(hr) && g.sc) hr = g.sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backbuffer));
+		if (SUCCEEDED(hr) && backbuffer) hr = g.dev->CreateRenderTargetView(backbuffer, nullptr, &g.rtv);
+		if (backbuffer) backbuffer->Release();
+		if (factory) factory->Release();
+		if (adapter) adapter->Release();
+		if (dxdev) dxdev->Release();
+		sys_log.notice("UWP: XAML output %ux%u, composition target 0x%08x", desc.Width, desc.Height, static_cast<u32>(hr));
+		if (FAILED(hr) || !g.rtv)
 		{
-			ID3D11Texture2D* backbuffer = nullptr;
-			g.sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backbuffer));
-			g.dev->CreateRenderTargetView(backbuffer, nullptr, &g.rtv);
-			backbuffer->Release();
-			g.sc->AddRef();
+			g.release();
+			return nullptr;
 		}
-		factory->Release();
-		adapter->Release();
-		dxdev->Release();
-		return SUCCEEDED(hr_sc) ? g.sc : nullptr;
+		g.sc->AddRef();
+		return g.sc;
+	}
+
+	uwp_shell_recovery::sample shell_sample(uwp_shell_recovery::session game)
+	{
+		namespace d = uwp_diagnostics;
+		const auto stage = uwp_shell_recovery::backend.state.load();
+		const auto flags = d::flags.load();
+		const auto failure = d::vk_failure.load();
+		const bool lost = (flags & d::device_lost) != 0;
+		const bool healthy = g_state == shell_state::running && uwp_frontend::in_game() &&
+			!d::suspended.load() && d::lifecycle.load() == game.lifecycle &&
+			d::shutdown_step.load() == d::exit_step::running && !d::native_failure.load() &&
+			!(flags & (d::fatal | d::heap_error)) && g_display_generation.load() == game.game &&
+			uwp_shell_recovery::probe::memory_ok((flags & d::memory_error) != 0, lost, failure, d::first_vk_site.load());
+		return {stage, uwp_guest_progress::generation.load(), d::frames.load(), failure,
+			healthy, d::paused.load(), lost};
+	}
+
+	// A dead composition device tells us nothing conclusive about
+	// Dozen's separate Vulkan device. Require fresh fenced readbacks
+	// before asking XAML to rebuild only its D3D11 resources.
+	bool replace_shell(uwp_shell_recovery::session game)
+	{
+		using namespace uwp_shell_recovery;
+		probe evidence{game, uwp_diagnostics::frames.load()};
+		const auto start = uwp_diagnostics::millis();
+		uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 86, __LINE__ + 1);
+		auto previous = renderer::original;
+		for (;;)
+		{
+			const auto now = shell_sample(game);
+			const auto elapsed = uwp_diagnostics::millis() - start;
+			if (previous != now.stage)
+			{
+				previous = now.stage;
+				sys_log.always()("UWP: MK9 renderer stage %u after %llu ms, frames %u, VK class %u",
+					static_cast<u32>(now.stage), elapsed, now.frames, now.vk_failure);
+			}
+			const auto action = evidence.check(now, elapsed);
+			if (action == decision::reject) return false;
+			if (action == decision::replace) break;
+			Sleep(8);
+		}
+
+		// No frame lock or GPU object is held across the handoff. A
+		// stopped or unresponsive XAML loop cannot block the game.
+		uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 87, __LINE__ + 1);
+		const auto posted = uwp_diagnostics::millis();
+		g_rebind.request(evidence.target);
+		for (;;)
+		{
+			const bool healthy = shell_sample(evidence.target).presentable(evidence.target);
+			const auto status = g_rebind.poll(!healthy || uwp_diagnostics::millis() - posted >= 2000);
+			if (status == phase::failed) return false;
+			if (status == phase::ready) return healthy;
+			Sleep(8);
+		}
 	}
 
 	// Presents the emulator's frames into the XAML game panel while a game boots or runs.
@@ -2681,6 +2758,8 @@ namespace
 		std::chrono::steady_clock::time_point last_present{};
 		u32 frames = 0;
 		HRESULT last_hr = S_OK;
+		std::optional<u64> attempted;
+		u32 pending_reason = 0;
 
 		for (;;)
 		{
@@ -2705,6 +2784,8 @@ namespace
 				continue;
 			}
 
+			const u32 epoch = uwp_guest_progress::generation.load();
+			const u32 lifecycle = uwp_diagnostics::lifecycle.load();
 			const bool new_game = in_game && !was_in_game;
 			const game_frame game = update_game_frame(g.dev, g.ctx, st);
 			was_in_game = in_game;
@@ -2778,6 +2859,12 @@ namespace
 			uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 33, __LINE__ + 1);
 			if (hr_present == S_OK)
 			{
+				if (pending_reason)
+				{
+					sys_log.always()("UWP: MK9 shell first replacement Present succeeded, original reason 0x%08x", pending_reason);
+					uwp_diagnostics::gpu_error.compare_exchange_strong(pending_reason, 0);
+					pending_reason = 0;
+				}
 				uwp_diagnostics::present_beat.beat();
 				++uwp_diagnostics::presents;
 				presented_serial = display_serial;
@@ -2791,20 +2878,55 @@ namespace
 				sys_log.notice("UWP: XAML frame %u, state %u, Present: 0x%08x", frames, static_cast<u32>(st), static_cast<u32>(hr_present));
 			if (hr_present == DXGI_ERROR_DEVICE_REMOVED || hr_present == DXGI_ERROR_DEVICE_RESET)
 			{
-				// A lost device fails Present at once: without this the thread spun and logged every call
-				// (170000+ lines in a second of a 50 Cent crash log). Once, the reason (hung, reset, driver error).
-				// Logged as the fatal error: the whole adapter is gone, and RSX dies a few ms later with a
-				// misleading Vulkan "out of video/host memory" (50 Cent, SAW 2, PS Home on .75-.77).
-				if (hr_present != last_hr)
+				if (hr_present == last_hr)
 				{
-					const HRESULT reason = g.dev->GetDeviceRemovedReason();
-					uwp_diagnostics::gpu_error = static_cast<u32>(reason);
-					sys_log.fatal("UWP: the GPU device was lost (%s, 0x%08x)",
-						reason == DXGI_ERROR_DEVICE_HUNG ? "device hung" : reason == DXGI_ERROR_DEVICE_RESET ? "device reset" :
-						reason == DXGI_ERROR_DRIVER_INTERNAL_ERROR ? "driver internal error" : reason == DXGI_ERROR_DEVICE_REMOVED ? "device removed" :
-						reason == DXGI_ERROR_INVALID_CALL ? "invalid call" : "other", static_cast<u32>(reason));
+					Sleep(100);
+					continue;
 				}
-				Sleep(100);
+				const HRESULT reason = g.dev->GetDeviceRemovedReason();
+				uwp_diagnostics::gpu_error = static_cast<u32>(reason);
+				const auto title = uwp_diagnostics::game_code.load();
+				const char* name = reason == DXGI_ERROR_DEVICE_HUNG ? "device hung" : reason == DXGI_ERROR_DEVICE_RESET ? "device reset" :
+					reason == DXGI_ERROR_DRIVER_INTERNAL_ERROR ? "driver internal error" : reason == DXGI_ERROR_DEVICE_REMOVED ? "device removed" :
+					reason == DXGI_ERROR_INVALID_CALL ? "invalid call" : "other";
+				if (!uwp_impact::tracked(title))
+				{
+					sys_log.fatal("UWP: the GPU device was lost (%s, 0x%08x)", name, static_cast<u32>(reason));
+					last_hr = hr_present;
+					Sleep(100);
+					continue;
+				}
+				const auto before = uwp_diagnostics::frames.load();
+				const uwp_shell_recovery::session session{game.generation, lifecycle, epoch};
+				const bool eligible = uwp_shell_recovery::probe::allowed(title, uwp_output::active.direct,
+					reason == DXGI_ERROR_DEVICE_REMOVED || reason == DXGI_ERROR_DEVICE_RESET,
+					attempted == game.generation, game.have_frame && shell_sample(session).viable());
+				sys_log.always()("UWP: Present 0x%08x, device 0x%08x, game %u, guest frames %u, VK class %u, readbacks %u, graphics workers %u, shell probe %u",
+					static_cast<u32>(hr_present), static_cast<u32>(reason), title, before, uwp_diagnostics::vk_failure.load(),
+					uwp_present::pending_readbacks.load(), uwp_work::busy.load(), static_cast<u32>(eligible));
+				if (eligible && replace_shell(session))
+				{
+					attempted = game.generation;
+					pending_reason = static_cast<u32>(reason);
+					presented_serial.reset();
+					last_present = {};
+					last_hr = S_OK;
+					continue;
+				}
+				// A renderer fault, unresponsive UI or second removal is
+				// terminal. Do not keep calling Present on a removed device.
+				uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 88, __LINE__ + 1);
+				sys_log.fatal("UWP: the GPU device was lost (%s, 0x%08x), guest frames since loss %u, VK class %u, shell phase %u",
+					name, static_cast<u32>(reason), uwp_diagnostics::frames.load() - before,
+					uwp_diagnostics::vk_failure.load(), static_cast<u32>(g_rebind.state.load()));
+				return 0;
+			}
+			if (pending_reason && FAILED(hr_present))
+			{
+				uwp_diagnostics::at(uwp_diagnostics::lane::display, uwp_diagnostics::unit::main, 88, __LINE__ + 1);
+				sys_log.fatal("UWP: the GPU device was lost (0x%08x), replacement Present failed (0x%08x)",
+					pending_reason, static_cast<u32>(hr_present));
+				return 0;
 			}
 			last_hr = hr_present;
 		}
@@ -2920,6 +3042,14 @@ namespace
 	{
 		uwp_xaml::host h;
 		h.create_swap_chain = []() { return create_xaml_swap_chain(); };
+		h.begin_rebind = []()
+		{
+			if (!g_rebind.claim()) return false;
+			if (shell_sample(g_rebind.target).presentable(g_rebind.target)) return true;
+			g_rebind.complete(false);
+			return false;
+		};
+		h.finish_rebind = [](bool ready) { g_rebind.complete(ready && shell_sample(g_rebind.target).presentable(g_rebind.target)); };
 		h.launched = []()
 		{
 			// The PS button (View + Menu) opens the XAML pause menu, not RPCS3's home menu overlay.

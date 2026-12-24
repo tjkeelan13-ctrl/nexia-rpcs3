@@ -21,6 +21,7 @@
 #include "Emu/CPU/CPUThread.h"
 #include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_shell_recovery.h"
 #include "uwp/app/uwp_quit_progress.h"
 #include "uwp/app/uwp_gpu_submit.h"
 #include "uwp/app/uwp_ready_draw.h"
@@ -72,6 +73,11 @@ namespace vk
 
 	void on_device_lost()
 	{
+#ifdef RPCS3_UWP
+		// A failed queue must not be mistaken for a presentation-only fault.
+		if (uwp_impact::tracked(uwp_diagnostics::game_code.load()))
+			uwp_shell_recovery::backend.lost();
+#endif
 		// Raise backend intr to replace the renderer
 		if (const auto rsxthr = rsx::get_current_renderer())
 		{

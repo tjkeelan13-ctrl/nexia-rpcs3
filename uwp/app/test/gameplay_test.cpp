@@ -132,6 +132,24 @@ static void test_title_reports()
 		assert((r[220] & totals::detail19) && totals::has20(r[220]) && r[266] == 0xbfffffffu);
 		for (auto i : totals::pairs19) assert(r[i + 1] == 0);
 	}
+	for (unsigned game : {2u, 5u, 6u})
+	{
+		totals t{};
+		row snap{}, sent{};
+		if (game >= 5) t.extended_game = game;
+		else snap[523] = sent[523] = game;
+		uwp_pad_activity::checkpoint(uwp_pad_activity::stage::scanning);
+		uwp_iso::stats.requests = 32;
+		uwp_iso::stats.hits = 22;
+		uwp_iso::stats.record_read(860689, true);
+		t.write(snap, {}, {});
+		t.write(sent, {}, {}, true);
+		assert(snap == sent);
+		assert(sent[111] == (game == 2 ? 0xbc000100u : 0u));
+		assert(sent[266] == (game >= 5 ? 0xd0058020u : 0u));
+		assert(sent[268] == (game >= 5 ? 0xe0158001u : 0u));
+		assert(!uwp_pad_activity::rejoin(false) && !totals::any(uwp_iso::stats.snapshot(false)));
+	}
 	for (unsigned game = 1; game <= 6; ++game)
 	for (bool legacy : {false, true})
 	{

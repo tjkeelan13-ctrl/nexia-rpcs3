@@ -1,14 +1,115 @@
 #include "uwp_present.h"
 #include "uwp_gpu_submit.h"
+#include "uwp_shell_recovery.h"
 #include "uwp_frame_timing.h"
 
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <future>
+#include <thread>
+
+static void test_shell_recovery()
+{
+	using namespace uwp_shell_recovery;
+	static_assert(probe::allowed(5, true, true, false, true));
+	static_assert(probe::allowed(6, true, true, false, true));
+	static_assert(!probe::allowed(4, true, true, false, true));
+	static_assert(!probe::allowed(5, false, true, false, true));
+	static_assert(!probe::allowed(5, true, false, false, true));
+	static_assert(!probe::allowed(6, true, true, true, true));
+	static_assert(!probe::allowed(6, true, true, false, false));
+	static_assert(probe::memory_ok(true, true, 4, 0x07d4002cu));
+	static_assert(!probe::memory_ok(true, false, 4, 0x07d4002cu));
+	static_assert(!probe::memory_ok(true, true, 3, 0x07d4002cu));
+	static_assert(!probe::memory_ok(true, true, 4, 0x07d3002cu));
+	static_assert(!probe::memory_ok(true, true, 4, 0u));
+
+	constexpr session game{3, 0, 4};
+	probe lost{game, 200};
+	assert(lost.check({renderer::original, 4, 203, 0, true}, 100) == decision::observe);
+	assert(lost.check({renderer::original, 4, 204, 1, true}, 1499) == decision::replace);
+	assert(lost.check({renderer::original, 4, 204, 0, true}, 1500) == decision::reject);
+	assert(lost.check({renderer::original, 4, 205, 0, false}, 200) == decision::reject);
+	assert(lost.check({renderer::original, 5, 209, 0, true}, 100) == decision::reject);
+	assert(lost.check({renderer::original, 4, 1, 0, true}, 100) == decision::reject);
+	assert(lost.check({renderer::original, 4, 209, 0, true, true}, 100) == decision::reject);
+	for (unsigned code : {2u, 3u, 5u})
+		assert(lost.check({renderer::original, 4, 204, code, true}, 100) == decision::reject);
+
+	// MK9 recorded VK_ERROR_DEVICE_LOST and DXGI_ERROR_DEVICE_REMOVED.
+	// Present can fail first, between the callbacks, or after RSX resumed.
+	// Never count old frames or clear the sticky VK result in any ordering.
+	for (int ordering = 0; ordering < 4; ++ordering)
+	{
+		probe both{game, 200};
+		replacement core;
+		core.resumed(); // An unrelated replacement is not a loss.
+		assert(core.state == renderer::original);
+		if (ordering == 0)
+			assert(both.check({core.state, 4, 201, 0, true}, 4) == decision::observe);
+		if (ordering <= 1)
+			assert(both.check({core.state, 4, 207, 4, true, false, true}, 8) == decision::observe);
+		core.lost();
+		assert(core.state == renderer::rebuilding);
+		if (ordering <= 2)
+		{
+			assert(both.check({core.state, 5, 212, 4, true, true, true}, 3000) == decision::observe);
+			assert(both.check({core.state, 5, 212, 4, true, false, true}, 3800) == decision::observe);
+		}
+		core.resumed();
+		const unsigned start = ordering == 3 ? 0u : 4000u;
+		assert(core.state == renderer::ready);
+		assert(both.check({core.state, 5, 212, 4, true, false, true}, start) == decision::observe);
+		assert(both.check({core.state, 5, 215, 4, true, false, true}, start + 500) == decision::observe);
+		const sample live{core.state, 5, 216, 4, true, false, true};
+		assert(!live.presentable(game) && live.presentable(both.target));
+		assert(both.check(live, start + 1499) == decision::replace);
+		assert(both.check(live, start + 1500) == decision::reject);
+		assert(both.check({core.state, 6, 216, 4, true, false, true}, start + 1000) == decision::reject);
+		core.lost();
+		core.resumed();
+		assert(core.state == renderer::repeated);
+		assert(both.check({core.state, 5, 216, 4, true}, start + 1100) == decision::reject);
+	}
+	assert(lost.check({renderer::original, 4, 212, 4, true}, 1500) == decision::reject);
+	assert(lost.check({renderer::rebuilding, 5, 212, 4, true, true}, 15000) == decision::observe);
+	assert(lost.check({renderer::rebuilding, 5, 212, 4, true, true}, 30000) == decision::reject);
+	assert(lost.check({renderer::rebuilding, 5, 212, 4, false, true}, 3000) == decision::reject);
+	assert(lost.check({renderer::ready, 5, 212, 4, true}, 29998) == decision::observe);
+	assert(lost.check({renderer::ready, 5, 216, 4, true}, 30000) == decision::reject);
+
+	handoff ui;
+	assert(!ui.claim());
+	ui.request({3, 0, 9});
+	assert(ui.claim() && ui.target.epoch == 9 && !ui.claim());
+	ui.complete(false);
+	assert(ui.poll(false) == phase::failed);
+	ui.request({3, 0, 10});
+	assert(ui.poll(true) == phase::failed && !ui.claim());
+	ui.request({3, 0, 11});
+	assert(ui.claim() && ui.poll(true) == phase::failed);
+	ui.complete(true); // UI raced the timeout. The display must not resume.
+	assert(ui.poll(false) == phase::failed);
+
+	// The panel replacement must be visible to the display before
+	// it can use the new chain. No concurrent ownership of resources.
+	unsigned resource = 1;
+	ui.request({3, 0, 12});
+	std::thread tick([&]
+	{
+		assert(ui.claim() && ui.target.epoch == 12 && resource == 1);
+		resource = 2;
+		ui.complete(true);
+	});
+	while (ui.poll(false) != phase::ready) std::this_thread::yield();
+	assert(resource == 2 && !ui.claim());
+	tick.join();
+}
 
 int main()
 {
+	test_shell_recovery();
 	// Only the LBP2 frame/resize group bypasses a healthy offloader.
 	// The existing fault-mode fallback takes priority for every title.
 	static_assert(!uwp_vk::submit_inline(true, false, true));

@@ -3,6 +3,8 @@
 #include "Emu/Memory/vm_var.h"
 #include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_read_peak.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_iso_read.h"
 #endif
 #include "sys_sync.h"
 #include "sys_fs.h"
@@ -772,6 +774,9 @@ static u64 read_guest_data(const fs::file& file, vm::ptr<void> buf, u64 size, u6
 u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt_pos)
 #endif
 {
+#ifdef RPCS3_UWP
+	const uwp_iso::stream_scope stream(trace && trace->fight_disc);
+#endif
 	if (u64 region = buf.addr() >> 28, region_end = (buf.addr() + size) >> 28;
 		size < u32{umax} && region == region_end && (region == 0 || region == 0xD) && vm::check_addr(buf.addr(), vm::page_writable, static_cast<u32>(size)))
 	{
@@ -782,7 +787,7 @@ u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt
 
 #ifdef RPCS3_UWP
 	// Retain the protected guest copy even on a checked, writable range.
-	const bool checked = trace && trace->readonly_hdd && size >= (128u << 10) &&
+	const bool checked = trace && (trace->readonly_hdd || trace->fight_disc) && size >= (128u << 10) &&
 		size <= UINT32_MAX - buf.addr() && vm::check_addr(buf.addr(), vm::page_writable, static_cast<u32>(size));
 	return uwp_read_peak::staged_read(size, trace, checked,
 		[&](u64 offset, void* dst, u64 count)
@@ -1547,6 +1552,13 @@ static uwp_read_peak::mount read_drive(const lv2_fs_mount_point* info)
 		info == &g_mp_sys_dev_usb ? mount::usb : mount::other;
 }
 
+static bool fight_disc_read(const lv2_file& file, uwp_read_peak::mount drive)
+{
+	return drive == uwp_read_peak::mount::bdvd && file.type == lv2_file_type::regular &&
+		(file.flags & CELL_FS_O_ACCMODE) == CELL_FS_O_RDONLY &&
+		uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed));
+}
+
 static uwp_read_peak::access read_access(const lv2_file& file, uwp_read_peak::mount drive, bool positioned)
 {
 	return uwp_read_peak::policy(drive, file.type == lv2_file_type::regular,
@@ -1627,9 +1639,11 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 		? get_guest_system_time() : umax;
 	const u64 read_offset = read_start != umax ? file->file.pos() : 0;
 #ifdef RPCS3_UWP
+	lock.delay.fight_disc = fight_disc_read(*file, drive);
 	const u64 io_transfer = get_system_time();
 	const u64 read_bytes = read_guest_data(file->file, buf, nbytes, umax, &lock.delay);
 	const u64 io_end = get_system_time();
+	if (lock.delay.fight_disc) uwp_iso::stats.record_read(io_end - io_transfer, lock.delay.batched);
 	if (io_end - io_start >= 20'000)
 		lock.delay.concurrent = before_reads != uwp_pacing::completed_reads.load(std::memory_order_relaxed) ||
 			uwp_pacing::foreground_reads.load(std::memory_order_relaxed) > 1;
@@ -2671,6 +2685,7 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 			? get_guest_system_time() : umax;
 		const u64 transfer_size = arg->size;
 #ifdef RPCS3_UWP
+		io_lock.delay.fight_disc = reading_offset && fight_disc_read(*file, drive);
 		const u64 io_transfer = reading_offset ? get_system_time() : 0;
 		const u64 done_size = reading_offset
 			? read_guest_data(file->file, arg->buf, transfer_size, op_pos, &io_lock.delay)
@@ -2678,6 +2693,7 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 		const u64 io_end = reading_offset ? get_system_time() : 0;
 		if (reading_offset)
 		{
+			if (io_lock.delay.fight_disc) uwp_iso::stats.record_read(io_end - io_transfer, io_lock.delay.batched);
 			if (io_end - io_start >= 20'000)
 				io_lock.delay.concurrent = before_reads != uwp_pacing::completed_reads.load(std::memory_order_relaxed) ||
 					uwp_pacing::foreground_reads.load(std::memory_order_relaxed) > 1;

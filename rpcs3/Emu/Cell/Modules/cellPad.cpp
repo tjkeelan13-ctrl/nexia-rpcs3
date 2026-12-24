@@ -34,6 +34,7 @@ static void write_lbp_pulse(CellPadData& data, const CellPadData& output, uwp_lb
 	// Change only this reply. A release simply returns the physical state
 	// already copied, even if the hardware hasn't changed since the pulse.
 	using uwp_lbp_rejoin::key;
+	if (pulse == key::cross) uwp_pad_activity::checkpoint(uwp_pad_activity::stage::delivered);
 	const auto press = [&](u32 digital, u16 mask, u32 pressure)
 	{
 		data.button[digital] = static_cast<u16>(output.button[digital]) | mask;

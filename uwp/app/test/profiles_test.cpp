@@ -318,6 +318,14 @@ static void test_lbp_respawn()
 	assert(read().found && !read().ready);
 	for (unsigned x = 450; x < 550; x += 12) box(x, 313, 6, 18, 0xffffff);
 	const menu a = read();
+	for (unsigned x = 340; x < 940; x += 15) box(x, 105, 9, 18, 0x99d9ff);
+	const auto tinted = read();
+	assert(tinted.ready && rejoin::matches(a.heading, tinted.heading));
+	for (std::size_t k = 0; k < pixels.size(); k += 4) std::swap(pixels[k], pixels[k + 2]);
+	const auto swapped = read();
+	assert(swapped.ready && rejoin::matches(a.heading, swapped.heading) && rejoin::matches(a.name, swapped.name));
+	for (std::size_t k = 0; k < pixels.size(); k += 4) std::swap(pixels[k], pixels[k + 2]);
+	for (unsigned x = 340; x < 940; x += 15) box(x, 105, 9, 18, 0xffffff);
 	box(491, 313, 5, 18, 0xffffff);
 	const menu b = read();
 	box(521, 313, 6, 18, 0xffffff);
@@ -363,6 +371,13 @@ static void test_lbp_respawn()
 	for (unsigned i = 0; i < 50; ++i)
 	{
 		leave();
+		menu heading_only{};
+		heading_only.heading = different.heading;
+		assert(!view(heading_only));
+		heading_only.heading = a.heading;
+		assert(view(heading_only) && pad(1) == key::none);
+		now += 260;
+		assert(!view(heading_only) && pad(1) == key::none);
 		if (!(i % 2))
 		{
 			for (const auto& row : {a, b})
@@ -419,12 +434,72 @@ static void test_lbp_respawn()
 	leave();
 	s.status(2, true);
 	assert(!view(c) && !view(c) && pad(0) == key::none && pad(1) == key::none);
+	// A one-frame intervening row during a fast manual selection
+	// must not strand the returning pad or become the saved target.
+	s.forget(2);
+	s.forget(1);
+	s.status(1, true);
+	assert(!view(a) && !view(a));
+	assert(pad(1, key::down) == key::none && !view(b) && !view(c) && !view(c));
+	assert(pad(1) == key::none && pad(1, key::cross) == key::none && !view({}) && !view({}));
+	assert(s.players[1].learned.count == 2 && s.players[1].learned.skipped[0]);
+	leave();
+	assert(view(a) && view(a) && pad(1) == key::down && pad(1) == key::release);
+	assert(view(b) && view(b) && pad(1) == key::down && pad(1) == key::release);
+	assert(view(b) && pad(1) == key::none);
+	assert(view(c) && view(c) && pad(1) == key::cross && pad(1) == key::release);
+	assert(view({}) && !view({}) && !s.wanted());
+	leave();
+	assert(view(a) && view(a) && pad(1) == key::down && pad(1) == key::release);
+	assert(view(different) && !view(different) && pad(1) == key::none);
 	rejoin::begin(true, {1, 2, 3, 4, 5, 6});
 	assert(rejoin::enabled());
 	rejoin::reported(1, true);
 	assert(!rejoin::frame(1280, 720, pixels));
 	rejoin::begin(false);
 	assert(!rejoin::enabled() && !rejoin::current && !rejoin::frame(1280, 720, pixels));
+	// No PS3 disconnect callback, no startup mapping and stale status
+	// packets on both edges. Hardware must still despawn and rejoin.
+	const std::vector<std::uint8_t> blank(pixels.size());
+	for (unsigned slot : {1u, 3u})
+	{
+		if (slot == 1) rejoin::begin(true, {0, 7, 0, 0, 0, 0});
+		else rejoin::begin(true, {1, 4, 3, 2, 5, 6});
+		rejoin::physical(slot, true);
+		const auto draw = [&]{ return rejoin::frame(1280, 720, pixels); };
+		const auto clear = [&]{ return rejoin::frame(1280, 720, blank); };
+		const auto button = [](unsigned p, bool press = false)
+		{
+			return rejoin::poll(p, press, false, false, false, false);
+		};
+		auto& guest = rejoin::current->players[1];
+		assert(guest.online && !draw() && !draw());
+		assert(button(1, true) == key::none && button(1) == key::none);
+		assert(!clear() && !clear() && guest.learned.count == 1);
+		for (int i = 0; i < 4; ++i)
+		{
+			rejoin::physical(slot, false);
+			rejoin::reported(1, true);
+			assert(!guest.online && !guest.pending && !draw());
+			rejoin::physical(slot, true);
+			rejoin::reported(1, false);
+			assert(guest.online && guest.returning && draw() && draw());
+			assert(button(0) == key::none && button(1) == key::cross);
+			assert(button(1) == key::release && button(1) == key::none);
+			assert(clear() && !clear() && !guest.pending);
+		}
+		rejoin::physical(slot, false);
+		rejoin::changed(slot);
+		rejoin::physical(slot, true);
+		assert(!guest.learned.count && !draw() && !draw() && button(1) == key::none);
+		rejoin::begin(false);
+	}
+	rejoin::begin(true, {1, 3, 3, 0, 0, 0});
+	rejoin::physical(2, true);
+	rejoin::reported(1, true);
+	assert(!rejoin::current->wanted());
+	rejoin::begin(false);
+	uwp_pad_activity::rejoin(true);
 	uwp_pad_activity::links(true);
 }
 

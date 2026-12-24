@@ -155,13 +155,14 @@ static void check_read_detail()
 	reports.read(false, nullptr, &detail);
 	assert((detail == std::array<word, 2>{}));
 
-	for (const bool eligible : {false, true})
+	for (const unsigned type : {0u, 1u, 2u})
 	for (const bool checked : {false, true})
 	for (const unsigned size : {0u, 65535u, 65536u, 65537u, 131071u, 131072u, 262145u, 1299166u})
 	for (const auto available : {size, size / 3, 0u})
 	{
 		waits sample{};
-		sample.readonly_hdd = eligible;
+		sample.readonly_hdd = type == 1;
+		sample.fight_disc = type == 2;
 		wide t = 0;
 		std::vector<unsigned char> output(size + 1, 255);
 		const auto n = staged_read(size, &sample, checked,
@@ -178,7 +179,7 @@ static void check_read_detail()
 			}, [&]{ return t += 4000; });
 		assert(n == available && output[available] == 255 && sample.staged);
 		for (word i = 0; i < n; ++i) assert(output[i] == i % 251);
-		const bool batch = eligible && checked && size >= 131072;
+		const bool batch = type && checked && size >= 131072;
 		assert(sample.batched == batch);
 		const unsigned block = batch ? 262144u : 65536u;
 		const unsigned calls = available == size ? (size + block - 1) / block : available / block + 1;
@@ -188,13 +189,89 @@ static void check_read_detail()
 			assert(calls == 5);
 			reports.observe(0, 0, t, size, n, mount::hdd0, 0, true, &sample);
 			reports.read(true, nullptr, &detail);
-			assert(detail[0] == 0 && detail[1] == 0x38050014);
+			assert(detail[0] == 0 && detail[1] == (type == 1 ? 0x38050014u : 0x18050014u));
 		}
 	}
 }
 
+static void fight_reads()
+{
+	using namespace uwp_iso;
+	constexpr unsigned unit = 128u << 10, total = unit * 32;
+	constexpr std::uint64_t base = (1ull << 34) + 321;
+	std::vector<unsigned char> data(total), dst(unit + 1);
+	for (unsigned i = 0; i < total; ++i) data[i] = static_cast<unsigned char>((i / 251 + i) % 251);
+	const auto no_read = [](void*, unsigned){ assert(false); return false; };
+	for (bool optimize : {false, true})
+	{
+		read_ahead image(base + total);
+		unsigned host = 0, transferred = 0;
+		stream_scope active(optimize);
+		for (unsigned pos = 0; pos < total; pos += unit)
+		{
+			uwp_read_peak::waits sample{};
+			sample.fight_disc = optimize;
+			dst[unit] = 0xfe;
+			auto bytes = uwp_read_peak::staged_read(unit, &sample, true,
+				[&](std::uint64_t off, void* out, std::uint64_t n)
+				{
+					const auto read = [&](void* buffer, unsigned amount)
+					{
+						assert(amount <= 512 * 1024 && pos + off + amount <= total);
+						++host;
+						transferred += amount;
+						std::memcpy(buffer, data.data() + pos + off, amount);
+						return true;
+					};
+					if (!image.serve(base + pos + off, out, static_cast<unsigned>(n), read))
+						read(out, static_cast<unsigned>(n));
+					return n;
+				}, [&](std::uint64_t off, const void* src, std::uint64_t n)
+				{
+					std::memcpy(dst.data() + off, src, n);
+				}, []{return 1u;});
+			assert(bytes == unit && !std::memcmp(dst.data(), data.data() + pos, unit) && dst[unit] == 0xfe);
+			assert(sample.calls == (optimize ? 1u : 2u));
+		}
+		assert(host == (optimize ? 10u : 64u) && transferred == total);
+		assert(stats.requests == (optimize ? 32u : 0u) && stats.hits == (optimize ? 22u : 0u));
+		stats.snapshot(true);
+	}
+	assert(!stream_scope::enabled);
+	read_ahead cache(base + total);
+	stream_scope active(true);
+	assert(!cache.serve(base, dst.data(), unit, no_read));
+	assert(!cache.serve(base + unit * 2, dst.data(), unit, no_read));
+	std::fill(dst.begin(), dst.end(), 0xab);
+	bool attempted = false;
+	assert(!cache.serve(base + unit * 3, dst.data(), unit, [&](void* ptr, unsigned amount)
+	{
+		attempted = true;
+		std::memset(ptr, 42, amount / 2);
+		std::thread other([&]
+		{
+			assert(!stream_scope::enabled);
+			stream_scope stream(true);
+			assert(!cache.serve(base + unit * 4, dst.data(), unit, no_read));
+		});
+		other.join();
+		return false;
+	}));
+	assert(attempted && std::all_of(dst.begin(), dst.end(), [](auto c){return c == 0xab;}));
+	assert(!cache.serve(base + unit * 4, dst.data(), unit, no_read));
+	assert(!cache.serve(base + total - 2 * unit, dst.data(), unit, no_read));
+	assert(!cache.serve(base + total - unit, dst.data(), unit, no_read));
+	assert(!cache.serve(base + total - unit + 1, dst.data(), unit, no_read));
+	{
+		stream_scope off(false);
+		assert(!stream_scope::enabled && !cache.serve(base, dst.data(), unit, no_read));
+	}
+	assert(stream_scope::enabled);
+}
+
 int main()
 {
+	fight_reads();
 	check_read_detail();
 	check_peaks();
 	check_read_locks();

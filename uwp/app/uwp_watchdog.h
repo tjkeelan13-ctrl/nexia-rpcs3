@@ -21,6 +21,27 @@ namespace uwp_diagnostics
 	struct work_sample
 	{
 		static constexpr number tag = 0x574b2300;
+		// The error overlay can mark a game paused before the monitor
+		// processes its fatal wake. Collect that final GPU sample anyway.
+		static bool needed(const site_sample& sites, bool quitting, bool hold, bool crash)
+		{
+			const bool fight = uwp_impact::tagged(sites[17]);
+			return !quitting && ((!hold && (sites[32] == 3 || fight)) || (crash && fight));
+		}
+		static constexpr number driver_site(number result)
+		{
+			constexpr number tag_site = (7u << 24) | (222u << 16);
+			switch (result)
+			{
+			case 0x80070057u: return tag_site | 1;
+			case 0x8007000eu: return tag_site | 2;
+			case 0x887a0005u: return tag_site | 3;
+			case 0x887a0006u: return tag_site | 4;
+			case 0x887a0007u: return tag_site | 5;
+			case 0x887a0001u: return tag_site | 6;
+			default: return 0;
+			}
+		}
 		number config{}, pending{}, active{}, readbacks{}, retries{}, throttled{};
 		uwp_work::pipeline_sample driver{};
 		instant render{};

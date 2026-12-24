@@ -492,7 +492,7 @@ namespace uwp_xaml
 			// Tree.
 			com<IFrameworkElement> root;
 			// The game picture's swap chain and the panel size (DIPs) its transform was set for.
-			IDXGISwapChain2* game_sc = nullptr;
+			com<IDXGISwapChain2> game_sc;
 			double game_panel_w = 0, game_panel_h = 0;
 			com<IUIElement> game_panel, menu_layer, loading_layer, loading_backdrop, job_layer, dialog_layer, pause_layer, error_layer;
 			com<IControl> pivot_ctl, pause_scroll_ctl;
@@ -2071,22 +2071,57 @@ namespace uwp_xaml
 				}
 			}
 
+			// SetSwapChain belongs to this XAML thread. The panel and
+			// game_sc both retain the old chain (and thus its device).
+			bool bind_game_picture(bool replace)
+			{
+				if (!h.create_swap_chain) return false;
+				com<ISwapChainPanelNative> native;
+				const auto panel = game_panel.as<IInspectable>();
+				if (!panel || FAILED(panel->QueryInterface(IID_ISwapChainPanelNative, reinterpret_cast<void**>(native.put()))) || !native)
+				{
+					xaml_log.error("The game panel has no ISwapChainPanelNative");
+					return false;
+				}
+				if (replace)
+				{
+					const HRESULT detached = native->SetSwapChain(nullptr);
+					xaml_log.notice("SwapChainPanel detach: 0x%08x", static_cast<u32>(detached));
+					if (FAILED(detached)) return false;
+					game_sc.reset();
+					game_panel_w = game_panel_h = 0;
+				}
+
+				com<IDXGISwapChain1> chain(h.create_swap_chain());
+				if (!chain) return false;
+				const HRESULT hr = native->SetSwapChain(chain.get());
+				xaml_log.notice("SwapChainPanel.SetSwapChain: 0x%08x", static_cast<u32>(hr));
+				if (FAILED(hr)) return false;
+				const HRESULT scale = chain->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(game_sc.put()));
+				if (FAILED(scale) || !game_sc)
+				{
+					xaml_log.error("Game panel IDXGISwapChain2 unavailable: 0x%08x", static_cast<u32>(scale));
+					return false;
+				}
+				return true;
+			}
+
 			// A swap chain in a SwapChainPanel is shown one buffer pixel per DIP, and the Xbox lays XAML out with
 			// a scale factor (200% on a 1080p screen: 960x540 DIPs), so a 1920x1080 buffer showed only its top-left quarter.
 			// Scale the buffer to the panel's size instead.
-			void fit_game_picture()
+			bool fit_game_picture()
 			{
 				const auto fe = game_panel ? game_panel.as<IFrameworkElement>() : com<IFrameworkElement>{};
 				if (!game_sc || !fe)
-					return;
+					return false;
 				double w = 0, h = 0;
 				fe->get_ActualWidth(&w);
 				fe->get_ActualHeight(&h);
-				if (w <= 0 || h <= 0 || (w == game_panel_w && h == game_panel_h))
-					return;
+				if (w <= 0 || h <= 0) return false;
+				if (w == game_panel_w && h == game_panel_h) return true;
 				DXGI_SWAP_CHAIN_DESC1 desc{};
 				if (FAILED(game_sc->GetDesc1(&desc)) || !desc.Width || !desc.Height)
-					return;
+					return false;
 				game_panel_w = w;
 				game_panel_h = h;
 				DXGI_MATRIX_3X2_F m{};
@@ -2094,12 +2129,15 @@ namespace uwp_xaml
 				m._22 = static_cast<float>(h / desc.Height);
 				const HRESULT hr = game_sc->SetMatrixTransform(&m);
 				xaml_log.notice("Game panel %.0fx%.0f DIPs, swap chain %ux%u: scale %.3f x %.3f (0x%08x)", w, h, desc.Width, desc.Height, m._11, m._22, static_cast<u32>(hr));
+				return SUCCEEDED(hr);
 			}
 
 			// ---- Tick ----
 			void tick()
 			{
-				fit_game_picture();
+				const bool rebind = h.begin_rebind && h.finish_rebind && h.begin_rebind();
+				const bool ready = (!rebind || bind_game_picture(true)) && fit_game_picture();
+				if (rebind) h.finish_rebind(ready);
 
 				if (uwp_frontend::model_ready())
 				{
@@ -2377,27 +2415,8 @@ namespace uwp_xaml
 					return S_OK;
 				}
 
-				// Game picture: the shell's composition swap chain goes into the panel.
-				if (sh.h.create_swap_chain)
-				{
-					if (IDXGISwapChain1* swap_chain = sh.h.create_swap_chain())
-					{
-						ISwapChainPanelNative* native = nullptr;
-						if (const auto panel = sh.game_panel.as<IInspectable>(); panel && SUCCEEDED(panel->QueryInterface(IID_ISwapChainPanelNative, reinterpret_cast<void**>(&native))) && native)
-						{
-							const HRESULT hr = native->SetSwapChain(swap_chain);
-							xaml_log.notice("SwapChainPanel.SetSwapChain: 0x%08x", static_cast<u32>(hr));
-							if (SUCCEEDED(hr))
-								swap_chain->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(&sh.game_sc));
-							native->Release();
-						}
-						else
-						{
-							xaml_log.error("The game panel has no ISwapChainPanelNative");
-						}
-						swap_chain->Release();
-					}
-				}
+				// The UI owns the game panel throughout its lifetime.
+				sh.bind_game_picture(false);
 
 				const auto windows = get_factory<IWindowStatics>(L"Windows.UI.Xaml.Window");
 				com<IWindow> window;

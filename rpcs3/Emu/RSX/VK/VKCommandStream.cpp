@@ -78,7 +78,14 @@ namespace vk
 		};
 
 #ifdef RPCS3_UWP
-		const auto submit = [&] { return vkQueueSubmit(submit_info.queue, 1, &info, submit_info.pfence->handle); };
+		const auto submit = [&]
+		{
+			// Record only a real driver failure. The gate can return an
+			// earlier rejection without submitting this command buffer.
+			const auto status = vkQueueSubmit(submit_info.queue, 1, &info, submit_info.pfence->handle);
+			if (status < 0) uwp_diagnostics::renderer_failure(static_cast<int>(status), __LINE__ - 1, false);
+			return status;
+		};
 		const VkResult result = g_render_device ? g_render_device->uwp_submits.issue(submit) : submit();
 #else
 		vkQueueSubmit(submit_info.queue, 1, &info, submit_info.pfence->handle);
