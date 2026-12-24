@@ -1335,7 +1335,8 @@ void cell_audio_thread::operator()()
 				port && (single.protect(port) || wake.recent_hazard(deadline)),
 				m_uwp_queue_pressure && !recovering);
 		const bool regular = margin && !preventive && port == single.port &&
-			uwp_protected_park::regular_stream(infamous, port, single.run, m_uwp_queue_pressure != 0);
+			(uwp_protected_park::regular_stream(infamous, port, single.run, m_uwp_queue_pressure != 0) ||
+				(infamous && single.refill_wait(port, depth, m_uwp_near_wrap || m_uwp_queue_pressure)));
 		const auto slip = wake.scheduled_wait(deadline, margin, timed_idle, urgent,
 			[](bool raise)
 			{
@@ -1913,7 +1914,9 @@ void cell_audio_thread::operator()()
 				const auto port = polling_port();
 				const auto hazard = wake.recent_hazard(now);
 				const auto earned = single.deadline(port, now, cfg.audio_block_period, depth, hazard);
-				const auto funded = infamous ? single.funded_deadline(port, now, cfg.audio_block_period, depth, hazard) : 0;
+				auto funded = infamous ? single.funded_deadline(port, now, cfg.audio_block_period, depth, hazard) : 0;
+				if (infamous && !earned && !funded)
+					funded = single.ring_deadline(port, now, cfg.audio_block_period, depth, hazard);
 				if (writers.check_single(now, depth, m_uwp_open_mask, m_uwp_missing_mask, m_uwp_ahead,
 					m_uwp_queue_pressure || m_uwp_near_wrap, uwp_pacing::signal_pending(),
 					uwp_continuity::totals, single.protect(port), earned, cfg.audio_block_period, funded))

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -60,15 +61,16 @@ namespace uwp_iso
 		const offset_t length;
 		offset_t first{}, next{};
 		unsigned valid{}, stride{};
-		static constexpr unsigned stream_limit = 512 * 1024;
+		static constexpr unsigned stream_limit = 1024 * 1024;
 		std::unique_ptr<unsigned char[]> stream;
 		offset_t start{}, expected{};
-		unsigned available{}, step{};
+		unsigned available{}, step{}, window = 2, backoff{};
 
-		template <class Read>
-		bool serve_stream(offset_t offset, void* out, unsigned count, Read& read)
+		template <class Read, class Clock>
+		bool serve_stream(offset_t offset, void* out, unsigned count, Read& read, Clock& clock)
 		{
 			const bool consecutive = expected == offset && count == step;
+			if (!consecutive) window = 2;
 			expected = offset + count;
 			step = count;
 			if (count <= available && offset >= start && offset - start <= available - count)
@@ -77,19 +79,33 @@ namespace uwp_iso
 				stats.hits.fetch_add(1, std::memory_order_relaxed);
 				return true;
 			}
+			if (backoff)
+			{
+				--backoff;
+				return false;
+			}
 			if (!consecutive) return false;
 			const bool consumed = available && offset >= start && offset - start == available;
-			const unsigned target = (std::min)(stream_limit, count * (consumed ? 4u : 2u));
+			// Grow only after the guest consumed a contiguous window and
+			// its fill took less than half a frame at 60 Hz. A slow USB
+			// transfer or a seek returns to two blocks. After a 50 ms
+			// stall use exact reads for the next two misses as well.
+			const unsigned blocks = consumed ? window : 2u;
+			const unsigned target = (std::min)(stream_limit, count * blocks);
 			const unsigned amount = static_cast<unsigned>((std::min)(length - offset, offset_t{target}));
 			if (amount <= count) return false;
 			if (!stream) stream.reset(new (std::nothrow) unsigned char[stream_limit]);
 			if (!stream) return false;
 			available = 0;
+			const auto before = clock.now();
 			if (!read(stream.get(), amount))
 			{
 				expected = 0;
 				return false;
 			}
+			const auto elapsed = clock.now() - before;
+			window = elapsed < std::chrono::milliseconds(8) ? (std::min)(8u, blocks * 2) : 2u;
+			if (elapsed >= std::chrono::milliseconds(50)) backoff = 2;
 			start = offset;
 			available = amount;
 			std::memcpy(out, stream.get(), count);
@@ -101,20 +117,20 @@ namespace uwp_iso
 
 		// On any miss, contention or failed speculation, leave the output
 		// untouched and let the caller run its original exact-size read.
-		template <class Read>
-		bool serve(offset_t offset, void* out, unsigned count, Read read)
+		template <class Read, class Clock = std::chrono::steady_clock>
+		bool serve(offset_t offset, void* out, unsigned count, Read read, Clock clock = {})
 		{
 			if (!count || offset >= length || count > length - offset)
 				return false;
 			const bool large = count > capacity / 4;
 			if (large)
 			{
-				if (!stream_scope::enabled || count > stream_limit / 2) return false;
+				if (!stream_scope::enabled || count > 256 * 1024) return false;
 				stats.requests.fetch_add(1, std::memory_order_relaxed);
 			}
 			std::unique_lock lock(mutex, std::try_to_lock);
 			if (!lock) return false;
-			if (large) return serve_stream(offset, out, count, read);
+			if (large) return serve_stream(offset, out, count, read, clock);
 
 			const bool adjacent = next && offset == next;
 			next = offset + count;

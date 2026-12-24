@@ -61,6 +61,71 @@ int main()
 {
 	{
 		using namespace uwp_polling_audio;
+		constexpr us tick = 5333;
+		const auto cycle = [&](unsigned holes, bool infamous, unsigned refill)
+		{
+			stream s;
+			us now = 100'000;
+			const auto supply = [&](bool missing, bool sound)
+			{
+				now += tick;
+				s.commit(1, missing, sound, false, false, false, false, 43'000,
+					{now, tick, false, false, false, infamous});
+			};
+			supply(false, true);
+			assert(!s.refill_wait(1, 43'000, false));
+			for (unsigned i = 0; i < holes; ++i)
+			{
+				supply(true, false);
+				assert(s.refill_wait(1, 43'000, false) == (infamous && i < 8));
+			}
+			for (unsigned i = 0; i < refill; ++i) supply(false, true);
+			return s;
+		};
+		// No early commits and no elapsed-time credit. A single inFamous
+		// writer comes back to the same index after missing a revolution.
+		auto s = cycle(8, true, 4);
+		const us due = s.next;
+		assert(!s.credit && !s.recent_refills && s.ring_return);
+		assert(!s.deadline(1, due, tick, 55'000, 10'000));
+		assert(!s.funded_deadline(1, due, tick, 55'000, 10'000));
+		const us until = s.ring_deadline(1, due, tick, 55'000, 10'000);
+		assert(until == due + tick / 2);
+		assert(s.ring_deadline(1, due + 500, tick, 55'000, 10'000) == until);
+		assert(!s.ring_deadline(1, until, tick, 55'000, 10'000));
+		assert(!s.ring_deadline(1, due, tick, 55'000, 24'000));
+		assert(!s.ring_deadline(1, due, tick, 39'999, 0));
+		assert(!s.ring_deadline(1, due, tick, 65'000, 0));
+		assert(!s.ring_deadline(2, due, tick, 55'000, 0));
+		assert(s.ring_deadline(1, due, tick, 40'000, 0) == due + tick / 2);
+		assert(s.ring_deadline(1, due, tick, 47'000, 0) == due + 1667);
+		assert(s.ring_deadline(1, due, tick, 55'000, 0) == due + tick);
+		assert(!s.refill_wait(1, 43'000, true) && !s.refill_wait(2, 43'000, false));
+		assert(!s.refill_wait(1, 65'000, false) && s.refill_wait(1, 43'000, false));
+		assert(!cycle(8, true, 8).refill_wait(1, 43'000, false));
+		for (const auto& no : {cycle(7, true, 4), cycle(9, true, 4), cycle(8, false, 4), cycle(8, true, 3)})
+			assert(!no.ring_deadline(1, no.next, tick, 55'000, 0));
+		uwp_continuity::counters stats;
+		uwp_continuity::writer_guard w;
+		for (unsigned i = 4; i; --i) w.finish(due - i * tick, 1, 0, 1, stats);
+		const auto check = [&](us now, us depth, bool ahead, bool wrap, bool pending)
+		{
+			return w.check_single(now, depth, 1, 1, ahead, wrap, pending, stats,
+				s.protect(1), 0, tick, s.ring_deadline(1, now, tick, depth, 10'000));
+		};
+		assert(!check(due, 55'000, true, false, false));
+		assert(!check(due, 55'000, false, true, false));
+		assert(!check(due, 55'000, false, false, true));
+		assert(check(due, 55'000, false, false, false) && w.until == until);
+		assert(check(due + 500, 45'000, false, false, false) && w.until == until);
+		assert(!check(due + 1000, 35'000, false, false, false));
+		w.finish(due + 1000, 1, 0, 1, stats);
+		assert(uwp_protected_park::audio_detail.recovery20(true)[0] == 0x10001);
+		s.commit(1, false, false, false, false, false, false, 55'000, {due, tick, false, false, false, true});
+		assert(!s.refill_wait(1, 43'000, false) && !s.ring_deadline(1, due, tick, 55'000, 0));
+	}
+	{
+		using namespace uwp_polling_audio;
 		auto& detail = uwp_protected_park::audio_detail;
 		assert(!detail.recovery27(true));
 		constexpr us tick = 5333, fast = tick / 2, queued = 43'000;

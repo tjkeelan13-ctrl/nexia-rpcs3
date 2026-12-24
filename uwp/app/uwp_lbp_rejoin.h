@@ -2,6 +2,7 @@
 
 #include "uwp_couch.h"
 #include "uwp_lbp_rows.h"
+#include "uwp_lbp_card.h"
 #include "uwp_pad_activity.h"
 #include <chrono>
 #include <mutex>
@@ -30,6 +31,7 @@ namespace uwp_lbp_rejoin
 		std::array<key, 17> direction{};
 		std::array<bool, 17> skipped{};
 		unsigned count{}, actor = ports;
+		bool card{};
 
 		unsigned find(const signature& name) const
 		{
@@ -63,7 +65,7 @@ namespace uwp_lbp_rejoin
 		unsigned stable{}, absent{}, owner{}, steps{};
 		key moving{}, next{};
 		bool automatic{}, sent{}, manual{}, stopped{}, awaiting_scroll{};
-		bool gap{}, bridge{};
+		bool gap{}, bridge{}, card{}, interrupted{}, repeated{};
 		unsigned extra{};
 		ms since{}, frame_at{}, issued{}, motion_at{}, heading_at{};
 		unsigned actor = ports;
@@ -148,9 +150,11 @@ namespace uwp_lbp_rejoin
 			if (!d.stopped && d.owner && (d.sent || d.manual))
 			{
 				auto& g = players[d.owner];
+				if (d.sent) checkpoint(stage::response);
 				if (d.manual && d.trail.count)
 				{
 					d.trail.actor = d.actor;
+					d.trail.card = d.card;
 					g.learned = d.trail;
 					note_link(event::learned);
 				}
@@ -161,7 +165,7 @@ namespace uwp_lbp_rejoin
 		// Return true to keep the last gameplay frame visible while
 		// the guest is actually offline/rejoining inside LBP. This
 		// never stops guest rendering, input sampling or diagnostics.
-		bool observe(const menu& view, ms now)
+		bool observe(const menu& view, ms now, bool card = false)
 		{
 			if (!wanted()) return false;
 			auto& d = screen;
@@ -181,6 +185,7 @@ namespace uwp_lbp_rejoin
 				}
 				d.stable = 0;
 				d.next = key::none;
+				if (d.sent) d.interrupted = true;
 				++d.absent;
 				// Do not let a missing layer during a scroll leak the
 				// picker to the TV or issue a blind press during the gap.
@@ -207,10 +212,11 @@ namespace uwp_lbp_rejoin
 				checkpoint(stage::incomplete);
 				d.stable = 0;
 				d.next = key::none;
-				if (d.automatic && !d.issued && now > d.since + 300) d.stop(true);
+				if (d.sent) d.interrupted = true;
+				if (d.automatic && !d.issued && now > d.since + 500) d.stop(true);
 				return d.automatic;
 			}
-			if (d.stable && matches(view.heading, d.last.heading) && matches(view.name, d.last.name))
+			if (d.stable && d.card == card && matches(view.heading, d.last.heading) && matches(view.name, d.last.name))
 				++d.stable;
 			else
 			{
@@ -220,11 +226,25 @@ namespace uwp_lbp_rejoin
 					matches(d.last.heading, d.trail.title) && !matches(d.last.name, d.trail.rows[d.trail.count - 1]))
 					d.gap = true;
 				d.stable = 1;
+				if (d.sent) d.interrupted = true;
+				d.card = card;
 				d.next = key::none;
 				d.bridge = false;
 				d.last = view;
 			}
-			if (d.stable < 2 || d.sent) return d.automatic;
+			if (d.stable < 2) return d.automatic;
+			if (d.sent)
+			{
+				// An opening animation can consume the first press. Only an
+				// uninterrupted, still-identical menu may receive one more,
+				// after release. Never send it through a transition.
+				if (!d.automatic || d.interrupted || d.repeated || d.stable < 7 || now < d.issued + 280 ||
+					d.actor >= ports || release[d.actor] || d.owner != pending(0, false))
+					return d.automatic;
+				d.sent = false;
+				d.repeated = true;
+				d.issued = 0;
+			}
 			if (d.manual)
 			{
 				// A fast press during animation can precede the next
@@ -303,7 +323,12 @@ namespace uwp_lbp_rejoin
 			// Leave their physical input alone. Only the controller that
 			// made the original choice can interrupt its own return.
 			if (d.automatic && d.owner && p != players[d.owner].learned.actor) return idle;
-			if (d.sent || (d.manual && !circle)) return idle;
+			if (d.sent)
+			{
+				if (circle || other || up || down || cross) d.interrupted = true;
+				return idle;
+			}
+			if (d.manual && !circle) return idle;
 			// A held Start from the join gesture can span the first
 			// frame of the menu. Wait for a clean poll before assisting.
 			if (other && !circle && !up && !down && !cross) return idle;
@@ -322,7 +347,10 @@ namespace uwp_lbp_rejoin
 						d.awaiting_scroll = true;
 					}
 				}
-				if (pressed && !other && !up && !down && !d.awaiting_scroll && d.stable >= 2 && d.trail.count &&
+				// The player can accept the new row before releasing the
+				// stick. Never learn a direction edge or a pending scroll.
+				const bool settled = (!up && !down) || (up != down && !motion && d.stable >= 3);
+				if (pressed && !other && settled && !d.awaiting_scroll && d.stable >= 2 && d.trail.count &&
 					!d.sent && !d.manual && (d.owner = pending(p, false)))
 				{
 					d.actor = p;
@@ -469,8 +497,33 @@ namespace uwp_lbp_rejoin
 			checkpoint(stage::scanning);
 			epoch = generation;
 		}
-		const auto view = uwp_lbp_rows::detect(width, height, bgra);
+		const auto card = uwp_lbp_card::inspect(width, height, bgra);
+		const auto standard = uwp_lbp_rows::detect(width, height, bgra);
 		std::lock_guard lock(mutex);
-		return current && epoch == generation && current->observe(view, now_ms());
+		if (!current || epoch != generation || !current->wanted()) return false;
+		if (card.reached >= uwp_lbp_card::step::span) checkpoint(stage::card_band);
+		if (card.reached >= uwp_lbp_card::step::heading) checkpoint(stage::card_title);
+		if (card.view.ready) checkpoint(stage::card_label);
+		auto& d = current->screen;
+		const auto owner = current->pending(0, true);
+		const auto now = now_ms();
+		// Keep one extractor for the whole route. Two methods can read the
+		// same caption with slightly different antialiasing at its edges.
+		const bool armed = owner && owner == current->pending(0, false) && !d.stopped;
+		const bool pinned = armed || d.trail.count || d.manual || d.sent;
+		const bool use_card = armed ? current->players[owner].learned.card :
+			pinned ? d.card : card.view.ready || (!standard.ready && card.view.found);
+		auto view = use_card ? card.view : standard;
+		const bool visible = standard.geometry || standard.found || card.view.found;
+		if (!view.found && visible && (pinned || standard.geometry)) view.found = true;
+		// Keep the outgoing gameplay frame over the entrance fade. Exact
+		// matches still require two complete reads by the learned method.
+		if (armed && view.ready && !d.issued && (!d.since || now < d.since + 200))
+		{
+			const auto& saved = current->players[owner].learned;
+			if (!matches(view.heading, saved.title) || saved.find(view.name) == saved.count)
+				view.ready = false;
+		}
+		return current->observe(view, now, use_card);
 	}
 }

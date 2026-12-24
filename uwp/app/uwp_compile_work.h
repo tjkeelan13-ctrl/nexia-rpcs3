@@ -347,7 +347,8 @@ namespace uwp_work
 	}
 
 	// A regular worker can win the opening draw ahead of the primary.
-	// Each worker still alternates and fast hits cannot retrigger a boost.
+	// Fast hits cannot retrigger a boost. Only a congested MK9 queue
+	// may renew the same worker's priority for one more visible effect.
 	struct draw_priority
 	{
 		bool normal = false;
@@ -355,6 +356,7 @@ namespace uwp_work
 		bool shallow_lbp2 = false;
 		bool pressure = false;
 		bool optimizing{}, advancing{};
+		bool renewed{};
 
 		// A short burst in LBP3 can leave an effect missing for many
 		// frames even when the primary is occupied. Lend its priority
@@ -366,7 +368,7 @@ namespace uwp_work
 		}
 
 		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now,
-			bool persistent = false, bool opening = false, bool mk9 = false, bool lbp3 = false)
+			bool persistent = false, bool opening = false, bool mk9 = false, bool lbp3 = false, bool congested = false)
 		{
 			// Even the last item can still be missing on screen. Require
 			// consecutive frame demand for the small-queue exception.
@@ -389,7 +391,13 @@ namespace uwp_work
 				(opening || (persistent && age >= 100'000));
 			const bool primary = !optimizing && !lane &&
 				(opening || (age >= 33'333 && ((depth >= 3 && recent >= 2) || persistent)));
-			normal = !pressure && !normal && cooled && (primary || fight || material);
+			// When other workers remain inside the driver for seconds,
+			// alternating after a long compile can leave a priority slot
+			// idle for another whole compile. Reuse it for one overdue
+			// request only. The queue must still award a free slot.
+			renewed = congested && fight && persistent && age >= 500'000 &&
+				normal && !renewed && eligible && !pressure && !optimizing;
+			normal = renewed || (!pressure && !normal && cooled && (primary || fight || material));
 		}
 
 		void finished(std::uint64_t now) { eligible = now + 350'000; }
@@ -658,7 +666,7 @@ namespace uwp_work
 			bool independent = true;
 			if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
 			{
-				if (scene && mk9 && priority && promotion.load(std::memory_order_relaxed))
+				if (scene && mk9 && priority && (priority->normal || promotion.load(std::memory_order_relaxed)))
 					independent = !best->job->uwp_inflight_shader();
 			}
 			if constexpr (requires(const Job& job) { job.uwp_claim_shader(lane); })
@@ -693,7 +701,8 @@ namespace uwp_work
 				{
 					const bool first = scene && opening && now >= opening && now - opening < 33'333 &&
 						best->misses->visibility(frame);
-					priority->select(lane, waiting_count, active_hits, age, now, visible, first, scene && mk9, scene && lbp3);
+					const bool congested = scene && mk9 && priority->normal && independent && running() >= 3;
+					priority->select(lane, waiting_count, active_hits, age, now, visible, first, scene && mk9, scene && lbp3, congested);
 					if (scene && (mk9 || lbp3) && priority->normal)
 					{
 						// A slow driver call may occupy the first slot for seconds.

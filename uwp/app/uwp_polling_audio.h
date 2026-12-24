@@ -54,6 +54,16 @@ namespace uwp_polling_audio
 			return lease && port == active && run >= 4;
 		}
 
+		// After a gap, the four-block steady-stream guard can take
+		// longer to arm than the whole returning batch. Cover only the
+		// first revolution and its short refill. The caller still limits
+		// this to ordinary mixer sleeps, never individual tag polls.
+		bool refill_wait(word active, us queued, bool blocked) const
+		{
+			return active && port == active && !(active & (active - 1)) && tail_blocks &&
+				(holes || run) && queued < 65'000 && !blocked;
+		}
+
 		// A thin stream with a deep device queue does not need to catch
 		// up at double speed the moment its first two blocks arrive.
 		// Restore ordinary refill after four supplied successors. Keep
@@ -190,6 +200,27 @@ namespace uwp_polling_audio
 			if (queued <= floor) return 0;
 			const us limit = low ? tick / 2 : (lease && queued >= 55'000 ? 2 * tick : tick);
 			const us left = (std::min)({next - now, credit, limit, queued - floor});
+			return left >= 500 ? now + left : 0;
+		}
+
+		// A full-ring miss followed by four audible blocks is evidence
+		// that this writer can return to the same index. After a late
+		// wake, the earned refill lead may already be zero. Give the
+		// first hole one bounded recheck, anchored to the *original*
+		// block deadline. Leave enough for another measured wake on
+		// top of two callbacks and one block. Never stack with a hold.
+		us ring_deadline(word active, us now, us tick, us queued, us hazard) const
+		{
+			if (!ring_return || !protect(active) || !tick || next <= credit ||
+				queued < 40'000 || queued >= 65'000 || hazard >= queued) return 0;
+			const bool thin_queue = queued < 47'000;
+			const us reserve = (std::max)(thin_queue ? us{30'000} : us{40'000}, us{26'000} + hazard);
+			if (reserve >= queued || tick >= queued - reserve) return 0;
+			const us due = next - credit;
+			const us elapsed = now > due ? now - due : 0;
+			const us limit = thin_queue || hazard ? tick / 2 : tick;
+			if (elapsed >= limit) return 0;
+			const us left = (std::min)(limit - elapsed, queued - reserve - tick);
 			return left >= 500 ? now + left : 0;
 		}
 

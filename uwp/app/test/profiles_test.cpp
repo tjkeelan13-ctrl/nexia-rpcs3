@@ -399,6 +399,17 @@ static void test_lbp_respawn()
 	// A different heading, a moved row, an interrupted menu or an
 	// unrelated press must never turn into a confirmation.
 	leave();
+	assert(view(c) && view(c) && pad(1) == key::cross && pad(1) == key::release);
+	for (int i = 0; i < 8; ++i) assert(view(c) && pad(1) == key::none);
+	assert(view(c) && pad(1) == key::cross && pad(1) == key::release);
+	for (int i = 0; i < 12; ++i) assert(view(c) && pad(1) == key::none);
+	assert(view({}) && !view({}) && !s.wanted());
+	leave();
+	assert(view(c) && view(c) && pad(1) == key::cross && pad(1) == key::release);
+	assert(view({}));
+	for (int i = 0; i < 10; ++i) assert(view(c) && pad(1) == key::none);
+	assert(view({}) && !view({}) && !s.wanted());
+	leave();
 	assert(view(different) && !view(different) && pad(1) == key::none);
 	leave();
 	assert(view(a) && view(a) && pad(1) == key::down && pad(1) == key::release);
@@ -498,6 +509,56 @@ static void test_lbp_respawn()
 	rejoin::physical(2, true);
 	rejoin::reported(1, true);
 	assert(!rejoin::current->wanted());
+	rejoin::begin(false);
+	// A neutral, unlined picker defeats the legacy colour and rule
+	// detectors. Exercise the independent path from a genuine manual
+	// selection through a disconnected port to the exact second row.
+	const auto card = [&](unsigned change, unsigned row)
+	{
+		box(0, 0, 1280, 720, 0x303030);
+		for (unsigned x = 340; x < 940; x += 15) box(x, 105, 9, 18, 0xdadada);
+		box(258, row - 36, 764, 72, 0x848484);
+		box(390, row - 30, 52, 60, 0xececec);
+		for (unsigned x = 450; x < 530; x += 12) box(x, row - 9, 6, 18, 0xececec);
+		if (change) box(469, row - 7, change, 14, 0xececec);
+		assert(!read().ready);
+		return pixels;
+	};
+	const auto initial = card(0, 320);
+	const auto selected = card(3, 411);
+	const auto similar = card(2, 411);
+	const auto moved = card(3, 320);
+	const auto label = [&](const auto& rgb) { return uwp_lbp_card::inspect(1280, 720, rgb).view; };
+	assert(label(initial).ready && label(selected).ready && label(moved).ready);
+	assert(!rejoin::matches(label(selected).name, label(similar).name));
+	assert(rejoin::matches(label(selected).name, label(moved).name));
+	assert(!uwp_lbp_card::inspect(1280, 720, std::span(initial).subspan(1)).view.found);
+	assert(!uwp_lbp_card::inspect(UINT32_MAX, UINT32_MAX, {}).view.found);
+	rejoin::begin(true);
+	rejoin::physical(1, true);
+	const auto draw = [](const auto& image){ return rejoin::frame(1280, 720, image); };
+	const auto button = [](key k = key::none){return rejoin::poll(1, k == key::cross, false, false, k == key::down, false);};
+	assert(!draw(initial) && !draw(initial) && button(key::down) == key::none);
+	assert(button() == key::none && !draw(selected) && !draw(selected));
+	assert(button(key::cross) == key::none && button() == key::none);
+	assert(!draw(blank) && !draw(blank));
+	auto& g = rejoin::current->players[1];
+	assert(g.learned.card && g.learned.count == 2 && !g.pending);
+	rejoin::physical(1, false);
+	assert(!g.online && !draw(initial));
+	rejoin::physical(1, true);
+	assert(draw(initial) && draw(initial) && button() == key::down && button() == key::release);
+	assert(draw(selected) && draw(selected) && button() == key::cross && button() == key::release);
+	assert(draw(blank) && !draw(blank) && !g.pending);
+	rejoin::physical(1, false);
+	rejoin::physical(1, true);
+	assert(draw(moved) && draw(moved) && button() == key::cross && button() == key::release);
+	assert(draw(blank) && !draw(blank) && !g.pending);
+	rejoin::physical(1, false);
+	rejoin::physical(1, true);
+	draw(similar);
+	draw(similar);
+	assert(button() == key::none);
 	rejoin::begin(false);
 	uwp_pad_activity::rejoin(true);
 	uwp_pad_activity::links(true);

@@ -199,6 +199,12 @@ static void fight_reads()
 	using namespace uwp_iso;
 	constexpr unsigned unit = 128u << 10, total = unit * 32;
 	constexpr std::uint64_t base = (1ull << 34) + 321;
+	struct timer
+	{
+		std::chrono::microseconds& elapsed;
+		auto now() const { return elapsed; }
+	};
+	std::chrono::microseconds elapsed{};
 	std::vector<unsigned char> data(total), dst(unit + 1);
 	for (unsigned i = 0; i < total; ++i) data[i] = static_cast<unsigned char>((i / 251 + i) % 251);
 	const auto no_read = [](void*, unsigned){ assert(false); return false; };
@@ -217,13 +223,13 @@ static void fight_reads()
 				{
 					const auto read = [&](void* buffer, unsigned amount)
 					{
-						assert(amount <= 512 * 1024 && pos + off + amount <= total);
+						assert(amount <= 1024 * 1024 && pos + off + amount <= total);
 						++host;
 						transferred += amount;
 						std::memcpy(buffer, data.data() + pos + off, amount);
 						return true;
 					};
-					if (!image.serve(base + pos + off, out, static_cast<unsigned>(n), read))
+					if (!image.serve(base + pos + off, out, static_cast<unsigned>(n), read, timer{elapsed}))
 						read(out, static_cast<unsigned>(n));
 					return n;
 				}, [&](std::uint64_t off, const void* src, std::uint64_t n)
@@ -233,13 +239,42 @@ static void fight_reads()
 			assert(bytes == unit && !std::memcmp(dst.data(), data.data() + pos, unit) && dst[unit] == 0xfe);
 			assert(sample.calls == (optimize ? 1u : 2u));
 		}
-		assert(host == (optimize ? 10u : 64u) && transferred == total);
-		assert(stats.requests == (optimize ? 32u : 0u) && stats.hits == (optimize ? 22u : 0u));
+		assert(host == (optimize ? 7u : 64u) && transferred == total);
+		assert(stats.requests == (optimize ? 32u : 0u) && stats.hits == (optimize ? 25u : 0u));
 		stats.snapshot(true);
 	}
 	assert(!stream_scope::enabled);
 	read_ahead cache(base + total);
 	stream_scope active(true);
+	for (unsigned delay : {7999u, 8000u, 49999u, 50000u, 951894u})
+	{
+		read_ahead image(base + total);
+		std::vector<unsigned> requests;
+		auto serve = [&](unsigned i)
+		{
+			const unsigned offset = i * unit;
+			const auto read = [&](void* target, unsigned bytes)
+			{
+				requests.push_back(bytes / unit);
+				elapsed += std::chrono::microseconds(delay);
+				std::memcpy(target, data.data() + offset, bytes);
+				return true;
+			};
+			const bool served = image.serve(base + offset, dst.data(), unit, read, timer{elapsed});
+			if (!served) read(dst.data(), unit);
+			assert(!std::memcmp(dst.data(), data.data() + offset, unit));
+		};
+		for (unsigned i = 0; i < 10; ++i) serve(i);
+		if (delay < 8000) assert((requests == std::vector<unsigned>{1,2,4,8}));
+		else if (delay < 50000) assert((requests == std::vector<unsigned>{1,2,2,2,2,2}));
+		else assert((requests == std::vector<unsigned>{1,2,1,1,2,1,1,2}));
+		// A different stream must prove itself again.
+		serve(20);
+		assert(requests.back() == 1);
+		serve(21);
+		assert(requests.back() == (delay < 50000 ? 2u : 1u));
+	}
+	stats.snapshot(true);
 	assert(!cache.serve(base, dst.data(), unit, no_read));
 	assert(!cache.serve(base + unit * 2, dst.data(), unit, no_read));
 	std::fill(dst.begin(), dst.end(), 0xab);

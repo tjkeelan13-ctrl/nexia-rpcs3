@@ -31,7 +31,8 @@ namespace uwp_pad_activity
 	{
 		direct_slot, configured, conflict, physical_on, physical_off, guest_on, guest_off,
 		stale, scanning, incomplete, label, changed_device, wrong_heading, wrong_row,
-		unsettled, no_owner, rearmed, delivered, scrolling, missing_intermediate
+		unsettled, no_owner, rearmed, delivered, scrolling, missing_intermediate,
+		card_band, card_title, card_label, response
 	};
 	inline std::atomic<std::uint32_t> stages{};
 	inline void checkpoint(stage where)

@@ -1045,6 +1045,73 @@ static void test_fight_boost_limits()
 	}
 }
 
+static void test_fight_renewal()
+{
+	using namespace uwp_work;
+	struct stage
+	{
+		bool busy;
+		bool uwp_inflight_shader() const { return busy; }
+	};
+	// A worker finishes the 5.23 s driver portion of a publication
+	// while other workers remain busy. The next visible effect may
+	// receive a second turn. Another renewal must never follow it.
+	for (unsigned active : {2u, 3u, 5u})
+	for (bool pressure : {false, true})
+	for (bool optimizing : {false, true})
+	for (bool advancing : {false, true})
+	for (bool shared : {false, true})
+	for (bool persistent : {false, true})
+	for (unsigned wait : {499'999u, 500'000u, 12'429'571u})
+	{
+		draw_queue<stage> q;
+		std::array<std::optional<draw_flight>, 5> workers;
+		scene_frame = 19;
+		for (unsigned i = 0; i < active; ++i)
+		{
+			q.submit(0, 3, std::make_shared<draw_demand>(), stage{false});
+			assert(q.take(i, 4, nullptr, &workers[i].emplace(), true, true));
+		}
+		draw_priority p;
+		p.advancing = true;
+		{
+			draw_flight first;
+			auto demand = std::make_shared<draw_demand>();
+			q.submit(0, 5, demand, stage{false});
+			++scene_frame;
+			demand->observe(false);
+			assert(q.take(active, 600'005, &p, &first, true, true) && p.normal);
+		}
+		const auto now = 600'005u + 5'234'488u + wait;
+		p.finished(now);
+		p.pressure = pressure;
+		p.optimizing = optimizing;
+		p.advancing = advancing;
+		auto target = std::make_shared<draw_demand>();
+		q.submit(0, now - wait, target, stage{shared});
+		++scene_frame;
+		if (persistent) target->observe(false);
+		const bool renew = active >= 3 && !pressure && !optimizing && advancing &&
+			!shared && persistent && wait >= 500'000u;
+		{
+			draw_flight next;
+			assert(q.take(active, now, &p, &next, true, true));
+			assert(p.normal == renew && p.renewed == renew);
+		}
+		if (renew)
+		{
+			p.finished(now + 1'000'000);
+			q.submit(0, now, target, stage{false});
+			++scene_frame;
+			target->observe(false);
+			draw_flight third;
+			assert(q.take(active, now + 1'000'001, &p, &third, true, true));
+			assert(!p.normal && !p.renewed);
+		}
+		assert(q.clear().promoted == 1 + unsigned(renew));
+	}
+}
+
 static void test_fight_concurrency(bool optimizing)
 {
 	using namespace uwp_work;
@@ -1241,6 +1308,7 @@ int main()
 	test_fight_priority();
 	test_fight_backlog();
 	test_fight_boost_limits();
+	test_fight_renewal();
 	test_fight_concurrency(true);
 	test_fight_concurrency(false);
 	test_claim_timing();

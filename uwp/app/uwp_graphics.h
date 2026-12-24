@@ -451,7 +451,7 @@ namespace uwp_graphics
 		word remaining{}, pending{};
 		us previous_submit{}, previous_idle{};
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
-		word costly_frames{}, dense_pressure{}, geometry_pressure{};
+		word costly_frames{}, dense_pressure{}, geometry_pressure{}, compact_pressure{};
 		bool query_pressure{}, previous_prefix{}, infamous{}, mk9{};
 		word lead_frames{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
@@ -482,6 +482,12 @@ namespace uwp_graphics
 				current.setup_us + current.vertex_us >= 13'000;
 			geometry_pressure = geometry ? (geometry_pressure ? 2u : 1u) : 0;
 			dense_pressure = saturated ? (dense_pressure ? 2u : 1u) : 0;
+			// inFamous can spend more than 13 ms on setup and vertices
+			// even when the entire pass falls just below 8192 draws. Do
+			// not infer a stable workload from one scene transition.
+			const bool compact = infamous && geometry && current.geometry_draws >= 7168 &&
+				current.geometry_draws < 8192 && current.host_upload_bytes < (512u << 10);
+			compact_pressure = compact ? (compact_pressure ? 2u : 1u) : 0;
 			const bool streaming = previous_submit && elapsed >= 43'000 && elapsed <= 500'000 &&
 				idle >= previous_idle && idle - previous_idle < elapsed / 3 &&
 				current.draws >= 384 && current.host_upload_bytes >= stream_bytes;
@@ -573,7 +579,7 @@ namespace uwp_graphics
 			else if (lead_frames) --lead_frames;
 			current = {};
 			submitted();
-			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = geometry_pressure = 0;
+			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = geometry_pressure = compact_pressure = 0;
 			else if (late) remaining = 8;
 			else if ((busy_frames >= 2 || stream_frames) && remaining < 3) remaining = 3;
 			else if (remaining) --remaining;
@@ -726,8 +732,9 @@ namespace uwp_graphics
 		// a late readback, or the normal absolute work limit.
 		bool space_geometry(std::uint64_t units) const
 		{
-			return infamous && !remaining && dense_pressure >= 2 && geometry_pressure >= 2 &&
-				previous_draws >= 8192 && previous_draws < 10'240 && !current.batches &&
+			return infamous && !remaining && geometry_pressure >= 2 &&
+				((dense_pressure >= 2 && previous_draws >= 8192 && previous_draws < 10'240) ||
+					(compact_pressure >= 2 && previous_draws >= 7168 && previous_draws < 8192)) && !current.batches &&
 				current.host_upload_bytes < (512u << 10) && !current.stream_leads && units < (4u << 20);
 		}
 
@@ -740,7 +747,11 @@ namespace uwp_graphics
 			if (!pending || batch.feedback || !batch.same_recording(recording)) return clause_action::none;
 			const bool upload = upload_ready(true);
 			const bool space = space_geometry(batch.units) && !upload;
-			const word first = space ? previous_draws / 3 : 0;
+			// A smaller pass normally splits at 2048 and 3/4. Move its
+			// first slot to 2/5 (at least 3072) so the middle recording
+			// stays smaller even with the second slot closer to the flip.
+			const word first = !space ? 0 : previous_draws < 8192 ?
+				(std::max)(3072u, previous_draws * 2 / 5) : previous_draws / 3;
 			// Preserve the second slot for a late stream. In a dense but
 			// otherwise smooth pass the original first submission could
 			// have picked up new assets as late as draw 8192.

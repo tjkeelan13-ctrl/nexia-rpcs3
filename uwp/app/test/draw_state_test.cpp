@@ -1329,6 +1329,35 @@ static void test_infamous_spacing()
 	assert(replay(s, 10'239)[1] == 8192);
 	warm(s, 8192);
 	assert(replay(s, 8192)[1] == 7168);
+	// 7,901 and 8,032 draws occurred in sections that could never
+	// trigger the 8,192-draw rule. Require a repeated compact workload
+	// and check both the remaining tail and the longest recording.
+	for (const unsigned draws : {7168u, 7234u, 7842u, 7901u, 8032u, 8191u})
+	{
+		auto x = s;
+		warm(x, draws);
+		assert(!x.space_geometry(1024));
+		warm(x, draws);
+		assert(x.space_geometry(1024));
+		const auto paced = replay(x, draws);
+		assert(paced[0] == (std::max)(3072u, draws * 2 / 5) && paced[1] == draws - draws / 8);
+		auto other = x;
+		other.infamous = false;
+		const auto normal = replay(other, draws);
+		assert(normal[0] == 2048 && normal[1] == draws - draws / 4);
+		assert(paced[1] - paced[0] <= normal[1] - normal[0]);
+		assert(draws - paced[1] <= (draws - normal[1]) / 2);
+		other = x;
+		other.current.host_upload_bytes = 512u << 10;
+		assert(!other.space_geometry(1024));
+		warm(other, draws);
+		assert(!other.compact_pressure);
+		x.next_frame(false, false);
+		assert(!x.compact_pressure && !x.space_geometry(1024));
+	}
+	warm(s, 7167);
+	warm(s, 7167);
+	assert(!s.space_geometry(1024));
 	s.next_frame(false, true);
 	assert(!s.space_geometry(1024));
 }
