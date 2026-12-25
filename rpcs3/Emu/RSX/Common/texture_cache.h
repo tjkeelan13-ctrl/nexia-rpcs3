@@ -1985,7 +1985,11 @@ namespace rsx
 					// when a volume of depth six occupies the same bytes. A read
 					// invalidation preserves locked read-only sections. Never
 					// hand one to create_new_texture for overwriting.
-					if (attr.depth == 6 && create_if_not_found && confirm_dimensions && allow_dirty &&
+					// A compressed material at the same base can likewise be
+					// locked for a different pitch or mip chain in inFamous.
+					if ((attr.depth == 6 || (uwp_reflections.sky_enabled && attr.depth == 1 &&
+						helpers::is_compressed_gcm_format(attr.gcm_format))) &&
+						create_if_not_found && confirm_dimensions && allow_dirty &&
 						(tex.is_locked() || tex.get_mipmaps() != attr.mipmaps))
 						continue;
 #endif
@@ -2744,7 +2748,9 @@ namespace rsx
 							[&](auto& tex)
 							{
 								return !tex.is_dirty() && tex.matches(attr.address, attr.gcm_format, attr.width,
-									attr.height, attr.depth, 0) && tex.sync_protection();
+									attr.height, attr.depth, 0) &&
+									uwp_cube_cache::material_compatible(tex, attr, tex.get_image_type() == extended_dimension) &&
+									tex.sync_protection();
 							}, hit);
 						uwp_cube_cache::streaming.probes.fetch_add(hit ? 0x100000001ull : 1ull, std::memory_order_relaxed);
 						return found;
@@ -3683,6 +3689,13 @@ namespace rsx
 			if (extended_dimension == rsx::texture_dimension_extended::texture_dimension_cubemap)
 			{
 				tex_size = uwp_cube_cache::upload_span(subresources_layout, attributes.mipmaps, attributes.address, tex_size,
+					[](u32 addr, u32 length){ return vm::check_addr(addr, vm::page_readable, length); });
+				if (!tex_size) return {};
+			}
+			else if (uwp_reflections.sky_enabled && options.is_compressed_format &&
+				extended_dimension == rsx::texture_dimension_extended::texture_dimension_2d && attributes.mipmaps > 1)
+			{
+				tex_size = uwp_cube_cache::material_span(subresources_layout, attributes.mipmaps, attributes.address, tex_size,
 					[](u32 addr, u32 length){ return vm::check_addr(addr, vm::page_readable, length); });
 				if (!tex_size) return {};
 			}

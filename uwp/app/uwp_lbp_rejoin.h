@@ -19,6 +19,8 @@ namespace uwp_lbp_rejoin
 	using uwp_pad_activity::note_link;
 	using uwp_pad_activity::stage;
 	using uwp_pad_activity::checkpoint;
+	using uwp_pad_activity::seek;
+	using uwp_pad_activity::record;
 	enum class key : unsigned { none, release, up, down, cross };
 
 	// LBP draws the list itself. A route is a series of recognized rows,
@@ -27,6 +29,8 @@ namespace uwp_lbp_rejoin
 	struct route
 	{
 		signature title{};
+		menu alternate{};
+		key hint{};
 		std::array<signature, 17> rows{};
 		std::array<key, 17> direction{};
 		std::array<bool, 17> skipped{};
@@ -41,6 +45,7 @@ namespace uwp_lbp_rejoin
 		}
 		void visit(const menu& view, key move, bool gap)
 		{
+			if (move != key::none && hint == key::none) hint = move;
 			const auto prior = find(view.name);
 			if (prior < count) { count = prior + 1; return; }
 			if (move == key::none || count == rows.size()) count = 0;
@@ -61,16 +66,18 @@ namespace uwp_lbp_rejoin
 	struct dialog
 	{
 		menu last{};
+		menu second{};
+		signature from{}, origin{};
 		route trail{};
-		unsigned stable{}, absent{}, owner{}, steps{};
-		key moving{}, next{};
+		unsigned stable{}, absent{}, owner{}, moves{};
+		key moving{}, next{}, travel{};
 		bool automatic{}, sent{}, manual{}, stopped{}, awaiting_scroll{};
-		bool gap{}, bridge{}, card{}, interrupted{}, repeated{};
-		unsigned extra{};
+		bool gap{}, card{}, interrupted{}, repeated{}, searching{}, reversed{}, retried{};
 		ms since{}, frame_at{}, issued{}, motion_at{}, heading_at{};
 		unsigned actor = ports;
 		void stop(bool timeout = false)
 		{
+			if (automatic && timeout) record(seek::expired);
 			if (!stopped) note_link(timeout ? event::timeout : event::fallback);
 			stopped = true;
 			automatic = false;
@@ -150,11 +157,12 @@ namespace uwp_lbp_rejoin
 			if (!d.stopped && d.owner && (d.sent || d.manual))
 			{
 				auto& g = players[d.owner];
-				if (d.sent) checkpoint(stage::response);
+				if (d.sent) { checkpoint(stage::response); record(seek::dismissed); }
 				if (d.manual && d.trail.count)
 				{
 					d.trail.actor = d.actor;
 					d.trail.card = d.card;
+					if (d.trail.alternate.ready) record(seek::alternate_saved);
 					g.learned = d.trail;
 					note_link(event::learned);
 				}
@@ -165,7 +173,7 @@ namespace uwp_lbp_rejoin
 		// Return true to keep the last gameplay frame visible while
 		// the guest is actually offline/rejoining inside LBP. This
 		// never stops guest rendering, input sampling or diagnostics.
-		bool observe(const menu& view, ms now, bool card = false)
+		bool observe(const menu& view, ms now, bool card = false, const menu* other = nullptr)
 		{
 			if (!wanted()) return false;
 			auto& d = screen;
@@ -189,8 +197,9 @@ namespace uwp_lbp_rejoin
 				++d.absent;
 				// Do not let a missing layer during a scroll leak the
 				// picker to the TV or issue a blind press during the gap.
-				if (d.automatic && !d.sent && now <= d.frame_at + 150 && now <= d.since + 2500)
+				if (d.automatic && !d.sent && now <= d.frame_at + (d.issued ? 260 : 150) && now <= d.since + 3800)
 					return true;
+				if (d.automatic && !d.sent) record(seek::lost);
 				if (d.absent >= 2) { finish(); return false; }
 				return d.automatic && d.sent;
 			}
@@ -204,7 +213,7 @@ namespace uwp_lbp_rejoin
 			}
 			d.absent = 0;
 			d.frame_at = now;
-			if (d.automatic && (now > d.since + 2500 || (d.issued && now > d.issued + 550)))
+			if (d.automatic && (now > d.since + 3800 || (d.issued && now > d.issued + 550)))
 				d.stop(true);
 			if ((d.manual || d.sent) && now > d.issued + 550) d.stop(true);
 			if (!view.ready)
@@ -213,7 +222,7 @@ namespace uwp_lbp_rejoin
 				d.stable = 0;
 				d.next = key::none;
 				if (d.sent) d.interrupted = true;
-				if (d.automatic && !d.issued && now > d.since + 500) d.stop(true);
+				if (d.automatic && !d.issued && !d.moves && now > d.since + 500) d.stop(true);
 				return d.automatic;
 			}
 			if (d.stable && d.card == card && matches(view.heading, d.last.heading) && matches(view.name, d.last.name))
@@ -229,8 +238,18 @@ namespace uwp_lbp_rejoin
 				if (d.sent) d.interrupted = true;
 				d.card = card;
 				d.next = key::none;
-				d.bridge = false;
 				d.last = view;
+			}
+			// Only retain an independent read that was stable on the same
+			// two frames as the user's choice. Discard it on any row change.
+			if (!d.automatic && !d.manual)
+			{
+				if (d.stable >= 2 && other && other->ready && d.second.ready &&
+					matches(other->heading, d.second.heading) && matches(other->name, d.second.name))
+					d.trail.alternate = *other;
+				else d.trail.alternate.ready = false;
+				if (other && other->ready) d.second = *other;
+				else d.second.ready = false;
 			}
 			if (d.stable < 2) return d.automatic;
 			if (d.sent)
@@ -271,38 +290,80 @@ namespace uwp_lbp_rejoin
 			if (!d.automatic) return false;
 			const auto& saved = players[d.owner].learned;
 			const unsigned cursor = saved.find(view.name);
-			// Only walk past a new intermediate label when the original
-			// navigation skipped a row on this exact leg. The same heading,
-			// owner and an exact match for the destination are still required.
-			if (cursor == saved.count && d.issued && d.steps && d.steps < saved.count &&
-				saved.skipped[d.steps - 1] && matches(view.heading, saved.title) && d.owner == pending(0, false))
+			if (!matches(view.heading, saved.title) || d.owner != pending(0, false))
 			{
-				if (d.stable == 2)
-				{
-					if (d.extra >= 16) { d.stop(); return false; }
-					checkpoint(stage::missing_intermediate);
-					d.bridge = true;
-					d.next = saved.direction[d.steps - 1];
-				}
-				return true;
-			}
-			if (!matches(view.heading, saved.title) || cursor == saved.count || d.owner != pending(0, false))
-			{
-				checkpoint(!matches(view.heading, saved.title) ? stage::wrong_heading :
-					cursor == saved.count ? stage::wrong_row : stage::no_owner);
+				checkpoint(!matches(view.heading, saved.title) ? stage::wrong_heading : stage::no_owner);
 				d.stop();
 				return false;
 			}
 			d.actor = saved.actor;
-			if (d.issued && cursor + 1 == d.steps) return true; // Same row, wait for the scroll.
-			if (d.issued && cursor != d.steps)
+			// A glyph can be close to the last frame without being close
+			// to the saved row. Require both reads to agree on the target
+			// before keeping a queued movement or confirming the choice.
+			if (!matches(d.last.heading, saved.title) ||
+				((cursor + 1 == saved.count) != (saved.find(d.last.name) + 1 == saved.count)))
 			{
-				d.stop();
-				return false;
+				d.stable = 1;
+				d.last = view;
+				d.next = key::none;
+				return true;
 			}
-			d.steps = cursor;
+			if (d.next != key::none) return true;
+			// An initial highlight can be entirely absent from the learned
+			// route. The route gives direction hints, never permission to
+			// confirm. Only the actual saved destination can receive Cross.
+			if (cursor + 1 == saved.count)
+			{
+				if (d.issued && !d.searching && d.stable < 3 && saved.find(d.from) + 1 != cursor) return true;
+				d.issued = 0;
+				d.next = key::cross;
+				record(seek::target);
+				note_link(event::candidate);
+				return true;
+			}
+			if (d.moves >= 36) { record(seek::budget); d.stop(); return false; }
+			if (d.issued && matches(view.name, d.from))
+			{
+				// The opening fade can swallow a movement. Allow one
+				// released retry, then handle a clamped end of the list.
+				if (now < d.issued + 225 || d.stable < 4 || release[d.actor]) return true;
+				record(seek::stalled);
+				if (!d.retried)
+				{
+					d.retried = true;
+					record(seek::retried);
+				}
+				else
+				{
+					if (d.reversed) { record(seek::exhausted); d.stop(); return false; }
+					d.searching = d.reversed = true;
+					d.travel = d.travel == key::down ? key::up : key::down;
+					d.origin = view.name;
+					record(seek::reversed);
+				}
+			}
+			else
+			{
+				if (d.issued)
+				{
+					record(seek::advanced);
+					d.retried = false;
+					if (matches(view.name, d.origin)) { record(seek::wrapped); d.stop(); return false; }
+				}
+				else if (!d.moves) d.origin = view.name;
+				if (cursor == saved.count)
+				{
+					if (!d.moves && d.stable < 3) return true;
+					checkpoint(stage::wrong_row);
+					if (d.moves) checkpoint(stage::missing_intermediate);
+					record(seek::unfamiliar);
+					d.searching = true;
+				}
+				if (!d.searching) d.travel = saved.direction[cursor];
+				if (d.travel == key::none) d.travel = saved.hint == key::up ? key::up : key::down;
+			}
 			d.issued = 0;
-			d.next = cursor + 1 == saved.count ? key::cross : saved.direction[cursor];
+			d.next = d.travel;
 			note_link(event::candidate);
 			return true;
 		}
@@ -334,7 +395,7 @@ namespace uwp_lbp_rejoin
 			if (other && !circle && !up && !down && !cross) return idle;
 			if (circle || other || up || down || cross)
 			{
-				if (d.automatic) d.stop();
+				if (d.automatic) { record(seek::interrupted); d.stop(); }
 				if (circle) { d.stop(); d.manual = false; return idle; }
 				if (up != down)
 				{
@@ -368,12 +429,13 @@ namespace uwp_lbp_rejoin
 			if (action == key::cross)
 			{
 				d.sent = true;
+				record(seek::confirmed);
 				note_link(event::accept);
 			}
 			else
 			{
-				if (d.bridge) ++d.extra;
-				else ++d.steps;
+				d.from = d.last.name;
+				++d.moves;
 				note_link(event::step);
 			}
 			release[p] = true;
@@ -518,12 +580,23 @@ namespace uwp_lbp_rejoin
 		if (!view.found && visible && (pinned || standard.geometry)) view.found = true;
 		// Keep the outgoing gameplay frame over the entrance fade. Exact
 		// matches still require two complete reads by the learned method.
-		if (armed && view.ready && !d.issued && (!d.since || now < d.since + 200))
+		const auto& other = use_card ? standard : card.view;
+		if (armed && view.ready)
 		{
 			const auto& saved = current->players[owner].learned;
-			if (!matches(view.heading, saved.title) || saved.find(view.name) == saved.count)
-				view.ready = false;
+			if (!matches(view.heading, saved.title))
+			{
+				if (!d.issued && !d.moves && (!d.since || now < d.since + 200)) view.ready = false;
+			}
+			else if (saved.alternate.ready && other.ready && !matches(view.name, saved.rows[saved.count - 1]) &&
+				matches(other.heading, saved.alternate.heading) && matches(other.name, saved.alternate.name))
+			{
+				// Keep the two-frame stability check even when the other
+				// extractor is the one that recognizes the chosen print.
+				view.name = saved.rows[saved.count - 1];
+				record(seek::alternate_match);
+			}
 		}
-		return current->observe(view, now, use_card);
+		return current->observe(view, now, use_card, &other);
 	}
 }

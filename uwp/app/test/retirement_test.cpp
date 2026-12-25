@@ -256,7 +256,7 @@ static void test_lbp2_retention()
 	const auto standard = probe(3774, 1536);
 	assert(standard == 1152); // unselected title
 	budget.keep_lbp2 = true;
-	assert(probe(3774, 1536) == 2304);
+	assert(probe(3774, 1536) == 2560);
 	assert(budget.retention(false, 512, 1280, 1536) == 512 && !budget.retained);
 	assert(budget.retention(false, 4096, 1280, 1536) == 4096);
 	assert(budget.retention(false, 0, 1280, 1536) == 0);
@@ -306,8 +306,41 @@ static void test_lbp2_retention()
 	assert(expiry.collect(live, emergency, 10'000'000, 60'000'002, current, previous).size() == 2160 - 24 - 448);
 	assert(live.at(0).get() == current && live.at(1).get() == previous);
 	assert(probe(1820, 1536) <= 1152);
-	assert(probe(3000, 1536) == 2304);
+	assert(probe(3000, 1536) == 2560);
 	assert(probe(0, 1536) == 512);
+
+	// .29 loaded ~2,424 objects, then crossed from 1,589 MiB to
+	// 1,518 MiB free in the middle of a level change. Replay the same
+	// budgets without forcing a fence or raising idle admission.
+	assert(probe(2815, 1351) == 2304);
+	assert(probe(2816, 767) == 2304);
+	assert(probe(2816, 768) == 2560);
+	const auto loading = probe(1947, 1293);
+	const auto first = probe(1589, 1159);
+	const auto low = probe(1518, 1061);
+	assert(loading == 2560 && first == 2304 && low == 2048);
+	assert(probe(1543, 1062) == 2048);
+	assert(probe(1472, 768) == 2048);
+	assert(probe(1472, 767) == 1664);
+	assert(probe(1471, 1536) <= 1152);
+	assert(probe(2816, 1536) == 2560);
+	assert(probe(1792, 1536) == 2560 && probe(1791, 1536) == 2304);
+	assert(probe(1518, 1061) == 2048);
+	assert(probe(1518, 1061, 1280, true) == 512 && !budget.retained);
+
+	const auto replay = [&](unsigned count, unsigned cap)
+	{
+		decltype(live) programs;
+		uwp_shader::pipeline_expiry sweep;
+		for (unsigned i = 0; i < count; ++i) programs[i] = std::make_unique<program>();
+		for (unsigned i = 0; i < 40; ++i)
+			sweep.collect(programs, cap, 10'000'000, 60'000'000u + i * 33'333u,
+				programs.at(0).get(), programs.at(1).get(), 24);
+		return count - programs.size();
+	};
+	assert(replay(2424, 2304) == 120 && !replay(2424, loading));
+	// The last 24-program batch can finish slightly below the cap.
+	assert(replay(first, 1664) == 648 && replay(first, low) == 264);
 }
 
 int main()

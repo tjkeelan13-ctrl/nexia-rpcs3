@@ -105,6 +105,36 @@ int main()
 		assert(!cycle(8, true, 8).refill_wait(1, 43'000, false));
 		for (const auto& no : {cycle(7, true, 4), cycle(9, true, 4), cycle(8, false, 4), cycle(8, true, 3)})
 			assert(!no.ring_deadline(1, no.next, tick, 55'000, 0));
+		// When a writer supplies just two slots after an eight-slot
+		// gap, the first early slot has no time credit yet. A third
+		// arriving 10 ms later would miss the old next check.
+		const auto resumed = [&](unsigned holes, bool infamous, bool early)
+		{
+			auto state = cycle(holes, infamous, 0);
+			state.commit(1, false, true, true, false, false, early, 43'000,
+				{200'000, tick, false, false, false, infamous});
+			return state;
+		};
+		auto pair = resumed(8, true, true);
+		assert(pair.run == 1 && pair.ring_return && !pair.credit);
+		const us fast = tick - tick / 6;
+		const auto step = [&](const stream& state, us queued = 43'000)
+		{
+			return state.batch_period(1, fast, tick, queued, false, false, false, 0);
+		};
+		assert(step(pair) == tick && fast + tick < 10'000 && step(pair) + tick >= 10'000);
+		assert(pair.batch_period(1, tick / 2, tick, 43'000, false, true, true, 0) == tick / 2 + tick / 6);
+		assert(pair.batch_period(1, tick / 2, tick, 43'000, false, true, false, 0) == tick / 2);
+		assert(pair.batch_period(1, fast, tick, 43'000, false, false, false, 10'000) == fast);
+		assert(pair.batch_period(1, fast, tick, 43'000, true, false, false, 0) == fast);
+		assert(pair.batch_period(2, fast, tick, 43'000, false, false, false, 0) == fast);
+		assert(step(pair, 39'999) == fast && step(pair, 47'000) == fast);
+		for (const auto& no : {resumed(7, true, true), resumed(9, true, true),
+			resumed(8, false, true), resumed(8, true, false)})
+			assert(step(no) == fast);
+		pair.commit(1, false, true, false, false, false, false, 43'000,
+			{200'000 + tick, tick, false, false, false, true});
+		assert(step(pair) == fast);
 		uwp_continuity::counters stats;
 		uwp_continuity::writer_guard w;
 		for (unsigned i = 4; i; --i) w.finish(due - i * tick, 1, 0, 1, stats);

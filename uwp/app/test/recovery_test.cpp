@@ -60,6 +60,85 @@ int main()
 		assert(saturated.recovery19(false)[0] == UINT32_MAX && saturated.recovery19(true)[1] == UINT32_MAX);
 	}
 	{
+		// Reproduce LBP2's two-port, one-audible-writer pressure cycle.
+		// A return at the same index after eight holes must follow a
+		// full MIX queue and a new healthy ring before earning extra time.
+		using namespace uwp_recovery;
+		constexpr us tick = 5333, start = 100'000, depth = 55'000;
+		const auto train = [&](unsigned gap, bool full, bool learn, unsigned healthy)
+		{
+			event_gap e;
+			const auto commit = [&](bool hole, bool pressure)
+			{
+				e.commit(3, hole ? 3 : 0, hole ? 0 : 1, 0, pressure, false,
+					depth, tick, 0, 100'000, false, learn, false, pressure);
+			};
+			for (unsigned i = 0; i < 16; ++i) commit(false, false);
+			for (unsigned i = 0; i < gap; ++i) commit(true, full && i == 3);
+			for (unsigned i = 0; i < healthy; ++i) commit(false, false);
+			return e;
+		};
+		for (const auto& no : {train(8, false, true, 8), train(8, true, false, 8),
+			train(8, true, true, 7), train(7, true, true, 8), train(9, true, true, 8)})
+			assert(!no.retry_ring(3));
+		auto e = train(8, true, true, 8);
+		assert(e.retry_ring(3) && !e.retry_ring(7));
+		group_guard g;
+		uwp_continuity::writer_guard writer;
+		uwp_continuity::counters stats;
+		for (unsigned i = 8; i; --i)
+		{
+			g.finish(3, 0, 1, true, false);
+			writer.finish(start - tick * i, 3, 0, 1, stats);
+		}
+		const auto ready = g;
+		assert(g.limit(start, depth, tick, 3, 3, true, false, 0) == start + tick);
+		g = ready;
+		assert(g.limit(start, depth, tick, 3, 3, true, false, start + 800, true) == start + 800);
+		g = ready;
+		assert(g.limit(start, 47'000, tick, 3, 3, true, false, 0, true) == start + tick);
+		g = ready;
+		assert(!g.limit(start, depth, tick, 3, 3, true, true, 0, true));
+		assert(!g.limit(start, depth, tick, 3, 1, true, false, 0, true));
+		assert(g.limit(start, depth, tick, 3, 3, true, false, 0, true) == start + 2 * tick);
+		assert(g.limit(start + 1000, 39'999, tick, 3, 3, true, false, 0, true) == start + tick);
+		assert(g.limit(start + 2000, depth, tick, 3, 3, true, false, 0, true) == start + tick);
+		g = ready;
+		for (us elapsed = 0; elapsed < 8'000; elapsed += 500)
+		{
+			const auto queued = elapsed >= 4000 ? depth - 10'000 : depth;
+			const auto until = g.limit(start + elapsed, queued, tick, 3, 3, true, false, 0, e.retry_ring(3));
+			assert(until == start + 2 * tick);
+			assert(writer.check(start + elapsed, queued, 3, 3, 0, false, false, stats, false, until));
+		}
+		assert(!writer.check(start + 8000, depth - 10'000, 3, 0, 0, false, false, stats));
+		writer.finish(start + 8000, 3, 0, 1, stats);
+		assert(stats.n[uwp_continuity::returned_sound] == 1);
+		e.finish_probe(g);
+		assert(g.finish(3, 0, 1, true, true) && !g.ordinary_until);
+		e.commit(3, 0, 1, 0, false, false, depth, tick, 0, 100'000, true, true);
+		assert(!e.retry_ring(3) && e.lease);
+		assert(g.limit(start + 20'000, depth, tick, 3, 3, true, false, 0, e.retry_ring(3)) == start + 20'000 + tick);
+		e.commit(3, 3, 0, 0, true, false, depth, tick, 0, 100'000, false, true);
+		assert(!e.retry_ring(3));
+		assert(!pace_consumer(false, true, true, false, depth));
+		assert(!pace_consumer(true, true, true, false, depth, true));
+		assert(!pace_consumer(false, true, true, true, depth, true));
+		assert(!pace_consumer(false, true, true, false, 46'999, true));
+		const bool paced = pace_consumer(false, true, true, false, depth, true);
+		assert(paced);
+		media_clock clock;
+		clock.period(start, 256, 48'000, depth, 180'000, true, true);
+		const auto now = start + tick + 8'000;
+		const auto dt = clock.period(now, 256, 48'000, depth, 180'000, false, false, paced);
+		assert(dt == tick && clock.refill.deferred == 8000);
+		assert(clock.period(now + dt, 256, 48'000, depth, 180'000, true, true) >= tick);
+		auto& detail = uwp_protected_park::audio_detail;
+		detail.recovery14(true);
+		detail.recovery16(true);
+		detail.recovery19(true);
+	}
+	{
 		using namespace uwp_protected_park;
 		assert(regular_stream(true, 1, 4, false));
 		assert(!regular_stream(false, 1, 4, false));

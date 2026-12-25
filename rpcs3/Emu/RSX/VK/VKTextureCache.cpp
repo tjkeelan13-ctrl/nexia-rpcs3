@@ -1794,7 +1794,7 @@ namespace vk
 #ifdef RPCS3_UWP
 		auto& trace = uwp_rsx::scanout.tiles;
 		const bool lbp3 = trace.lbp3();
-		if (lbp3 && reused_image)
+		if (reused_image && (lbp3 || uwp_reflections.sky_enabled))
 		{
 			// The Vulkan view key contains the requested remap and aspect,
 			// but omits the image's native channels. Changing these on reuse
@@ -1803,7 +1803,7 @@ namespace vk
 			if (old.r != mapping.r || old.g != mapping.g || old.b != mapping.b || old.a != mapping.a)
 			{
 				image->set_native_component_layout(mapping);
-				trace.remapped.fetch_add(1, std::memory_order_relaxed);
+				if (lbp3) trace.remapped.fetch_add(1, std::memory_order_relaxed);
 			}
 		}
 		else

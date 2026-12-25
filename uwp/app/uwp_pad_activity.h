@@ -45,6 +45,24 @@ namespace uwp_pad_activity
 		const auto bits = consume ? stages.exchange(0, std::memory_order_relaxed) : stages.load(std::memory_order_relaxed);
 		return bits ? 0xbc000000u | bits : 0u;
 	}
+	// Progress through the game-drawn picker. Only report which stages
+	// occurred, never label shapes, indices, direction or controller IDs.
+	enum class seek : unsigned
+	{
+		unfamiliar, advanced, stalled, retried, reversed, exhausted, wrapped, budget,
+		target, alternate_saved, alternate_match, interrupted, expired, confirmed, dismissed, lost
+	};
+	inline std::atomic<std::uint32_t> progress{};
+	inline void record(seek where)
+	{
+		const auto bit = 1u << static_cast<unsigned>(where);
+		if (!(progress.load(std::memory_order_relaxed) & bit)) progress.fetch_or(bit, std::memory_order_relaxed);
+	}
+	inline std::uint32_t search(bool consume)
+	{
+		const auto bits = consume ? progress.exchange(0, std::memory_order_relaxed) : progress.load(std::memory_order_relaxed);
+		return bits ? 0xbd000000u | bits : 0u;
+	}
 	// LBP picker outcomes only. Each counter occupies a saturating nibble
 	// and each flag describes an event somewhere in this report window.
 	enum class picker : unsigned { numbered, manual, matched, fallback };

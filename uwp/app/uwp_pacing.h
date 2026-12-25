@@ -316,6 +316,10 @@ namespace uwp_pacing
 	// single already waiting SPU recheck registered lines between short
 	// hardware waits. The original notification and LR checks remain final.
 	inline std::atomic<bool> assist_lbp2{};
+	// LBP3 also has repeated late SPU label writes. Let a worker return to
+	// its own productive line without enabling LBP2's peer scans, stamp
+	// prediction, always-on reservation assistance or compiler policy.
+	inline std::atomic<bool> redirect_late_writers{};
 	// Graphics scheduling only. Do not opt in to LBP-specific RSX or
 	// guest reservation behavior when sharing the compilation policy.
 	inline std::atomic<bool> prioritize_scene{};
@@ -944,12 +948,12 @@ namespace uwp_pacing
 			record(registration_races);
 			return true;
 		}
-		// LBP2 only, during repeated late writes. Borrow at most four
+		// During repeated late writes, borrow at most four
 		// of the same 24 slots, never an extra wait. Keep the original
 		// cooldown in force whether the one probe succeeds or misses.
 		const bool redirect = !retarget && line == dispatch.previous_line && dispatch.redirects &&
 			now < dispatch.retry_at && dispatch.retry_at - now <= 1'000 &&
-			assist_lbp2.load(std::memory_order_relaxed) && writers.pending(now) &&
+			redirect_late_writers.load(std::memory_order_relaxed) && writers.pending(now) &&
 			dispatch.boot == helper.generation.load(std::memory_order_relaxed) &&
 			signal_pending() && !audio_pending(now);
 		if (!dispatch.take(now, line, pressure, retarget || redirect)) return false;
@@ -1188,6 +1192,7 @@ namespace uwp_pacing
 		writers.reset();
 		active = false;
 		assist_lbp2 = false;
+		redirect_late_writers = false;
 		prioritize_scene = false;
 		watched_label = 0;
 		audio_deadline = 0;
@@ -1214,6 +1219,7 @@ namespace uwp_pacing
 		const bool low_latency = adaptive || id == "BCUS98148" || (!id.empty() && !standard.load());
 		active = low_latency;
 		assist_lbp2 = adaptive;
+		redirect_late_writers = adaptive || (low_latency && uwp_spu::lbp3_release(id));
 		prioritize_scene = low_latency;
 		label_pressure.reset(adaptive, low_latency && !adaptive, id == "BCUS98148");
 	}
@@ -1341,7 +1347,7 @@ namespace uwp_pacing
 			{
 				const us before = now - start - after;
 				label_pressure.observe(before);
-				if (assist_lbp2.load(std::memory_order_relaxed)) writers.observe(now, before, known);
+				if (redirect_late_writers.load(std::memory_order_relaxed)) writers.observe(now, before, known);
 				auto& w = result.waits;
 				if (!w.observed || before > w.before_max)
 				{

@@ -229,8 +229,14 @@ namespace uwp_recovery
 	// recovered by issuing the following MIX notifications in a burst.
 	// Forgive that debt only while there is enough audio to coast. Keep
 	// the fractional clock and retain normal recovery on a shallow ring.
-	inline bool pace_consumer(bool polling, bool full, bool missing, bool ahead, us queued)
+	inline bool pace_consumer(bool polling, bool full, bool missing, bool ahead, us queued,
+		bool lbp2_outage = false)
 	{
+		// During a confirmed LBP2 queue stall, turn lateness into
+		// bounded refill debt even below 65 ms. Otherwise the instant
+		// the pressure flag clears the old clock can issue half-period
+		// MIX notifications to the consumer that just fell behind.
+		if (!polling && full && lbp2_outage && !ahead && queued >= 47'000) return true;
 		return !polling && (full || (missing && !ahead)) && queued >= 65'000;
 	}
 
@@ -448,20 +454,31 @@ namespace uwp_recovery
 	struct group_guard
 	{
 		unsigned ports{}, stable{}, recent{};
-		us until{};
+		us until{}, ordinary_until{};
 		bool driven{};
 
 		// Reserve three callbacks and up to eight periods. Give a late
 		// writer one period to finish if the full reserve is unavailable,
 		// two at most. A tighter deadline always wins, including on retry.
 		us limit(us now, us queued, us tick, unsigned active, unsigned missing,
-			bool events, bool unsafe, us existing)
+			bool events, bool unsafe, us existing, bool ring_retry = false)
 		{
+			if (ordinary_until && (!ring_retry || unsafe || missing != active || queued < 40'000))
+				until = (std::min)(until, ordinary_until);
 			if (active != ports || missing != active || driven != events || stable < 8 ||
-				unsafe || !tick || queued <= 32'000) return existing;
+				unsafe || !tick || queued <= 32'000)
+				return ordinary_until && (!existing || until < existing) ? until : existing;
 			const us reserve = 32'000 + 8 * tick;
 			const us budget = queued > reserve ? (std::clamp)(queued - reserve, tick, 2 * tick) : tick;
-			const us end = now + (std::min)(queued - 32'000, budget);
+			us end = now + (std::min)(queued - 32'000, budget);
+			// On the first empty slot after a confirmed LBP2 ring loss
+			// and a healthy recovery, give the writer up to two periods.
+			// Never stack with a pending dependency or another deadline.
+			if (!until && !existing && events && ring_retry && queued >= 40'000 + 2 * tick && budget < 2 * tick)
+			{
+				ordinary_until = end;
+				end = now + 2 * tick;
+			}
 			if (!until && (!existing || existing > end)) until = end;
 			if (until && existing && existing < until) until = existing;
 			return until ? until : existing;
@@ -483,7 +500,7 @@ namespace uwp_recovery
 				if (sound & active)
 					uwp_protected_park::audio_detail.group_rescues.fetch_add(1, std::memory_order_relaxed);
 			}
-			until = 0;
+			until = ordinary_until = 0;
 			stable = !missing && (sound & active) ? (std::min)(stable + 1, 8u) : 0;
 			if (stable == 8) recent = 16;
 			else if (recent) --recent;
@@ -509,11 +526,23 @@ namespace uwp_recovery
 		us restore{};
 		bool covered{};
 		unsigned holes{}, lease{};
-		bool learned_span{};
+		bool learned_span{}, full_in_gap{}, pressured_return{};
+
+		bool retry_ring(unsigned active) const
+		{
+			return ports == active && lease && pressured_return && stable >= 8;
+		}
+
+		// Keep the allowance through repeated scans of the same slot.
+		// Even a rescued slot spends it. The refill lease is independent.
+		void finish_probe(const group_guard& group)
+		{
+			if (group.ordinary_until) pressured_return = false;
+		}
 
 		void commit(unsigned active, unsigned missing, unsigned sound, unsigned ahead,
 			bool blocked, bool wrapping, us depth, us tick, us hazard, us base = 0, bool loading = false,
-			bool learn = false, bool repaying = false)
+			bool learn = false, bool repaying = false, bool mix_full = false)
 		{
 			if (active != ports) { *this = {}; ports = active; }
 			covered = false;
@@ -527,20 +556,28 @@ namespace uwp_recovery
 				if (missing == active && !sound)
 				{
 					if (holes || stable >= 8) holes = (std::min)(9u, holes + 1);
+					pressured_return = false;
+					if (holes && mix_full) full_in_gap = true;
 					if (holes > 8) lease = 0;
 				}
 				else
 				{
 					if (!missing && (sound & active) && holes == 8)
 					{
+						pressured_return = full_in_gap;
 						lease = 5625; // 30 seconds at 48 kHz
 						uwp_protected_park::audio_detail.ring_returns.fetch_add(1, std::memory_order_relaxed);
 					}
 					if (missing || !(sound & active)) lease = 0;
+					full_in_gap = false;
 					holes = 0;
 				}
 			}
-			else holes = lease = 0;
+			else
+			{
+				holes = lease = 0;
+				full_in_gap = pressured_return = false;
+			}
 			// A previous callback crest can remain unreachable after an
 			// unrelated long wake. A fully paid debt and two healthy rings
 			// can rearm a trained group. Still check the live floor below.

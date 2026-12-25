@@ -1559,10 +1559,16 @@ static bool fight_disc_read(const lv2_file& file, uwp_read_peak::mount drive)
 		uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed));
 }
 
+static bool share_cache_flush(const lv2_file& file)
+{
+	return uwp_read_peak::stream_flush(uwp_diagnostics::game_code.load(std::memory_order_relaxed),
+		read_drive(file.mp.mp), file.type == lv2_file_type::regular, (file.flags & CELL_FS_O_ACCMODE) != 0);
+}
+
 static uwp_read_peak::access read_access(const lv2_file& file, uwp_read_peak::mount drive, bool positioned)
 {
 	return uwp_read_peak::policy(drive, file.type == lv2_file_type::regular,
-		file.flags == CELL_FS_O_RDONLY, positioned);
+		file.flags == CELL_FS_O_RDONLY, positioned, positioned && share_cache_flush(file));
 }
 #endif
 
@@ -1780,7 +1786,11 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 	}
 
 	{
+#ifdef RPCS3_UWP
+		uwp_read_peak::flush_lock lock(file->mp->mutex, file->read_cursor, share_cache_flush(*file));
+#else
 		std::lock_guard lock(file->mp->mutex);
+#endif
 
 		if (!file->file)
 		{
@@ -1788,7 +1798,8 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 			return {CELL_EBADF, fd};
 		}
 
-		if (!(file->mp.read_only && file->mp->flags & lv2_mp_flag::cache) && file->flags & CELL_FS_O_ACCMODE)
+		const bool must_sync = !(file->mp.read_only && file->mp->flags & lv2_mp_flag::cache) && (file->flags & CELL_FS_O_ACCMODE);
+		if (must_sync)
 		{
 			// Special: Ensure temporary directory for gamedata writes will remain on disk before final gamedata commitment
 			file->file.sync(); // For cellGameContentPermit atomicity
@@ -1797,6 +1808,18 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 #endif
 		}
 
+#ifdef RPCS3_UWP
+		if (!lock.before_close())
+		{
+			// A non-atomic upgrade can admit a mutation during the gap.
+			if (!file->file) return {CELL_EBADF, fd};
+			if (must_sync)
+			{
+				file->file.sync();
+				uwp_read_peak::completed(read_drive(file->mp.mp), true);
+			}
+		}
+#endif
 		if (!FD_state_log.empty())
 		{
 			sys_fs.warning("%s: %s", FD_state_log, *file);
@@ -3326,7 +3349,11 @@ error_code sys_fs_fdatasync(ppu_thread& ppu, u32 fd)
 
 	lv2_obj::sleep(ppu);
 
+#ifdef RPCS3_UWP
+	uwp_read_peak::flush_lock lock(file->mp->mutex, file->read_cursor, share_cache_flush(*file));
+#else
 	std::lock_guard lock(file->mp->mutex);
+#endif
 
 	if (!file->file)
 	{
@@ -3353,7 +3380,11 @@ error_code sys_fs_fsync(ppu_thread& ppu, u32 fd)
 
 	lv2_obj::sleep(ppu);
 
+#ifdef RPCS3_UWP
+	uwp_read_peak::flush_lock lock(file->mp->mutex, file->read_cursor, share_cache_flush(*file));
+#else
 	std::lock_guard lock(file->mp->mutex);
+#endif
 
 	if (!file->file)
 	{

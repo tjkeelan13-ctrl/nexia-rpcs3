@@ -401,10 +401,10 @@ namespace uwp_draw
 	// Keep one native triangle strip per guest subrange. A degenerate
 	// bridge joins complete runs and restores even parity for the next
 	// triangle. Read the actual guest marker before any Vulkan remapping.
-	template <typename T, typename Read, typename Ranges>
-	expanded_indices expand_restart_strips(std::span<T> dst, std::size_t size, Read read, const Ranges& ranges,
-		std::uint32_t marker, std::uint32_t& cuts, std::vector<std::uint32_t>* counts = nullptr,
-		[[maybe_unused]] std::span<const std::byte> big_endian = {}, [[maybe_unused]] bool* accelerated = nullptr)
+	template <bool short_runs, typename T, typename Read, typename Ranges>
+	expanded_indices expand_restart_strips_impl(std::span<T> dst, std::size_t size, Read read, const Ranges& ranges,
+		std::uint32_t marker, std::uint32_t& cuts, std::vector<std::uint32_t>* counts,
+		[[maybe_unused]] std::span<const std::byte> big_endian, [[maybe_unused]] bool* accelerated)
 	{
 		expanded_indices result;
 		cuts = 0;
@@ -436,28 +436,99 @@ namespace uwp_draw
 			// interior of a long strip then needs no per-index run state.
 			while (i < range.count)
 			{
-				const T first = read(range.first + i++);
-				if (first == marker) { ++cuts; continue; }
-				if (i == range.count) break;
-				const T second = read(range.first + i++);
-				if (second == marker) { ++cuts; continue; }
-				if (i == range.count) break;
-				const T third = read(range.first + i++);
-				if (third == marker) { ++cuts; continue; }
-
-				const auto prior = result.written - start;
-				const auto bridge = prior ? 2u + (prior & 1u) : 0u;
-				if (dst.size() - result.written < bridge + 3) return {};
-				if (prior)
+#if defined(__x86_64__) || defined(_M_X64)
+				if (short_runs && vectorize && marker <= UINT16_MAX && range.count - i >= 8 && dst.size() - result.written >= 11)
 				{
-					dst[result.written++] = last;
-					if (prior & 1u) dst[result.written++] = last;
-					dst[result.written++] = first;
+					__m128i src;
+					std::memcpy(&src, big_endian.data() + (std::size_t{range.first} + i) * 2, sizeof(src));
+					const auto values = _mm_or_si128(_mm_slli_epi16(src, 8), _mm_srli_epi16(src, 8));
+					// Two mask bits per index. The extra bit denotes eight
+					// valid indices, with no cut in the current load.
+					const unsigned mask = _mm_movemask_epi8(_mm_cmpeq_epi16(values, stop));
+					const unsigned n = std::countr_zero(mask | 0x10000u) >> 1;
+					if (n < 3)
+					{
+						i += n + 1;
+						++cuts;
+						continue;
+					}
+					const auto prior = result.written - start;
+					if (prior)
+					{
+						dst[result.written++] = last;
+						if (prior & 1u) dst[result.written++] = last;
+						dst[result.written++] = static_cast<T>(_mm_extract_epi16(values, 0));
+					}
+					auto* out = dst.data() + result.written;
+					__m128i run = values;
+					if (mask)
+					{
+						// Exclude the marker and the next run from the vertex
+						// span by filling unused lanes with a real index.
+						std::uint16_t indices[8];
+						std::memcpy(indices, &values, sizeof(values));
+						last = indices[n - 1];
+						const auto lanes = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+						const auto valid = _mm_cmplt_epi16(lanes, _mm_set1_epi16(static_cast<short>(n)));
+						const auto padding = _mm_set1_epi16(static_cast<short>(last));
+						run = _mm_or_si128(_mm_and_si128(valid, values), _mm_andnot_si128(valid, padding));
+						if (n < 4)
+						{
+							std::memcpy(out, indices, 4);
+							out[2] = last;
+						}
+						else
+						{
+							// Two overlapping stores cover exactly 4 to 7 indices.
+							// Never read back the write-only GPU ring.
+							std::memcpy(out, indices, 8);
+							std::memcpy(out + (n - 4), indices + (n - 4), 8);
+						}
+					}
+					else
+					{
+						last = static_cast<T>(_mm_extract_epi16(values, 7));
+						std::memcpy(out, &values, sizeof(values));
+					}
+					const auto biased = _mm_xor_si128(run, sign);
+					lowest = _mm_min_epi16(lowest, biased);
+					highest = _mm_max_epi16(highest, biased);
+					used = true;
+					i += n;
+					result.written += n;
+					if (mask)
+					{
+						++i;
+						++cuts;
+						continue;
+					}
 				}
-				emit(first);
-				emit(second);
-				emit(third);
-				last = third;
+				else
+#endif
+				{
+					const T first = read(range.first + i++);
+					if (first == marker) { ++cuts; continue; }
+					if (i == range.count) break;
+					const T second = read(range.first + i++);
+					if (second == marker) { ++cuts; continue; }
+					if (i == range.count) break;
+					const T third = read(range.first + i++);
+					if (third == marker) { ++cuts; continue; }
+
+					const auto prior = result.written - start;
+					const auto bridge = prior ? 2u + (prior & 1u) : 0u;
+					if (dst.size() - result.written < bridge + 3) return {};
+					if (prior)
+					{
+						dst[result.written++] = last;
+						if (prior & 1u) dst[result.written++] = last;
+						dst[result.written++] = first;
+					}
+					emit(first);
+					emit(second);
+					emit(third);
+					last = third;
+				}
 #if defined(__x86_64__) || defined(_M_X64)
 				// Once a run is drawable, consume eight big-endian indices
 				// at a time. Stop before the first chunk containing a cut.
@@ -509,6 +580,32 @@ namespace uwp_draw
 		}
 #endif
 		return result;
+	}
+
+	template <typename T, typename Read, typename Ranges>
+	expanded_indices expand_restart_strips(std::span<T> dst, std::size_t size, Read read, const Ranges& ranges,
+		std::uint32_t marker, std::uint32_t& cuts, std::vector<std::uint32_t>* counts = nullptr,
+		[[maybe_unused]] std::span<const std::byte> big_endian = {}, [[maybe_unused]] bool* accelerated = nullptr)
+	{
+#if defined(__x86_64__) || defined(_M_X64)
+		// Only LBP3 supplies raw indices. Specialize the single-range
+		// case when the first cut is already inside the leading triangle
+		// and eight-index group. Keep the original loop for long runs.
+		if constexpr (sizeof(T) == 2)
+		{
+			if (size >= 11 && big_endian.size() / 2 == size && marker <= UINT16_MAX &&
+				ranges.size() == 1 && ranges[0].first == 0 && ranges[0].count == size)
+			{
+				__m128i a, b;
+				std::memcpy(&a, big_endian.data(), sizeof(a));
+				std::memcpy(&b, big_endian.data() + 6, sizeof(b));
+				const auto stop = _mm_set1_epi16(static_cast<short>((marker >> 8) | ((marker & 255u) << 8)));
+				if (_mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi16(a, stop), _mm_cmpeq_epi16(b, stop))))
+					return expand_restart_strips_impl<true>(dst, size, read, ranges, marker, cuts, counts, big_endian, accelerated);
+			}
+		}
+#endif
+		return expand_restart_strips_impl<false>(dst, size, read, ranges, marker, cuts, counts, big_endian, accelerated);
 	}
 
 	enum class expansion { line_loop, quads, fan_first, fan_last };

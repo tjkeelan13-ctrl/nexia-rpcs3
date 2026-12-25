@@ -691,7 +691,7 @@ static void check_writer_handoffs()
 {
 	using namespace uwp_pacing;
 	constexpr word line = 0x6000'0080, label = 0x1c80;
-	for (auto id : {"BCUS98148", "BCUS98372", "OTHER"})
+	for (auto id : {"BCUS98148", "BCUS98372", "BCUS98362", "BLUS30522", "BCUS98119", "OTHER"})
 	{
 		begin(id, "");
 		wait_clock clock;
@@ -710,7 +710,7 @@ static void check_writer_handoffs()
 		write(30'000);
 		assert(!writers.pending(now));
 		write(30'000);
-		assert(writers.pending(now) == assist_lbp2.load());
+		assert(writers.pending(now) == (assist_lbp2.load() || std::string_view(id) == "BCUS98362"));
 		assert(!writers.pending(now + 100'000));
 		for (unsigned i = 0; i < 8; ++i) write(2'000);
 		assert(!writers.pending(now));
@@ -778,7 +778,7 @@ static void check_writer_handoffs()
 	assert(!budget.take(1025, line, true, true)); // no extra monitor slots
 }
 
-static void check_lbp2_dispatch()
+static void check_writer_dispatch(std::string_view title)
 {
 	using namespace uwp_pacing;
 	constexpr word a = 0x6000'0080, b = a + 128;
@@ -806,9 +806,21 @@ static void check_lbp2_dispatch()
 		assert(probes == 2);
 	};
 
+	if (title != "BCUS98372")
+	{
+		standard = true;
+		set_up(title);
+		assert(!redirect_late_writers && !try_line(start + 180, a, true));
+		standard = false;
+		set_up(title);
+		assert(redirect_late_writers && !assist_lbp2 && !reservation_adaptive());
+		end_session();
+		assert(!redirect_late_writers && !writers.pending(start));
+	}
+
 	for (bool success : {false, true})
 	{
-		set_up("BCUS98372");
+		set_up(title);
 		assert(!try_line(start + 150, b, true)); // same miss
 		assert(!try_line(start + 160, b + 128, true)); // no recent success
 		assert(probes == 2);
@@ -819,12 +831,12 @@ static void check_lbp2_dispatch()
 		assert(try_line(start + 1100, b, true) && probes == 4);
 	}
 
-	for (auto id : {"BCUS98148", "OTHER"})
+	for (auto id : {"BCUS98148", "BLUS30522", "BCUS98119", "OTHER"})
 	{
 		set_up(id);
 		assert(!try_line(start + 200, a, true) && probes == 2);
 	}
-	set_up("BCUS98372");
+	set_up(title);
 	writers.reset();
 	assert(!try_line(start + 200, a, true));
 	train();
@@ -833,14 +845,14 @@ static void check_lbp2_dispatch()
 	update_audio(start + 230, false);
 	watched_label = (us{1} << 32) | 0x1c80;
 	assert(!try_line(start + 240, a, true));
-	begin("BCUS98372", "");
+	begin(title, "");
 	train();
 	assert(!try_line(start + 250, a, true) && probes == 2); // stale boot
 	assert(try_line(start + 2'000, a, true));
 	assert(!try_line(start + 3'001, b, false));
 	assert(!try_line(start + 3'002, a, true) && probes == 4); // stale hit
 
-	set_up("BCUS98372");
+	set_up(title);
 	for (unsigned i = 0; i < 5; ++i)
 	{
 		const us t = start + 2'000 * i;
@@ -1515,5 +1527,6 @@ int main()
 	record_read(3000);
 	begin("BCUS98148", "LittleBigPlanet");
 	assert(snapshot(11'000).enabled && !snapshot(12'000).longest_read);
-	check_lbp2_dispatch();
+	for (auto id : {"BCUS98372", "BCUS98362", "NPUA81116", "BCES02068", "NPEA00515", "BCJS30095", "NPJA00123"})
+		check_writer_dispatch(id);
 }

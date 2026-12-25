@@ -44,11 +44,15 @@ namespace uwp_shader
 		// Preserve the four original packs. A warm game can save small
 		// additions without rewriting a nearly full 8 MiB file on exit.
 		// Each incremental pack is independently readable and replaceable.
-		static constexpr std::array<std::size_t, 7> capacity{
-			max_file, max_file, max_file, max_file, 3u << 20, 3u << 20, 2u << 20
+		// Keep the original seven files byte-compatible. Story levels can
+		// spill into two additional packs. Allow room for other titles
+		// and a staged replacement under the shared directory quota.
+		static constexpr std::array<std::size_t, 9> capacity{
+			max_file, max_file, max_file, max_file, 3u << 20, 3u << 20, 2u << 20,
+			4u << 20, 4u << 20
 		};
 		static constexpr unsigned max_packs = capacity.size();
-		static constexpr std::uint64_t max_total = 96u << 20, reserve = 256u << 20;
+		static constexpr std::uint64_t max_total = 128u << 20, reserve = 256u << 20;
 		static constexpr std::string_view magic = "NSPIRV01";
 		static constexpr std::size_t overhead = magic.size() + 2 * sizeof(digest);
 		static constexpr std::size_t prefix = sizeof(digest) + 2 * sizeof(word);
@@ -56,13 +60,14 @@ namespace uwp_shader
 
 		// Keep the compiler's reserve and room for one temporary read buffer.
 		// Loading and saving one pack at a time keeps that buffer bounded.
-		static constexpr unsigned pack_limit(std::uint64_t available, std::uint64_t reserve_bytes)
+		static constexpr unsigned pack_limit(std::uint64_t available, std::uint64_t reserve_bytes, std::string_view title = {})
 		{
 			if (available < reserve_bytes) return 0;
 			std::uint64_t needed = max_file;
 			unsigned count = 0;
 			for (const auto bytes : capacity)
 			{
+				if (count == 7 && title != "BCUS98372") break;
 				needed += bytes;
 				if (available - reserve_bytes < needed) break;
 				++count;

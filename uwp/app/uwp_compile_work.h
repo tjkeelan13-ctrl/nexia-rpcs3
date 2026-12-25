@@ -149,9 +149,16 @@ namespace uwp_work
 		draw_flight() = default;
 		draw_flight(const draw_flight&) = delete;
 		draw_flight& operator=(const draw_flight&) = delete;
+		// Keep the worker charged through publication and cache I/O. Once
+		// native priority has been restored a different worker can take the
+		// slot. Clear ownership first so destruction cannot release it twice.
+		void release_priority()
+		{
+			if (auto* slot = std::exchange(promotion, nullptr)) slot->store(false, std::memory_order_release);
+		}
 		~draw_flight()
 		{
-			if (promotion) promotion->store(false, std::memory_order_release);
+			release_priority();
 			if (count) count->fetch_sub(1, std::memory_order_relaxed);
 		}
 	};
@@ -353,7 +360,7 @@ namespace uwp_work
 	{
 		bool normal = false;
 		std::uint64_t eligible = 0;
-		bool shallow_lbp2 = false;
+		bool lbp2 = false;
 		bool pressure = false;
 		bool optimizing{}, advancing{};
 		bool renewed{};
@@ -365,6 +372,14 @@ namespace uwp_work
 		{
 			return lane < cold_lane && depth && depth < minimum_queue(cold_lane) &&
 				advancing && !optimizing && !pressure;
+		}
+
+		// Story level changes in BCUS98372 can leave 40+ pending draws.
+		// Share one normal-priority slot among the existing six regular
+		// workers. Borrowed workers always keep their background priority.
+		bool assist_lbp2(unsigned lane, unsigned depth) const
+		{
+			return lbp2 && lane < cold_lane && depth && advancing && !optimizing && !pressure;
 		}
 
 		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now,
@@ -380,14 +395,14 @@ namespace uwp_work
 			// cooldown for those claims. MK9 retains that cooldown while
 			// the fight's queue drains through the intermediate depths.
 			const bool overdue = persistent && age >= 500'000 &&
-				(depth >= 16 || (shallow_lbp2 && depth && depth <= 2) || (mk9 && depth));
+				(depth >= 16 || (lbp2 && depth && depth <= 2) || (mk9 && depth));
 			const bool cooled = now >= eligible || (overdue && eligible - now <= 250'000);
 			// Optional SPU optimization used to veto every promotion through
 			// a long burst. Only a repeatedly requested MK9 draw can borrow
 			// the slot then. Audio, memory and guest waits remain hard gates.
 			const bool fight = mk9 && advancing && lane < cold_lane && depth &&
 				((opening && !optimizing) || (persistent && age >= (optimizing ? 250'000u : 100'000u)));
-			const bool material = lbp3 && assist_lbp3(lane, depth) &&
+			const bool material = ((lbp3 && assist_lbp3(lane, depth)) || assist_lbp2(lane, depth)) &&
 				(opening || (persistent && age >= 100'000));
 			const bool primary = !optimizing && !lane &&
 				(opening || (age >= 33'333 && ((depth >= 3 && recent >= 2) || persistent)));
@@ -440,7 +455,8 @@ namespace uwp_work
 		{
 			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{}, cold_claims{}, final_claims{}, early_helpers{}, scene_claims{}, openings{};
 			std::uint64_t longest_us{};
-			unsigned persistent{}, persistent_promoted{}, fight_extra{}, fight_peak{};
+			unsigned persistent{}, persistent_promoted{}, fight_extra{}, fight_peak{}, fight_redirects{};
+			unsigned lbp2_recurring{}, lbp2_promoted{}, lbp2_helpers{};
 			std::uint64_t persistent_wait_us{};
 		};
 
@@ -536,12 +552,23 @@ namespace uwp_work
 			// Reserve an oldest-first turn even under continuous demand.
 			// Give a moving scene seven of eight claims in deep bursts.
 			const bool scene = prioritize_scene && flight && lane < private_lane;
-			const bool short_lbp3 = scene && lbp3 && priority && priority->assist_lbp3(lane, waiting_count);
+			const bool lbp2 = scene && priority && priority->lbp2;
+			const bool story = lbp2 && priority->assist_lbp2(lane, waiting_count);
+			const bool short_queue = (story && waiting_count < 16) ||
+				(scene && lbp3 && priority && priority->assist_lbp3(lane, waiting_count));
 			const unsigned fifo_period = scene && waiting_count >= 16 ? 8u : 4u;
-			bool fight_deadline = false;
+			bool extra_deadline = false;
 			if (scene && lane >= gameplay_workers(mk9)) return {};
 			if (!eligible(lane, waiting_count, flight != nullptr)) return {};
-			if (++turn % fifo_period && waiting.size() > 1)
+			const bool ranked = ++turn % fifo_period != 0;
+			// While a fight's backlog drains, a forced fourth claim can
+			// strand a visible effect behind a shot no longer being drawn.
+			// Keep every eighth claim unconditionally oldest first. Borrow
+			// only the extra shallow FIFO turn, under live contention.
+			const bool redirect = !ranked && turn % 8 == 4 && scene && mk9 && waiting_count > 1 &&
+				priority && priority->advancing && !priority->pressure && running() >= 3 &&
+				!best->misses->visibility(scene_frame.load(std::memory_order_relaxed));
+			if ((ranked || redirect) && waiting.size() > 1)
 			{
 				// MK9 can still have seconds of work left below 16 jobs.
 				// Keep the midpoint turn for overdue visible draws as the
@@ -550,12 +577,12 @@ namespace uwp_work
 				// bursts of new geometry. Serve persistent, one-second-old
 				// effects on turns 2 and 6. Keep turn 4 for the usual deadline
 				// and turn 8 strictly oldest first, including off-screen jobs.
-				fight_deadline = scene && mk9 && waiting_count >= 16 && turn % 4 == 2;
-				const bool overdue_turn = fight_deadline ||
-					((waiting_count >= 16 || mk9 || short_lbp3) && turn % fifo_period == fifo_period / 2);
-				const bool shallow = short_lbp3 || (mk9 && waiting_count < 16);
-				const auto overdue_age = fight_deadline ? 1'000'000u : shallow ? 250'000u : 500'000u;
-				const auto scan_time = overdue_turn && scene ? timestamp(clock) : 0;
+				extra_deadline = scene && (mk9 || story) && waiting_count >= 16 && turn % 4 == 2;
+				const bool overdue_turn = extra_deadline ||
+					((waiting_count >= 16 || mk9 || short_queue) && turn % fifo_period == fifo_period / 2);
+				const bool shallow = short_queue || (mk9 && waiting_count < 16);
+				const auto overdue_age = extra_deadline ? 1'000'000u : shallow ? 250'000u : 500'000u;
+				const auto scan_time = (overdue_turn || redirect) && scene ? timestamp(clock) : 0;
 				// Compare with weighted hits during the same bounded scan.
 				const auto frame = scene_frame.load(std::memory_order_relaxed);
 				auto by_hits = best;
@@ -583,6 +610,15 @@ namespace uwp_work
 					if (scene)
 					{
 						const auto visible = it->misses->visibility(frame);
+						// Do not trade a stale claim for a transient pass, a
+						// fresh request or a duplicate translation. If none
+						// qualify, best remains the original FIFO entry.
+						if (redirect)
+						{
+							if (visible != 2 || scan_time < it->queued || scan_time - it->queued < overdue_age) return;
+							if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
+								if (it->job->uwp_inflight_shader()) return;
+						}
 						if (visible)
 						{
 							// Prefer independent driver translations within two
@@ -597,7 +633,7 @@ namespace uwp_work
 								score = {192u, 0u};
 							if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
 							{
-								if (score.first >= top.first && it->job->uwp_inflight_shader())
+								if (!redirect && score.first >= top.first && it->job->uwp_inflight_shader())
 									score.first -= 2;
 							}
 						}
@@ -657,6 +693,7 @@ namespace uwp_work
 					for (unsigned i = 0; i < 64 && sweep != last; ++i)
 						inspect(sweep++, true);
 				}
+				if (redirect && best != waiting.begin()) ++totals.fight_redirects;
 				if (scene && top.first > 2 && by_hits != best) ++totals.scene_claims;
 				if (top.first > 2 && by_hits != best && best->misses->persistent(frame) && !by_hits->misses->persistent(frame))
 					scene_promotions.fetch_add(1, std::memory_order_relaxed);
@@ -695,7 +732,7 @@ namespace uwp_work
 				if (scene && mk9 && waiting_count >= 16)
 				{
 					const bool overdue = visible && age >= 1'000'000;
-					note_burst(overdue, overdue && fight_deadline);
+					note_burst(overdue, overdue && extra_deadline);
 				}
 				if (priority)
 				{
@@ -703,7 +740,7 @@ namespace uwp_work
 						best->misses->visibility(frame);
 					const bool congested = scene && mk9 && priority->normal && independent && running() >= 3;
 					priority->select(lane, waiting_count, active_hits, age, now, visible, first, scene && mk9, scene && lbp3, congested);
-					if (scene && (mk9 || lbp3) && priority->normal)
+					if (scene && (mk9 || lbp3 || lbp2) && priority->normal)
 					{
 						// A slow driver call may occupy the first slot for seconds.
 						// Lend a second slot to an existing worker for an independent,
@@ -721,7 +758,13 @@ namespace uwp_work
 					}
 					totals.promoted += priority->normal;
 					totals.openings += first && priority->normal;
-					if ((mk9 || lbp3) && first && priority->normal) opening = 0;
+					if ((mk9 || lbp3 || lbp2) && first && priority->normal) opening = 0;
+					if (lbp2)
+					{
+						totals.lbp2_recurring += visible;
+						totals.lbp2_promoted += visible && priority->normal;
+						totals.lbp2_helpers += lane && priority->normal;
+					}
 				}
 				if (scene && lbp3 && visible)
 					lbp3_claims.record(age, priority && priority->normal);

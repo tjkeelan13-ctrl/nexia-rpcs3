@@ -396,7 +396,22 @@ static void test_lbp_respawn()
 		assert(view({}) && !view({}) && !s.wanted());
 	}
 
-	// A different heading, a moved row, an interrupted menu or an
+	// A queued Cross must be cancelled if the latest glyph no longer
+	// matches the saved choice, even when it resembles the prior frame.
+	leave();
+	auto close = c, changed = c;
+	close.name.strokes[0] ^= 0xfu;
+	changed.name.strokes[0] ^= 0xffu;
+	assert(rejoin::matches(close.name, c.name) && rejoin::matches(close.name, changed.name));
+	assert(!rejoin::matches(changed.name, c.name));
+	assert(view(close) && view(close));
+	assert(s.input(1, false, false, false, false, true, now) == key::none);
+	assert(view(changed) && pad(1) == key::none);
+	assert(view(close) && pad(1) == key::none);
+	assert(view(close) && pad(1) == key::cross && pad(1) == key::release);
+	assert(view({}) && !view({}));
+
+	// A different heading, a transient row, an interrupted menu or an
 	// unrelated press must never turn into a confirmation.
 	leave();
 	assert(view(c) && view(c) && pad(1) == key::cross && pad(1) == key::release);
@@ -413,7 +428,10 @@ static void test_lbp_respawn()
 	assert(view(different) && !view(different) && pad(1) == key::none);
 	leave();
 	assert(view(a) && view(a) && pad(1) == key::down && pad(1) == key::release);
-	assert(view(c) && !view(c) && pad(1) == key::none);
+	assert(view(c) && view(c) && pad(1) == key::none);
+	assert(view(b) && view(b) && pad(1) == key::down && pad(1) == key::release);
+	assert(view(c) && view(c) && pad(1) == key::cross && pad(1) == key::release);
+	assert(view({}) && !view({}));
 	leave();
 	assert(view(c) && view(c));
 	s.pause(true);
@@ -463,6 +481,48 @@ static void test_lbp_respawn()
 	leave();
 	assert(view(a) && view(a) && pad(1) == key::down && pad(1) == key::release);
 	assert(view(different) && !view(different) && pad(1) == key::none);
+	// The user picked a name directly or scrolled past unreadable
+	// labels. On return LBP highlights a row never in the saved route.
+	// Exercise both actors, a clamped list, wrap and an absent profile.
+	for (unsigned actor : {0u, 1u})
+	{
+		s.forget(1);
+		s.status(1, true);
+		assert(!view(b) && !view(b));
+		assert(pad(actor, key::cross) == key::none && pad(actor) == key::none);
+		assert(!view({}) && !view({}) && s.players[1].learned.count == 1);
+		const auto reopen = [&](const menu& first)
+		{
+			leave();
+			assert(view(first) && view(first) && pad(actor) == key::none);
+			assert(view(first) && pad(1-actor) == key::none);
+			assert(pad(actor) == key::down && pad(actor) == key::release);
+		};
+		const auto accept = [&]
+		{
+			assert(view(b) && pad(actor) == key::none && view(b));
+			assert(pad(1-actor) == key::none && pad(actor) == key::cross && pad(actor) == key::release);
+			assert(view({}) && !view({}) && !s.wanted());
+		};
+		reopen(a);
+		assert(view({}) && view({}) && pad(actor) == key::none);
+		assert(view(c) && view(c) && pad(actor) == key::down && pad(actor) == key::release);
+		accept();
+		reopen(c);
+		for (key expected : {key::down, key::up})
+		{
+			for (int i = 0; i < 6; ++i) assert(view(c) && pad(actor) == key::none);
+			assert(view(c) && pad(actor) == expected && pad(actor) == key::release);
+		}
+		accept();
+		reopen(a);
+		assert(view(c) && view(c) && pad(actor) == key::down && pad(actor) == key::release);
+		assert(view(a) && !view(a) && pad(actor) == key::none);
+		reopen(a);
+		assert(view(different) && !view(different) && pad(actor) == key::none);
+		reopen(c);
+		assert(pad(actor, key::up) == key::none && !view(b) && !view(b) && pad(actor) == key::none);
+	}
 	rejoin::begin(true, {1, 2, 3, 4, 5, 6});
 	assert(rejoin::enabled());
 	rejoin::reported(1, true);
@@ -559,8 +619,19 @@ static void test_lbp_respawn()
 	draw(similar);
 	draw(similar);
 	assert(button() == key::none);
+	assert(draw(similar) && button() == key::down && button() == key::release);
+	assert(draw(blank) && button() == key::none);
+	assert(draw(initial) && draw(initial) && button() == key::down && button() == key::release);
+	assert(draw(moved) && draw(moved) && button() == key::cross && button() == key::release);
+	assert(draw(blank) && !draw(blank) && !g.pending);
+	const auto signs = uwp_pad_activity::search(false);
+	assert(signs & (1u << static_cast<unsigned>(uwp_pad_activity::seek::unfamiliar)));
+	assert(signs & (1u << static_cast<unsigned>(uwp_pad_activity::seek::reversed)));
+	assert(signs & (1u << static_cast<unsigned>(uwp_pad_activity::seek::wrapped)));
+	assert(signs & (1u << static_cast<unsigned>(uwp_pad_activity::seek::dismissed)));
 	rejoin::begin(false);
 	uwp_pad_activity::rejoin(true);
+	uwp_pad_activity::search(true);
 	uwp_pad_activity::links(true);
 }
 

@@ -114,7 +114,14 @@ namespace
 		static_assert(cache::pack_limit(reserve + (48u << 20) - 1, reserve) == 6);
 		static_assert(cache::pack_limit(reserve + (48u << 20), reserve) == 7);
 		static_assert(cache::pack_limit(~std::uint64_t{}, reserve) == 7);
-		static_assert(cache::max_total == (96u << 20) && cache::reserve == (256u << 20));
+		static_assert(cache::pack_limit(~std::uint64_t{}, reserve, "BCUS98148") == 7);
+		static_assert(cache::pack_limit(reserve + (52u << 20) - 1, reserve, "BCUS98372") == 7);
+		static_assert(cache::pack_limit(reserve + (52u << 20), reserve, "BCUS98372") == 8);
+		static_assert(cache::pack_limit(reserve + (56u << 20) - 1, reserve, "BCUS98372") == 8);
+		static_assert(cache::pack_limit(reserve + (56u << 20), reserve, "BCUS98372") == 9);
+		static_assert(cache::max_total == (128u << 20) && cache::reserve == (256u << 20));
+		static_assert(cache::fits(4u << 20, 96u << 20, 260u << 20));
+		static_assert(!cache::fits(4u << 20, 96u << 20, (260u << 20) - 1));
 
 		// Synthetic workload sized to fit 299 of 523 distinct modules in
 		// the original pack. No driver is involved in this framing test.
@@ -291,7 +298,7 @@ namespace
 			load(legacy);
 			for (unsigned i = start; i < start + 30; ++i) assert(use(legacy, i) == (i < 4 * per_bank));
 			const auto old_write = legacy.snapshot(3).size();
-			cache updated("private", {}, hash, ~0u);
+			cache updated("private", {}, hash, 6);
 			load(updated);
 			assert(updated.packs() == 7 && updated.filename(4) == "private.extra4");
 			assert(!updated.restore(primary, 4));
@@ -319,6 +326,19 @@ namespace
 				assert(bytes && bytes <= cache::capacity[i]);
 			}
 			assert(spirv_bytes <= (40u << 20));
+			cache story("private", {}, hash, ~0u);
+			assert(story.packs() == 9 && story.filename(8) == "private.extra8");
+			assert(story.restore(primary) && story.restore(extra, 1) && story.restore(last, 2));
+			for (unsigned bank = 3; bank < 7; ++bank) assert(story.restore(warm.snapshot(bank), bank));
+			constexpr unsigned overflow = 4 * per_bank + 93;
+			for (unsigned i = overflow; i < overflow + 60; ++i) assert(use(story, i));
+			assert(spirv_bytes > (40u << 20) && spirv_bytes <= (48u << 20));
+			for (unsigned bank = 0; bank < 7; ++bank) assert(!story.pending(bank));
+			cache replay("private", {}, hash, 8);
+			assert(replay.restore(story.snapshot(7), 7) && replay.restore(story.snapshot(8), 8));
+			compiled = 0;
+			for (unsigned i = overflow; i < overflow + 60; ++i) assert(use(replay, i));
+			assert(!compiled);
 		}
 	}
 

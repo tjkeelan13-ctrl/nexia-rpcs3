@@ -139,6 +139,14 @@ static void test_title_reports()
 		if (game >= 5) t.extended_game = game;
 		else snap[523] = sent[523] = game;
 		uwp_pad_activity::checkpoint(uwp_pad_activity::stage::scanning);
+		uwp_pad_activity::record(uwp_pad_activity::seek::unfamiliar);
+		uwp_pad_activity::record(uwp_pad_activity::seek::dismissed);
+		uwp_read_peak::flushes.shared = 10;
+		uwp_read_peak::flushes.overlap = 291;
+		uwp_read_peak::flushes.reacquired = 2;
+		uwp_read_peak::mix_io.rejected(true, false);
+		uwp_read_peak::mix_io.rejected(true, true);
+		uwp_read_peak::mix_io.rejected(false, false);
 		uwp_iso::stats.requests = 32;
 		uwp_iso::stats.hits = 22;
 		uwp_iso::stats.record_read(860689, true);
@@ -146,7 +154,12 @@ static void test_title_reports()
 		t.write(sent, {}, {}, true);
 		assert(snap == sent);
 		assert(sent[111] == (game == 2 ? 0xbc000100u : 0u));
-		assert(sent[266] == (game >= 5 ? 0xd0058020u : 0u));
+		assert(sent[266] == (game >= 5 ? 0xd0058020u : 0xbd004001u));
+		assert(!uwp_pad_activity::search(false));
+		assert(sent[274] == (game == 2 ? 0xbe02ff0au : 0u));
+		assert(sent[276] == (game == 2 ? 0xf0004002u : 0u));
+		assert(!uwp_read_peak::mix_io.snapshot(false));
+		assert(!uwp_read_peak::flushes.snapshot(false));
 		assert(sent[268] == (game >= 5 ? 0xe0158001u : 0u));
 		assert(!uwp_pad_activity::rejoin(false) && !totals::any(uwp_iso::stats.snapshot(false)));
 	}
@@ -160,6 +173,7 @@ static void test_title_reports()
 		row snap{}, sent{};
 		snap[523] = sent[523] = game <= 4 ? game : 0;
 		observe();
+		uwp_pad_activity::record(uwp_pad_activity::seek::advanced);
 		if (legacy)
 		{
 			audio.ring_returns = 7;
@@ -172,7 +186,7 @@ static void test_title_reports()
 		assert(snap == sent && (sent[220] & totals::detail19));
 		assert(((sent[127] >> 4) & 15u) == game);
 		assert(sent[109] == (legacy ? 7u : game <= 3 ? 0xb7a48001u : game == 4 ? 0xc7001002u : 0xb9010102u));
-		assert(sent[266] == (legacy ? 8u : game == 3 ? 0xb0040102u : 0u));
+		assert(sent[266] == (legacy ? 8u : game == 3 ? 0xb0040102u : game <= 2 ? 0xbd000002u : 0u));
 		assert(sent[268] == (legacy ? 10u : game == 3 ? 0xafffffffu : 0u));
 		assert(sent[159] == (legacy ? 9u : game == 3 ? 0xba0104ffu : 0u));
 		if (legacy || game == 3)

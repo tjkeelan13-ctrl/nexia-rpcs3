@@ -41,6 +41,8 @@ namespace uwp_window_detail
 	{
 		uwp_work::publication.read(true);
 		uwp_iso::stats.snapshot(true);
+		uwp_read_peak::flushes.snapshot(true);
+		uwp_read_peak::mix_io.snapshot(true);
 		uwp_work::mk9_claims.snapshot(true);
 		uwp_work::lbp3_claims.snapshot(true);
 		uwp_work::burst_snapshot(true);
@@ -48,6 +50,7 @@ namespace uwp_window_detail
 		uwp_pad_activity::snapshot(true);
 		uwp_pad_activity::selection(true);
 		uwp_pad_activity::rejoin(true);
+		uwp_pad_activity::search(true);
 		uwp_protected_park::stats.read(true);
 		uwp_protected_park::audio_detail.read(true);
 		uwp_protected_park::audio_detail.recovery14(true);
@@ -439,6 +442,8 @@ namespace uwp_window_detail
 			const auto io = uwp_read_peak::stats.read(consume, &delay, &io18);
 			const auto audio20 = uwp_protected_park::audio_detail.recovery20(consume);
 			const auto disc = uwp_iso::stats.snapshot(consume);
+			const auto cache_flush = uwp_read_peak::flushes.snapshot(consume);
+			const auto mix_io = uwp_read_peak::mix_io.snapshot(consume);
 			const auto materials = uwp_cube_cache::streaming.read(consume);
 			const auto pipeline = uwp_work::publication.read(consume);
 			const auto claims = uwp_work::mk9_claims.snapshot(consume);
@@ -448,6 +453,7 @@ namespace uwp_window_detail
 			const auto pads = uwp_pad_activity::snapshot(consume);
 			const auto picker = uwp_pad_activity::selection(consume);
 			const auto rejoin = uwp_pad_activity::rejoin(consume);
+			const auto search = uwp_pad_activity::search(consume);
 			const auto audio19 = uwp_protected_park::audio_detail.recovery19(consume);
 			const auto audio27 = uwp_protected_park::audio_detail.recovery27(consume);
 			const auto audio18 = uwp_protected_park::audio_detail.recovery18(consume);
@@ -579,12 +585,17 @@ namespace uwp_window_detail
 				pack19(row, {extras, info, draw19[0], draw19[1],
 					path19[0], path19[1], path19[2], path19[3],
 					startup[0], startup[1], startup[2], startup[3], startup[4], startup[5]},
-					(title == 3 && (lbp3[0] || comparisons)) || (mk9 && title == extended_game && (disc[0] || disc[1])));
-				const auto path20 = type == 2 ? trace.detail20() :
+					((title == 1 || title == 2) && search) || (title == 2 && (cache_flush || mix_io)) ||
+					(title == 3 && (lbp3[0] || comparisons)) ||
+					(mk9 && title == extended_game && (disc[0] || disc[1])));
+				auto path20 = type == 2 ? trace.detail20() :
 					quartet{materials[0], materials[1], materials[2], materials[3]};
+				if (title == 2 && type != 2 && !path20[0]) path20[0] = cache_flush;
+				if (title == 2 && type != 2 && !path20[1]) path20[1] = mix_io;
 				// Keep tile counters and mixer measurements intact. The
 				// high nibble marks the 10 ms peak wait quantization.
 				word jobs = audio20[0];
+				if (!jobs && (title == 1 || title == 2)) jobs = search;
 				if (!jobs && mk9 && title == extended_game) jobs = disc[0];
 				if (!jobs && title == 3 && lbp3[0])
 					jobs = 0xb0000000u | (std::min)(255u, lbp3[0] & 65535u) |

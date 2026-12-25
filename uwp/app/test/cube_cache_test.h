@@ -34,6 +34,24 @@ inline void test_cube_cache()
 		assert(find(128) == &block[2] && hit);
 		index.clear();
 		assert(find(128) == &block[2] && !hit);
+		// Two distinct addresses mapping to the same bucket used to
+		// force one full block scan per alternating material bind.
+		block[124] = {0x100, true};
+		block[125] = {0xf7c0, true};
+		assert(find(0x100) == &block[124] && !hit);
+		assert(find(0xf7c0) == &block[125] && !hit);
+		for (unsigned i = 0; i < 10000; ++i)
+		{
+			assert(find(0x100) == &block[124] && hit);
+			assert(find(0xf7c0) == &block[125] && hit);
+		}
+		block[124].clean = false;
+		assert(!find(0x100) && !hit);
+		index.invalidate(0x100);
+		block[0] = {0x100, true};
+		assert(find(0x100) == &block[0] && !hit);
+		assert(find(0xf7c0) == &block[125] && !hit);
+		index.clear();
 		unsigned state = 33;
 		for (unsigned i = 0; i < 100000; ++i)
 		{
@@ -68,6 +86,25 @@ inline void test_cube_cache()
 			unsigned level, depth = 1, layer = 0, border = 0;
 		};
 		std::array<char, 65536> storage{};
+		// Packed BC1 at 10 x 10 needs 9 blocks and then 4 at 5 x 5.
+		// Halving rounded block counts would protect just 9 + 1.
+		std::array<mip, 2> rounded{{
+			{{storage.data(), 72}, 10, 10, 3, 3, 3, 0},
+			{{storage.data() + 72, 32}, 5, 5, 2, 2, 2, 1}
+		}};
+		unsigned checks = 0;
+		const auto readable = [&](word addr, word size)
+		{
+			++checks;
+			return addr == 0x1000 + 80 && size == 24;
+		};
+		assert(material_span(rounded, 2, 0x1000, 80, readable) == 104 && checks == 1);
+		assert(!material_span(rounded, 2, 0x1000, 80, [](word, word){ return false; }));
+		assert(!material_span(rounded, 2, UINT32_MAX - 90, 80, readable));
+		assert(material_span(rounded, 2, 0x1000, 104, readable) == 104);
+		++rounded[1].data.source;
+		assert(!material_span(rounded, 2, 0x1000, 80, readable));
+		assert(checks == 1);
 		for (unsigned bytes : {8, 16})
 		for (unsigned width = 5; width < 128; ++width)
 		for (unsigned height : {1, 3, 8, 67, 128})
@@ -159,6 +196,12 @@ inline void test_cube_cache()
 		bool is_swizzled() const { return swizzled; }
 	};
 	const section wanted;
+	assert(material_compatible(wanted, wanted, true));
+	assert(material_compatible(section{5}, wanted, true));
+	assert(!material_compatible(section{3}, wanted, true));
+	assert(!material_compatible(section{4, 32}, wanted, true));
+	assert(!material_compatible(section{4, 64, false}, wanted, true));
+	assert(!material_compatible(wanted, wanted, false));
 	assert(compatible(wanted, wanted, true, true));
 	assert(!compatible(section{3}, wanted, true, true));
 	assert(!compatible(section{5}, wanted, true, true));

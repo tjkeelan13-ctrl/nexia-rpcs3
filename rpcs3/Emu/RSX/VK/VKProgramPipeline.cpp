@@ -44,13 +44,13 @@ namespace uwp_shader
 		return mbedtls_sha256_ret(reinterpret_cast<const u8*>(bytes.data()), bytes.size(), hash.data(), 0) == 0;
 	}
 
-	static unsigned shader_pack_limit()
+	static unsigned shader_pack_limit(std::string_view title = {})
 	{
 		const auto probe = rpcs3::utils::g_uwp_app_memory;
 		u64 limit = 0;
 		const auto used = probe ? probe(&limit) : 0;
 		const auto reserve = (std::max<u64>)(1280, rpcs3::utils::uwp_compile_gate::headroom_mb);
-		return used && limit > used ? spirv_cache::pack_limit(limit - used, reserve << 20) : 0u;
+		return used && limit > used ? spirv_cache::pack_limit(limit - used, reserve << 20, title) : 0u;
 	}
 
 	std::shared_ptr<spirv_cache> begin_spirv_cache(std::string_view title)
@@ -58,7 +58,7 @@ namespace uwp_shader
 		spirv_hits = spirv_misses = spirv_added = spirv_invalid = 0;
 		spirv_full = spirv_rejected = spirv_duplicate = spirv_bytes = 0;
 		const auto path = spirv_path(spirv_root, title);
-		const auto limit = shader_pack_limit();
+		const auto limit = shader_pack_limit(title);
 		if (path.empty() || spirv_abi.empty() || !limit || fs::is_symlink(fs::get_parent_dir(path)) ||
 			fs::is_symlink(path)) return {};
 

@@ -403,10 +403,19 @@ namespace uwp_graphics
 				retained = automatic && normal_limit > 512 && room ? 1664u : 0u;
 				return retained ? retained : normal_limit;
 			}
+			// LBP2 linked ~2,424 objects before play. A story transition
+			// then lost 744 in one minute when free memory dipped below
+			// 1,536 MiB. Use spare room for already linked programs, and
+			// step down through 2,048 before 1,664 when both heaps allow.
+			// Stay above the original 192 MiB minimum extra headroom.
 			if (!automatic || !keep_lbp2 || normal_limit <= 512 || video_free_mib < 384)
 				retained = 0;
-			else if (video_free_mib >= 512 && extra >= (retained == 2304 ? 256u : 1280u))
+			else if (video_free_mib >= 768 && extra >= (retained == 2560 ? 512u : 1536u))
+				retained = 2560;
+			else if (video_free_mib >= 512 && extra >= (retained >= 2304 ? 256u : 1280u))
 				retained = 2304;
+			else if (video_free_mib >= 768 && retained >= 2048 && extra >= 192)
+				retained = 2048;
 			else if (extra >= (retained ? 192u : 768u))
 				retained = 1664;
 			else

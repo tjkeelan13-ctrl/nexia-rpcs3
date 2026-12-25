@@ -521,6 +521,36 @@ static void test_fast_indices()
 #else
 	assert(!hits);
 #endif
+
+	// Exercise every placement of cuts across two neighboring loads.
+	// Incomplete runs, including extreme values beyond a cut, may not
+	// affect the vertex span. Compare bridges and untouched guard words.
+	constexpr unsigned n = 16;
+	constexpr T marker = 0xabcd;
+	std::array<range, 1> group{{{0, n}}};
+	for (unsigned mask = 0; mask < (1u << n); ++mask)
+	{
+		for (unsigned i = 0; i < n; ++i)
+		{
+			input[i] = mask & (1u << i) ? marker : static_cast<T>(i * 4369u);
+			bytes[2 * i + 1] = static_cast<std::byte>(input[i] >> 8);
+			bytes[2 * i + 2] = static_cast<std::byte>(input[i] & 255u);
+		}
+		const auto read = [&](unsigned i) { assert(i < n); return input[i]; };
+		reference.fill(0x3a3a);
+		accelerated = reference;
+		unsigned cuts1{}, cuts2{};
+		bool used = false;
+		const auto first = expand_restart_strips(std::span<T>(reference).subspan(1, strip_capacity(n, 2)),
+			n, read, group, marker, cuts1);
+		const auto next = expand_restart_strips(std::span<T>(accelerated).subspan(1, strip_capacity(n, 2)),
+			n, read, group, marker, cuts2, nullptr, std::span(bytes).subspan(1, 2 * n), &used);
+		assert(first.minimum == next.minimum && first.maximum == next.maximum && first.written == next.written);
+		assert(cuts1 == cuts2 && cuts2 == static_cast<unsigned>(std::popcount(mask)) && reference == accelerated);
+#if defined(__x86_64__) || defined(_M_X64)
+		if (mask == 0x8888u) assert(used); // four independent triangles
+#endif
+	}
 }
 
 template <typename T>

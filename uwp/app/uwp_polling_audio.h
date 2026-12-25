@@ -140,18 +140,23 @@ namespace uwp_polling_audio
 
 		// A polling writer can have two ready slots but no third. During
 		// a refill that first slot could be consumed in half a period,
-		// leaving the writer behind before the next tag scan. Give back
-		// only earned lead on these last slots and keep refilling on
-		// the first. Never wait beyond the ordinary cadence.
+		// leaving the writer behind before the next tag scan. Keep
+		// refilling on the first. Never wait beyond ordinary cadence.
 		us batch_period(word active, us proposed, us tick, us queued, bool blocked,
 			bool ahead, bool last_pair, us hazard) const
 		{
-			if (!active || port != active || run < 2 || !(recent_refills & 3u) || !credit ||
+			if (!active || port != active || !(recent_refills & 3u) ||
 				blocked || hazard || (ahead && !last_pair) || queued < 40'000 || queued >= 65'000 ||
 				!tick || tick >= queued - 30'000) return proposed;
 			const us limit = ahead ? tick - tick / 6 : tick;
 			if (proposed >= limit) return proposed;
-			return proposed + (std::min)({limit - proposed, credit, queued - 30'000 - tick});
+			// The first audible slot after eight holes cannot carry a
+			// balance across the gap. If it was already early, ease off
+			// once on the second slot by at most one sixth of a period.
+			// The normal tail guard covers queues of 47 ms or more.
+			const bool returning = run == 1 && ring_return && (recent_refills & 1u) && queued < 47'000;
+			if (!returning && (run < 2 || !credit)) return proposed;
+			return proposed + (std::min)({limit - proposed, returning ? tick / 6 : credit, queued - 30'000 - tick});
 		}
 
 		// One polling writer, no event listener. Use the time already

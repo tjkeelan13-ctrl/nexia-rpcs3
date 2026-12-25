@@ -5,6 +5,82 @@
 #include <thread>
 #include <vector>
 
+static void check_cache_flush()
+{
+	using namespace uwp_read_peak;
+	static_assert(stream_flush(2, mount::hdd1, true, true));
+	static_assert(!stream_flush(1, mount::hdd1, true, true));
+	static_assert(!stream_flush(3, mount::hdd1, true, true));
+	static_assert(!stream_flush(2, mount::hdd0, true, true));
+	static_assert(!stream_flush(2, mount::hdd1, false, true));
+	static_assert(!stream_flush(2, mount::hdd1, true, false));
+	constexpr auto sync_mode = policy(mount::hdd1, true, false, true, true);
+	static_assert(sync_mode == uwp_read_peak::access::sync_offset);
+	static_assert(policy(mount::hdd1, true, false, true) == uwp_read_peak::access::positioned);
+	static_assert(policy(mount::hdd1, true, false, false, true) == uwp_read_peak::access::exclusive);
+	static_assert(policy(mount::hdd1, false, false, true, true) == uwp_read_peak::access::exclusive);
+
+	// Standard shared_mutex has no atomic upgrade. Exercise a competing
+	// reader and the revalidation path explicitly.
+	struct volume_lock : std::shared_mutex
+	{
+		bool try_lock_upgrade() { return false; }
+	} cache, writer, stream;
+	{
+		flush_lock guard(cache, writer, true);
+		std::thread story([&]
+		{
+			assert(!cache.try_lock() && !writer.try_lock() && !writer.try_lock_shared());
+			read_lock data(cache, stream, uwp_read_peak::access::cursor, []{ return 0u; }, mount::hdd1);
+			assert(data.delay.readonly_hdd && flushes.active == 1);
+		});
+		story.join();
+		assert(!guard.before_close());
+		std::thread closing([&]{ assert(!cache.try_lock_shared() && !writer.try_lock()); });
+		closing.join();
+	}
+	assert(!flushes.active && flushes.snapshot(true) == 0xbe010101u && !flushes.snapshot(false));
+	{
+		read_lock offset(cache, writer, sync_mode, []{ return 0u; }, mount::hdd1);
+		assert(!offset.delay.readonly_hdd);
+		std::thread check([&]
+		{
+			assert(!writer.try_lock());
+			flush_lock independent(cache, stream, true);
+		});
+		check.join();
+	}
+	assert(flushes.snapshot(true) == 0xbe000001u);
+	{
+		flush_lock guard(cache, writer, false);
+		assert(guard.before_close());
+		std::thread exclusive([&]{ assert(!cache.try_lock_shared()); });
+		exclusive.join();
+	}
+	// Model the RPCS3 mutex's atomic, single-reader conversion. There
+	// must be exactly one unlock, in write mode, with no unlocked gap.
+	struct model
+	{
+		int held = 0;
+		void lock_shared() { assert(!held); held = 1; }
+		void unlock_shared() { assert(held == 1); held = 0; }
+		void lock() { assert(!held); held = 2; }
+		void unlock() { assert(held == 2); held = 0; }
+		bool try_lock_upgrade() { assert(held == 1); held = 2; return true; }
+	} drive, fd;
+	{
+		flush_lock guard(drive, fd, true);
+		assert(drive.held == 1 && fd.held == 2 && guard.before_close());
+		assert(drive.held == 2 && fd.held == 2 && !flushes.active);
+	}
+	assert(!drive.held && !fd.held && flushes.snapshot(true) == 0xbe000001u);
+	{
+		flush_lock sync(drive, fd, true);
+		assert(drive.held == 1 && fd.held == 2 && flushes.active == 1);
+	}
+	assert(!drive.held && !fd.held && !flushes.active && flushes.snapshot(true) == 0xbe000001u);
+}
+
 static void check_read_locks()
 {
 	using namespace uwp_read_peak;
@@ -310,6 +386,7 @@ int main()
 	check_read_detail();
 	check_peaks();
 	check_read_locks();
+	check_cache_flush();
 	using uwp_iso::read_ahead;
 	constexpr std::uint64_t start = (1ull << 35) + 211;
 	constexpr unsigned size = 1 << 20;

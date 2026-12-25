@@ -406,12 +406,18 @@ namespace vk
 			rsx_log.notice("UWP: short graphics bursts used spare workers for %u jobs below the usual queue thresholds", stats.early_helpers);
 		if (stats.scene_claims)
 			rsx_log.notice("UWP: %u live scene jobs selected over older demand during graphics bursts", stats.scene_claims);
+		if (stats.lbp2_recurring || stats.lbp2_helpers)
+			rsx_log.notice("UWP: LBP2 persistent pipeline claims %u, normal priority %u, total non-primary promotions %u",
+				stats.lbp2_recurring, stats.lbp2_promoted, stats.lbp2_helpers);
 		if (stats.persistent)
 			rsx_log.notice("UWP: MK9 persistent pipeline claims %u, normal priority %u, longest queue wait %.1f ms",
 				stats.persistent, stats.persistent_promoted, stats.persistent_wait_us / 1000.);
 		if (stats.fight_peak)
+		{
 			rsx_log.notice("UWP: MK9 peak concurrent gameplay graphics jobs %u, second priority slot used %u times",
 				stats.fight_peak, stats.fight_extra);
+			rsx_log.notice("UWP: MK9 overdue effects served ahead of off-screen work on %u shallow FIFO turns", stats.fight_redirects);
+		}
 	}
 
 	// scoped_priority restores normal on destruction, so nesting it would
@@ -540,7 +546,11 @@ namespace vk
 		uwp_quit_progress::worker activity;
 		const auto initial_frame = uwp_diagnostics::frame_beat.read();
 #endif
-		const auto run = [&](pipe_compiler_job& job, [[maybe_unused]] bool promoted = false)
+		const auto run = [&](pipe_compiler_job& job
+#ifdef RPCS3_UWP
+			, bool promoted = false, uwp_work::draw_flight* flight = nullptr
+#endif
+		)
 		{
 #ifdef RPCS3_UWP
 			activity.set(uwp_quit_progress::compiling);
@@ -579,6 +589,9 @@ namespace vk
 			}();
 			// Cache publication and file I/O always run at background priority.
 #ifdef RPCS3_UWP
+			// The native guard has unwound, including on failed compilation.
+			// A slow shader cache write must not occupy a priority slot.
+			if (flight) flight->release_priority();
 			activity.set(uwp_quit_progress::callback);
 #endif
 			job.callback_func(compiled);
@@ -626,13 +639,14 @@ namespace vk
 				}
 				// A low-priority claim under pressure counts for alternation.
 				// A lost claim must leave both alternation and cooldown intact.
-				const bool candidate = !lane || ((mk9 || lbp3) && lane < uwp_work::cold_lane);
+				const bool lbp2 = game == 2 && uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
+				const bool candidate = !lane || ((mk9 || lbp2 || lbp3) && lane < uwp_work::cold_lane);
 				if (candidate)
 				{
 					priority.pressure = guest_draw_pressure();
 					priority.optimizing = optimizer_pressure();
-					priority.shallow_lbp2 = uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
-					priority.advancing = (mk9 || lbp3) && uwp_work::fight_advancing(uwp_pacing::active.load(std::memory_order_relaxed),
+					priority.lbp2 = lbp2;
+					priority.advancing = (mk9 || lbp2 || lbp3) && uwp_work::fight_advancing(uwp_pacing::active.load(std::memory_order_relaxed),
 						initial_frame, uwp_diagnostics::frame_beat.read(), uwp_diagnostics::millis());
 				}
 				uwp_work::draw_flight flight;
@@ -643,7 +657,7 @@ namespace vk
 					// work and check shutdown and memory before each next draw.
 					m_load.reserve();
 					uwp_work::pipeline_load::running account(m_load);
-					run(*job, candidate && priority.normal);
+					run(*job, candidate && priority.normal, (mk9 || lbp2) ? &flight : nullptr);
 					claim.complete();
 					if (candidate && priority.normal) priority.finished(get_system_time());
 					continue;

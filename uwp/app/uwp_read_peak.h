@@ -15,18 +15,21 @@ namespace uwp_read_peak
 	using sample = std::array<word, 3>;
 
 	enum class mount : word { other, bdvd, hdd0, hdd1, usb };
-	enum class access { exclusive, positioned, cursor, independent_offset };
+	enum class access { exclusive, positioned, cursor, independent_offset, sync_offset };
 
 	// Only plain, read-only HDD handles own an independent cursor here.
 	// Keep the original discipline away from the HDDs. HDD wrappers may
 	// refer to another handle (e.g. a file view), so exclude those even
 	// when reading by offset.
-	constexpr access policy(mount drive, bool regular, bool read_only, bool positioned)
+	constexpr access policy(mount drive, bool regular, bool read_only, bool positioned, bool shared_flush = false)
 	{
 		if (drive == mount::hdd0 || drive == mount::hdd1)
 		{
 			if (!regular) return access::exclusive;
 			if (read_only) return positioned ? access::independent_offset : access::cursor;
+			// A writable descriptor can now sync under a shared mount lock.
+			// Serialize offset reads on that handle without tagging it read-only.
+			if (positioned && shared_flush && drive == mount::hdd1) return access::sync_offset;
 		}
 		return positioned ? access::positioned : access::exclusive;
 	}
@@ -48,6 +51,102 @@ namespace uwp_read_peak
 		if (auto* disk = counters(drive))
 			(flush ? disk->flushes : disk->writes).fetch_add(1, std::memory_order_relaxed);
 	}
+
+	// Only LBP2's scratch volume. Keep savedata, installed content,
+	// wrappers, read-only closes and every other title on the old path.
+	constexpr bool stream_flush(unsigned game, mount drive, bool regular, bool writable)
+	{
+		return game == 2 && drive == mount::hdd1 && regular && writable;
+	}
+
+	struct flush_activity
+	{
+		std::atomic<word> active{}, shared{}, overlap{}, reacquired{};
+		word snapshot(bool consume)
+		{
+			const auto read = [consume](std::atomic<word>& field)
+			{
+				const word value = consume ? field.exchange(0, std::memory_order_relaxed) : field.load(std::memory_order_relaxed);
+				return (std::min)(255u, value);
+			};
+			const auto bits = read(shared) | (read(overlap) << 8) | (read(reacquired) << 16);
+			return bits ? 0xbe000000u | bits : 0;
+		}
+	};
+	inline flush_activity flushes;
+
+	// On a rejected MIX send, snapshot concurrent guest reads and cache
+	// syncs. One atomic update keeps both counts in the same window.
+	// The original queue-full count includes sends with neither active.
+	struct mix_activity
+	{
+		std::atomic<wide> overlapping{};
+		void rejected(bool reading, bool syncing)
+		{
+			if (reading || syncing)
+				overlapping.fetch_add(wide{reading} | (wide{syncing} << 32), std::memory_order_relaxed);
+		}
+		word snapshot(bool consume)
+		{
+			const auto pair = consume ? overlapping.exchange(0, std::memory_order_relaxed) :
+				overlapping.load(std::memory_order_relaxed);
+			if (!pair) return 0;
+			return 0xf0000000u | (std::min)(16383u, static_cast<word>(pair)) |
+				((std::min)(16383u, static_cast<word>(pair >> 32)) << 14);
+		}
+	};
+	inline mix_activity mix_io;
+
+	// A synchronous host flush doesn't advance the cursor. During it we
+	// exclude all writers but let independent reads on HDD1 proceed. Take
+	// the per-descriptor lock first, as in read_lock. Never release a file
+	// handle, remove an FD or free its container under a shared lock.
+	template<class Mutex>
+	class flush_lock
+	{
+		std::unique_lock<Mutex> serial, writer;
+		std::shared_lock<Mutex> reader;
+		bool tracking{};
+
+		void finish()
+		{
+			if (tracking) flushes.active.fetch_sub(1, std::memory_order_relaxed);
+			tracking = false;
+		}
+	public:
+		flush_lock(Mutex& volume, Mutex& handle, bool allow)
+		{
+			if (allow)
+			{
+				serial = std::unique_lock(handle);
+				reader = std::shared_lock(volume);
+				flushes.shared.fetch_add(1, std::memory_order_relaxed);
+				flushes.active.fetch_add(1, std::memory_order_relaxed);
+				tracking = true;
+			}
+			else writer = std::unique_lock(volume);
+		}
+		~flush_lock() { finish(); }
+
+		// A failed atomic conversion can admit a writer. The caller
+		// must revalidate the open file and flush again in that case.
+		[[nodiscard]] bool before_close()
+		{
+			if (writer) return true;
+			finish();
+			auto& volume = *reader.mutex();
+			if (volume.try_lock_upgrade())
+			{
+				reader.release();
+				writer = std::unique_lock(volume, std::adopt_lock);
+				return true;
+			}
+			reader.unlock();
+			writer = std::unique_lock(volume);
+			flushes.reacquired.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+	};
 
 	struct waits
 	{
@@ -91,8 +190,8 @@ namespace uwp_read_peak
 	}
 
 	// Cursor first: never occupy a mount while queued behind the same
-	// descriptor. Only these two read paths use the cursor gate. Seek,
-	// write, close, AIO and other mutators still require the whole mount.
+	// descriptor. A shared flush owns the descriptor throughout. Seek,
+	// write, final close and other mutators still require the whole mount.
 	template<class Mutex>
 	class read_lock
 	{
@@ -107,19 +206,21 @@ namespace uwp_read_peak
 		{
 			delay.start = now();
 			if (mode == access::cursor) cursor = std::unique_lock(handle);
-			if (mode == access::independent_offset) offset = std::shared_lock(handle);
+			if (mode == access::independent_offset || mode == access::sync_offset) offset = std::shared_lock(handle);
 			delay.readonly_hdd = mode == access::cursor || mode == access::independent_offset;
 			delay.mount_start = cursor || offset ? now() : delay.start;
 			const auto* disk = counters(drive);
 			const auto writes = disk ? disk->writes.load(std::memory_order_relaxed) : 0u;
-			const auto flushes = disk ? disk->flushes.load(std::memory_order_relaxed) : 0u;
+			const auto prior_flushes = disk ? disk->flushes.load(std::memory_order_relaxed) : 0u;
 			if (mode == access::exclusive) writer = std::unique_lock(volume);
 			else reader = std::shared_lock(volume);
 			delay.acquired = now();
+			if (drive == mount::hdd1 && delay.readonly_hdd && flushes.active.load(std::memory_order_relaxed))
+				flushes.overlap.fetch_add(1, std::memory_order_relaxed);
 			if (disk && delay.acquired >= delay.mount_start + 10'000)
 			{
 				delay.write = writes != disk->writes.load(std::memory_order_relaxed);
-				delay.flush = flushes != disk->flushes.load(std::memory_order_relaxed);
+				delay.flush = prior_flushes != disk->flushes.load(std::memory_order_relaxed);
 			}
 		}
 

@@ -19,7 +19,19 @@ namespace uwp_cube_cache
 	class material_index
 	{
 		static constexpr word capacity = 2048;
-		std::array<std::atomic<Section*>, capacity> entries{};
+		// Two frequently alternating materials can map to one slot.
+		// Keep the previous occupant alongside the most recent one.
+		// Both pointers are advisory, even under a shared cache lock.
+		struct slot
+		{
+			std::atomic<Section*> recent{}, previous{};
+			void clear()
+			{
+				recent.store(nullptr, std::memory_order_relaxed);
+				previous.store(nullptr, std::memory_order_relaxed);
+			}
+		};
+		std::array<slot, capacity> entries{};
 
 		static constexpr word bucket(word base)
 		{
@@ -29,31 +41,42 @@ namespace uwp_cube_cache
 	public:
 		void invalidate(word address)
 		{
-			entries[bucket(address)].store(nullptr, std::memory_order_relaxed);
+			entries[bucket(address)].clear();
 		}
 
 		void clear()
 		{
-			for (auto& slot : entries) slot.store(nullptr, std::memory_order_relaxed);
+			for (auto& entry : entries) entry.clear();
 		}
 
 		template<typename Block, typename Accept>
 		Section* lookup(Block& block, word address, Accept accept, bool& hit)
 		{
-			auto& slot = entries[bucket(address)];
-			auto* prior = slot.load(std::memory_order_relaxed);
-			hit = prior && prior->valid_range() && prior->get_section_base() == address && accept(*prior);
+			auto& entry = entries[bucket(address)];
+			const auto matches = [address](Section* item)
+			{
+				return item && item->valid_range() && item->get_section_base() == address;
+			};
+			auto* const recent = entry.recent.load(std::memory_order_relaxed);
+			auto* prior = recent;
+			if (!matches(prior))
+			{
+				prior = entry.previous.load(std::memory_order_relaxed);
+				if (!matches(prior)) prior = nullptr;
+			}
+			hit = prior && accept(*prior);
 			if (hit) return prior;
 
 			// A dirty or incompatible first section can hide another
 			// eligible view. Keep normal scan order on every such lookup.
-			bool first = true;
+			bool first = !prior;
 			for (auto& item : block)
 			{
 				if (!item.valid_range() || item.get_section_base() != address) continue;
 				if (first)
 				{
-					slot.store(&item, std::memory_order_relaxed);
+					entry.previous.store(recent, std::memory_order_relaxed);
+					entry.recent.store(&item, std::memory_order_relaxed);
 					first = false;
 				}
 				if (&item != prior && accept(item)) return &item;
@@ -61,6 +84,40 @@ namespace uwp_cube_cache
 			return nullptr;
 		}
 	};
+
+	// The sampler clamps the LOD to the requested chain. A longer
+	// compatible chain is fine, but a shorter one loses distant detail.
+	template<class Section, class Attr>
+	bool material_compatible(const Section& section, const Attr& attr, bool same_type)
+	{
+		return same_type && section.get_mipmaps() >= attr.mipmaps &&
+			section.is_swizzled() == attr.swizzled && section.get_rsx_pitch() == attr.pitch;
+	}
+
+	// Halving an already rounded BC block count can miss the last row or
+	// column of a smaller level. For example, 10 texels become 5, which
+	// takes two blocks rather than half of three. Protect the complete
+	// uploaded chain, including the tail that a later guest write may hit.
+	template<class Layouts, class Readable>
+	word material_span(const Layouts& parts, word levels, word base, word estimate, Readable readable)
+	{
+		if (levels < 2 || levels > 16 || parts.size() != levels) return estimate;
+		const auto start = reinterpret_cast<std::uintptr_t>(parts.front().data.raw().first);
+		if (!start) return 0;
+		word bytes = 0;
+		for (word i = 0; i < levels; ++i)
+		{
+			const auto& part = parts[i];
+			const auto [ptr, length] = part.data.raw();
+			if (part.layer || part.level != i || part.depth != 1 || part.border) return estimate;
+			if (!length || length > UINT32_MAX - bytes || start > UINTPTR_MAX - bytes ||
+				reinterpret_cast<std::uintptr_t>(ptr) != start + bytes) return 0;
+			bytes += static_cast<word>(length);
+		}
+		if ((std::max)(bytes, estimate) - 1 > UINT32_MAX - base) return 0;
+		if (bytes <= estimate) return estimate;
+		return readable(base + estimate, bytes - estimate) ? bytes : 0;
+	}
 
 	// Native BC1/2/3 use the guest block bytes directly. Accept only
 	// complete, tightly packed, contiguous 2D levels in ascending order.
