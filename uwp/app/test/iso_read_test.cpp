@@ -5,6 +5,28 @@
 #include <thread>
 #include <vector>
 
+static void check_mutation_peak()
+{
+	using namespace uwp_read_peak;
+	mutation_peak p;
+	p.observe(10, 9, 50'000, mount::hdd1, operation::write);
+	p.observe(10, 50'001, 50'000, mount::hdd1, operation::write);
+	p.observe(10, 10, 20'009, mount::hdd1, operation::write);
+	assert(!p.snapshot(false)[0]);
+	p.observe(50, 50, 20'050, mount::hdd0, operation::fsync);
+	assert(p.snapshot(false)[0] == 0xbf00001au);
+	std::thread a([&]{ p.observe(1, 2'000'001, 25'540'001, mount::hdd1, operation::close_sync, true, true); });
+	std::thread b([&]{ p.observe(1, 1, 25'540'000, mount::bdvd, operation::offset); });
+	a.join();
+	b.join();
+	const auto slow = p.snapshot(false);
+	assert(slow[0] == 0xbf07d0f3u && slow[1] == 25'540'000);
+	assert(p.snapshot(true) == slow && !p.snapshot(false)[0] && !p.snapshot(false)[1]);
+	p.observe(0, 100'000'000, UINT64_MAX, mount::usb, operation::datasync);
+	const auto capped = p.snapshot(true);
+	assert(capped[0] == 0xbfffff24u && capped[1] == UINT32_MAX);
+}
+
 static void check_cache_flush()
 {
 	using namespace uwp_read_peak;
@@ -387,6 +409,7 @@ int main()
 	check_peaks();
 	check_read_locks();
 	check_cache_flush();
+	check_mutation_peak();
 	using uwp_iso::read_ahead;
 	constexpr std::uint64_t start = (1ull << 35) + 211;
 	constexpr unsigned size = 1 << 20;

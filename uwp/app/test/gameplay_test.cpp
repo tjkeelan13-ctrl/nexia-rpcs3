@@ -132,6 +132,19 @@ static void test_title_reports()
 		assert((r[220] & totals::detail19) && totals::has20(r[220]) && r[266] == 0xbfffffffu);
 		for (auto i : totals::pairs19) assert(r[i + 1] == 0);
 	}
+	for (unsigned game : {1u, 2u, 3u, 4u})
+	{
+		totals t{};
+		row snap{}, sent{};
+		snap[523] = sent[523] = game;
+		uwp_read_peak::mutations.observe(10, 3010, 25'540'010, uwp_read_peak::mount::hdd0, uwp_read_peak::operation::write);
+		t.write(snap, {}, {});
+		t.write(sent, {}, {}, true);
+		assert(snap == sent);
+		assert(sent[280] == (game <= 2 ? 0xbf00030au : 0u));
+		assert(sent[282] == (game <= 2 ? 25'540'000u : 0u));
+		assert(!uwp_read_peak::mutations.snapshot(false)[0]);
+	}
 	for (unsigned game : {2u, 5u, 6u})
 	{
 		totals t{};

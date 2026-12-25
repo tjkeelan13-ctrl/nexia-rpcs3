@@ -1294,16 +1294,18 @@ void cell_audio_thread::operator()()
 			const bool driven = !m_uwp_polling;
 			auto& owed = driven ? media.refill.deferred : polling.credit;
 			const bool ready = !repaid && sound && !missing && !held && !m_uwp_queue_pressure &&
-				!m_uwp_near_wrap && commit_time <= media.due + cfg.audio_block_period / 12;
-			const auto refund = steady.commit(m_uwp_started_mask, driven, ready,
+				commit_time <= media.due + cfg.audio_block_period / 12;
+			const bool wrapped = ready && driven && owed && steady.supplied_wrap(lbp2_reserve, m_uwp_near_wrap,
+				m_uwp_started_mask, m_uwp_ahead, wake.recent_hazard(commit_time));
+			const auto refund = steady.commit(m_uwp_started_mask, driven, ready && (!m_uwp_near_wrap || wrapped),
 				owed ? ringbuffer->get_enqueued_playtime() : 0,
 				driven ? cfg.desired_buffer_duration : (std::min<u64>)(cfg.desired_buffer_duration, polling.horizon),
-				cfg.audio_block_period, owed);
+				cfg.audio_block_period, owed, wrapped);
 			if (media.due > refund) media.due -= refund;
 			if (lbp2_reserve && driven)
 			{
 				const bool outage = events.covered || (m_uwp_queue_pressure && missing == m_uwp_started_mask);
-				const auto step = reserve.commit(m_uwp_started_mask, ready && !wake.recent_hazard(commit_time),
+				const auto step = reserve.commit(m_uwp_started_mask, ready && !m_uwp_near_wrap && !wake.recent_hazard(commit_time),
 					outage, ordinary, ringbuffer->get_enqueued_playtime(), cfg.desired_buffer_duration, cfg.audio_block_period);
 				if (step && media.due > step)
 				{
@@ -1717,8 +1719,14 @@ void cell_audio_thread::operator()()
 						lbp2_reserve && m_uwp_queue_pressure && event_group(timestamp) &&
 							m_uwp_missing_mask == m_uwp_open_mask && !m_uwp_ahead && !m_uwp_near_wrap &&
 							!wake.recent_hazard(timestamp) && (writer_timing.open || writer_timing.audible));
-					const auto period = media.period(m_last_period_end, AUDIO_BUFFER_SAMPLES, cfg.audio_sampling_rate,
+					auto period = media.period(m_last_period_end, AUDIO_BUFFER_SAMPLES, cfg.audio_sampling_rate,
 						enqueued_playtime, uwp_recovery::emergency_capacity(cfg.desired_buffer_duration), complete, ahead, paced);
+					if (steady.wrapped_step && event_group(timestamp) && !restarted && !untouched && !m_uwp_missing_mask &&
+						!in_progress && !incomplete && !m_uwp_queue_pressure && !paced && !writers.held && !grace.waiting)
+					{
+						period = steady.period(period, m_last_period_end, media.due, cfg.audio_block_period, m_uwp_started_mask,
+							steady.supplied_wrap(lbp2_reserve, m_uwp_near_wrap, m_uwp_started_mask, m_uwp_ahead, wake.recent_hazard(timestamp)));
+					}
 					limited = m_dynamic_period < period;
 					m_dynamic_period = period;
 				}

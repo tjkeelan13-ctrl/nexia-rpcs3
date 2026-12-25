@@ -1565,6 +1565,29 @@ static bool share_cache_flush(const lv2_file& file)
 		read_drive(file.mp.mp), file.type == lv2_file_type::regular, (file.flags & CELL_FS_O_ACCMODE) != 0);
 }
 
+static bool time_lbp_storage()
+{
+	const auto title = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
+	return title == 1 || title == 2;
+}
+
+struct uwp_fs_interval
+{
+	const bool enabled = time_lbp_storage();
+	const u64 start = enabled ? get_system_time() : 0;
+	u64 acquired{};
+
+	void locked()
+	{
+		if (enabled) acquired = get_system_time();
+	}
+
+	void finish(uwp_read_peak::mount drive, uwp_read_peak::operation op, bool shared = false, bool reacquired = false) const
+	{
+		if (enabled) uwp_read_peak::mutations.observe(start, acquired, get_system_time(), drive, op, shared, reacquired);
+	}
+};
+
 static uwp_read_peak::access read_access(const lv2_file& file, uwp_read_peak::mount drive, bool positioned)
 {
 	return uwp_read_peak::policy(drive, file.type == lv2_file_type::regular,
@@ -1730,7 +1753,14 @@ error_code sys_fs_write(ppu_thread& ppu, u32 fd, vm::cptr<void> buf, u64 nbytes,
 		return CELL_EROFS;
 	}
 
+#ifdef RPCS3_UWP
+	const uwp_read_peak::mount drive = read_drive(file->mp.mp);
+	uwp_fs_interval interval;
+#endif
 	std::unique_lock lock(file->mp->mutex);
+#ifdef RPCS3_UWP
+	interval.locked();
+#endif
 
 	if (!file->file)
 	{
@@ -1757,7 +1787,8 @@ error_code sys_fs_write(ppu_thread& ppu, u32 fd, vm::cptr<void> buf, u64 nbytes,
 	const u64 written = file->op_write(buf, nbytes);
 	file->writes_total += written;
 #ifdef RPCS3_UWP
-	uwp_read_peak::completed(read_drive(file->mp.mp), false);
+	interval.finish(drive, uwp_read_peak::operation::write);
+	uwp_read_peak::completed(drive, false);
 #endif
 
 	lock.unlock();
@@ -1787,7 +1818,11 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 
 	{
 #ifdef RPCS3_UWP
-		uwp_read_peak::flush_lock lock(file->mp->mutex, file->read_cursor, share_cache_flush(*file));
+		const bool shared = share_cache_flush(*file);
+		const auto drive = read_drive(file->mp.mp);
+		uwp_fs_interval interval;
+		uwp_read_peak::flush_lock lock(file->mp->mutex, file->read_cursor, shared);
+		interval.locked();
 #else
 		std::lock_guard lock(file->mp->mutex);
 #endif
@@ -1809,7 +1844,8 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 		}
 
 #ifdef RPCS3_UWP
-		if (!lock.before_close())
+		const bool reacquired = !lock.before_close();
+		if (reacquired)
 		{
 			// A non-atomic upgrade can admit a mutation during the gap.
 			if (!file->file) return {CELL_EBADF, fd};
@@ -1843,6 +1879,9 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 
 		// Ensure Host file handle won't be kept open after this syscall
 		file->file.close();
+#ifdef RPCS3_UWP
+		interval.finish(drive, must_sync ? uwp_read_peak::operation::close_sync : uwp_read_peak::operation::close, shared, reacquired);
+#endif
 	}
 
 	ensure(idm::withdraw<lv2_fs_object, lv2_file>(fd, [&](lv2_file& _file) -> CellError
@@ -2661,9 +2700,10 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 		const bool reading_offset = op == 0x8000000a;
 		const auto* volume = file->mp.mp;
 		const auto drive = read_drive(volume);
+		const bool measure_io = reading_offset || time_lbp_storage();
 		uwp_read_peak::read_lock io_lock(volume->mutex, file->read_cursor,
 			reading_offset ? read_access(*file, drive, true) : uwp_read_peak::access::exclusive,
-			[reading_offset]{ return reading_offset ? get_system_time() : 0; }, drive);
+			[measure_io]{ return measure_io ? get_system_time() : 0; }, drive);
 #else
 		std::unique_lock wlock(file->mp->mutex, std::defer_lock);
 		std::shared_lock rlock(file->mp->mutex, std::defer_lock);
@@ -2734,6 +2774,11 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 		if (op == 0x8000000b)
 		{
 			ensure(old_pos == file->file.seek(old_pos));
+#ifdef RPCS3_UWP
+			if (measure_io)
+				uwp_read_peak::mutations.observe(io_lock.delay.start, io_lock.delay.acquired, get_system_time(),
+					drive, uwp_read_peak::operation::offset);
+#endif
 		}
 		else
 		{
@@ -3350,7 +3395,11 @@ error_code sys_fs_fdatasync(ppu_thread& ppu, u32 fd)
 	lv2_obj::sleep(ppu);
 
 #ifdef RPCS3_UWP
-	uwp_read_peak::flush_lock lock(file->mp->mutex, file->read_cursor, share_cache_flush(*file));
+	const bool shared = share_cache_flush(*file);
+	const auto drive = read_drive(file->mp.mp);
+	uwp_fs_interval interval;
+	uwp_read_peak::flush_lock lock(file->mp->mutex, file->read_cursor, shared);
+	interval.locked();
 #else
 	std::lock_guard lock(file->mp->mutex);
 #endif
@@ -3362,7 +3411,8 @@ error_code sys_fs_fdatasync(ppu_thread& ppu, u32 fd)
 
 	file->file.sync();
 #ifdef RPCS3_UWP
-	uwp_read_peak::completed(read_drive(file->mp.mp), true);
+	interval.finish(drive, uwp_read_peak::operation::datasync, shared);
+	uwp_read_peak::completed(drive, true);
 #endif
 	return CELL_OK;
 }
@@ -3381,7 +3431,11 @@ error_code sys_fs_fsync(ppu_thread& ppu, u32 fd)
 	lv2_obj::sleep(ppu);
 
 #ifdef RPCS3_UWP
-	uwp_read_peak::flush_lock lock(file->mp->mutex, file->read_cursor, share_cache_flush(*file));
+	const bool shared = share_cache_flush(*file);
+	const auto drive = read_drive(file->mp.mp);
+	uwp_fs_interval interval;
+	uwp_read_peak::flush_lock lock(file->mp->mutex, file->read_cursor, shared);
+	interval.locked();
 #else
 	std::lock_guard lock(file->mp->mutex);
 #endif
@@ -3393,7 +3447,8 @@ error_code sys_fs_fsync(ppu_thread& ppu, u32 fd)
 
 	file->file.sync();
 #ifdef RPCS3_UWP
-	uwp_read_peak::completed(read_drive(file->mp.mp), true);
+	interval.finish(drive, uwp_read_peak::operation::fsync, shared);
+	uwp_read_peak::completed(drive, true);
 #endif
 	return CELL_OK;
 }

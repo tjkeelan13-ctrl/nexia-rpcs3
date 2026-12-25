@@ -97,6 +97,36 @@ namespace uwp_read_peak
 	};
 	inline mix_activity mix_io;
 
+	enum class operation : word { write = 1, offset, fsync, datasync, close, close_sync };
+
+	// A sleeping guest file thread need not be reading. Keep the longest
+	// completed mutation/close and its initial lock wait in a single word
+	// pair. No path, descriptor or guest data is collected.
+	class mutation_peak
+	{
+		std::atomic<wide> peak{};
+	public:
+		void observe(wide start, wide acquired, wide end, mount drive, operation op,
+			bool shared = false, bool reacquired = false)
+		{
+			if (acquired < start || end < acquired || end - start < 20'000) return;
+			const auto us = (std::min)(wide{UINT32_MAX}, end - start);
+			const auto wait_ms = (std::min)(wide{65535}, (acquired - start) / 1000);
+			const auto data = (us << 32) | 0xbf000000u | (wait_ms << 8) |
+				(word{reacquired} << 7) | (word{shared} << 6) | (static_cast<word>(op) << 3) |
+				static_cast<word>(drive);
+			auto previous = peak.load(std::memory_order_relaxed);
+			while ((previous >> 32) < us && !peak.compare_exchange_weak(previous, data, std::memory_order_relaxed)) {}
+		}
+
+		std::array<word, 2> snapshot(bool consume)
+		{
+			const auto v = consume ? peak.exchange(0, std::memory_order_relaxed) : peak.load(std::memory_order_relaxed);
+			return {static_cast<word>(v), static_cast<word>(v >> 32)};
+		}
+	};
+	inline mutation_peak mutations;
+
 	// A synchronous host flush doesn't advance the cursor. During it we
 	// exclude all writers but let independent reads on HDD1 proceed. Take
 	// the per-descriptor lock first, as in read_lock. Never release a file

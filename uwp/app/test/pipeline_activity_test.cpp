@@ -792,6 +792,29 @@ static void test_pressure_release()
 static void test_lbp2_story()
 {
 	using namespace uwp_work;
+	// .30 spent two story windows below the 16-job deadline tier.
+	// An overdue recurring material can use the shorter cooldown only
+	// during active play, still alternating on each physical worker.
+	for (unsigned lane : {0u, 1u, 5u})
+	for (unsigned depth : {3u, 10u, 15u})
+	for (unsigned elapsed : {99'999u, 100'000u, 349'999u})
+	for (unsigned age : {499'999u, 500'000u})
+	for (bool advancing : {false, true})
+	for (bool pressure : {false, true})
+	for (bool optimizing : {false, true})
+	for (bool consecutive : {false, true})
+	{
+		draw_priority p;
+		p.lbp2 = true;
+		p.normal = consecutive;
+		p.advancing = advancing;
+		p.pressure = pressure;
+		p.optimizing = optimizing;
+		p.finished(1'000'000);
+		p.select(lane, depth, 2, age, 1'000'000 + elapsed, true);
+		const bool allowed = advancing && !optimizing && !pressure && !consecutive;
+		assert(p.normal == (allowed && elapsed >= 100'000 && age >= 500'000));
+	}
 	for (unsigned lane : {1u, 2u, 5u, 6u, 7u})
 	for (unsigned depth : {1u, 15u, 16u, 43u})
 	for (unsigned age : {99'999u, 100'000u, 14'533'039u})
@@ -1011,6 +1034,54 @@ static void test_fight_priority()
 	assert((saturated.snapshot(true) == std::array<std::uint32_t, 2>{UINT32_MAX, UINT32_MAX}));
 }
 
+static void test_isolated_fight_start()
+{
+	using namespace uwp_work;
+	// Both .30 MK9 windows peaked at a single queued job. Reproduce
+	// the immediate 54 us dispatch and the ~30 ms dispatch under
+	// optimizer load, before a second frame can request the material.
+	for (unsigned lane : {0u, 1u})
+	for (bool mk9 : {false, true})
+	for (bool live : {false, true})
+	for (bool pressure : {false, true})
+	for (bool stale : {false, true})
+	for (bool occupied : {false, true})
+	for (bool alternate : {false, true})
+	for (bool cooled : {false, true})
+	for (unsigned depth : {1u, 2u})
+	for (unsigned gap : {499'999u, 500'000u})
+	for (unsigned age : {54u, 30'000u, 33'332u, 33'333u})
+	{
+		scene_frame = 100;
+		draw_queue<unsigned> q;
+		std::optional<draw_flight> other{std::in_place};
+		q.submit(0, 1, std::make_shared<draw_demand>(), 0);
+		assert(q.take(0, 2, nullptr, &*other, true, mk9));
+		if (!occupied) other.reset();
+		for (unsigned i = 0; i < depth; ++i)
+			q.submit(0, 1 + gap, std::make_shared<draw_demand>(), i + 1);
+		if (stale) scene_frame += 2;
+		draw_priority p;
+		p.advancing = live;
+		p.optimizing = true;
+		p.pressure = pressure;
+		p.normal = !alternate;
+		const auto now = 1 + gap + age;
+		p.eligible = now + !cooled;
+		const bool allowed = mk9 && live && !pressure && !stale && !occupied && alternate && cooled &&
+			depth == 1 && gap >= 500'000 && age < 33'333;
+		{
+			draw_flight claim;
+			assert(q.take(lane, now, &p, &claim, true, mk9));
+			assert(p.normal == allowed);
+		}
+		other.reset();
+		const auto stats = q.clear();
+		assert(stats.promoted == unsigned(allowed) && stats.fight_isolated == unsigned(allowed));
+		assert(stats.openings == unsigned(allowed) && !stats.fight_extra && !stats.persistent);
+	}
+}
+
 static void test_fight_backlog()
 {
 	using namespace uwp_work;
@@ -1144,7 +1215,7 @@ static void test_fight_callback()
 	}
 }
 
-static void test_fight_drain()
+static void test_scene_drain()
 {
 	using namespace uwp_work;
 	struct stage
@@ -1153,7 +1224,8 @@ static void test_fight_drain()
 		bool busy;
 		bool uwp_inflight_shader() const { return busy; }
 	};
-	for (unsigned game : {3u, 4u, 5u, 6u})
+	for (unsigned game : {2u, 3u, 4u, 5u, 6u})
+	for (bool optimizing : {false, true})
 	for (unsigned depth : {2u, 15u, 16u})
 	for (unsigned active : {2u, 3u})
 	for (bool advancing : {false, true})
@@ -1185,11 +1257,13 @@ static void test_fight_drain()
 		++scene_frame;
 		if (persistent)
 			for (unsigned i = 1; i < depth; ++i) jobs[i]->observe(i == depth - 1);
-		const bool redirect = mk9 && active == 3 && depth < 16 && advancing && !pressure &&
+		const bool redirect = (mk9 || (game == 2 && !optimizing)) && active == 3 && depth < 16 && advancing && !pressure &&
 			!visible_head && persistent && !busy && age >= 250'000;
 		draw_priority p;
 		p.advancing = advancing;
 		p.pressure = pressure;
+		p.lbp2 = game == 2;
+		p.optimizing = optimizing;
 		std::array<bool, 16> seen{};
 		for (unsigned turn = 4; turn < 4 + depth; ++turn)
 		{
@@ -1201,7 +1275,10 @@ static void test_fight_drain()
 			if (turn == 8 && redirect) assert(!job->id);
 		}
 		for (auto& f : workers) f.reset();
-		assert(!q.running() && !q.pending() && q.clear().fight_redirects == unsigned(redirect));
+		assert(!q.running() && !q.pending());
+		const auto stats = q.clear();
+		assert(stats.fight_redirects == unsigned(redirect && mk9));
+		assert(stats.lbp2_redirects == unsigned(redirect && game == 2));
 	}
 }
 
@@ -1467,10 +1544,11 @@ int main()
 	test_lbp2_story();
 	test_lbp3_priority();
 	test_fight_priority();
+	test_isolated_fight_start();
 	test_fight_backlog();
 	test_fight_boost_limits();
 	test_fight_callback();
-	test_fight_drain();
+	test_scene_drain();
 	test_fight_renewal();
 	test_fight_concurrency(true);
 	test_fight_concurrency(false);

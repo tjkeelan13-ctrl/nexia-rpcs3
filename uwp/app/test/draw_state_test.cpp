@@ -162,6 +162,21 @@ static void test_array_layout()
 		assert(!prepare() && prepare());
 		write(0);
 		write(refs * 99u);
+
+		// Exercise every active mask including sparse high-only streams.
+		// Inactive slots can switch address space during an otherwise
+		// uniform relocation. Switching all active slots must invalidate
+		// even though their unsigned displacements still match.
+		a.base_offset = 0x4000;
+		const auto saved = offsets;
+		for (unsigned i = 0; i < 16; ++i)
+			offsets[i] += refs & (1u << i) ? 0x1000u : 0x80000000u;
+		assert(prepare() && cache.relocated && a.base_offset == 0x5000);
+		offsets = saved;
+		assert(prepare() && cache.relocated && a.base_offset == 0x4000);
+		for (auto& offset : offsets) offset ^= 0x80000000u;
+		assert(!prepare() && !cache.relocated && a.base_offset == 0x4000);
+		offsets = saved;
 	}
 }
 
@@ -550,6 +565,40 @@ static void test_fast_indices()
 #if defined(__x86_64__) || defined(_M_X64)
 		if (mask == 0x8888u) assert(used); // four independent triangles
 #endif
+	}
+
+	// Force each packed run length and place both unsigned extremes in
+	// every lane. An incomplete following run must affect neither bound.
+	// Vary destination capacity across the fast-path threshold.
+	for (unsigned length = 3; length <= 7; ++length)
+	for (unsigned lane = 0; lane < length; ++lane)
+	for (T extreme : {T{0}, T{65535}})
+	{
+		input.fill(marker);
+		for (unsigned i = 0; i < length; ++i) input[i] = i == lane ? extreme : T{0x8000};
+		input[length + 1] = static_cast<T>(~extreme);
+		for (unsigned i = 0; i < n; ++i)
+		{
+			bytes[2 * i + 1] = static_cast<std::byte>(input[i] >> 8);
+			bytes[2 * i + 2] = static_cast<std::byte>(input[i] & 255u);
+		}
+		for (unsigned limit : {length, 10u, 11u})
+		{
+			accelerated.fill(0x3a3a);
+			unsigned cuts{};
+			bool used = false;
+			const auto result = expand_restart_strips(std::span<T>(accelerated).subspan(1, limit), n,
+				[&](unsigned i) { assert(i < n); return input[i]; }, group, marker, cuts, nullptr,
+				std::span(bytes).subspan(1, 2 * n), &used);
+			assert(result.written == length && cuts == n - length - 1);
+			assert(result.minimum == (extreme ? 0x8000u : 0u) && result.maximum == (extreme ? 65535u : 0x8000u));
+			assert(accelerated[0] == 0x3a3a);
+			for (unsigned i = 0; i <= limit; ++i)
+				assert(accelerated[i + 1] == (i < length ? input[i] : 0x3a3a));
+#if defined(__x86_64__) || defined(_M_X64)
+			assert(used == (limit >= 11));
+#endif
+		}
 	}
 }
 

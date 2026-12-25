@@ -356,9 +356,32 @@ namespace uwp_recovery
 	{
 		unsigned consecutive{}, mask{};
 		bool event{};
+		us wrapped_step{};
 
-		us commit(unsigned active, bool driven, bool ready, us queued, us ceiling, us tick, us& owed)
+		// BCUS98372 can fill the back of the ring on every MIX. Do not
+		// hold such a writer, but distinguish a fully supplied group
+		// from a writer wrapping past a hole. The fast refund still
+		// refuses either case. Only existing debt can use the slow path.
+		static bool supplied_wrap(bool lbp2, bool wrapping, unsigned active, unsigned ahead, us hazard)
 		{
+			return lbp2 && wrapping && active && (active & (active - 1)) &&
+				(ahead & active) == active && !hazard;
+		}
+
+		// The media clock normally forbids any catch-up at wrap. Pass
+		// through only the previous commit's small correction, never
+		// unrelated lateness. Repeated scans of the same slot are pure.
+		us period(us proposed, us last, us due, us tick, unsigned active, bool supplied) const
+		{
+			if (!wrapped_step || !supplied || active != mask || proposed != tick || due <= last)
+				return proposed;
+			return (std::min)(proposed, (std::max)(due - last, tick - (std::min)(tick / 96, wrapped_step)));
+		}
+
+		us commit(unsigned active, bool driven, bool ready, us queued, us ceiling, us tick, us& owed,
+			bool supplied = false)
+		{
+			wrapped_step = 0;
 			if (event != driven || mask != active)
 			{
 				mask = active;
@@ -386,6 +409,7 @@ namespace uwp_recovery
 			if (consecutive < 16) return 0;
 			const us step = (std::min)({owed, tick / 96, target - queued});
 			owed -= step;
+			if (driven && supplied) wrapped_step = step;
 			uwp_protected_park::audio_detail.steady_us.fetch_add(static_cast<std::uint32_t>(step), std::memory_order_relaxed);
 			return step;
 		}

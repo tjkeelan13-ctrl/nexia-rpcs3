@@ -5,6 +5,78 @@ int main()
 {
 	{
 		using namespace uwp_recovery;
+		// The .30 LBP2 run spent minutes near 39 ms, too shallow
+		// for any coverage. Model a writer that refills all the way
+		// round the ring, then misses an entire ring during loading.
+		constexpr us tick = 5333;
+		assert(!steady_refill::supplied_wrap(false, true, 3, 3, 0));
+		assert(!steady_refill::supplied_wrap(true, false, 3, 3, 0));
+		assert(!steady_refill::supplied_wrap(true, true, 3, 1, 0));
+		assert(!steady_refill::supplied_wrap(true, true, 3, 3, 1));
+		assert(!steady_refill::supplied_wrap(true, true, 1, 1, 0));
+		assert(!steady_refill::supplied_wrap(true, true, 0, 0, 0));
+		for (const bool enable : {false, true})
+		for (const us initial : {40u, 45u})
+		for (const us debt : {24'850u, 48'000u})
+		for (us phase = 100; phase <= 10'000; phase += 100)
+		{
+			steady_refill slow;
+			media_clock clock;
+			event_gap event;
+			us now = 1'000'000, callback = now + phase, samples = initial * 48, paid = 0;
+			unsigned covered = 0;
+			const auto depth = [&]{ return samples * 1000 / 48; };
+			for (unsigned i = 0; i < 1108; ++i)
+			{
+				const bool hole = i >= 1100;
+				const bool supplied = slow.supplied_wrap(enable, !hole, 3, hole ? 0 : 3, 0);
+				assert(clock.select(now, 2, 0, 0));
+				const auto normal = clock.period(now, 256, 48'000, depth(), 180'000, false, !hole);
+				if (!i) clock.refill.defer(debt);
+				const auto step = slow.period(normal, now, clock.due, tick, 3, supplied);
+				assert(step == slow.period(normal, now, clock.due, tick, 3, supplied));
+				assert(step >= tick - tick / 96 && step <= tick + 1);
+				assert(!hole || step >= tick);
+				assert(slow.period(tick, now, now + 1, tick, 3, false) == tick);
+				assert(slow.period(tick, now, now + 1, tick, 7, supplied) == tick);
+				assert(slow.period(tick, now, now, tick, 3, supplied) == tick);
+				assert(slow.period(tick + 100, now, now + 1, tick, 3, supplied) == tick + 100);
+				now += step;
+				while (callback <= now)
+				{
+					assert(samples >= 480);
+					samples -= 480;
+					callback += 10'000;
+				}
+				event.commit(3, hole ? 3 : 0, hole ? 0 : 1, hole ? 0 : 3, hole, !hole,
+					depth(), tick, 0, 100'000, hole, true, clock.refill.deferred != 0, hole);
+				if (event.covered)
+				{
+					assert(hole);
+					++covered;
+					clock.refill.defer(tick);
+				}
+				assert(!clock.refill.commit(false, depth(), 100'000, tick));
+				const bool ready = supplied && now <= clock.due + tick / 12;
+				const auto refund = slow.commit(3, true, ready, depth(), 100'000, tick, clock.refill.deferred, ready);
+				assert(refund <= tick / 96 && (i >= 15 || !refund) && (!hole || !refund));
+				paid += refund;
+				clock.due -= refund;
+				if (!event.covered) samples += 256;
+				clock.finish(hole ? 3 : 0, !hole);
+			}
+			assert(paid <= debt);
+			if (!enable) assert(!paid && !covered);
+			else if (debt < 48'000) assert(paid == debt && covered >= 1);
+			else if (initial == 40) assert(paid == debt && covered >= 5);
+			else assert(paid >= 45'000 && covered >= 7);
+			assert(depth() >= 32'000 && depth() < 65'000);
+		}
+		uwp_protected_park::audio_detail.recovery15(true);
+		uwp_protected_park::audio_detail.recovery14(true);
+	}
+	{
+		using namespace uwp_recovery;
 		constexpr us tick = 5333;
 		auto& detail = uwp_protected_park::audio_detail;
 		const auto play = [&](event_gap& e, unsigned missing, unsigned sound,

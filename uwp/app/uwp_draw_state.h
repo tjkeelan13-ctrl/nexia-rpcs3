@@ -7,7 +7,9 @@
 #include <cstring>
 #include <span>
 #include <vector>
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
 #endif
 
@@ -93,12 +95,29 @@ namespace uwp_draw
 		{
 			const auto leader = std::countr_zero(mask);
 			const word delta = offset[leader] - offsets[leader];
+#if defined(__AVX2__)
+			// The mask already names exactly the locations in this block.
+			// Compare the two register files directly. A matching lane must
+			// keep its address space (bit 31) as well as its displacement.
+			const auto shift = _mm256_set1_epi32(static_cast<std::int32_t>(delta));
+			const auto matches = [&](unsigned start)
+			{
+				__m256i before, after;
+				std::memcpy(&before, offsets.data() + start, sizeof(before));
+				std::memcpy(&after, offset + start, sizeof(after));
+				const auto same = _mm256_cmpeq_epi32(_mm256_sub_epi32(after, before), shift);
+				const auto valid = _mm256_andnot_si256(_mm256_xor_si256(before, after), same);
+				return static_cast<word>(_mm256_movemask_ps(_mm256_castsi256_ps(valid)));
+			};
+			if (((matches(0) | (matches(8) << 8)) & mask) != mask) return false;
+#else
 			for (const auto& attr : blocks[0]->locations)
 			{
 				const auto i = attr.index;
 				if (((offset[i] ^ offsets[i]) >> 31) || offset[i] - offsets[i] != delta)
 					return false;
 			}
+#endif
 			blocks[0]->base_offset += delta;
 			relocated = delta != 0;
 			std::memcpy(offsets.data(), offset, sizeof(offsets));
@@ -414,6 +433,16 @@ namespace uwp_draw
 		const auto stop = _mm_set1_epi16(static_cast<short>(marker));
 		__m128i lowest = _mm_set1_epi16(32767), highest = sign;
 		bool used = false;
+		const auto load_indices = [&](std::size_t first)
+		{
+			__m128i src;
+			std::memcpy(&src, big_endian.data() + first * 2, sizeof(src));
+#if defined(__AVX2__)
+			return _mm_shuffle_epi8(src, _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14));
+#else
+			return _mm_or_si128(_mm_slli_epi16(src, 8), _mm_srli_epi16(src, 8));
+#endif
+		};
 #endif
 		if (counts)
 		{
@@ -439,9 +468,7 @@ namespace uwp_draw
 #if defined(__x86_64__) || defined(_M_X64)
 				if (short_runs && vectorize && marker <= UINT16_MAX && range.count - i >= 8 && dst.size() - result.written >= 11)
 				{
-					__m128i src;
-					std::memcpy(&src, big_endian.data() + (std::size_t{range.first} + i) * 2, sizeof(src));
-					const auto values = _mm_or_si128(_mm_slli_epi16(src, 8), _mm_srli_epi16(src, 8));
+					const auto values = load_indices(std::size_t{range.first} + i);
 					// Two mask bits per index. The extra bit denotes eight
 					// valid indices, with no cut in the current load.
 					const unsigned mask = _mm_movemask_epi8(_mm_cmpeq_epi16(values, stop));
@@ -465,6 +492,40 @@ namespace uwp_draw
 					{
 						// Exclude the marker and the next run from the vertex
 						// span by filling unused lanes with a real index.
+#if defined(__AVX2__)
+						// The first and last four indices cover any run of 4–7.
+						// Pack both stores in one register and reduce that same
+						// register for bounds. For three indices repeat the last.
+						static constexpr auto shuffles = []
+						{
+							std::array<std::array<std::uint8_t, 16>, 8> table{};
+							for (unsigned length = 3; length <= 7; ++length)
+							{
+								for (unsigned j = 0; j < 8; ++j)
+								{
+									const auto lane = length == 3 ? (j < 3 ? j : 2) : (j < 4 ? j : length + j - 8);
+									table[length][2 * j] = static_cast<std::uint8_t>(2 * lane);
+									table[length][2 * j + 1] = static_cast<std::uint8_t>(2 * lane + 1);
+								}
+							}
+							return table;
+						}();
+						__m128i shuffle;
+						std::memcpy(&shuffle, shuffles[n].data(), sizeof(shuffle));
+						run = _mm_shuffle_epi8(values, shuffle);
+						last = static_cast<T>(_mm_extract_epi16(run, 7));
+						if (n == 3)
+						{
+							std::memcpy(out, &run, 4);
+							out[2] = last;
+						}
+						else
+						{
+							const auto tail = _mm_srli_si128(run, 8);
+							std::memcpy(out, &run, 8);
+							std::memcpy(out + (n - 4), &tail, 8);
+						}
+#else
 						std::uint16_t indices[8];
 						std::memcpy(indices, &values, sizeof(values));
 						last = indices[n - 1];
@@ -484,6 +545,7 @@ namespace uwp_draw
 							std::memcpy(out, indices, 8);
 							std::memcpy(out + (n - 4), indices + (n - 4), 8);
 						}
+#endif
 					}
 					else
 					{
@@ -537,9 +599,7 @@ namespace uwp_draw
 				{
 					while (range.count - i >= 8 && dst.size() - result.written >= 8)
 					{
-						__m128i src;
-						std::memcpy(&src, big_endian.data() + (std::size_t{range.first} + i) * 2, sizeof(src));
-						const auto values = _mm_or_si128(_mm_slli_epi16(src, 8), _mm_srli_epi16(src, 8));
+						const auto values = load_indices(std::size_t{range.first} + i);
 						if (marker <= UINT16_MAX && _mm_movemask_epi8(_mm_cmpeq_epi16(values, stop))) break;
 						std::memcpy(dst.data() + result.written, &values, sizeof(values));
 						const auto biased = _mm_xor_si128(values, sign);
