@@ -548,6 +548,47 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 
 	std::vector<vk::physical_device>& gpus = m_instance.enumerate_devices();
 
+#ifdef RPCS3_UWP
+	// The old RSX device has already been torn down. A fresh Dozen
+	// instance can still see an empty adapter list while DXGI resets.
+	// Dispose only that empty instance, before creating any child object.
+	auto& recovery = uwp_shell_recovery::backend;
+	const auto recovering = [&]
+	{
+		namespace d = uwp_diagnostics;
+		return uwp_shell_recovery::replacement::eligible(d::game_code.load(), recovery.state.load(),
+			d::frames.load(), d::vk_failure.load(), d::first_vk_site.load(),
+			!d::suspended.load() && d::shutdown_step.load() == d::exit_step::running &&
+			!d::native_failure.load() && !(d::flags.load() & (d::fatal | d::heap_error)));
+	};
+	if (gpus.empty() && recovering())
+	{
+		const auto first = m_instance.enumeration_result;
+		rsx_log.warning("UWP: MK9 adapter list empty after device loss, VkResult %d", static_cast<int>(first));
+		m_instance.destroy();
+		recovery.rediscover(static_cast<int>(first), recovering,
+			[] { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }, [&]
+			{
+				if (!m_instance.create("RPCS3"))
+				{
+					recovery.last_result = 0x80000000u;
+					return false;
+				}
+				m_instance.bind();
+				const bool found = !m_instance.enumerate_devices().empty();
+				recovery.last_result = static_cast<u32>(m_instance.enumeration_result);
+				return found;
+			});
+		if (gpus.empty())
+		{
+			rsx_log.fatal("MK9 lost the graphics device during play. No adapter returned (stage %u, results 0x%x / 0x%x). Restart Nexia.",
+				recovery.discovery.load(), recovery.first_result.load(), recovery.last_result.load());
+			m_device = VK_NULL_HANDLE;
+			return;
+		}
+		rsx_log.notice("UWP: MK9 adapter visible again after device loss");
+	}
+#endif
 	// Actually confirm  that the loader found at least one compatible device
 	// This should not happen unless something is wrong with the driver setup on the target system
 	if (gpus.empty())
@@ -1793,6 +1834,7 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 	m_uwp_graphics.costly_frames = 0;
 	m_uwp_graphics.dense_pressure = 0;
 	m_uwp_graphics.arena_pressure = 0;
+	m_uwp_graphics.arena_overlap = 0;
 	m_uwp_graphics.geometry_pressure = 0;
 	m_uwp_graphics.dense_frames = 0;
 	m_uwp_graphics.submitted();

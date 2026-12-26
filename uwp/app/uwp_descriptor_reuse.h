@@ -232,6 +232,9 @@ namespace uwp_descriptors
 			}
 		};
 		std::array<group, groups> buckets{};
+		std::vector<group> expanded;
+		unsigned evictions{};
+		bool dense_materials{};
 		std::vector<binding> snapshots;
 		std::uint64_t command{}, generation{};
 		bool buffers{};
@@ -246,19 +249,28 @@ namespace uwp_descriptors
 				(recording == command || (share && pool));
 		}
 
-		static constexpr unsigned bucket(std::uint64_t tag)
+		std::span<group> rows()
 		{
-			return static_cast<unsigned>((tag ^ (tag >> 16) ^ (tag >> 32) ^ (tag >> 48)) & (groups - 1));
+			if (expanded.empty()) return buckets;
+			return expanded;
+		}
+
+		static constexpr unsigned bucket(std::uint64_t tag, std::size_t count)
+		{
+			return static_cast<unsigned>((tag ^ (tag >> 16) ^ (tag >> 32) ^ (tag >> 48)) & (count - 1));
 		}
 
 	public:
+		void track_material_pressure() { dense_materials = true; }
+
 		Handle find(std::uint64_t recording, std::uint64_t pool, std::span<const binding> key, std::uint64_t tag = 0, bool share = false)
 		{
+			const auto table = rows();
 			if (!compatible(recording, pool, share) ||
-				key.empty() || snapshots.size() != groups * ways * key.size()) return {};
+				key.empty() || snapshots.size() != table.size() * ways * key.size()) return {};
 
-			const auto index = bucket(tag);
-			auto& row = buckets[index];
+			const auto index = bucket(tag, table.size());
+			auto& row = table[index];
 			for (unsigned n = 0; n < row.count; ++n)
 			{
 				const auto i = row.order[n];
@@ -272,17 +284,28 @@ namespace uwp_descriptors
 		void remember(std::uint64_t recording, std::uint64_t pool, std::span<const binding> key, Handle set, std::uint64_t tag = 0, bool share = false)
 		{
 			if (!recording || key.empty() || key.size() > max_bindings || !set) return;
-			if (!compatible(recording, pool, share) || snapshots.size() != groups * ways * key.size())
+			auto table = rows();
+			if (!compatible(recording, pool, share) || snapshots.size() != table.size() * ways * key.size())
 			{
+				// Grow only after one recording churns through a full
+				// cache of victims. Wait for a natural reset, keep four
+				// probes and cap snapshots at 32 KiB per fixed layout.
+				if (evictions >= groups * ways || (!expanded.empty() && snapshots.size() != table.size() * ways * key.size()))
+				{
+					expanded.resize(key.size() <= 8 ? 32 : key.size() <= 16 ? 16 : 8);
+					table = rows();
+				}
+				evictions = 0;
 				command = recording;
 				buffers = share;
 				generation = pool;
-				for (auto& row : buckets) row.count = 0;
-				snapshots.resize(groups * ways * key.size());
+				for (auto& row : table) row.count = 0;
+				snapshots.resize(table.size() * ways * key.size());
 			}
 
-			const auto index = bucket(tag);
-			auto& row = buckets[index];
+			const auto index = bucket(tag, table.size());
+			auto& row = table[index];
+			if (row.count == ways && dense_materials && expanded.empty()) ++evictions;
 			const unsigned i = row.promote(row.count < ways ? row.count++ : ways - 1);
 			std::memcpy(snapshots.data() + (index * ways + i) * key.size(), key.data(), key.size_bytes());
 			row.tags[i] = tag;

@@ -4,6 +4,65 @@
 int main()
 {
 	{
+		using namespace uwp_recovery;
+		// A rejection followed by a delivered MIX can leave the group
+		// marked busy even while the late writer is filling this slot.
+		constexpr us due = 100'000;
+		group_guard g;
+		const auto probe = [&](us now = 100'000, unsigned age = 7, bool sent = true,
+			bool unsafe = false, unsigned holes = 3, unsigned ahead = 0, us depth = 80'000)
+		{
+			return g.pressure_limit(now, due, depth, 3, holes, 1, ahead, age, sent, unsafe);
+		};
+		for (unsigned i = 0; i < 7; ++i) g.finish(3, 0, 1, true, false);
+		assert(!probe());
+		g.finish(3, 0, 1, true, false);
+		assert(!probe(due + 2000));
+		assert(!probe(due, 8) && !probe(due, 0) && !probe(due, 7, false));
+		assert(!probe(due, 7, true, true));
+		assert(!probe(due, 7, true, false, 2)); // missing writer was silent
+		assert(!probe(due, 7, true, false, 3, 1));
+		assert(!probe(due, 7, true, false, 3, 0, 64'999));
+		assert(!g.pressure_limit(due, due, 80'000, 7, 1, 1, 0, 7, true, false));
+		const auto ready = g;
+		// The mixer can enter in its early scheduling margin.
+		assert(probe(due - 100) == due + 1900 && probe(due + 500) == due + 1900);
+		g = ready;
+		for (us delay : {150, 650, 1150, 1650, 1999})
+			assert(probe(due + delay) == due + 2000);
+		assert(!probe(due + 2000));
+		assert(!probe(due + 800, 7, true, true)); // new dependency
+		assert(!probe(due + 800, 7, true, false, 3, 0, 63'000));
+		assert(!probe(due + 800, 7, true, false, 0)); // writer returned
+		assert(!g.finish(3, 0, 1, true, false));
+		assert(pressure34.snapshot(false) == 0x10001);
+		for (unsigned i = 0; i < 8; ++i)
+		{
+			assert(!probe());
+			g.finish(3, 0, 1, true, false);
+		}
+		assert(probe(due, 1, true, false, 1, 2) == due + 2000);
+		assert(!g.finish(3, 1, 2, true, false)); // peer sound is not a rescue
+		for (unsigned i = 0; i < 32; ++i)
+		{
+			assert(!probe());
+			g.finish(3, 0, 1, true, false);
+		}
+		assert(probe());
+		g.finish(3, 0, 0, true, false); // written silence
+		assert(pressure34.snapshot(true) == 0x10003 && !pressure34.snapshot(false));
+		g = ready;
+		g.driven = false;
+		assert(!probe());
+		g = ready;
+		g.until = due + 900;
+		assert(!probe()); // no stacking with an existing hold
+		g = ready;
+		assert(probe());
+		g.finish(7, 0, 1, true, false);
+		assert(!g.watched && !g.pressure_end && !pressure34.snapshot(false));
+	}
+	{
 		// Under LBP2 MIX pressure the first rejection can precede
 		// the first empty slot. Vary that distance across the ring.
 		using namespace uwp_recovery;

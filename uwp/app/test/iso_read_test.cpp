@@ -394,6 +394,42 @@ static void fight_reads()
 		serve(21);
 		assert(requests.back() == (delay < 50000 ? 2u : 1u));
 	}
+	// Model fully consumed 128 KiB reads. Only an actual 1 MiB fill
+	// at the intermediate latency can reuse the last fast 512 KiB size.
+	for (unsigned delay : {7'999u, 8'000u, 15'999u, 16'000u, 50'000u})
+	for (bool seek : {false, true})
+	{
+		read_ahead image(base + total);
+		std::vector<unsigned> requests;
+		const auto serve = [&](unsigned i)
+		{
+			const auto offset = i * unit;
+			const auto read = [&](void* target, unsigned bytes)
+			{
+				assert(bytes <= 8 * unit && offset + bytes <= total);
+				requests.push_back(bytes / unit);
+				elapsed += std::chrono::microseconds(bytes == 8 * unit ? delay : 3'000u);
+				std::memcpy(target, data.data() + offset, bytes);
+				return true;
+			};
+			if (!image.serve(base + offset, dst.data(), unit, read, timer{elapsed})) read(dst.data(), unit);
+			assert(!std::memcmp(dst.data(), data.data() + offset, unit));
+		};
+		for (unsigned i = 0; i < (seek ? 9u : 15u); ++i) serve(i);
+		assert((requests == std::vector<unsigned>{1,2,4,8}));
+		if (seek)
+		{
+			serve(18);
+			serve(19);
+			assert(requests[4] == 1 && requests[5] == (delay < 50'000 ? 2u : 1u));
+		}
+		else
+		{
+			for (unsigned i = 15; i < 27; ++i) serve(i);
+			assert(requests[4] == (delay < 8'000 ? 8u : delay < 16'000 ? 4u : delay < 50'000 ? 2u : 1u));
+			if (delay >= 8'000 && delay < 16'000) assert((requests == std::vector<unsigned>{1,2,4,8,4,8}));
+		}
+	}
 	stats.snapshot(true);
 	assert(!cache.serve(base, dst.data(), unit, no_read));
 	assert(!cache.serve(base + unit * 2, dst.data(), unit, no_read));

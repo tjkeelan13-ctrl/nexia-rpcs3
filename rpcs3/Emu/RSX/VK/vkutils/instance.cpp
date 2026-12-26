@@ -256,8 +256,12 @@ namespace vk
 		}
 
 		// This may fail on unsupported drivers, so just assume no devices
-		u32 num_gpus;
-		if (vkEnumeratePhysicalDevices(m_instance, &num_gpus, nullptr) != VK_SUCCESS)
+		u32 num_gpus = 0;
+		const auto count_result = vkEnumeratePhysicalDevices(m_instance, &num_gpus, nullptr);
+#ifdef RPCS3_UWP
+		enumeration_result = count_result;
+#endif
+		if (count_result != VK_SUCCESS)
 		{
 			return gpus;
 		}
@@ -265,9 +269,15 @@ namespace vk
 		if (gpus.size() != num_gpus)
 		{
 			std::vector<VkPhysicalDevice> pdevs(num_gpus);
-			gpus.resize(num_gpus);
-
+#ifdef RPCS3_UWP
+			// An output array may shrink between count and fill, or be
+			// incomplete. Never expose uninitialized adapters on failure.
+			enumeration_result = vkEnumeratePhysicalDevices(m_instance, &num_gpus, pdevs.data());
+			if (enumeration_result != VK_SUCCESS) return gpus;
+#else
 			CHECK_RESULT(vkEnumeratePhysicalDevices(m_instance, &num_gpus, pdevs.data()));
+#endif
+			gpus.resize(num_gpus);
 
 			for (u32 i = 0; i < num_gpus; ++i)
 			{

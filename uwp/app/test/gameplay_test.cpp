@@ -169,6 +169,7 @@ static void test_load_audio_and_connect()
 	totals t{};
 	row r{};
 	r[523] = 4;
+	const auto initial = gpu.losses.load();
 	gpu.commit(10, 1, 1, 0, 1, 0);
 	gpu.publish(100, 99);
 	gpu.commit(101, 1, 1, 0, 0, 1);
@@ -188,10 +189,42 @@ static void test_load_audio_and_connect()
 		r[419] == 0x20002 && r[364] == 0x10003);
 	assert(!totals::any(gpu.snapshot(false)) && !totals::any(audio.recovery33(false)));
 
+	assert(gpu.losses == initial + 4);
+	uwp_gameplay::window frames{};
+	frames.data[523] = 4;
+	uwp_gameplay::counters a{}, b{};
+	a.rsx.time = 100;
+	b.rsx.time = 33'100;
+	b.rsx.idle = 330;
+	b.whole_losses = 1;
+	frames.sample_gpu(34'000, 0, a, b);
+	a = b;
+	b.rsx.time += 50'000;
+	b.rsx.idle += 501;
+	b.whole_losses += 3;
+	frames.sample_gpu(50'000, 0, a, b);
+	frames.sample_gpu(510'000, 0, b, b); // stale RSX interval
+	r = {};
+	r[523] = 4;
+	frames.diagnostics.write(r, {}, {}, true);
+	assert(r[351] == 0x4e320104 && r[412] == 0x10001 && r[438] == 0x30002 && r[374] == 0x10001);
+	frames.diagnostics.delivery(2, 65535, false);
+	assert(frames.diagnostics.cadence[0] == 0xffff0002);
+	auto& recovery = uwp_shell_recovery::backend;
+	recovery.discovery = 3;
+	recovery.first_result = 0xfffffffdu;
+	r = {};
+	t.extended_game = 5;
+	t.write(r, {}, {}, true);
+	assert(r[351] == 0x4e320105 && r[412] == 3 && r[438] == 0xfffffffdu && !r[374]);
+	recovery.reset();
+	t.extended_game = 0;
+
 	net.connected(99, -61, false);
 	assert(!net.connection(false));
 	net.connected(21'017, -60, true);
 	net.connected(800, 0, false);
+	for (unsigned i = 0; i < 7; ++i) uwp_recovery::pressure34.record(i < 3);
 	audio.pressure_gaps = 9;
 	audio.pressure_blocks = 37;
 	r = {};
@@ -205,13 +238,17 @@ static void test_load_audio_and_connect()
 	assert(r[351] == 0x4e320102 && r[407] == (900u | (5u << 16)));
 	assert(r[432] == (80u | (2600u << 16)) && r[383] == (123u | (10u << 16)));
 	assert(r[412] == ((21'017u << 16) | 0xc03cu));
-	assert(r[438] == (9u | (37u << 16)) && r[374] == (607u | (22u << 16)));
+	assert(r[438] == (9u | (37u << 16)) && r[374] == (7u | (3u << 16)));
+	assert(r[566] == 607 && r[567] == 22 && !uwp_recovery::pressure34.snapshot(false));
 	r = {};
 	r[523] = 3;
+	uwp_pacing::flow34.partial = 81;
+	uwp_pacing::flow34.boundary = 4;
+	uwp_pacing::flow34.forced = 2;
 	uwp_pacing::transition33.quiet = 3;
 	uwp_pacing::transition33.matched = 2;
 	t.write(r, {}, {}, true);
-	assert(r[351] == 0x4e320103u && r[438] == 0x20003);
+	assert(r[351] == 0x4e320103u && r[438] == 0x20003 && r[374] == 0x02040051);
 	for (unsigned pos : {407u, 412u, 432u, 438u, 383u, 374u})
 	{
 		row over{};

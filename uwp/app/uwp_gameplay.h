@@ -90,6 +90,7 @@ namespace uwp_gameplay
 		bool clarity{}, original{};
 		uwp_loading_probe::picture_probe::change picture{};
 		uwp_loading_probe::flash_probe::event flash{};
+		word whole_losses{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -358,6 +359,12 @@ namespace uwp_gameplay
 				++data[433];
 				data[434] += idle * 5 <= interval;
 				data[435] += idle * 20 <= interval;
+			}
+			if (data[523] == 4)
+			{
+				const bool active99 = interval && interval <= 500'000 && b.idle >= a.idle &&
+					b.idle - a.idle <= interval / 100;
+				diagnostics.delivery(us, narrow(delta(now.whole_losses, prev.whole_losses)), active99);
 			}
 			data[436] += fence >= 26'667;
 			data[437] += us > 34'000 && g.skipped_draws;

@@ -1130,6 +1130,117 @@ static void test_isolated_fight_start()
 	}
 }
 
+static void test_fight_followup()
+{
+	using namespace uwp_work;
+	struct pass
+	{
+		bool shared;
+		bool uwp_inflight_shader() const { return shared; }
+		void uwp_claim_shader(unsigned) { shared = true; }
+	};
+	// The second request arrives either directly behind a slow opener
+	// or after half a second with the first still inside the driver.
+	for (bool mk9 : {false, true})
+	for (bool advancing : {false, true})
+	for (bool pressure : {false, true})
+	for (bool optimizing : {false, true})
+	for (bool busy : {false, true})
+	for (bool stale : {false, true})
+	for (unsigned gap : {0u, 499'999u, 500'000u})
+	for (unsigned delay : {8'000u, 33'332u, 33'333u})
+	{
+		draw_queue<pass> q;
+		scene_frame = 81;
+		draw_flight opener, second;
+		draw_priority first, next;
+		first.advancing = true;
+		q.submit(0, 100, std::make_shared<draw_demand>(), pass{false});
+		assert(q.take(0, 100, &first, &opener, true, mk9) && first.normal);
+		q.submit(1, 100 + gap, std::make_shared<draw_demand>(), pass{busy});
+		if (stale) scene_frame += 2;
+		next.advancing = advancing;
+		next.optimizing = optimizing;
+		next.pressure = pressure;
+		assert(q.take(1, 100 + gap + delay, &next, &second, true, mk9));
+		const bool allowed = mk9 && advancing && !pressure && !optimizing && !busy && !stale &&
+			(gap == 0 || gap >= 500'000) && delay < 33'333;
+		assert(next.normal == allowed);
+		if (allowed)
+		{
+			// An early completion does not admit a third fresh claim.
+			second.release_priority();
+			draw_flight third;
+			draw_priority last;
+			last.advancing = true;
+			q.submit(2, 100 + gap + delay, std::make_shared<draw_demand>(), pass{false});
+			assert(q.take(2, 100 + gap + delay, &last, &third, true, true) && !last.normal);
+		}
+		const auto stats = q.clear();
+		assert(stats.fight_followups == unsigned(allowed) && stats.fight_extra == unsigned(allowed));
+	}
+}
+
+static void test_fight_loading()
+{
+	using namespace uwp_work;
+	static_assert(!fight_loading(false, 10, 11, 111));
+	static_assert(!fight_loading(true, 10, 10, 111));
+	static_assert(!fight_loading(true, 10, 11, 10));
+	static_assert(!fight_loading(true, 10, 11, 110));
+	static_assert(fight_loading(true, 10, 11, 111));
+	static_assert(fight_loading(true, 10, 11, 5'010));
+	static_assert(!fight_loading(true, 10, 11, 5'011));
+	struct pass
+	{
+		bool shared;
+		bool uwp_inflight_shader() const { return shared; }
+	};
+	// Reproduce a stalled frame, an overdue queue, and three workers
+	// returning while the other three are still compiling.
+	for (bool mk9 : {false, true})
+	for (bool loading : {false, true})
+	for (bool pressure : {false, true})
+	for (bool optimizing : {false, true})
+	for (bool shared : {false, true})
+	for (bool recurring : {false, true})
+	for (unsigned age : {499'999u, 500'000u, 4'535'000u})
+	for (unsigned depth : {3u, 4u, 17u})
+	{
+		draw_queue<pass> q;
+		scene_frame = 81;
+		std::array<draw_flight, 6> workers;
+		for (unsigned i = 0; i < 3; ++i)
+		{
+			q.submit(i, 100, std::make_shared<draw_demand>(), pass{false});
+			assert(q.take(i, 100, nullptr, &workers[i], true, mk9));
+		}
+		std::vector<demand> materials;
+		for (unsigned i = 0; i < depth; ++i)
+		{
+			materials.emplace_back(std::make_shared<draw_demand>());
+			q.submit(0, 200, materials.back(), pass{shared});
+		}
+		++scene_frame;
+		if (recurring) for (auto& material : materials) material->observe(false);
+		const bool allowed = mk9 && loading && !pressure && !optimizing && !shared && recurring && age >= 500'000;
+		unsigned boosted = 0;
+		for (unsigned lane = 3; lane < 6; ++lane)
+		{
+			draw_priority p;
+			p.loading = loading;
+			p.pressure = pressure;
+			p.optimizing = optimizing;
+			const bool qualifies = allowed && boosted < 2 && q.pending() >= 4;
+			assert(q.take(lane, 200 + age, &p, &workers[lane], true, mk9));
+			assert(p.normal == qualifies);
+			boosted += p.normal;
+		}
+		const auto stats = q.clear();
+		assert(stats.fight_drains == boosted && stats.fight_extra == unsigned(boosted == 2));
+	}
+}
+
 static void test_fight_backlog()
 {
 	using namespace uwp_work;
@@ -1594,6 +1705,8 @@ int main()
 	test_fight_priority();
 	test_isolated_fight_start();
 	test_scene_resume();
+	test_fight_followup();
+	test_fight_loading();
 	test_fight_backlog();
 	test_fight_boost_limits();
 	test_fight_callback();

@@ -352,6 +352,13 @@ namespace uwp_graphics
 		bool keep_lbp2{}, keep_lbp1{}, keep_lbp3{};
 		word retained{};
 
+		word retirement_batch(bool adjustable, word normal_limit, word target) const
+		{
+			if (target) return 48;
+			if (!adjustable || normal_limit <= 512) return 0;
+			return keep_lbp2 && (retained == 2432 || retained == 2560) ? 4 : 24;
+		}
+
 		template <typename Probe>
 		word normal(bool automatic, word limit, us now, word reserve_mib, Probe probe, bool pressure = false)
 		{
@@ -412,7 +419,10 @@ namespace uwp_graphics
 			// then lost 744 in one minute when free memory dipped below
 			// 1,536 MiB. Use spare room for already linked programs, and
 			// step down through 2,048 before 1,664 when both heaps allow.
-			// Stay above the original 192 MiB minimum extra headroom.
+			// .33: a brief 1,428 MiB free sample retired 1,656, then
+			// 118 of 118 new links in a later window rebuilt preloads.
+			// Only step down gently if this renderer already admitted a
+			// full story set. Never enlarge it on marginal headroom.
 			if (!automatic || !keep_lbp2 || normal_limit <= 512 || video_free_mib < 384)
 				retained = 0;
 			// .32 linked 2,530 at launch and later rebuilt 132 preloads.
@@ -422,6 +432,9 @@ namespace uwp_graphics
 			else if (linked > 2304 && linked <= 2688 && video_free_mib >= 896 &&
 				extra >= (retained == 2688 ? 256u : 1024u))
 				retained = 2688;
+			else if (linked > 2304 && linked <= 2688 && video_free_mib >= 896 &&
+				retained >= 2432 && extra >= 128 && extra < 512)
+				retained = (std::min)(retained, extra >= 192 ? 2560u : 2432u);
 			else if (video_free_mib >= 768 && extra >= (retained >= 2560 ? 512u : 1536u))
 				retained = 2560;
 			else if (video_free_mib >= 512 && extra >= (retained >= 2304 ? 256u : 1280u))
@@ -474,7 +487,7 @@ namespace uwp_graphics
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
 		word costly_frames{}, dense_pressure{}, geometry_pressure{}, compact_pressure{}, arena_pressure{};
 		bool query_pressure{}, previous_prefix{}, infamous{}, mk9{};
-		word arena_setup{};
+		word arena_setup{}, arena_overlap{};
 		bool arena_lead{};
 		word lead_frames{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
@@ -491,10 +504,19 @@ namespace uwp_graphics
 			// A busy 60 Hz fight often has only ~300 draws. The generic
 			// 43 ms / 384 draw rule misses this case entirely. Require two
 			// late, active frames and exclude level changes and guest waits.
-			const bool arena = mk9 && previous_submit && elapsed >= 18'000 && elapsed <= 34'000 &&
-				idle >= previous_idle && idle - previous_idle <= elapsed / 5 &&
-				current.geometry_draws >= 192 && current.geometry_draws <= 512 &&
+			const bool late_fight = mk9 && previous_submit && elapsed >= 18'000 && elapsed <= 34'000 &&
+				idle >= previous_idle && current.geometry_draws >= 192 && current.geometry_draws <= 512;
+			const bool arena = late_fight && idle - previous_idle <= elapsed / 5 &&
 				!current.skipped_draws && current.host_upload_bytes < stream_bytes;
+			// The .33 fight averaged 332 draws at 43 FPS, but only 272
+			// of 2,598 samples met the 80% activity gate. When setup alone
+			// took half a 60 Hz frame, overlap the first batch even with
+			// modest idle time or a few missing passes. Exclude fresh
+			// requests and uploads. The second batch keeps the old gates.
+			const bool overlap = late_fight && idle - previous_idle <= elapsed / 3 &&
+				current.geometry_draws >= 256 && current.setup_us >= 8'333 &&
+				current.skipped_draws <= 6 && !current.pipeline_requests && !current.host_upload_bytes;
+			arena_overlap = overlap ? (arena_overlap ? 2u : 1u) : 0;
 			arena_pressure = arena ? (arena_pressure ? 2u : 1u) : 0;
 			// The long arena pass is often still being recorded when the
 			// first batch has finished. Only train on two heavy setup
@@ -616,7 +638,7 @@ namespace uwp_graphics
 			current = {};
 			submitted();
 			arena_lead = false;
-			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = geometry_pressure = compact_pressure = arena_pressure = arena_setup = 0;
+			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = geometry_pressure = compact_pressure = arena_pressure = arena_setup = arena_overlap = 0;
 			else if (late) remaining = 8;
 			else if ((busy_frames >= 2 || stream_frames) && remaining < 3) remaining = 3;
 			else if (remaining) --remaining;
@@ -624,8 +646,10 @@ namespace uwp_graphics
 
 		bool arena_ready() const
 		{
-			return mk9 && arena_pressure >= 2 && !current.batches && !current.dense_splits &&
-				!current.skipped_draws && current.host_upload_bytes < stream_bytes;
+			if (!mk9 || current.batches || current.dense_splits) return false;
+			if (arena_pressure >= 2 && !current.skipped_draws && current.host_upload_bytes < stream_bytes) return true;
+			return arena_overlap >= 2 && current.skipped_draws <= 6 && !current.pipeline_requests &&
+				!current.host_upload_bytes && !current.queries[0] && !query_pressure && !lead_frames;
 		}
 
 		// The first submission only borrows a second ordinary slot
@@ -964,7 +988,19 @@ namespace uwp_graphics
 				++current.dense_deferrals;
 				return false;
 			}
-			const word threshold = reserve ? 2048u : 1024u;
+			// In a sustained inFamous street scene the early geometry kick
+			// was followed by two target kicks as well as later geometry
+			// submissions. Let those submissions collect short batches.
+			// Keep the 12 ms deadline and never delay uploads or a recent
+			// slow readback (which starts with eight frames of credit).
+			const bool street = infamous && remaining && remaining <= 3 && dense_pressure >= 2 && geometry_pressure >= 2 &&
+				previous_draws >= 8192 && previous_draws < 12'288 && current.early_dense &&
+				current.dense_splits && current.batches == current.target_splits &&
+				current.geometry_draws < previous_draws * 2 / 3 &&
+				!reserve && !upload_bytes && !stream_frames && !current.stream_leads &&
+				current.host_upload_bytes < (512u << 10) && !current.skipped_draws &&
+				!current.queries[0] && !query_pressure && !lead_frames;
+			const word threshold = reserve || street ? 2048u : 1024u;
 			// A dense split already started work on this frame. Use the
 			// usual spacing for the next generic kick, unless a stream or
 			// a fresh transfer would have to wait for it.
@@ -973,7 +1009,7 @@ namespace uwp_graphics
 			const bool space_second = current.batches == 1 && (dense_frames >= 2 || reserve);
 			if ((after_dense || space_second) && pending < threshold && now - first_draw < 12'000)
 			{
-				if (after_dense) ++current.dense_deferrals;
+				if (after_dense || street) ++current.dense_deferrals;
 				return false;
 			}
 			arena_lead = arena_ready() && arena_setup >= 2 && !current.host_upload_bytes &&

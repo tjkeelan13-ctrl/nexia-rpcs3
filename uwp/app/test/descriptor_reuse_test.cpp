@@ -237,8 +237,79 @@ static void test_cross_recording_buffer_sets()
 	}
 }
 
+static void test_material_pressure()
+{
+	using namespace uwp_descriptors;
+	// Repeatedly walk 48 distinct materials, changing one texture and
+	// sampler at a time. Exercise the real incremental key and compare
+	// with the ordinary table. A new recording always starts cold.
+	const auto replay = [](bool dense)
+	{
+		recent_sets<unsigned> cache;
+		if (dense) cache.track_material_pressure();
+		std::array<binding, 8> slots{};
+		draw_key key;
+		unsigned allocations = 0;
+		for (unsigned recording = 1; recording <= 4; ++recording)
+		for (unsigned pass = 0; pass < 16; ++pass)
+		for (unsigned i = 0; i < 48; ++i)
+		{
+			slots[4] = {1000 + i, 0x400000u + i * 4096, 0x8000u + (i % 3) * 256, 5};
+			key.changed(4);
+			assert(key.refresh(8, [&](unsigned ix, binding& out) { out = slots[ix]; return true; }));
+			const auto expected = recording * 100 + i;
+			const auto hit = cache.find(recording, 7, key.data(), key.tag());
+			if (!hit)
+			{
+				++allocations;
+				cache.remember(recording, 7, key.data(), expected, key.tag());
+			}
+			else assert(pass && hit == expected);
+			assert(!cache.find(recording, 8, key.data(), key.tag()));
+			assert(!cache.find(recording + 1, 7, key.data(), key.tag()));
+			++slots[4][0]; // A recycled handle with a colliding tag.
+			assert(!cache.find(recording, 7, slots, key.tag()));
+		}
+		return allocations;
+	};
+	const auto standard = replay(false);
+	const auto expanded = replay(true);
+	assert(expanded * 2 < standard);
+
+	// A change of shape, recording or pool invalidates every old set,
+	// including entries outside the first four buckets. Visit both
+	// sides of each snapshot budget boundary and force collisions.
+	recent_sets<unsigned> cache;
+	cache.track_material_pressure();
+	std::array<binding, max_bindings> resources{};
+	for (unsigned slots : {8u, 9u, 16u, 17u, 32u, 1u})
+	{
+		auto key = std::span(resources).first(slots);
+		for (unsigned i = 0; i < 128; ++i)
+		{
+			key.back()[2] = i;
+			cache.remember(10, slots, key, 1 + i, i);
+			assert(cache.find(10, slots, key, i) == i + 1);
+		}
+		const unsigned groups = slots <= 8 ? 32 : slots <= 16 ? 16 : 8;
+		for (unsigned i = 0; i < groups * 4; ++i)
+		{
+			key.back()[2] = i;
+			cache.remember(11, slots, key, 1000 + i, i);
+		}
+		for (unsigned i = 0; i < groups * 4; ++i)
+		{
+			key.back()[2] = i;
+			assert(cache.find(11, slots, key, i) == 1000 + i);
+			assert(!cache.find(10, slots, key, i));
+			assert(!cache.find(11, slots + 1, key, i));
+		}
+	}
+}
+
 int main()
 {
+	test_material_pressure();
 	test_cross_recording_buffer_sets();
 	test_clean_draw();
 	draw_inputs::test();

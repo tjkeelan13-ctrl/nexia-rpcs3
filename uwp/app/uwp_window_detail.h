@@ -2,6 +2,8 @@
 
 #include "uwp_loading_probe.h"
 #include "uwp_impact.h"
+#include "uwp_shell_recovery.h"
+#include "uwp_recovery.h"
 #include "uwp_pipeline_activity.h"
 #include "uwp_compile_work.h"
 #include "uwp_pad_activity.h"
@@ -52,6 +54,8 @@ namespace uwp_window_detail
 		uwp_protected_park::overlay33.sample.store(0, std::memory_order_relaxed);
 		uwp_protected_park::overlay33.snapshot(true);
 		uwp_pacing::transition33.snapshot(true);
+		uwp_pacing::flow34.snapshot(true);
+		uwp_recovery::pressure34.snapshot(true);
 		uwp_work::dispatch32.snapshot(true);
 		uwp_pad_activity::routes.snapshot(true);
 		uwp_protected_park::audio_detail.recovery32(true);
@@ -89,6 +93,19 @@ namespace uwp_window_detail
 	struct totals
 	{
 		word extended_game{}; // Captured at frame time, even when serialized after the next boot.
+		std::array<word, 3> cadence{};
+		void delivery(wide us, word losses, bool active99)
+		{
+			// The third group overlaps the other two. It is an estimate
+			// of RSX thread activity, not physical GPU utilization.
+			const auto count = [losses](word& pair)
+			{
+				pair = uwp_shader::launch_cost::pair((pair & 65535u) + 1, wide{pair >> 16} + losses);
+			};
+			count(cadence[us > 34'000]);
+			if (active99) count(cadence[2]);
+		}
+
 		// Independent of the port 3–7 overlay. Preserve every underlying
 		// value, including the two nonadjacent counters at 354 and 364.
 		static constexpr std::array<unsigned, 10> low32{350,352,358,360,362,397,399,410,418,354};
@@ -534,14 +551,22 @@ namespace uwp_window_detail
 			const auto connection = uwp_loading_probe::network.connection(consume);
 			const auto game32 = fight ? uwp_shader::lbp2_preload.read() : title <= 3 ? transfers :
 				title == 4 ? quartet{overlay[0], overlay[1], overlay[2], audio33[0]} : quartet{};
-			word deferred = 0;
-			if constexpr (std::tuple_size_v<Row> >= 568)
+			const auto flow = uwp_pacing::flow34.snapshot(consume);
+			const auto probes34 = uwp_recovery::pressure34.snapshot(consume);
+			// LBP2's deferred counts remain at 566/567. Only replace
+			// their optional mirror. The tag preserves all base fields.
+			std::array<word, 3> extra34{title <= 3 ? connection : 0u,
+				title == 2 ? audio33[1] : title == 3 ? transition : 0u,
+				title == 2 ? probes34 : title == 3 ? flow : 0u};
+			if (title == 4) extra34 = cadence;
+			if (fight)
 			{
-				if (title == 2) deferred = uwp_shader::preload_stats::halves(row[566], row[567]);
+				auto& stats = uwp_shell_recovery::backend;
+				extra34 = {stats.discovery.load(), stats.first_result.load(), stats.last_result.load()};
 			}
 			pack32(row, title, {audio32[0], audio32[1], audio32[2], path32[0], path32[1],
 				game32[0], game32[1], game32[2], game32[3]},
-				{title <= 3 ? connection : 0u, title == 2 ? audio33[1] : title == 3 ? transition : 0u, deferred});
+				extra34);
 			const word sound17 = uwp_protected_park::audio_detail.recovery17(consume);
 			const word pacing = !sound17 && title == 3 ? picture_summary() : sound17;
 			const word saves = uwp_manual_save::activity(consume);

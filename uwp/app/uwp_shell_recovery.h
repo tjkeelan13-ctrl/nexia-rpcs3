@@ -15,6 +15,38 @@ namespace uwp_shell_recovery
 	struct replacement
 	{
 		std::atomic<renderer> state{renderer::original};
+		std::atomic<word> discovery{}, first_result{}, last_result{};
+
+		void reset()
+		{
+			discovery = first_result = last_result = 0;
+			state = renderer::original;
+		}
+
+		// Only an empty list after the first, non-pipeline device loss.
+		// Never follow a host allocation failure or create a second device.
+		static constexpr bool eligible(word title, renderer stage, word frames, word vk_failure,
+			wide site, bool running)
+		{
+			return uwp_impact::tracked(title) && stage == renderer::rebuilding && frames &&
+				vk_failure == 4 && (site & 0xffff0000u) == 0x07d40000u && running;
+		}
+
+		template<class Active, class Wait, class Refresh>
+		void rediscover(int result, Active active, Wait wait, Refresh refresh)
+		{
+			if (!active()) return;
+			first_result = static_cast<word>(result);
+			discovery = 1;
+			if (result != 0 && result != -3 && result != 5) return;
+			for (word i = 0; i < 50; ++i)
+			{
+				wait();
+				if (!active()) return;
+			}
+			discovery = 2;
+			discovery = refresh() ? 3u : 4u;
+		}
 		void lost()
 		{
 			auto expected = renderer::original;
@@ -58,13 +90,16 @@ namespace uwp_shell_recovery
 	enum class decision { reject, observe, replace };
 	struct probe
 	{
-		// The existing renderer replacement reloads the shader cache.
-		// MK9's 9,911-entry boot alone took 14.7 seconds. A panel-only
-		// failure has no such work and gets just the frame deadline.
-		static constexpr wide reload_limit = 30000, frame_limit = 1500;
+		// .33 needed 90 seconds for MK9 shader linking. Renew the
+		// 30-second stall watchdog only for forward progress during
+		// renderer replacement. A shell-only failure never gets extra time.
+		static constexpr wide reload_limit = 30000, hard_limit = 150000, frame_limit = 1500;
 		session target{};
 		word frames{};
 		wide deadline{frame_limit};
+		wide stall_limit{reload_limit};
+		word last_links{};
+		bool sampled{};
 
 		// The 720p path owns no device-bound intermediate texture.
 		static constexpr bool allowed(word game, bool direct, bool removed_or_reset, bool attempted, bool running)
@@ -82,9 +117,18 @@ namespace uwp_shell_recovery
 
 		// More new CPU frames than all three swapchain images combined.
 		// A late callback from an already submitted image is insufficient.
-		constexpr decision check(sample now, wide elapsed)
+		constexpr decision check(sample now, wide elapsed, word links = 0)
 		{
-			if (!now.viable() || elapsed >= reload_limit || now.frames < frames) return decision::reject;
+			if (!now.viable() || elapsed >= stall_limit || elapsed >= hard_limit || now.frames < frames)
+				return decision::reject;
+			if (now.stage == renderer::rebuilding && target.proven == renderer::original)
+			{
+				// The launch counter resets at cache load. Its old boot
+				// value and the reset itself do not count as progress.
+				if (sampled && links > last_links) stall_limit = elapsed + reload_limit;
+				sampled = true;
+				last_links = links;
+			}
 			if (now.needs_backend() && target.proven == renderer::original)
 			{
 				// A queue failure can precede the device-loss callback.

@@ -1901,6 +1901,58 @@ static void test_arena_target()
 	}
 }
 
+static void test_arena_overlap()
+{
+	using uwp_graphics::scheduler;
+	for (bool mk9 : {false, true})
+	for (unsigned idle : {7'000u, 8'000u, 8'001u})
+	for (unsigned setup : {8'332u, 8'333u})
+	for (unsigned draws : {255u, 256u, 332u, 512u, 513u})
+	for (unsigned misses : {0u, 6u, 7u})
+	for (unsigned upload : {0u, 4u})
+	for (unsigned fresh : {0u, 1u})
+	{
+		scheduler s;
+		s.mk9 = mk9;
+		s.observe_submission(1, 0);
+		for (unsigned i = 1; i <= 2; ++i)
+		{
+			s.current.draws = s.current.geometry_draws = draws;
+			s.current.setup_us = setup;
+			s.current.host_upload_bytes = upload;
+			s.current.pipeline_requests = fresh;
+			s.current.skipped_draws = misses;
+			s.observe_submission(1 + i * 24'000, i * idle);
+			s.next_frame(true, false);
+			if (i == 1) assert(!s.active());
+		}
+		const bool ready = mk9 && idle <= 8'000 && setup >= 8'333 && draws >= 256 && draws <= 512 &&
+			misses <= 6 && !upload && !fresh;
+		assert(s.active() == ready);
+		if (!ready) continue;
+		s.current.skipped_draws = misses;
+		for (unsigned i = 0; i < 96; ++i) s.drew([]{ return 100u; });
+		for (unsigned i = 0; i < 6; ++i)
+		{
+			auto blocked = s;
+			switch (i)
+			{
+			case 0: blocked.current.skipped_draws = 7; break;
+			case 1: blocked.current.host_upload_bytes = 1; break;
+			case 2: blocked.current.pipeline_requests = 1; break;
+			case 3: blocked.current.queries[0] = 1; break;
+			case 4: blocked.query_pressure = true; break;
+			case 5: blocked.lead_frames = 1; break;
+			}
+			assert(!blocked.at_target_change(2'600));
+		}
+		assert(s.at_target_change(2'600));
+		assert(!s.arena_tail() && !s.active());
+		s.next_frame(false, false);
+		assert(!s.active() && !s.arena_overlap);
+	}
+}
+
 static void test_arena_tail()
 {
 	using uwp_graphics::scheduler;
@@ -1967,6 +2019,7 @@ static void test_arena_tail()
 int main()
 {
 	test_arena_target();
+	test_arena_overlap();
 	test_arena_tail();
 	test_cube_cache();
 	test_cube_directions();

@@ -551,8 +551,11 @@ namespace vk
 							vk::g_render_device->get_descriptor_update_after_bind_support()));
 						constexpr u64 buffers = (1ull << VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) |
 							(1ull << VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) | (1ull << VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+						const u32 title = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
 						table.m_uwp_fixed_buffers = types && !(types & ~buffers) &&
-							uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed));
+							(uwp_impact::tracked(title) || title == 4);
+						if (title == 4 && (types & (1ull << VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)))
+							table.m_uwp_recent.track_material_pressure();
 					}
 				}
 #endif

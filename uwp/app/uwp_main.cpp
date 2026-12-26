@@ -31,6 +31,7 @@
 #include "uwp_ready_draw.h"
 #include "uwp_ppu_startup.h"
 #include "uwp_compile_work.h"
+#include "uwp_scene_prediction.h"
 #include "uwp_couch.h"
 #include "uwp_lbp_rejoin.h"
 #include "uwp_frame_timing.h"
@@ -1049,7 +1050,7 @@ namespace
 				g_frame_width = g_frame_height = 0;
 				g_frame_serial = 0;
 				++g_display_generation;
-				uwp_shell_recovery::backend.state = uwp_shell_recovery::renderer::original;
+				uwp_shell_recovery::backend.reset();
 			}
 			g_frame_ready.notify_all();
 			uwp_graphics::slow_readback = false;
@@ -2727,7 +2728,8 @@ namespace
 				sys_log.always()("UWP: MK9 renderer stage %u after %llu ms, frames %u, VK class %u",
 					static_cast<u32>(now.stage), elapsed, now.frames, now.vk_failure);
 			}
-			const auto action = evidence.check(now, elapsed);
+			const auto action = evidence.check(now, elapsed,
+				uwp_shader::launch19.calls.load(std::memory_order_relaxed));
 			if (action == decision::reject) return false;
 			if (action == decision::replace) break;
 			Sleep(8);
@@ -3226,6 +3228,7 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 		{
 			const u64 now = get_system_time();
 			auto counts = uwp_gameplay::read(source, uwp_work::pipeline_builds.load(), uwp_diagnostics::spu_queued.load());
+			counts.whole_losses = uwp_protected_park::overlay33.losses.load(std::memory_order_relaxed);
 			g_transition_probe.frame(now, counts, uwp_pacing::transition33);
 			if (uwp_diagnostics::paired())
 			{

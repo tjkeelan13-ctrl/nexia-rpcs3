@@ -1008,6 +1008,69 @@ static void check_io_overlap()
 	end_session();
 }
 
+static void check_fifo_publication()
+{
+	using namespace uwp_pacing;
+	constexpr word mask = 0xa0030003u;
+	fifo_publication f;
+	std::array<word, 256> cache{};
+	word reads = 0;
+	const auto get = [&](word next, word put, bool capped = false)
+	{
+		reads = 0;
+		return f.finish(next, put, mask, capped, [&](word offset)
+		{
+			assert(offset >= next && offset < put && offset % 4 == 0);
+			++reads;
+			return cache[offset / 4];
+		});
+	};
+
+	// PUT in the first line. A non-incrementing command with an argument
+	// looking like a jump is followed by a real call and another packet.
+	cache[24] = 0x40040000;
+	cache[25] = 0x20000000;
+	cache[26] = 0x1002;
+	assert(get(96, 112) == 108 && reads == 2);
+	assert(get(96, 108) == 108 && reads == 2); // no change if call ends at PUT
+	assert(get(96, 100) == 100 && reads == 1);
+	assert(get(104, 100) == 100 && !reads); // waiting for packet arguments
+	assert(f.snapshot(false) == 1);
+
+	// The regular walk has consumed a header at 124 with two arguments
+	// crossing the line. A capped copy must resume at the *next* header.
+	cache[32] = cache[33] = 0x20000000;
+	cache[34] = 1u << 18;
+	cache[35] = 0x20000000;
+	cache[36] = 0x20000;
+	assert(get(136, 1024, true) == 148 && reads == 2);
+	assert(!f.at_boundary(124, 128, 256)); // normal walk already covers it
+	assert(!f.at_boundary(128, 128, 128));
+	assert(f.at_boundary(128, 128, 132));
+	assert(f.snapshot(false) == 0x01010001u);
+	assert(f.snapshot(true) == 0x01010001u && !f.snapshot(false));
+
+	// Across all eight cache lines and every possible aligned PUT,
+	// publish at most the first branch and never inspect its successor.
+	for (word branch = 0; branch < 1024; branch += 4)
+	{
+		cache.fill(0);
+		cache[branch / 4] = 0x20000000;
+		for (word put = 4; put <= 1024; put += 4)
+		{
+			const word expected = (std::min)(put, branch + 4);
+			assert(get(0, put) == expected && reads == expected / 4);
+		}
+	}
+	assert(f.snapshot(true) == 32640);
+	f.partial = f.boundary = f.forced = 65536;
+	assert(f.snapshot(true) == UINT32_MAX && !f.snapshot(false));
+	flow34.partial = 7;
+	begin("BCUS98362", "");
+	assert(!flow34.snapshot(false));
+	end_session();
+}
+
 static void check_quiet_transition()
 {
 	using namespace uwp_pacing;
@@ -1093,6 +1156,7 @@ static void check_quiet_transition()
 
 int main()
 {
+	check_fifo_publication();
 	check_quiet_transition();
 	check_foreground_reads();
 	check_io_overlap();

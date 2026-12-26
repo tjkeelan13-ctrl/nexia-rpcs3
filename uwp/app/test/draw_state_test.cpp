@@ -1338,6 +1338,59 @@ static void test_scene_pressure()
 	assert(!s.geometry_pressure);
 }
 
+static void test_infamous_street()
+{
+	using scheduler = uwp_graphics::scheduler;
+	scheduler s{};
+	s.infamous = true;
+	s.observe_submission(1, 0);
+	// Busy, low-upload street samples. The generic ~10k draw hint
+	// leaves two optional target changes alongside the dense kicks.
+	for (unsigned i = 0; i < 2; ++i)
+	{
+		s.current.draws = s.current.geometry_draws = 10'359;
+		s.current.geometry_units = 2'664'674;
+		s.current.setup_us = 14'600;
+		s.current.vertex_us = 7'560;
+		s.observe_submission(s.previous_submit + 52'563, s.previous_idle + 250);
+		s.next_frame(true, false);
+	}
+	assert(s.remaining == 3 && s.geometry_pressure == 2 && s.dense_pressure == 2);
+	s.current.dense_splits = s.current.early_dense = 1;
+	s.current.geometry_draws = 1024 + 1540;
+	s.pending = 1540;
+	s.first_draw = 10'000;
+	for (unsigned prior : {0u, 1u})
+	{
+		auto x = s;
+		x.current.batches = x.current.target_splits = prior;
+		assert(!x.at_target_change(17'700));
+		assert(x.current.dense_deferrals == 1 && x.pending == 1540 && x.current.batches == prior);
+		assert(!x.at_target_change(21'999));
+		assert(x.at_target_change(22'000));
+		assert(!x.pending && x.current.batches == prior + 1);
+	}
+	const auto ordinary = [&](auto edit)
+	{
+		auto x = s;
+		edit(x);
+		assert(x.at_target_change(17'700));
+		assert(!x.current.dense_deferrals && x.current.batches == 1);
+	};
+	ordinary([](auto& x) { x.infamous = false; });
+	ordinary([](auto& x) { x.remaining = 8; });
+	ordinary([](auto& x) { x.geometry_pressure = 1; });
+	ordinary([](auto& x) { x.dense_pressure = 1; });
+	ordinary([](auto& x) { x.current.early_dense = 0; });
+	ordinary([](auto& x) { x.current.queries[0] = 1; });
+	ordinary([](auto& x) { x.upload_bytes = 1; });
+	ordinary([](auto& x) { x.current.host_upload_bytes = 512u << 10; });
+	ordinary([](auto& x) { x.current.skipped_draws = 1; });
+	ordinary([](auto& x) { x.pending = 2048; });
+	ordinary([](auto& x) { x.current.geometry_draws = x.previous_draws * 2 / 3; });
+	ordinary([](auto& x) { x.previous_draws = 12'288; });
+}
+
 static void test_infamous_spacing()
 {
 	using scheduler = uwp_graphics::scheduler;
@@ -1491,6 +1544,7 @@ int main()
 	}
 	test_compiled_transforms();
 	test_scene_pressure();
+	test_infamous_street();
 	test_infamous_spacing();
 	test_pass_hint();
 	test_array_layout();

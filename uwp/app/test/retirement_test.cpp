@@ -197,6 +197,29 @@ static void test_first_retention()
 	assert(cap(0, 1000) == 1152 && cap(3000, 0) == 1152);
 }
 
+static void test_story_dip()
+{
+	uwp_graphics::pipeline_budget b;
+	b.keep_lbp2 = true;
+	const auto step = [&](unsigned free, unsigned video, unsigned cap = 1024)
+	{
+		b.free_mib = free;
+		return b.retention(true, cap, 1280, video, 2530);
+	};
+	assert(step(1428, 913) == 1024); // no speculative admission
+	assert(step(3000, 1100, 1152) == 2688);
+	assert(step(1535, 913) == 2560);
+	assert(step(1428, 913) == 2432);
+	assert(b.retirement_batch(true, 1024, 0) == 4);
+	assert(b.retirement_batch(true, 1024, 512) == 48);
+	assert(step(1535, 913) == 2432);
+	assert(step(1407, 913) == 1024);
+	assert(step(1428, 913) == 1024);
+	assert(step(3000, 1100) == 2688 && step(1428, 895) == 1024);
+	assert(step(3000, 1100) == 2688 && step(1428, 913, 512) == 512);
+	assert(!b.retirement_batch(true, 512, 0));
+}
+
 static void test_long_sessions()
 {
 	// Replay the measured launch, the smallest observed free heaps, and
@@ -378,6 +401,7 @@ int main()
 	test_shutdown();
 	test_primary_window();
 	test_first_retention();
+	test_story_dip();
 	test_long_sessions();
 	test_lbp3_retention();
 	test_lbp2_retention();

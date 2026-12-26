@@ -659,7 +659,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		// Spread normal retirement across flips. A memory-pressure pass
 		// keeps the original immediate reclamation behavior. Victim order
 		// can still protect imminent draws without reducing the trim.
-		const u32 batch = target ? 48 : (adjustable && normal > 512 ? 24 : 0);
+		const u32 batch = budget.retirement_batch(adjustable, normal, target);
 		const u32 effective_limit = target ? target : retention;
 		uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 22, __LINE__ + 1);
 		const auto retired = m_prog_buffer->evict_idle_pipelines(effective_limit,

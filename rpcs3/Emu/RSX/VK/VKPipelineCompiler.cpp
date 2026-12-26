@@ -420,6 +420,8 @@ namespace vk
 		{
 			rsx_log.notice("UWP: MK9 peak concurrent gameplay graphics jobs %u, second priority slot used %u times",
 				stats.fight_peak, stats.fight_extra);
+			rsx_log.notice("UWP: MK9 priority starts for %u fresh follow-up passes and %u overdue passes during frame gaps",
+				stats.fight_followups, stats.fight_drains);
 			rsx_log.notice("UWP: MK9 overdue effects served ahead of off-screen work on %u shallow FIFO turns", stats.fight_redirects);
 		}
 	}
@@ -650,8 +652,11 @@ namespace vk
 					priority.pressure = guest_draw_pressure();
 					priority.optimizing = optimizer_pressure();
 					priority.lbp2 = lbp2;
-					priority.advancing = (mk9 || lbp2 || lbp3) && uwp_work::fight_advancing(uwp_pacing::active.load(std::memory_order_relaxed),
-						initial_frame, uwp_diagnostics::frame_beat.read(), uwp_diagnostics::millis());
+					const bool active = (mk9 || lbp2 || lbp3) && uwp_pacing::active.load(std::memory_order_relaxed);
+					const auto frame = uwp_diagnostics::frame_beat.read();
+					const auto now = uwp_diagnostics::millis();
+					priority.advancing = uwp_work::fight_advancing(active, initial_frame, frame, now);
+					priority.loading = mk9 && uwp_work::fight_loading(active, initial_frame, frame, now);
 				}
 				uwp_work::draw_flight flight;
 				if (auto job = draws.take(lane, [] { return get_system_time(); }, candidate ? &priority : nullptr, &flight, true, mk9, lbp3))

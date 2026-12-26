@@ -964,6 +964,52 @@ namespace uwp_pacing
 	};
 	inline transition_handoff transition33;
 
+	// sync_get publishes the whole cached prefix to the guest. A jump,
+	// call or return ends that prefix even when its last word coincides
+	// with the current reservation boundary. Only count shortened GETs.
+	struct fifo_publication
+	{
+		std::atomic<word> partial{}, boundary{}, forced{};
+
+		bool at_boundary(word next, word ready, word limit)
+		{
+			if (next != ready || next >= limit) return false;
+			boundary.fetch_add(1, std::memory_order_relaxed);
+			return true;
+		}
+
+		// All positions are byte offsets into the local cache. Continue
+		// from the parser's next header, possibly beyond the copied bytes.
+		// An argument can have exactly the same bits as a jump.
+		template<class Read>
+		word finish(word next, word limit, word control_mask, bool capped, Read read)
+		{
+			while (next < limit)
+			{
+				const word cmd = read(next);
+				next += 4;
+				if (cmd & control_mask)
+				{
+					if (next < limit)
+						(capped ? forced : partial).fetch_add(1, std::memory_order_relaxed);
+					return next;
+				}
+				next += ((cmd >> 18) & 0x7ffu) * 4;
+			}
+			return limit;
+		}
+
+		word snapshot(bool consume)
+		{
+			const auto read = [consume](auto& n, word cap)
+			{
+				return (std::min)(cap, consume ? n.exchange(0, std::memory_order_relaxed) : n.load(std::memory_order_relaxed));
+			};
+			return read(partial, 65535) | (read(boundary, 255) << 16) | (read(forced, 255) << 24);
+		}
+	};
+	inline fifo_publication flow34;
+
 	// Frame-thread state, independent of pairing. A boot, pause gap,
 	// static silent opening, movie decoder or new pipeline is not a cue.
 	// Group intervals so the mixer and quiet counters can differ by one
@@ -1349,6 +1395,7 @@ namespace uwp_pacing
 		active = low_latency;
 		assist_lbp2 = adaptive;
 		redirect_late_writers = adaptive || (low_latency && uwp_spu::lbp3_release(id));
+		flow34.snapshot(true);
 		transition33.begin(low_latency && uwp_spu::lbp3_release(id));
 		prioritize_scene = low_latency;
 		label_pressure.reset(adaptive, low_latency && !adaptive, id == "BCUS98148");

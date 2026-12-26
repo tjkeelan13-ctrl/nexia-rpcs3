@@ -375,12 +375,19 @@ namespace uwp_work
 		return false;
 	}
 
-	// Before the first frame and during a stall, keep the original primary
-	// policy. The clock and heartbeat use steady milliseconds, unlike the
+	// The clock and heartbeat use steady milliseconds, unlike the
 	// job ages below, which are in microseconds.
 	inline constexpr bool fight_advancing(bool adaptive, std::uint64_t initial, std::uint64_t frame, std::uint64_t now)
 	{
 		return adaptive && frame > initial && now >= frame && now - frame < 100;
+	}
+
+	// A fight load in .33 still had 17 queued materials and six in
+	// progress after several seconds without a delivery. Only consider
+	// draining an existing burst after the first frame of this launch.
+	inline constexpr bool fight_loading(bool active, std::uint64_t initial, std::uint64_t frame, std::uint64_t now)
+	{
+		return active && frame > initial && now >= frame && now - frame >= 100 && now - frame < 5'000;
 	}
 
 	// A regular worker can win the opening draw ahead of the primary.
@@ -393,7 +400,7 @@ namespace uwp_work
 		bool lbp2 = false;
 		bool pressure = false;
 		bool optimizing{}, advancing{};
-		bool renewed{};
+		bool renewed{}, loading{};
 
 		// A short burst in LBP3 can leave an effect missing for many
 		// frames even when the primary is occupied. Lend its priority
@@ -414,7 +421,7 @@ namespace uwp_work
 
 		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now,
 			bool persistent = false, bool opening = false, bool mk9 = false, bool lbp3 = false,
-			bool congested = false, bool isolated = false)
+			bool congested = false, bool isolated = false, bool drain = false)
 		{
 			// Even the last item can still be missing on screen. Require
 			// consecutive frame demand for the small-queue exception.
@@ -433,7 +440,7 @@ namespace uwp_work
 			// frame requests the draw. During optional SPU optimization,
 			// also admit one fresh, isolated start after 500 ms of quiet.
 			// Audio, memory and guest waits remain hard gates.
-			const bool fight = mk9 && advancing && lane < cold_lane && depth &&
+			const bool fight = mk9 && (advancing || drain) && lane < cold_lane && depth &&
 				((opening && (!optimizing || (isolated && depth == 1))) ||
 					(persistent && age >= (optimizing ? 250'000u : 100'000u)));
 			const bool material = ((lbp3 && assist_lbp3(lane, depth)) || story) &&
@@ -478,7 +485,7 @@ namespace uwp_work
 		demand prediction_owner;
 		std::atomic<bool> predicted{};
 		typename std::list<entry>::iterator sweep = waiting.end();
-		std::uint64_t sequence{}, last_request{}, opening{};
+		std::uint64_t sequence{}, last_request{}, opening{}, followup{};
 		unsigned turn{};
 		std::atomic<unsigned> queued[private_lane]{};
 		std::atomic<unsigned> depth{}, in_flight{};
@@ -494,6 +501,7 @@ namespace uwp_work
 			unsigned claimed{}, helpers{}, deep{}, peak{}, promoted{}, cold_claims{}, final_claims{}, early_helpers{}, scene_claims{}, openings{};
 			std::uint64_t longest_us{};
 			unsigned persistent{}, persistent_promoted{}, fight_extra{}, fight_peak{}, fight_redirects{};
+			unsigned fight_followups{}, fight_drains{};
 			unsigned lbp2_recurring{}, lbp2_promoted{}, lbp2_helpers{}, lbp2_redirects{}, fight_isolated{};
 			std::uint64_t persistent_wait_us{};
 		};
@@ -558,8 +566,21 @@ namespace uwp_work
 				return 0;
 			}
 			const auto now = timestamp(clock);
-			if (lane < private_lane && waiting.empty() && !running())
-				opening = !last_request || (now >= last_request && now - last_request >= 500'000) ? now : 0;
+			if (lane < private_lane && waiting.empty())
+			{
+				const bool quiet = !last_request || (now >= last_request && now - last_request >= 500'000);
+				if (!running())
+				{
+					opening = quiet ? now : 0;
+					followup = 0;
+				}
+				else if (quiet)
+				{
+					// A previous job can still be inside the driver several
+					// seconds after the last draw was submitted.
+					followup = now;
+				}
+			}
 			last_request = now;
 			waiting.push_back({std::move(misses), std::move(next), lane, 0, now, sequence++});
 			const auto size = static_cast<unsigned>(waiting.size());
@@ -745,7 +766,8 @@ namespace uwp_work
 			bool independent = true;
 			if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
 			{
-				if (scene && (mk9 || story) && priority && (priority->normal || promotion.load(std::memory_order_relaxed)))
+				if (scene && (mk9 || story) && priority &&
+					((mk9 && (followup || priority->loading)) || priority->normal || promotion.load(std::memory_order_relaxed)))
 					independent = !best->job->uwp_inflight_shader();
 			}
 			if constexpr (requires(const Job& job) { job.uwp_claim_shader(lane); })
@@ -781,20 +803,32 @@ namespace uwp_work
 					const bool first = scene && opening && now >= opening && now - opening < 33'333 &&
 						best->misses->visibility(frame);
 					const bool isolated = first && mk9 && priority->optimizing && waiting_count == 1 && !running();
-					const bool congested = scene && mk9 && priority->normal && independent && running() >= 3;
-					priority->select(lane, waiting_count, active_hits, age, now, visible, first, scene && mk9, scene && lbp3,
-						congested, isolated);
+					const auto active = running();
+					const bool congested = scene && mk9 && priority->normal && independent && active >= 3;
+					// The renderer may enqueue the next pass of a fight a few
+					// microseconds later. Once claimed it cannot be promoted,
+					// even if the next 200 frames all miss the same material.
+					const bool fresh = scene && mk9 && active && independent && priority->advancing &&
+						!priority->optimizing && followup && now >= followup && now - followup < 33'333 &&
+						best->misses->visibility(frame);
+					// No first-use guesses during a long frame. Only help an
+					// independent, overdue pass with consecutive demand and
+					// enough other work that the normal slots might sit idle.
+					const bool drain = scene && mk9 && priority->loading && !priority->optimizing &&
+						independent && visible && age >= 500'000 && active >= 3 && waiting_count >= 4;
+					priority->select(lane, waiting_count, active_hits, age, now, visible, first || fresh, scene && mk9, scene && lbp3,
+						congested, isolated, drain);
 					if (scene && (mk9 || lbp3 || lbp2) && priority->normal)
 					{
 						// A slow driver call may occupy the first slot for seconds.
 						// An independent LBP2 material can use the same second
-						// slot as MK9 under sustained demand. Keep the slot
-						// closed for shallow story queues and fresh jobs.
+						// slot as MK9 under sustained demand. The fresh
+						// follow-up and frame-gap exceptions are MK9 only.
 						const bool overdue_story = story && waiting_count >= 8 && running() >= 3 && age >= 1'000'000;
 						if (!promotion.exchange(true, std::memory_order_acq_rel))
 							flight->promotion = &promotion;
-						else if ((mk9 || overdue_story) && priority->advancing && !priority->optimizing && independent &&
-							visible && age >= 500'000 && waiting_count + running() >= 4 &&
+						else if ((fresh || drain || ((mk9 || overdue_story) && priority->advancing && !priority->optimizing &&
+							independent && visible && age >= 500'000 && waiting_count + active >= 4)) &&
 							!fight_promotion.exchange(true, std::memory_order_acq_rel))
 						{
 							flight->promotion = &fight_promotion;
@@ -805,6 +839,13 @@ namespace uwp_work
 					totals.promoted += priority->normal;
 					totals.openings += first && priority->normal;
 					totals.fight_isolated += isolated && priority->normal;
+					if (mk9 && priority->normal)
+					{
+						totals.fight_drains += drain;
+						totals.fight_followups += fresh;
+						if (first) followup = opening;
+						else if (fresh) followup = 0;
+					}
 					if ((mk9 || lbp3 || lbp2) && first && priority->normal) opening = 0;
 					if (lbp2)
 					{
@@ -848,7 +889,7 @@ namespace uwp_work
 			prediction_owner.reset();
 			predicted.store(false, std::memory_order_release);
 			sweep = waiting.end();
-			sequence = last_request = opening = 0;
+			sequence = last_request = opening = followup = 0;
 			turn = 0;
 			for (auto& count : queued) count = 0;
 			depth = 0;

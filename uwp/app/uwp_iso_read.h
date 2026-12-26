@@ -104,7 +104,14 @@ namespace uwp_iso
 				return false;
 			}
 			const auto elapsed = clock.now() - before;
-			window = elapsed < std::chrono::milliseconds(8) ? (std::min)(8u, blocks * 2) : 2u;
+			// An eight-block MK9 fill can cross the 8 ms threshold even
+			// when the preceding four blocks were fast. Step down to that
+			// proven size only for a full 1 MiB read under 16 ms. A seek
+			// or partial consumption still cancels it on the next request.
+			if (elapsed < std::chrono::milliseconds(8)) window = (std::min)(8u, blocks * 2);
+			else if (elapsed < std::chrono::milliseconds(16) && blocks == 8 && amount == stream_limit &&
+				count == stream_limit / 8) window = 4;
+			else window = 2;
 			if (elapsed >= std::chrono::milliseconds(50)) backoff = 2;
 			start = offset;
 			available = amount;

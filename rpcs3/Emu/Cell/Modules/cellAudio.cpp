@@ -465,6 +465,12 @@ void audio_port::tag(be_t<f32>* port_buf)
 
 namespace
 {
+#ifdef RPCS3_UWP
+	// advance() and the next tag check run on the same mixer thread.
+	// A decimated tick without an event is not a successful send.
+	thread_local bool uwp_mix_delivered = false;
+#endif
+
 	void save_audio_memory(utils::serial& ar, const shared_ptr<lv2_memory>& memory)
 	{
 		ar(static_cast<bool>(memory));
@@ -1028,6 +1034,7 @@ void cell_audio_thread::advance(u64 timestamp, bool consumed)
 			}
 		}
 	}
+	uwp_mix_delivered = queue_count != 0;
 	const u64 send_start = advance_start ? get_system_time() : 0;
 	if (advance_start) uwp_audio::record_delay(uwp_audio::totals.advance_peak, send_start - advance_start);
 #endif
@@ -1039,6 +1046,7 @@ void cell_audio_thread::advance(u64 timestamp, bool consumed)
 #endif
 		[[maybe_unused]] const auto sent = queues[i]->send(event_sources[i], CELL_AUDIO_EVENT_MIX, 0, event_data3[i]);
 #ifdef RPCS3_UWP
+		if (sent != CELL_OK) uwp_mix_delivered = false;
 		if (sent == CELL_EBUSY && cfg.uwp_recovery_enabled)
 		{
 			// A guest consumer is behind. Do not issue accelerated MIX
@@ -2012,6 +2020,24 @@ void cell_audio_thread::operator()()
 					until = group.limit(now, depth, cfg.audio_block_period, m_uwp_started_mask, m_uwp_missing_mask,
 						!m_uwp_polling, m_uwp_ahead || m_uwp_queue_pressure || m_uwp_near_wrap, until,
 						lbp2_reserve && !pending && !wake.recent_hazard(now) && events.retry_ring(m_uwp_started_mask));
+				// Keep every normal pressure guard and the existing event
+				// cadence. Recheck only the current tags, without advancing
+				// the index or sending another MIX. Do not stack waits.
+				if (lbp2_reserve && m_uwp_queue_pressure && m_uwp_missing_mask && event_group(now) &&
+					!writers.probed && !until && !restarted && !incomplete)
+				{
+					auto audible = writers.last_sound();
+					for (u32 i = 0; i < writers.lanes.size(); ++i)
+						if (now < writers.lanes[i].retry) audible &= ~(1u << i);
+					if (const auto end = group.pressure_limit(now, m_last_period_end + cfg.audio_block_period,
+						depth, m_uwp_started_mask, m_uwp_missing_mask, audible, m_uwp_ahead,
+						m_uwp_queue_pressure, uwp_mix_delivered, pending || m_uwp_near_wrap || wake.recent_hazard(now)))
+					{
+						uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_writer, [] { return get_system_time(); });
+						mixer_wait(std::min<u64>(end, now + 500), 0, true);
+						continue;
+					}
+				}
 				if (writers.check(now, depth, m_uwp_open_mask, m_uwp_missing_mask,
 					m_uwp_ahead, m_uwp_queue_pressure || m_uwp_near_wrap,
 					pending, uwp_continuity::totals, m_uwp_polling, until))

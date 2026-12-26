@@ -485,6 +485,23 @@ namespace uwp_recovery
 		}
 	};
 
+	struct pressure_results
+	{
+		// Keep each probe and its outcome in the same telemetry window.
+		std::atomic<us> pair{};
+		void record(bool returned)
+		{
+			pair.fetch_add(1 + (us{returned} << 32), std::memory_order_relaxed);
+		}
+		unsigned snapshot(bool consume)
+		{
+			const auto both = consume ? pair.exchange(0, std::memory_order_relaxed) : pair.load(std::memory_order_relaxed);
+			return (std::min)(65535u, static_cast<unsigned>(both)) |
+				((std::min)(65535u, static_cast<unsigned>(both >> 32)) << 16);
+		}
+	};
+	inline pressure_results pressure34;
+
 	// Waiting on the first missing slot can itself stall an index-driven
 	// group or delay its next MIX. A typical ~62 ms queue is just under
 	// the old 65 ms polling threshold. A 40 ms wait there spends almost
@@ -494,6 +511,28 @@ namespace uwp_recovery
 		unsigned ports{}, stable{}, recent{};
 		us until{}, ordinary_until{};
 		bool driven{};
+		unsigned watched{}, cooldown{};
+		us pressure_end{};
+
+		// After a rejected MIX the queue remains marked busy for eight
+		// commits. A subsequent accepted event can already be producing
+		// sound. Allow 2 ms from the first check or scheduled deadline,
+		// whichever is earlier. A retry cannot extend it or switch writers.
+		us pressure_limit(us now, us due, us queued, unsigned active, unsigned missing, unsigned audible,
+			unsigned ahead, unsigned pressure, bool delivered, bool unsafe)
+		{
+			const auto late = missing & audible & active;
+			if (!pressure || pressure >= 8 || !delivered || unsafe || cooldown || !driven ||
+				active != ports || stable < 8 || !late || (ahead & missing) || queued < 65'000 ||
+				(now >= due && now - due >= 2'000) || until)
+				return 0;
+			if (!pressure_end)
+			{
+				watched = late;
+				pressure_end = (std::min)(now, due) + 2'000;
+			}
+			return (watched & late) && now < pressure_end ? pressure_end : 0;
+		}
 
 		// Reserve three callbacks and up to eight periods. Give a late
 		// writer one period to finish if the full reserve is unavailable,
@@ -530,6 +569,15 @@ namespace uwp_recovery
 				*this = {};
 				ports = active;
 				driven = events;
+			}
+			if (cooldown) --cooldown;
+			if (watched)
+			{
+				const bool returned = (watched & sound & ~missing) != 0;
+				pressure34.record(returned);
+				cooldown = returned ? 8 : 32;
+				watched = 0;
+				pressure_end = 0;
 			}
 			const bool capped = until && held;
 			if (capped)

@@ -1807,3 +1807,24 @@ Bit 8 of the .32 marker in column 351 indicates three more pairs. Keep the low f
 - Column 412 records the longest completed LBP connection taking at least 100 ms. The high half gives elapsed milliseconds. Bit 15 indicates that the guest waited for completion, bit 14 a negative result, and bits 0–13 the magnitude of that status. No addresses or payloads are collected. Scheduling delays are included.
 - For LBP2, column 438 counts gaps covered after MIX pressure in the low half and blocks covered in the high half. Column 374 mirrors deferred startup links and those needed before prediction completed, in that order.
 - For LBP3, the bytes of column 438 from low to high count stable silent intervals, assistance windows, matched wake decisions and returns to audible mixing after an attempt. A return does not establish that a wake caused it. Narrow fields saturate.
+
+## Xbox beta 1.4.0.34
+
+Update in place and keep your existing caches. This build keeps the same resolution, game speed, audio content and controller settings. All changes below still need console testing.
+
+- **Mortal Kombat (2011)** can prioritize a second visible material at the start of a burst and service overdue effects during short fight-loading stalls. It can start rendering earlier after two late, setup-heavy frames. For consecutive 128 KiB ISO reads, a moderately slow 1 MiB fill backs off to four blocks when the previous smaller read was fast. Seeks still cancel read-ahead.
+- **MK9 device loss** now has a separate recovery path for a missing adapter. If the initial non-pipeline loss has already triggered renderer replacement and discovery is empty, the renderer can release that instance and check once more after 500 ms. An allocation error stops this check. Shader linking can renew the 30-second stall watchdog up to a 150-second total limit. Four new frames are still required before replacing the display. This does not retry a failed pipeline or establish why the device was removed.
+- **inFamous** reduces repeated setup work in dense scenes. A texture table that churned through a full set of entries can remember more recent materials on its next reset. Unchanged buffer bindings can reuse a descriptor within the same pool generation. Some secondary submissions can collect more draws in a sustained busy scene, with the same 12 ms deadline.
+- **LittleBigPlanet 2** retires fewer preloaded graphics programs after a small memory dip. A previously admitted story set can step down to 2,560 or 2,432 while both memory reserves hold. Memory waiters and custom limits still take priority. After a full audio event queue accepts a new MIX, a previously audible writer can get up to 2 ms to finish the current block when at least 65 ms is buffered. There is no extra MIX, sample replay or dialogue filter.
+- **LittleBigPlanet 3** checks the end of a copied command buffer for jumps, calls and returns before telling the game how much space it can reuse. This addresses an early read-pointer update during a possible handoff. The exact cause of the silent next-level stall remains open. The graphics settings and normal level sequence are unchanged.
+
+For a comparison, try the same MK9 arena twice, drive the same camera route in a busy inFamous street, replay the dense narration in LBP2 and complete the preceding LBP3 level into the next one. The inFamous timing comparison works with the overlay off.
+
+## Automatic measurements in 1.4.0.34
+
+Column numbers are zero-based. Read the following only with bit 8 of the .32 marker in column 351. The original pairs still unpack as described for .33. An absent extension means no added data is available.
+
+- **MK9** uses 412 for adapter discovery status. Values 1–4 indicate an empty first discovery, a new instance requested, an adapter found, or failed rediscovery. Columns 438 and 374 carry first and final VkResult values as 32-bit words. A final 0x80000000 means instance creation failed. Only interpret the final result for stages 3 and 4. Failure before a fresh frame can leave only the local error and crash report.
+- **inFamous** uses 412 for delivery intervals up to 34 ms, 438 for longer intervals and 374 for the overlapping subset with at least 99% estimated RSX thread activity. Each low half counts intervals and each high half counts whole-mix losses during them. Exclude invalid clocks and intervals over 500 ms from the activity subset. The .33 overlay counters remain separate. Neither measures physical GPU utilization.
+- **LBP2** uses 374 for checks after a successful MIX in the low half and returns with audible data in the high half. The two deferred shader counters remain at 566 and 567. Column 438 retains its .33 meaning.
+- **LBP3** uses 374 to count shortened command ranges. The low half counts partial final lines. The next byte counts branches at a line boundary and the top byte counts forced-copy tails. Column 438 retains its .33 meaning.

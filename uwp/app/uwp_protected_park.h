@@ -246,6 +246,9 @@ namespace uwp_protected_park
 	{
 		std::atomic<us> sample{};
 		std::array<std::atomic<word>, 3> exposed{}, lost{};
+		// Independent of snapshot consumption. Count deltas between
+		// delivered frames even if the on-screen overlay is disabled.
+		std::atomic<word> losses{};
 
 		void publish(us timestamp, word percent)
 		{
@@ -264,7 +267,10 @@ namespace uwp_protected_park
 				(value & 255u) >= 99 ? 1u : 0u;
 			exposed[bin].fetch_add(1, std::memory_order_relaxed);
 			if ((before & missing) && !(sound & active & ~missing))
+			{
 				lost[bin].fetch_add(1, std::memory_order_relaxed);
+				losses.fetch_add(1, std::memory_order_relaxed);
+			}
 		}
 
 		std::array<word, 3> snapshot(bool consume)

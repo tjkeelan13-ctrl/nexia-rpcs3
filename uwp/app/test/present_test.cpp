@@ -79,6 +79,44 @@ static void test_shell_recovery()
 	assert(lost.check({renderer::ready, 5, 212, 4, true}, 29998) == decision::observe);
 	assert(lost.check({renderer::ready, 5, 216, 4, true}, 30000) == decision::reject);
 
+	// The .33 failure occurred on a fence completion after 17,563 frames.
+	static_assert(replacement::eligible(5, renderer::rebuilding, 17563, 4, 0x07d4027e, true));
+	static_assert(!replacement::eligible(5, renderer::original, 17563, 4, 0x07d4027e, true));
+	static_assert(!replacement::eligible(5, renderer::rebuilding, 0, 4, 0x07d4027e, true));
+	static_assert(!replacement::eligible(5, renderer::rebuilding, 17563, 4, 0x07cc027e, true));
+	static_assert(!replacement::eligible(2, renderer::rebuilding, 17563, 4, 0x07d4027e, true));
+	replacement adapter;
+	unsigned waits{}, refreshes{};
+	auto active = [] { return true; };
+	auto wait = [&] { ++waits; };
+	auto refresh = [&] { return ++refreshes == 1; };
+	adapter.rediscover(-2, active, wait, refresh);
+	assert(!waits && !refreshes && adapter.discovery == 1);
+	adapter.rediscover(0, [&] { return waits < 3; }, wait, refresh);
+	assert(waits == 3 && !refreshes);
+	adapter.rediscover(0, active, wait, refresh);
+	assert(waits == 53 && refreshes == 1 && adapter.discovery == 3);
+	adapter.rediscover(-3, active, wait, refresh);
+	assert(waits == 103 && refreshes == 2 && adapter.discovery == 4);
+	adapter.reset();
+	assert(!adapter.discovery && !adapter.first_result);
+	const sample rebuild{renderer::rebuilding, 5, 212, 4, true, true, true};
+	probe long_cache{game, 200};
+	assert(long_cache.check(rebuild, 0, 971) == decision::observe);
+	assert(long_cache.check(rebuild, 1000, 0) == decision::observe);
+	auto stalled = long_cache;
+	assert(stalled.check(rebuild, 30000, 5) == decision::reject);
+	for (unsigned i = 1; i <= 9; ++i)
+		assert(long_cache.check(rebuild, i * 10000, i * 100) == decision::observe);
+	stalled = long_cache;
+	assert(stalled.check(rebuild, 120000, 900) == decision::reject);
+	auto busy = long_cache;
+	for (unsigned i = 10; i < 15; ++i)
+		assert(busy.check(rebuild, i * 10000, i * 100) == decision::observe);
+	assert(busy.check(rebuild, 150000, 1500) == decision::reject);
+	assert(long_cache.check({renderer::ready, 5, 212, 4, true}, 91000) == decision::observe);
+	assert(long_cache.check({renderer::ready, 5, 216, 4, true}, 91500) == decision::replace);
+
 	handoff ui;
 	assert(!ui.claim());
 	ui.request({3, 0, 9});

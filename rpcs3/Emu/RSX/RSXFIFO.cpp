@@ -185,6 +185,8 @@ namespace rsx
 				u8 to_fetch = static_cast<u8>((1u << (m_cache_size / 128)) - 1);
 
 #ifdef RPCS3_UWP
+				const bool guard_get = uwp_pacing::transition33.enabled.load(std::memory_order_relaxed);
+				bool capped = false;
 				u32 partial_line = umax;
 #endif
 
@@ -258,6 +260,7 @@ namespace rsx
 								ensure(highest_clear <= 1024);
 
 								const u32 high_addr = m_cache_addr + highest_clear;
+								bool stop_at_edge = false;
 
 								while (fifo_code_path < high_addr)
 								{
@@ -267,6 +270,10 @@ namespace rsx
 									{
 										// FIFO control commands (including invalid)
 										fifo_code_path += 4;
+#ifdef RPCS3_UWP
+										stop_at_edge = guard_get && uwp_pacing::flow34.at_boundary(
+											fifo_code_path - m_cache_addr, highest_clear, m_cache_size);
+#endif
 										break;
 									}
 
@@ -275,7 +282,7 @@ namespace rsx
 								}
 
 
-								if (fifo_code_path < high_addr)
+								if (fifo_code_path < high_addr || stop_at_edge)
 								{
 									// Cache trimmed due to FIFO control command
 									m_cache_size = std::max<u32>(fifo_code_path, addr + 4) - m_cache_addr;
@@ -329,6 +336,7 @@ namespace rsx
 						}
 
 						to_fetch = 0;
+						capped = true;
 						break;
 					}
 #endif
@@ -360,6 +368,20 @@ namespace rsx
 					}
 				}
 
+#ifdef RPCS3_UWP
+				// Plain copies bypass the reservation loop's command walk.
+				// Finish only its unparsed suffix before exposing GET to
+				// LBP3. Never reread live FIFO memory or walk past PUT.
+				if (guard_get && (partial_line < 8 || capped) && fifo_code_path - m_cache_addr < m_cache_size)
+				{
+					const u32 prefix = uwp_pacing::flow34.finish(fifo_code_path - m_cache_addr,
+						m_cache_size, RSX_METHOD_NON_METHOD_CMD_MASK, capped, [&](u32 offset) -> u32
+						{
+							return read_from_ptr_unsafe<be_t<u32>>(+m_cache[0], offset);
+						});
+					m_cache_size = std::max<u32>(prefix, addr + 4 - m_cache_addr);
+				}
+#endif
 				// Update FIFO GET
 				sync_get();
 				atomic_fence_seq_cst();
