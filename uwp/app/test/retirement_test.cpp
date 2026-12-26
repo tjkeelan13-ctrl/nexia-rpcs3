@@ -197,6 +197,36 @@ static void test_first_retention()
 	assert(cap(0, 1000) == 1152 && cap(3000, 0) == 1152);
 }
 
+static void test_long_sessions()
+{
+	// Replay the measured launch, the smallest observed free heaps, and
+	// two forced drops. No re-admission during a marginal recovery.
+	for (bool story : {true, false})
+	{
+		uwp_graphics::pipeline_budget b;
+		b.keep_lbp2 = story;
+		b.keep_lbp1 = !story;
+		const unsigned links = story ? 2530 : 1860;
+		const unsigned expected = story ? 2688 : 2112;
+		const auto step = [&](unsigned free, unsigned video, unsigned count, bool pressure = false)
+		{
+			b.free_mib = free;
+			return b.retention(true, pressure ? 512u : 1152u, 1280, video, count);
+		};
+		assert(step(3000, 1400, 0) < expected);
+		assert(step(3000, 1400, links) == expected);
+		assert(step(story ? 1562 : 1720, story ? 1050 : 1237, links) == expected);
+		assert(step(story ? 1535 : 1663, 1100, links) < expected);
+		assert(step(1800, 1100, links) < expected);
+		assert(step(3000, 1400, expected + 1) < expected);
+		assert(step(3000, 1400, links) == expected);
+		assert(step(3000, 895, links) < expected);
+		assert(step(3000, 1400, links, true) == 512 && b.retained == 0);
+		assert(step(3000, 1400, links) == expected);
+		assert(b.retention(false, 850, 1280, 1200, links) == 850 && !b.retained);
+	}
+}
+
 static void test_lbp3_retention()
 {
 	uwp_graphics::pipeline_budget b;
@@ -348,6 +378,7 @@ int main()
 	test_shutdown();
 	test_primary_window();
 	test_first_retention();
+	test_long_sessions();
 	test_lbp3_retention();
 	test_lbp2_retention();
 	using cache = uwp_shader::driver_cache;

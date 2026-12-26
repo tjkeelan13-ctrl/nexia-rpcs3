@@ -21,6 +21,24 @@ namespace uwp_loading_probe
 	struct network_window
 	{
 		std::atomic<instant> received{}, sent{};
+		// Keep the result and elapsed time of the same connect together.
+		// Only a numeric guest status is retained, never an endpoint.
+		std::atomic<word> slow_connect{};
+		void connected(instant ms, std::int32_t result, bool waited)
+		{
+			if (ms < 100) return;
+			const auto duration = static_cast<word>((std::min)(ms, instant{65535}));
+			const auto error = result < 0 ? (std::min)(0u - static_cast<word>(result), 16383u) : 0u;
+			const word sample = (duration << 16) | (word{waited} << 15) | (word{result < 0} << 14) | error;
+			auto old = slow_connect.load(std::memory_order_relaxed);
+			while (old < sample && !slow_connect.compare_exchange_weak(old, sample, std::memory_order_relaxed)) {}
+		}
+
+		word connection(bool consume)
+		{
+			return consume ? slow_connect.exchange(0, std::memory_order_relaxed) :
+				slow_connect.load(std::memory_order_relaxed);
+		}
 		std::atomic<word> connecting{}, receiving{}, sending{}, waiting{}, expired{}, slow{}, empty{}, failed{};
 
 		void observe(net_op op, instant duration_ms, std::int32_t result, bool would_block = false)

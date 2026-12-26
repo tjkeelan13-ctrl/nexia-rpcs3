@@ -248,7 +248,7 @@ namespace uwp_continuity
 		us opened{}, until{};
 		bool probed{}, held{}, adaptive_single{}, repaying{}, thin_single{};
 		us extra_after{};
-		bool funded{};
+		bool funded{}, supply_check{};
 		// Whole-port holes can be waiting for the next index, even if
 		// the preceding run had supplied hundreds of blocks. Learn only
 		// from repeated long, completely fruitless polling waits. Never
@@ -282,10 +282,23 @@ namespace uwp_continuity
 		// it has had a bounded chance to finish. Never wait for a stream
 		// that needs a MIX event, a ready successor or a shallow queue.
 		bool check_single(us now, us queued, word active, word holes, word ahead, bool pressure_now,
-			bool pending, counters& stats, bool trained = false, us earned_until = 0, us tick = 0, us funded_until = 0)
+			bool pending, counters& stats, bool trained = false, us earned_until = 0, us tick = 0, us funded_until = 0, us supply_until = 0)
 		{
 			if (!active || (active & (active - 1)) || holes != active ||
 				pressure_now || (active & ahead)) return false;
+			// An inFamous polling writer can return with no credit left.
+			// Never append a new hold to an earned, funded or deep one.
+			// The existing per-port failure backoff and first deadline
+			// apply, including if a callback drains the queue mid-check.
+			if (supply_check || (!probed && supply_until && !earned_until && !funded_until))
+			{
+				if (pending || queued < 36'000 || queued >= 65'000 || !tick || supply_until <= now ||
+					tick >= queued - 30'000) return false;
+				const us limit = (std::min)(queued - 30'000 - tick, queued < 47'000 ? tick / 2 : tick);
+				repaying = supply_check = true;
+				return check(now, queued, active, holes, ahead, false, false, stats, true,
+					(std::min)(supply_until, now + limit), true);
+			}
 			if (queued < 65'000 || repaying)
 			{
 				// A live early-refill balance can finish an existing
@@ -421,6 +434,12 @@ namespace uwp_continuity
 			if (held)
 			{
 				const auto elapsed = static_cast<word>(std::min<us>(now >= opened ? now - opened : 0, 1'000'000));
+				if (supply_check)
+				{
+					auto& detail = uwp_protected_park::audio_detail;
+					detail.thin_waits.fetch_add(1, std::memory_order_relaxed);
+					if (returned) detail.thin_returns.fetch_add(1, std::memory_order_relaxed);
+				}
 				if (funded)
 				{
 					auto& detail = uwp_protected_park::audio_detail;
@@ -507,7 +526,7 @@ namespace uwp_continuity
 			if (masked) stats.add(lost_over_music);
 			first_active = first_missing = protect = watched = 0;
 			opened = until = extra_after = 0;
-			funded = thin_single = false;
+			supply_check = funded = thin_single = false;
 			probed = held = short_probe = whole_poll = shortened = adaptive_single = repaying = false;
 		}
 	};

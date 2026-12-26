@@ -158,6 +158,72 @@ static void test_session_detail()
 	assert(!totals::any(uwp_work::dispatch32.snapshot(false)));
 }
 
+static void test_load_audio_and_connect()
+{
+	using totals = uwp_window_detail::totals;
+	using uwp_gameplay::row;
+	auto& gpu = uwp_protected_park::overlay33;
+	auto& audio = uwp_protected_park::audio_detail;
+	auto& net = uwp_loading_probe::network;
+	uwp_window_detail::discard_pending();
+	totals t{};
+	row r{};
+	r[523] = 4;
+	gpu.commit(10, 1, 1, 0, 1, 0);
+	gpu.publish(100, 99);
+	gpu.commit(101, 1, 1, 0, 0, 1);
+	gpu.commit(102, 1, 1, 0, 1, 0);
+	gpu.commit(103, 0, 1, 0, 1, 0);
+	gpu.commit(104, 1, 1, 1, 1, 0);
+	gpu.commit(105, 1, 3, 0, 1, 2);
+	gpu.commit(2'500'101, 1, 1, 0, 1, 0);
+	gpu.publish(2'500'102, 98);
+	gpu.commit(2'500'103, 1, 1, 0, 1, 0);
+	audio.thin_waits = 3; audio.thin_returns = 1;
+	auto copy = r;
+	t.write(copy, {}, {});
+	t.write(r, {}, {}, true);
+	assert(copy == r);
+	assert(r[351] == 0x4e320004u && r[400] == 0x10001 && r[411] == 0x10003 &&
+		r[419] == 0x20002 && r[364] == 0x10003);
+	assert(!totals::any(gpu.snapshot(false)) && !totals::any(audio.recovery33(false)));
+
+	net.connected(99, -61, false);
+	assert(!net.connection(false));
+	net.connected(21'017, -60, true);
+	net.connected(800, 0, false);
+	audio.pressure_gaps = 9;
+	audio.pressure_blocks = 37;
+	r = {};
+	r[523] = 2;
+	r[407] = 900; r[412] = 5; r[432] = 80; r[438] = 2600;
+	r[383] = 123; r[374] = 10; r[566] = 607; r[567] = 22;
+	copy = r;
+	t.write(copy, {}, {});
+	t.write(r, {}, {}, true);
+	assert(r == copy && !net.connection(false));
+	assert(r[351] == 0x4e320102 && r[407] == (900u | (5u << 16)));
+	assert(r[432] == (80u | (2600u << 16)) && r[383] == (123u | (10u << 16)));
+	assert(r[412] == ((21'017u << 16) | 0xc03cu));
+	assert(r[438] == (9u | (37u << 16)) && r[374] == (607u | (22u << 16)));
+	r = {};
+	r[523] = 3;
+	uwp_pacing::transition33.quiet = 3;
+	uwp_pacing::transition33.matched = 2;
+	t.write(r, {}, {}, true);
+	assert(r[351] == 0x4e320103u && r[438] == 0x20003);
+	for (unsigned pos : {407u, 412u, 432u, 438u, 383u, 374u})
+	{
+		row over{};
+		over[pos] = 65536;
+		totals::pack32(over, 2, {3}, {1, 2, 3});
+		assert(over[pos] == 65536 && over[351] == 0x4e320002 && over[353] == 3);
+	}
+	net.connected(100'000, INT32_MIN, true);
+	assert(net.connection(true) == UINT32_MAX);
+	uwp_window_detail::discard_pending();
+}
+
 static void test_title_reports()
 {
 	using totals = uwp_window_detail::totals;
@@ -294,6 +360,7 @@ int main()
 	trophy_test();
 	test_flash_probe();
 	test_picture_probe();
+	test_load_audio_and_connect();
 	test_title_reports();
 	test_session_detail();
 	{

@@ -17,10 +17,23 @@ namespace uwp_shader
 	{
 		unsigned last{};
 		std::uint64_t previous_us{};
+		unsigned cost_us{};
+
+		// The UI can spend tens of milliseconds in each progress draw
+		// while eight workers are linking. Aim for ~8% of that thread
+		// where possible. Bound the interval to 100–300 ms, smooth
+		// occasional stalls and keep the skip input on the original path.
+		void presented(std::uint64_t elapsed)
+		{
+			const auto sample = static_cast<unsigned>((std::min)(elapsed, std::uint64_t{50'000}));
+			cost_us = cost_us ? (3 * cost_us + sample) / 4 : sample;
+		}
+
 		bool due(unsigned done, unsigned count, std::uint64_t now, bool skipping)
 		{
 			if (done <= last) return false;
-			if (last && done < count && !skipping && now >= previous_us && now - previous_us < 100'000) return false;
+			const unsigned interval = (std::clamp)(cost_us * 12, 100'000u, 300'000u);
+			if (last && done < count && !skipping && now >= previous_us && now - previous_us < interval) return false;
 			last = done;
 			previous_us = now;
 			return true;
@@ -118,6 +131,7 @@ namespace uwp_shader
 		using key = std::pair<std::uintptr_t, std::uintptr_t>;
 		static constexpr unsigned capacity = 8192;
 		std::vector<key> keys;
+		std::vector<std::uint64_t> hints;
 
 	private:
 		std::vector<unsigned> order;
@@ -160,18 +174,28 @@ namespace uwp_shader
 		{
 			lbp2_preload.reset();
 			keys.clear();
+			hints.clear();
 			order.clear();
 			if (!spread || workers < 2 || workers > 32 || count < 128 || count > capacity) return;
 			keys.resize(count);
+			hints.resize(count);
 			lanes = workers;
 		}
 
-		void prepare(unsigned count, std::uint64_t read_ms)
+		template<typename Cold>
+		void prepare(unsigned count, std::uint64_t read_ms, Cold cold)
 		{
 			if (!count || count > keys.size()) return;
 			keys.resize(count);
 			order.resize(count);
 			for (unsigned i = 0; i < count; ++i) order[i] = i;
+			// A cold variant can otherwise claim first use of a shader
+			// needed in the opening scene and force two synchronous links.
+			// Keep every candidate. Postponement is still decided by the
+			// actual stage IDs under the pipeline mutex, never by a hint.
+			const unsigned opening = static_cast<unsigned>(std::stable_partition(order.begin(), order.end(),
+				[&](unsigned i) { return !cold(hints[i]); }) - order.begin());
+			const auto original = order;
 			const auto before = measure();
 			if (before.stages)
 			{
@@ -179,7 +203,7 @@ namespace uwp_shader
 				// relative order of the others, including same-pair variants.
 				for (unsigned pos = 1; pos < count; ++pos)
 				{
-					const unsigned end = std::min(count, pos + 4 * lanes);
+					const unsigned end = std::min(pos < opening ? opening : count, pos + 4 * lanes);
 					auto best = pos;
 					auto cost = conflict(pos, order[pos]);
 					for (auto i = pos + 1; cost && i < end; ++i)
@@ -195,7 +219,7 @@ namespace uwp_shader
 				(after.pairs == before.pairs && after.stages == before.stages))
 			{
 				after = before;
-				order.clear();
+				order = original;
 			}
 			std::sort(keys.begin(), keys.end());
 			const auto unique = std::unique(keys.begin(), keys.end()) - keys.begin();
@@ -203,6 +227,11 @@ namespace uwp_shader
 			lbp2_preload.counts = preload_stats::halves(count, unique);
 			lbp2_preload.pairs = preload_stats::halves(before.pairs, after.pairs);
 			lbp2_preload.stages = preload_stats::halves(before.stages, after.stages);
+		}
+
+		void prepare(unsigned count, std::uint64_t read_ms)
+		{
+			prepare(count, read_ms, [](std::uint64_t) { return false; });
 		}
 
 		unsigned index(unsigned pos) const
@@ -214,6 +243,7 @@ namespace uwp_shader
 		{
 			if (!keys.empty()) lbp2_preload.timing.fetch_or(preload_stats::halves(0, link_ms / 10));
 			decltype(keys){}.swap(keys);
+			decltype(hints){}.swap(hints);
 			decltype(order){}.swap(order);
 		}
 	};
@@ -342,6 +372,13 @@ namespace uwp_shader
 				}
 				else if (i >= restored && dates[i] > cutoff) cold[i] = true;
 			}
+		}
+
+		bool later_variant(id token) const
+		{
+			if (!long_route || cold.empty() || !token) return false;
+			const auto it = index.find(token);
+			return it != index.end() && it->second < cold.size() && cold[it->second];
 		}
 
 		// Serialized with recipe insertion. Keep a link for every distinct

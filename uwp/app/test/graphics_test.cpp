@@ -1901,9 +1901,73 @@ static void test_arena_target()
 	}
 }
 
+static void test_arena_tail()
+{
+	using uwp_graphics::scheduler;
+	const auto draw = [](scheduler& s, unsigned count, unsigned time)
+	{
+		for (unsigned i = 0; i < count; ++i)
+		{
+			s.drew([=]{ return time; });
+			++s.current.geometry_draws;
+		}
+	};
+	const auto prepare = [&](unsigned setup, unsigned lead, unsigned draws = 420)
+	{
+		scheduler s;
+		s.mk9 = true;
+		s.observe_submission(1, 0);
+		for (unsigned i = 1; i <= 2; ++i)
+		{
+			s.current.draws = s.current.geometry_draws = draws;
+			s.current.setup_us = setup;
+			s.observe_submission(1 + i * 22'000, i * 2'000);
+			s.next_frame(true, false);
+		}
+		draw(s, lead, 100);
+		assert(s.at_target_change(2'600));
+		return s;
+	};
+	assert(!prepare(9'999, 120).active());
+	assert(!prepare(12'000, 211).active());
+	assert(!prepare(12'000, 120, 335).active());
+	auto s = prepare(14'640, 120);
+	assert(s.active() && s.arena_tail());
+	draw(s, 159, 3'000);
+	assert(!s.at_target_change(7'000)); // 279 draws
+	draw(s, 1, 6'500);
+	assert(!s.at_target_change(6'999));
+	for (unsigned k = 0; k < 9; ++k)
+	{
+		auto blocked = s;
+		switch (k)
+		{
+		case 0: blocked.current.host_upload_bytes = 4; break;
+		case 1: blocked.current.skipped_draws = 1; break;
+		case 2: blocked.current.queries[0] = 1; break;
+		case 3: blocked.current.dense_splits = 1; break;
+		case 4: blocked.lead_frames = 1; break;
+		case 5: blocked.query_pressure = true; break;
+		case 6: blocked.pending = 127; break;
+		case 7: blocked.current.geometry_draws = 369; break;
+		case 8: blocked.current.target_splits = 0; break;
+		}
+		assert(!blocked.at_target_change(7'000));
+	}
+	auto label = s;
+	assert(label.at_label_wait(1'000) && !label.at_target_change(7'000));
+	assert(s.at_target_change(7'000) && !s.active());
+	assert(s.current.target_splits == 2 && s.current.batches == 2);
+	draw(s, 144, 8'000);
+	assert(!s.at_target_change(15'000));
+	s.next_frame(false, false);
+	assert(!s.arena_lead && !s.arena_setup && !s.active());
+}
+
 int main()
 {
 	test_arena_target();
+	test_arena_tail();
 	test_cube_cache();
 	test_cube_directions();
 	test_viewport_depth();

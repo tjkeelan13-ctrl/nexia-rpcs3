@@ -12,6 +12,7 @@
 #include "uwp_stall_calls.h"
 #include "uwp_error_classes.h"
 #include "uwp_protected_park.h"
+#include "uwp_pacing.h"
 #include "uwp_read_peak.h"
 #include "uwp_iso_read.h"
 #include "uwp_render_cost.h"
@@ -46,6 +47,11 @@ namespace uwp_window_detail
 		uwp_read_peak::mix_io.snapshot(true);
 		uwp_read_peak::mutations.snapshot(true);
 		uwp_loading_probe::network.snapshot(true);
+		uwp_loading_probe::network.connection(true);
+		uwp_protected_park::audio_detail.recovery33(true);
+		uwp_protected_park::overlay33.sample.store(0, std::memory_order_relaxed);
+		uwp_protected_park::overlay33.snapshot(true);
+		uwp_pacing::transition33.snapshot(true);
 		uwp_work::dispatch32.snapshot(true);
 		uwp_pad_activity::routes.snapshot(true);
 		uwp_protected_park::audio_detail.recovery32(true);
@@ -88,17 +94,32 @@ namespace uwp_window_detail
 		static constexpr std::array<unsigned, 10> low32{350,352,358,360,362,397,399,410,418,354};
 		static constexpr std::array<unsigned, 10> high32{351,353,359,361,363,398,400,411,419,364};
 		template<class Row>
-		static void pack32(Row& row, word game, const std::array<word, 9>& fields)
+		static void pack32(Row& row, word game, const std::array<word, 9>& fields,
+			const std::array<word, 3>& extra = {})
 		{
 			if constexpr (std::tuple_size_v<Row> >= 524)
 			{
-				if (!game || game > 6 || !any(fields)) return;
+				if (!game || game > 6) return;
+				constexpr std::array<unsigned, 3> lows{407, 432, 383}, highs{412, 438, 374};
+				bool extend33 = any(extra);
+				for (unsigned i = 0; i < lows.size(); ++i)
+					if ((row[lows[i]] | row[highs[i]]) > 65535u) extend33 = false;
+				if (!extend33 && !any(fields)) return;
 				for (unsigned i = 0; i < low32.size(); ++i)
 					if ((row[low32[i]] | row[high32[i]]) > 65535u) return;
 				for (unsigned i = 0; i < low32.size(); ++i)
 				{
 					row[low32[i]] |= row[high32[i]] << 16;
 					row[high32[i]] = i ? fields[i - 1] : 0x4e320000u | game;
+				}
+				if (extend33)
+				{
+					row[351] |= 0x100u;
+					for (unsigned i = 0; i < lows.size(); ++i)
+					{
+						row[lows[i]] |= row[highs[i]] << 16;
+						row[highs[i]] = extra[i];
+					}
 				}
 			}
 		}
@@ -507,9 +528,20 @@ namespace uwp_window_detail
 			const bool fight = uwp_impact::tracked(title);
 			const auto path32 = title == 3 ? uwp_rsx::scanout.tiles.detail32() :
 				fight ? dispatch : std::array<word, 2>{title <= 2 ? actors : 0u, title == 2 ? story : 0u};
-			const auto game32 = fight ? uwp_shader::lbp2_preload.read() : title <= 3 ? transfers : quartet{};
+			const auto overlay = uwp_protected_park::overlay33.snapshot(consume);
+			const auto audio33 = uwp_protected_park::audio_detail.recovery33(consume);
+			const auto transition = uwp_pacing::transition33.snapshot(consume);
+			const auto connection = uwp_loading_probe::network.connection(consume);
+			const auto game32 = fight ? uwp_shader::lbp2_preload.read() : title <= 3 ? transfers :
+				title == 4 ? quartet{overlay[0], overlay[1], overlay[2], audio33[0]} : quartet{};
+			word deferred = 0;
+			if constexpr (std::tuple_size_v<Row> >= 568)
+			{
+				if (title == 2) deferred = uwp_shader::preload_stats::halves(row[566], row[567]);
+			}
 			pack32(row, title, {audio32[0], audio32[1], audio32[2], path32[0], path32[1],
-				game32[0], game32[1], game32[2], game32[3]});
+				game32[0], game32[1], game32[2], game32[3]},
+				{title <= 3 ? connection : 0u, title == 2 ? audio33[1] : title == 3 ? transition : 0u, deferred});
 			const word sound17 = uwp_protected_park::audio_detail.recovery17(consume);
 			const word pacing = !sound17 && title == 3 ? picture_summary() : sound17;
 			const word saves = uwp_manual_save::activity(consume);

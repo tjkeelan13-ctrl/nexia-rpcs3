@@ -518,13 +518,15 @@ namespace
 		const bool enabled = title >= 1 && title <= 3;
 		const u64 start = enabled ? uwp_diagnostics::millis() : 0;
 
-		void finish(uwp_loading_probe::net_op op, s32 code) const
+		void finish(uwp_loading_probe::net_op op, s32 code, bool waited = false) const
 		{
 			if (!enabled) return;
 			const auto now = uwp_diagnostics::millis();
-			if (now >= start)
-				uwp_loading_probe::network.observe(op, now - start, code,
-					code == -SYS_NET_EWOULDBLOCK || code == -SYS_NET_EINPROGRESS);
+			if (now < start) return;
+			uwp_loading_probe::network.observe(op, now - start, code,
+				code == -SYS_NET_EWOULDBLOCK || code == -SYS_NET_EINPROGRESS);
+			if (op == uwp_loading_probe::net_op::connect)
+				uwp_loading_probe::network.connected(now - start, code, waited);
 		}
 	};
 }
@@ -627,7 +629,7 @@ error_code sys_net_bnet_connect(ppu_thread& ppu, s32 s, vm::ptr<sys_net_sockaddr
 	}
 
 #ifdef RPCS3_UWP
-	net_clock.finish(uwp_loading_probe::net_op::connect, result);
+	net_clock.finish(uwp_loading_probe::net_op::connect, result, true);
 #endif
 	if (result)
 	{

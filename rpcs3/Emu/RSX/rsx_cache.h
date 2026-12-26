@@ -229,6 +229,7 @@ namespace rsx
 							const auto stages = m_storage.preload_stages(std::get<1>(entry), std::get<2>(entry));
 							const auto slot = unpacked.push_begin();
 							link_order.keys[slot] = stages;
+							if (pos < hints.size()) link_order.hints[slot] = hints[pos].second;
 							unpacked[slot] = std::move(entry);
 							continue;
 						}
@@ -302,7 +303,9 @@ namespace rsx
 					return;
 				}
 				dlg->set_progress(step, get_message(step, value, entry_count), value);
-				uwp_shader::launch19.progress_us.fetch_add(duration_cast<microseconds>(steady_clock::now() - start).count(), std::memory_order_relaxed);
+				const auto elapsed = duration_cast<microseconds>(steady_clock::now() - start).count();
+				gate.presented(elapsed);
+				uwp_shader::launch19.progress_us.fetch_add(elapsed, std::memory_order_relaxed);
 				uwp_shader::launch19.presented.fetch_add(1, std::memory_order_relaxed);
 			};
 #endif
@@ -507,7 +510,10 @@ namespace rsx
 			}
 			const auto read_ms = std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - read_start).count();
 			uwp_shader::launch19.read_ms = static_cast<u32>(read_ms);
-			link_order.prepare(entry_count, read_ms);
+			if constexpr (requires { m_storage.predictions().later_variant(u64{}); })
+				link_order.prepare(entry_count, read_ms, [&](u64 token) { return m_storage.predictions().later_variant(token); });
+			else
+				link_order.prepare(entry_count, read_ms);
 			dlg->set_limit(1, entry_count);
 			const auto link_start = steady_clock::now();
 #endif

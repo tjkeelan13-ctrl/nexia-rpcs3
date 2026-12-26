@@ -1213,7 +1213,7 @@ void cell_audio_thread::operator()()
 	bool limited = false, paced = false, burst_limited = false, lead_limited = false, batch_paced = false;
 	u32 previous_missing = 0;
 	u32 restarted = 0;
-	const auto finish_media = [&](u32 sound, const float* audible_mix = nullptr)
+	const auto finish_media = [&](u32 sound, const float* audible_mix = nullptr, bool blank = false)
 	{
 		if (!cfg.uwp_lbp_media) return;
 		const u32 missing = m_uwp_missing_mask & m_uwp_open_mask;
@@ -1252,7 +1252,7 @@ void cell_audio_thread::operator()()
 			commit_time < m_last_period_end + cfg.audio_block_period;
 		single.commit(port, missing != 0, sound != 0, m_uwp_ahead != 0, held != 0,
 			held && writers.adaptive_single, early, port && missing ? ringbuffer->get_enqueued_playtime() : 0,
-			{commit_time, cfg.audio_block_period, held && writers.repaying, burst_limited, lead_limited, infamous, batch_paced});
+			{commit_time, cfg.audio_block_period, held && writers.repaying, burst_limited, lead_limited, infamous, batch_paced, supply_limited});
 		events.finish_probe(group);
 		const bool capped = lbp && !starts && (event_group(commit_time) || polling_group(commit_time)) &&
 			group.finish(m_uwp_started_mask, missing, sound, !m_uwp_polling, writers.held);
@@ -1280,7 +1280,8 @@ void cell_audio_thread::operator()()
 				pending || m_uwp_queue_pressure, m_uwp_near_wrap, depth,
 				cfg.audio_block_period, wake.recent_hazard(commit_time), lbp ? cfg.desired_buffer_duration : 0,
 				lbp && (capped || events.span || pending || m_uwp_queue_pressure),
-				lbp2_reserve, media.refill.deferred != 0, m_uwp_queue_pressure == 8, story_mix);
+				lbp2_reserve, media.refill.deferred != 0, m_uwp_queue_pressure == 8, story_mix,
+				media.refill.ring_fits(cfg.audio_block_period), blank);
 			if (events.covered) media.refill.defer(cfg.audio_block_period);
 		}
 		const bool ordinary = media.refill.deferred != 0;
@@ -1328,6 +1329,8 @@ void cell_audio_thread::operator()()
 			steady = {};
 			group = {};
 		}
+		if (infamous)
+			uwp_protected_park::overlay33.commit(commit_time, sources.prior, m_uwp_started_mask, starts, missing, sound);
 		if (lbp || infamous)
 			sources.commit(m_uwp_started_mask, starts, missing, sound, supply_limited,
 				m_uwp_queue_pressure != 0, m_uwp_near_wrap, m_uwp_ahead != 0,
@@ -1957,9 +1960,11 @@ void cell_audio_thread::operator()()
 				auto funded = infamous ? single.funded_deadline(port, now, cfg.audio_block_period, depth, hazard) : 0;
 				if (infamous && !earned && !funded)
 					funded = single.ring_deadline(port, now, cfg.audio_block_period, depth, hazard);
+				const auto supply = infamous && !restarted && (writers.supply_check || (!writers.probed && !earned && !funded)) ?
+					single.supply_deadline(port, now, cfg.audio_block_period, depth, hazard) : 0;
 				if (writers.check_single(now, depth, m_uwp_open_mask, m_uwp_missing_mask, m_uwp_ahead,
 					m_uwp_queue_pressure || m_uwp_near_wrap, uwp_pacing::signal_pending(),
-					uwp_continuity::totals, single.protect(port), earned, cfg.audio_block_period, funded))
+					uwp_continuity::totals, single.protect(port), earned, cfg.audio_block_period, funded, supply))
 				{
 					uwp_guest_trace::span trace_wait(uwp_guest_trace::audio_writer, [] { return get_system_time(); });
 					mixer_wait(std::min<u64>(writers.until, now + 500), 0, true);
@@ -2222,10 +2227,19 @@ void cell_audio_thread::operator()()
 		if (cfg.buffering_enabled)
 		{
 			const bool quiet = uwp_audio::quiet_mix(buf, cfg.audio_buffer_length);
-			finish_media(m_uwp_sound_mask, quiet ? nullptr : buf);
+			const bool blank = lbp2_reserve && quiet && media.active && !m_uwp_sound_mask &&
+				uwp_recovery::event_gap::blank_partial(m_uwp_started_mask, m_uwp_missing_mask,
+					writer_timing.audible | writer_timing.open, m_uwp_ahead, buf, cfg.audio_buffer_length);
+			finish_media(m_uwp_sound_mask, quiet ? nullptr : buf, blank);
 			if (quiet && m_uwp_missing_mask) ++uwp_audio::totals.partial_quiet;
 			quiet_run.record(quiet, uwp_audio::totals.quiet_peak);
 			if (quiet) ++uwp_audio::totals.quiet_blocks;
+			if (blank && events.covered && events.pressure_span)
+			{
+				++uwp_audio::totals.partial_covered;
+				advance(timestamp, consumed);
+				continue;
+			}
 			if (!media.active && quiet && m_uwp_missing_mask && cfg.uwp_recovery_enabled &&
 				blanks.bridge(grace.starved != 0, uwp_pacing::signal_pending(),
 					m_uwp_queue_pressure || m_uwp_near_wrap, m_uwp_ahead,

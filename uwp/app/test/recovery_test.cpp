@@ -4,6 +4,90 @@
 int main()
 {
 	{
+		// Under LBP2 MIX pressure the first rejection can precede
+		// the first empty slot. Vary that distance across the ring.
+		using namespace uwp_recovery;
+		constexpr us tick = 5333;
+		auto& detail = uwp_protected_park::audio_detail;
+		detail.recovery33(true);
+		event_refill debt;
+		debt.defer(5336);
+		assert(debt.ring_fits(tick));
+		debt.defer(1);
+		assert(!debt.ring_fits(tick));
+		const auto train = [&](unsigned offset, bool lbp2 = true)
+		{
+			event_gap g;
+			for (unsigned i = 16; i; --i)
+				g.commit(3, 0, 1, 3, i <= offset, true, 85'000, tick, 0, 100'000,
+					i <= offset, lbp2, false, i == offset, true);
+			return g;
+		};
+		const auto hole = [&](event_gap& g, us depth = 85'000, unsigned ahead = 0, unsigned missing = 3,
+			bool wrap = false, bool owed = false, bool room = false, us hazard = 0)
+		{
+			g.commit(3, missing, 0, ahead, true, wrap, depth, tick, hazard, 100'000,
+				true, true, owed, false, true, room);
+			return g.covered;
+		};
+		auto g = train(1);
+		assert(!hole(g, 64'999) && !hole(g));
+		assert(!hole(g = train(1), 88'000, 1));
+		assert(!hole(g = train(1), 88'000, 0, 1));
+		assert(!hole(g = train(1), 88'000, 0, 3, true));
+		assert(!hole(g = train(1), 88'000, 0, 3, false, true));
+		assert(!hole(g = train(1), 88'000, 0, 3, false, false, false, 70'000));
+		assert(!hole(g = train(9)));
+		assert(!hole(g = train(1, false)));
+		g = train(2);
+		g.restore = 85'000;
+		assert(!hole(g));
+		g = train(3);
+		g.commit(3, 0, 0, 0, true, false, 80'000, tick, 0, 100'000, true, true, false, true, true);
+		assert(!hole(g));
+		for (unsigned offset = 1; offset <= 8; ++offset)
+		{
+			g = train(offset);
+			assert(!g.stable);
+			assert(hole(g, 65'000, 0, 3, false, true, true));
+			assert(hole(g, 50'666));
+			assert(!hole(g, 50'665) && !hole(g));
+		}
+		assert(detail.recovery33(true)[1] == (8 | 16u << 16));
+		g = train(4);
+		assert(hole(g) && !hole(g, 80'000, 3) && !hole(g));
+		g = train(8);
+		for (unsigned n = 0; n < 8; ++n) assert(hole(g));
+		assert(!hole(g));
+		assert(detail.recovery33(true)[1] == (2 | 9u << 16));
+		std::array<float, 512> pcm{};
+		const auto blank = [&](unsigned absent, unsigned prior, unsigned ahead)
+		{
+			return event_gap::blank_partial(3, absent, prior, ahead, pcm.data(), pcm.size());
+		};
+		assert(!blank(0, 1, 2) && !blank(3, 1, 2) && !blank(1, 2, 2) && !blank(1, 1, 1));
+		pcm.back() = 0.0000001f;
+		assert(!blank(1, 1, 2));
+		pcm.back() = -0.0f;
+		assert(blank(1, 1, 2));
+		g = train(3);
+		const auto commit = [&](bool zero, unsigned ahead, unsigned sound)
+		{
+			g.commit(3, 1, sound, ahead, true, false, 86'000, tick, 0, 100'000, true,
+				true, false, false, true, false, zero);
+			return g.covered;
+		};
+		assert(commit(true, 2, 0) && !commit(false, 2, 0));
+		g = train(3);
+		assert(!commit(true, 3, 0));
+		g = train(3);
+		assert(!commit(true, 2, 2));
+		g = train(3);
+		assert(commit(true, 2, 0) && hole(g));
+		assert(detail.recovery33(true)[1] == (2 | 3u << 16));
+		detail.recovery14(true);
+	}
+	{
 		using namespace uwp_recovery;
 		constexpr us tick = 5333;
 		// Refill for one second between successive LBP2/3 losses.

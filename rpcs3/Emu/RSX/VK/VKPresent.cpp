@@ -650,7 +650,8 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 		m_uwp_graphics.current.free_mib = adjustable ? budget.free_mib : 0;
 		const u32 video_free = video_used < video_budget ? video_budget - video_used : 0u;
-		const auto retention = budget.retention(adjustable, normal, gate::headroom_mb, video_free);
+		const auto retention = budget.retention(adjustable, normal, gate::headroom_mb, video_free,
+			(keep_lbp2 || keep_lbp1) ? uwp_shader::launch19.calls.load(std::memory_order_relaxed) : 0u);
 		const u32 target = m_uwp_graphics.relief.target(waiting && gate::idle(), normal,
 			adaptive ? uwp_diagnostics::spu_optimized.load(std::memory_order_relaxed) : 0, now);
 		// Preserve active, previous and pending pipelines. Limit the two extra

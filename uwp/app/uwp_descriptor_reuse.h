@@ -200,6 +200,18 @@ namespace uwp_descriptors
 		std::uint64_t tag() const { return signature; }
 	};
 
+	// A buffer or buffer view has its own persistent UID. An image
+	// descriptor also refers to a view and sampler, so never extend
+	// its lifetime based on the parent image UID. Staged writes stay
+	// scoped to one command recording.
+	inline bool reusable_buffers(bool fixed_buffers, bool immediate, std::span<const binding> key)
+	{
+		if (!fixed_buffers || !immediate || key.empty()) return false;
+		for (const auto& b : key)
+			if (!b[0] || !b[1]) return false;
+		return true;
+	}
+
 	template<typename Handle>
 	class recent_sets
 	{
@@ -222,6 +234,17 @@ namespace uwp_descriptors
 		std::array<group, groups> buckets{};
 		std::vector<binding> snapshots;
 		std::uint64_t command{}, generation{};
+		bool buffers{};
+
+		// The owning layout and pool are fixed for the table lifetime.
+		// A pool rollover advances generation before the old subpool
+		// can be reset. An immutable set can be rebound in another list
+		// only when both lookups permit it and the entire key matches.
+		bool compatible(std::uint64_t recording, std::uint64_t pool, bool share) const
+		{
+			return recording && pool == generation && buffers == share &&
+				(recording == command || (share && pool));
+		}
 
 		static constexpr unsigned bucket(std::uint64_t tag)
 		{
@@ -229,9 +252,9 @@ namespace uwp_descriptors
 		}
 
 	public:
-		Handle find(std::uint64_t recording, std::uint64_t pool, std::span<const binding> key, std::uint64_t tag = 0)
+		Handle find(std::uint64_t recording, std::uint64_t pool, std::span<const binding> key, std::uint64_t tag = 0, bool share = false)
 		{
-			if (!recording || command != recording || generation != pool ||
+			if (!compatible(recording, pool, share) ||
 				key.empty() || snapshots.size() != groups * ways * key.size()) return {};
 
 			const auto index = bucket(tag);
@@ -246,12 +269,13 @@ namespace uwp_descriptors
 			return {};
 		}
 
-		void remember(std::uint64_t recording, std::uint64_t pool, std::span<const binding> key, Handle set, std::uint64_t tag = 0)
+		void remember(std::uint64_t recording, std::uint64_t pool, std::span<const binding> key, Handle set, std::uint64_t tag = 0, bool share = false)
 		{
 			if (!recording || key.empty() || key.size() > max_bindings || !set) return;
-			if (command != recording || generation != pool || snapshots.size() != groups * ways * key.size())
+			if (!compatible(recording, pool, share) || snapshots.size() != groups * ways * key.size())
 			{
 				command = recording;
+				buffers = share;
 				generation = pool;
 				for (auto& row : buckets) row.count = 0;
 				snapshots.resize(groups * ways * key.size());

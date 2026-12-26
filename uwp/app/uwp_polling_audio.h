@@ -36,7 +36,7 @@ namespace uwp_polling_audio
 	struct timing
 	{
 		us now{}, tick{};
-		bool repaid{}, burst_limited{}, lead_limited{}, infamous{}, batch_paced{};
+		bool repaid{}, burst_limited{}, lead_limited{}, infamous{}, batch_paced{}, supply_limited{};
 	};
 
 	// One readable successor used to grant a 2x refill until a gap
@@ -60,7 +60,7 @@ namespace uwp_polling_audio
 		word port{}, lease{}, run{}, holes{}, thin{}, recent_refills{}, recent_limits{}, tail_blocks{};
 		us next{}, credit{};
 		bool limited_last{}, ring_return{};
-		word batch_watch{};
+		word batch_watch{}, supply_watch{};
 
 		bool protect(word active) const
 		{
@@ -242,6 +242,27 @@ namespace uwp_polling_audio
 			return left >= 500 ? now + left : 0;
 		}
 
+		// Pacing the last pair can spend the entire earned lead. A
+		// polling producer which misses this index may then be inaudible
+		// until it wraps through all eight slots. Check this slot once
+		// after four audible writes, on the same nominal deadline even
+		// across repeated polls. A recent long wake rules this out.
+		us supply_deadline(word active, us now, us tick, us queued, us hazard) const
+		{
+			if (!active || active != port || (active & (active - 1)) || run < 4 ||
+				(!supply_watch && !recent_refills && !lease) || !tick || hazard ||
+				queued < 36'000 || queued >= 65'000 || next <= credit) return 0;
+			const us due = next - credit;
+			// The previous commit stamp follows its tag scan and mix.
+			// Allow the mixer's comparison margin, never an extra hold.
+			if (now < due && due - now > 1'000) return 0;
+			const us late = now > due ? now - due : 0;
+			const us limit = queued < 47'000 ? tick / 2 : tick;
+			if (late >= limit || tick >= queued - 30'000) return 0;
+			const us left = (std::min)(limit - late, queued - 30'000 - tick);
+			return left >= 500 ? now + left : 0;
+		}
+
 		// The ordinary bridge stops with ~32 ms in the device queue.
 		// For the final hole of an audible run, an already tagged next
 		// slot can safely use one more queued block above two callbacks
@@ -278,6 +299,9 @@ namespace uwp_polling_audio
 			}
 			if (lease) --lease;
 			if (!lease || held || missing || !audible || !time.infamous) ring_return = false;
+			if (!time.infamous || missing || !audible || held) supply_watch = 0;
+			else if (time.supply_limited) supply_watch = 2;
+			else if (supply_watch) --supply_watch;
 			if (time.infamous)
 			{
 				const bool paced = time.batch_paced && !missing && audible;

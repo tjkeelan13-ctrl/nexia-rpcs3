@@ -3,6 +3,7 @@
 #include "uwp/app/uwp_compile_work.h"
 #include "uwp/app/uwp_scene_prediction.h"
 #include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_impact.h"
 #include <chrono>
 #include <mutex>
 #include <cstdio>
@@ -545,8 +546,14 @@ namespace vk
 					}
 
 					if (uwp_descriptors::eligible(true, ::size32(table.m_descriptor_slots), descriptors))
+					{
 						table.m_descriptor_set.use_small_table(uwp_descriptors::immediate(types,
 							vk::g_render_device->get_descriptor_update_after_bind_support()));
+						constexpr u64 buffers = (1ull << VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) |
+							(1ull << VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) | (1ull << VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+						table.m_uwp_fixed_buffers = types && !(types & ~buffers) &&
+							uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed));
+					}
 				}
 #endif
 				VkGraphicsPipelineCreateInfo create_info = *p_graphics_info;
@@ -813,6 +820,9 @@ namespace vk
 
 #ifdef RPCS3_UWP
 			m_uwp_immediate_writes.reset();
+			m_uwp_fixed_buffers = false;
+			m_uwp_key = {};
+			m_uwp_recent = {};
 #endif
 			m_descriptor_slots.resize(bind_slots_count);
 			std::fill(m_descriptor_slots.begin(), m_descriptor_slots.end(), descriptor_slot_t{});
@@ -982,10 +992,12 @@ namespace vk
 			if (!m_uwp_key.refresh(slots, read)) return commit();
 			const auto key = m_uwp_key.data();
 			const auto tag = m_uwp_key.tag();
+			const bool share = uwp_descriptors::reusable_buffers(m_uwp_fixed_buffers,
+				m_descriptor_set.writes_immediately(), key);
 			uwp_descriptors::recorded.fetch_add(1, std::memory_order_relaxed);
 			if (m_descriptor_pool)
 			{
-				if (auto hit = m_uwp_recent.find(cmd.uwp_recording_id, m_descriptor_pool->uwp_generation, key, tag))
+				if (auto hit = m_uwp_recent.find(cmd.uwp_recording_id, m_descriptor_pool->uwp_generation, key, tag, share))
 				{
 					// Rebind the immutable set. Do not clear per-slot dirtiness here:
 					// the next miss must refresh the last written descriptor template.
@@ -1029,7 +1041,7 @@ namespace vk
 				set = commit();
 			}
 			// Allocation can switch the active pool or flush the command buffer.
-			m_uwp_recent.remember(cmd.uwp_recording_id, m_descriptor_pool->uwp_generation, key, set, tag);
+			m_uwp_recent.remember(cmd.uwp_recording_id, m_descriptor_pool->uwp_generation, key, set, tag, share);
 			return set;
 		}
 #endif

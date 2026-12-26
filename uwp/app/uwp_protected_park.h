@@ -92,6 +92,19 @@ namespace uwp_protected_park
 
 		std::atomic<word> funded_waits{}, funded_returns{}, tagged_ends{}, covered_ends{};
 
+		std::atomic<word> thin_waits{}, thin_returns{}, pressure_gaps{}, pressure_blocks{};
+
+		std::array<word, 2> recovery33(bool consume)
+		{
+			const auto count = [consume](auto& value)
+			{
+				const auto n = consume ? value.exchange(0, std::memory_order_relaxed) : value.load(std::memory_order_relaxed);
+				return (std::min)(n, 65535u);
+			};
+			return {count(thin_waits) | (count(thin_returns) << 16),
+				count(pressure_gaps) | (count(pressure_blocks) << 16)};
+		}
+
 		// Count changes at commit only. Repeated tag reads before the
 		// same deadline must not appear as multiple interventions.
 		std::atomic<word> paced32{}, gaps32{};
@@ -226,6 +239,48 @@ namespace uwp_protected_park
 		}
 	};
 	inline recovery_observations audio_detail;
+
+	// Follow the existing performance overlay. Never call get_load from
+	// the mixer; a second reader would reset the renderer's idle counter.
+	struct overlay_audio
+	{
+		std::atomic<us> sample{};
+		std::array<std::atomic<word>, 3> exposed{}, lost{};
+
+		void publish(us timestamp, word percent)
+		{
+			sample.store((timestamp << 8) | (std::min)(percent, 100u), std::memory_order_relaxed);
+		}
+
+		// Sample only at a commit following audible data on a still-live
+		// port. Count that port's loss once, even if several are missing.
+		void commit(us now, word prior, word active, word starts, word missing, word sound)
+		{
+			const word before = prior & active & ~starts;
+			if (!before) return;
+			const auto value = sample.load(std::memory_order_relaxed);
+			const auto stamp = value >> 8;
+			const unsigned bin = !stamp || now < stamp || now - stamp > 2'500'000 ? 2u :
+				(value & 255u) >= 99 ? 1u : 0u;
+			exposed[bin].fetch_add(1, std::memory_order_relaxed);
+			if ((before & missing) && !(sound & active & ~missing))
+				lost[bin].fetch_add(1, std::memory_order_relaxed);
+		}
+
+		std::array<word, 3> snapshot(bool consume)
+		{
+			const auto read = [consume](auto& slot)
+			{
+				return (std::min)(65535u, consume ? slot.exchange(0, std::memory_order_relaxed) :
+					slot.load(std::memory_order_relaxed));
+			};
+			std::array<word, 3> out{};
+			for (unsigned i = 0; i < out.size(); ++i)
+				out[i] = read(exposed[i]) | (read(lost[i]) << 16);
+			return out;
+		}
+	};
+	inline overlay_audio overlay33;
 
 	// Source transitions on the mix thread. A port is not a named track.
 	// A quiet write can be intentional, even after an audible run.

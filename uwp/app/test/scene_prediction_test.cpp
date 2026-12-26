@@ -154,6 +154,42 @@ static void test_large_preload()
 	check_all(files, true, true);
 }
 
+static void test_opening_first()
+{
+	constexpr unsigned count = 3137;
+	plan saved, p;
+	uwp_shader::link_schedule q;
+	q.begin(count + 7, 8, true);
+	std::vector<plan::stamp> files;
+	for (unsigned i = 1; i <= count; ++i)
+	{
+		saved.observe(i);
+		files.emplace_back(10 + i, i);
+		// Simulate disk workers completing in reverse order. Cold
+		// variants arrive first and share both stages with the opening.
+		q.hints[count - i] = i;
+		q.keys[count - i] = {i % 521, i % 1201};
+	}
+	p.enabled = true;
+	assert(p.restore(saved.save()));
+	p.seed(files, true, true);
+	q.prepare(count, 100, [&](plan::id key) { return p.later_variant(key); });
+	std::vector<bool> seen(count);
+	for (unsigned i = 0; i < count; ++i)
+	{
+		const auto slot = q.index(i);
+		assert(slot < count && !seen[slot]);
+		seen[slot] = true;
+		const unsigned token = static_cast<unsigned>(q.hints[slot]);
+		assert((token <= 1792) == (i < 1792));
+		assert(p.postpone_preload(token, token % 521, token % 1201) == (i >= 1792));
+	}
+	q.finish(200);
+	p.finish_preload();
+	assert(p.postponed == count - 1792 && !p.later_variant(count));
+	assert(q.hints.empty() && q.index(1) == 1);
+}
+
 static void test_story_history()
 {
 	plan saved;
@@ -388,6 +424,7 @@ static void test_pressure_trim()
 int main()
 {
 	test_story_history();
+	test_opening_first();
 	test_link_schedule();
 	{
 		uwp_shader::progress_gate gate;
@@ -399,6 +436,29 @@ int main()
 		unsigned updates = 0;
 		for (unsigned n = 1; n <= 2221; ++n) updates += batch.due(n, 2221, 16000ull * n, false);
 		assert(updates == 319 && batch.last == 2221);
+		uwp_shader::progress_gate expensive;
+		assert(expensive.due(1, 100, 1, false));
+		expensive.presented(20'000);
+		assert(!expensive.due(2, 100, 240'000, false));
+		assert(expensive.due(3, 100, 240'001, false));
+		expensive.presented(UINT64_MAX);
+		assert(!expensive.due(4, 100, 540'000, false));
+		assert(expensive.due(5, 100, 540'001, false));
+		assert(expensive.due(6, 100, 540'002, true));
+		assert(expensive.due(7, 100, 12, false)); // clock reset
+		for (unsigned i = 0; i < 8; ++i) expensive.presented(1'000);
+		assert(!expensive.due(8, 100, 100'011, false));
+		assert(expensive.due(9, 100, 100'012, false));
+		assert(expensive.due(100, 100, 100'013, false));
+		uwp_shader::progress_gate loaded;
+		updates = 0;
+		for (unsigned n = 1; n <= 2221; ++n)
+		{
+			if (!loaded.due(n, 2221, 16'000ull * n, false)) continue;
+			loaded.presented(48'800);
+			++updates;
+		}
+		assert(updates == 118 && loaded.last == 2221);
 		assert(!uwp_shader::in_disk_link);
 		{
 			uwp_shader::link_scope task;

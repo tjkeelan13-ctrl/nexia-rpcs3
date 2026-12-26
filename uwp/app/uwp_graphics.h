@@ -379,7 +379,7 @@ namespace uwp_graphics
 		// linked objects only. Idle predictions still use the normal limit.
 		// Require 1,280 MiB above the app reserve to admit the larger set.
 		// Subsequent samples already include its cost in the measured use.
-		word retention(bool automatic, word normal_limit, word reserve_mib, word video_free_mib)
+		word retention(bool automatic, word normal_limit, word reserve_mib, word video_free_mib, word linked = 0)
 		{
 			const word reserve = (std::max)(reserve_mib, 1280u);
 			const word extra = free_mib > reserve ? free_mib - reserve : 0;
@@ -400,7 +400,12 @@ namespace uwp_graphics
 			{
 				const bool room = retained ? extra >= 384 && video_free_mib >= 384 :
 					extra >= 1024 && video_free_mib >= 512;
-				retained = automatic && normal_limit > 512 && room ? 1664u : 0u;
+				// The long .31 session linked 1,860 and reclaimed 349.
+				// Keep a little space for new material, but do not grow in
+				// response to pressure, an unmeasured launch or a user cap.
+				const bool large = linked > 1664 && linked <= 2112 && video_free_mib >= 896 &&
+					extra >= (retained == 2112 ? 384u : 1024u);
+				retained = automatic && normal_limit > 512 && room ? (large ? 2112u : 1664u) : 0u;
 				return retained ? retained : normal_limit;
 			}
 			// LBP2 linked ~2,424 objects before play. A story transition
@@ -410,7 +415,14 @@ namespace uwp_graphics
 			// Stay above the original 192 MiB minimum extra headroom.
 			if (!automatic || !keep_lbp2 || normal_limit <= 512 || video_free_mib < 384)
 				retained = 0;
-			else if (video_free_mib >= 768 && extra >= (retained == 2560 ? 512u : 1536u))
+			// .32 linked 2,530 at launch and later rebuilt 132 preloads.
+			// Only admit a full story set during a roomy launch, then use
+			// measured headroom (which includes its cost). A pressure
+			// sample, custom limit, or loss of either reserve still wins.
+			else if (linked > 2304 && linked <= 2688 && video_free_mib >= 896 &&
+				extra >= (retained == 2688 ? 256u : 1024u))
+				retained = 2688;
+			else if (video_free_mib >= 768 && extra >= (retained >= 2560 ? 512u : 1536u))
 				retained = 2560;
 			else if (video_free_mib >= 512 && extra >= (retained >= 2304 ? 256u : 1280u))
 				retained = 2304;
@@ -462,6 +474,8 @@ namespace uwp_graphics
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
 		word costly_frames{}, dense_pressure{}, geometry_pressure{}, compact_pressure{}, arena_pressure{};
 		bool query_pressure{}, previous_prefix{}, infamous{}, mk9{};
+		word arena_setup{};
+		bool arena_lead{};
 		word lead_frames{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
 		// with otherwise fast frames. Only arm on a late, busy stream. A
@@ -482,6 +496,11 @@ namespace uwp_graphics
 				current.geometry_draws >= 192 && current.geometry_draws <= 512 &&
 				!current.skipped_draws && current.host_upload_bytes < stream_bytes;
 			arena_pressure = arena ? (arena_pressure ? 2u : 1u) : 0;
+			// The long arena pass is often still being recorded when the
+			// first batch has finished. Only train on two heavy setup
+			// intervals, not shaders loading or one delayed menu frame.
+			arena_setup = arena && current.geometry_draws >= 336 && current.setup_us >= 10'000 ?
+				(arena_setup ? 2u : 1u) : 0;
 			const bool busy = previous_submit && elapsed >= 43'000 && elapsed <= 125'000 &&
 				idle >= previous_idle && idle - previous_idle < elapsed / 3 && current.draws >= 384;
 			// A producer narrowly missing 30 Hz can leave thousands of draws
@@ -596,7 +615,8 @@ namespace uwp_graphics
 			else if (lead_frames) --lead_frames;
 			current = {};
 			submitted();
-			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = geometry_pressure = compact_pressure = arena_pressure = 0;
+			arena_lead = false;
+			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = geometry_pressure = compact_pressure = arena_pressure = arena_setup = 0;
 			else if (late) remaining = 8;
 			else if ((busy_frames >= 2 || stream_frames) && remaining < 3) remaining = 3;
 			else if (remaining) --remaining;
@@ -608,7 +628,18 @@ namespace uwp_graphics
 				!current.skipped_draws && current.host_upload_bytes < stream_bytes;
 		}
 
-		bool active() const { return (remaining && current.batches < 2) || arena_ready(); }
+		// The first submission only borrows a second ordinary slot
+		// when it started early in a heavy frame. Keep fresh uploads,
+		// labels, queries and every existing safety check ahead of it.
+		bool arena_tail() const
+		{
+			return mk9 && arena_setup >= 2 && arena_lead && current.batches == 1 &&
+				current.target_splits == 1 && !current.dense_splits && !current.skipped_draws &&
+				!current.host_upload_bytes && !current.queries[0] && !query_pressure &&
+				!lead_frames && !previous_stream && !stream_frames;
+		}
+
+		bool active() const { return (remaining && current.batches < 2) || arena_ready() || arena_tail(); }
 
 		// A delayed host visibility read can end a frame with a fast
 		// presentation fence. Send the completed query before the next
@@ -911,6 +942,13 @@ namespace uwp_graphics
 			// Move just the first eligible batch to an existing framebuffer
 			// boundary. Leave the second slot to labels and ordinary work.
 			if (now - first_draw < (arena_ready() ? 2'500u : 4'000u)) return false;
+			// The recorded fight averaged 418 draws. Start the second
+			// substantial group near the last third, leaving a useful
+			// CPU tail. A normal late-readback hint still takes priority.
+			if (!remaining && current.batches &&
+				(pending < 128 || current.geometry_draws < previous_draws * 2 / 3 ||
+				 current.geometry_draws > previous_draws - previous_draws / 8))
+				return false;
 			// A burst can start after a light frame. Keep the last slot
 			// for later work even after the first upload cleared its byte
 			// count. Only defer generic hints, never labels or transfers.
@@ -938,6 +976,8 @@ namespace uwp_graphics
 				if (after_dense) ++current.dense_deferrals;
 				return false;
 			}
+			arena_lead = arena_ready() && arena_setup >= 2 && !current.host_upload_bytes &&
+				current.geometry_draws >= 96 && current.geometry_draws <= previous_draws / 2;
 			++current.target_splits;
 			++current.batches;
 			submitted();

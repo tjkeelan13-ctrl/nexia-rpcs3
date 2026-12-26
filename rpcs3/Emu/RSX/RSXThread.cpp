@@ -23,6 +23,7 @@
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/IdManager.h"
 #include "uwp/app/uwp_shell_recovery.h"
+#include "uwp/app/uwp_protected_park.h"
 #endif
 #include "Emu/Cell/timers.hpp"
 #include "Emu/Cell/lv2/sys_event.h"
@@ -2327,6 +2328,9 @@ namespace rsx
 			performance_counters.idle_time = 0;
 			performance_counters.sampled_frames = 0;
 			performance_counters.last_update_timestamp = timestamp;
+#ifdef RPCS3_UWP
+			uwp_protected_park::overlay33.publish(timestamp, performance_counters.approximate_load);
+#endif
 		}
 
 		return performance_counters.approximate_load;

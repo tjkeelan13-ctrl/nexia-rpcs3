@@ -162,6 +162,7 @@ namespace
 
 	// Latest frame from the Vulkan renderer, picked up by the UI thread.
 	std::mutex g_frame_mutex;
+	uwp_pacing::transition_probe g_transition_probe; // protected by g_frame_mutex
 	uwp_timing::meter g_frame_timing; // protected by g_frame_mutex
 	uwp_guest_trace::recorder g_guest_trace; // same mutex; no file I/O while held
 	u64 g_trace_generation = 0;
@@ -958,6 +959,7 @@ namespace
 			uwp_pacing::begin(Emu.GetTitleID(), Emu.GetTitle());
 			{
 				std::lock_guard lock(g_frame_mutex);
+				g_transition_probe = {};
 				g_fatal_text.clear();
 				g_frame_timing = {};
 				uwp_guest_trace::stop();
@@ -3224,6 +3226,7 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 		{
 			const u64 now = get_system_time();
 			auto counts = uwp_gameplay::read(source, uwp_work::pipeline_builds.load(), uwp_diagnostics::spu_queued.load());
+			g_transition_probe.frame(now, counts, uwp_pacing::transition33);
 			if (uwp_diagnostics::paired())
 			{
 				constexpr auto order = std::memory_order_relaxed;

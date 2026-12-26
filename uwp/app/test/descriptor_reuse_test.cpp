@@ -175,8 +175,71 @@ static void test_clean_draw()
 	assert(compute.keep_draw(true, 9u, 9u, 4, vertex, fragment));
 }
 
+static void test_cross_recording_buffer_sets()
+{
+	using namespace uwp_descriptors;
+	std::array<binding, 3> key{{{41,101,0,4096}, {42,102,256,8192}, {43,103,0,0}}};
+	assert(!reusable_buffers(false, true, key));
+	assert(!reusable_buffers(true, false, key));
+	assert(!reusable_buffers(true, true, {}));
+	assert(reusable_buffers(true, true, key));
+	for (unsigned i : {0u, 1u})
+	{
+		auto missing = key;
+		missing.back()[i] = 0;
+		assert(!reusable_buffers(true, true, missing));
+	}
+	recent_sets<unsigned> cache;
+	cache.remember(6, 1, key, 100, 1, true);
+	assert(cache.find(7, 1, key, 1, true) == 100);
+	assert(!cache.find(7, 1, key, 1));
+	assert(!cache.find(0, 1, key, 1, true));
+	assert(!cache.find(7, 2, key, 1, true));
+	for (auto& slot : key)
+	for (auto& value : slot)
+	{
+		++value;
+		assert(!cache.find(7, 1, key, 1, true));
+		--value;
+	}
+	cache.remember(7, 1, key, 101, 1, false);
+	assert(!cache.find(8, 1, key, 1, true));
+	assert(!cache.find(8, 1, key, 1, false));
+	cache.remember(8, 0, key, 102, 1, true);
+	assert(!cache.find(9, 0, key, 1, true));
+	cache.remember(9, 3, key, 103, 1, true);
+	assert(!cache.find(9, 1, key, 1, true));
+	assert(cache.find(10, 3, key, 1, true) == 103);
+
+	// Replay two changing vertex windows and two views per pass.
+	// Never carry even an identical resource through a pool rollover.
+	for (bool share : {false, true})
+	{
+		cache = {};
+		unsigned created = 0;
+		for (unsigned recording = 1; recording <= 128; ++recording)
+		for (unsigned window = 0; window < 4; ++window)
+		{
+			const unsigned pool = 1 + (recording - 1) / 32;
+			key[0][2] = (window & 1) * 4096;
+			key[2][0] = 43 + window / 2;
+			key[2][1] = 103 + window / 2;
+			const auto expected = pool * 100 + window;
+			const auto found = cache.find(recording, pool, key, 1, share);
+			if (!found)
+			{
+				cache.remember(recording, pool, key, expected, 1, share);
+				++created;
+			}
+			else assert(found == expected);
+		}
+		assert(created == (share ? 16u : 512u));
+	}
+}
+
 int main()
 {
+	test_cross_recording_buffer_sets();
 	test_clean_draw();
 	draw_inputs::test();
 	test_immediate_writes();

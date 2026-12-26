@@ -324,9 +324,14 @@ namespace uwp_recovery
 		us deferred{};
 		unsigned stable{};
 
+		static constexpr us limit = 48'000;
+		bool ring_fits(us tick) const
+		{
+			return tick && deferred < limit && tick <= (limit - deferred) / 8;
+		}
+
 		void defer(us lost)
 		{
-			constexpr us limit = 48'000;
 			deferred = std::min(limit, deferred + std::min(lost, limit));
 			stable = 0;
 		}
@@ -560,6 +565,8 @@ namespace uwp_recovery
 		bool covered{};
 		unsigned holes{}, lease{};
 		bool learned_span{}, full_in_gap{}, pressured_return{};
+		unsigned supplied{}, early_pressure{};
+		bool pressure_span{};
 
 		bool retry_ring(unsigned active) const
 		{
@@ -573,13 +580,46 @@ namespace uwp_recovery
 			if (group.ordinary_until) pressured_return = false;
 		}
 
+		// A silent companion can keep supplying complete zero blocks
+		// while the audible producer is late. Require an actual hole
+		// on that previously audible port. Its successor matters, not
+		// the quiet companion's. Never drop even a subthreshold sample.
+		static bool blank_partial(unsigned active, unsigned missing, unsigned audible, unsigned ahead,
+			const float* samples, unsigned count)
+		{
+			if (!missing || !(active & ~missing) || !(audible & missing) ||
+				(missing & ahead) || !samples || !count) return false;
+			for (unsigned i = 0; i < count; ++i)
+				if (samples[i] != 0.f) return false;
+			return true;
+		}
+
 		void commit(unsigned active, unsigned missing, unsigned sound, unsigned ahead,
 			bool blocked, bool wrapping, us depth, us tick, us hazard, us base = 0, bool loading = false,
-			bool learn = false, bool repaying = false, bool mix_full = false, bool story = false)
+			bool learn = false, bool repaying = false, bool mix_full = false, bool story = false, bool room_for_ring = false,
+			bool blank = false)
 		{
 			if (active != ports) { *this = {}; ports = active; }
 			covered = false;
 			if (!active || !(active & (active - 1)) || !tick) { *this = {}; return; }
+			// A rejected MIX can precede the first hole by up to a
+			// ring of *already written* audio. That rejection resets the
+			// healthy counter below even when every port still has data.
+			// Keep an independent history of complete audible groups.
+			// Permit one normal bridge only after a real rejected send,
+			// with room for a ring even after existing clock corrections.
+			const bool silent_peer = blank && missing && missing != active && !(missing & ahead);
+			const bool pressured_hole = !wrapping && !sound && (silent_peer || (missing == active && !ahead));
+			const bool pressure_open = learn && story && !span && supplied == 8 && pressured_hole &&
+				((early_pressure && stable < 8) || (silent_peer && mix_full)) &&
+				(!repaying || room_for_ring) && !restore && depth >= 65'000;
+			if (learn && story && !missing && (sound & active))
+			{
+				supplied = (std::min)(supplied + 1, 8u);
+				if (mix_full) early_pressure = 8;
+				else if (early_pressure) --early_pressure;
+			}
+			else supplied = early_pressure = 0;
 			// LBP2 can miss a whole ring without a pending graphics signal.
 			// Learn only from eight empty commits between complete audible
 			// mixes. An exact return buys one opportunity on these ports.
@@ -621,19 +661,28 @@ namespace uwp_recovery
 			// rings, with no outstanding debt and a live reserve.
 			if (story && restore && stable >= 16 && !repaying && depth >= 65'000 &&
 				depth >= restore - (std::min)(restore, us{10'000})) restore = 0;
-			if (!span) learned_span = lease && !repaying && !blocked && !loading;
+			if (!span) learned_span = !pressure_open && lease && !repaying && !blocked && !loading;
 			// An expired LBP group hold also confirms a stall without a
 			// pending graphics signal. Use at most one full ring on LBP,
 			// rechecking the callback floor and late-wake margin each time.
 			const bool open = stable >= 8 && !restore && (blocked || loading || learned_span) && !wrapping && !ahead;
-			if (missing == active && !sound && (span || open) && (!learned_span || (learn && !wrapping && !ahead)) &&
-				span < (loading || learned_span ? 8u : 4u) &&
+			if (!span) pressure_span = pressure_open;
+			const bool absent = pressure_span ? learn && story && pressured_hole : missing == active && !sound;
+			if (absent && (span || open || pressure_open) &&
+				(!learned_span || (learn && !wrapping && !ahead)) &&
+				span < (loading || learned_span || pressure_span ? 8u : 4u) &&
 				depth >= std::max(40'000 + tick, 26'000 + hazard) + tick)
 			{
 				// A depth sampled just before a callback can exceed the
 				// refill ceiling. Cap the rearm point to the configured
 				// pre-commit target instead of waiting for an overshoot.
 				if (!span) restore = base > tick ? (std::min)(depth, base - tick) : depth;
+				if (pressure_span)
+				{
+					auto& stats = uwp_protected_park::audio_detail;
+					if (!span) stats.pressure_gaps.fetch_add(1, std::memory_order_relaxed);
+					stats.pressure_blocks.fetch_add(1, std::memory_order_relaxed);
+				}
 				if (learned_span)
 				{
 					lease = 0;

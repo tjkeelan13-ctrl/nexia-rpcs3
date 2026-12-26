@@ -923,6 +923,118 @@ namespace uwp_pacing
 		return label && size && us{address} < us{label} + 4 && us{label} < us{address} + size;
 	}
 
+	// Some LBP3 transitions keep flipping and mixing silent blocks for
+	// minutes. Neither the stalled-RSX nor the starved-mixer path applies.
+	// In a few short windows let a changed PPU store notify a registered
+	// SPU immediately. The ordinary VM and guest checks remain mandatory.
+	struct transition_handoff
+	{
+		std::atomic<bool> enabled{};
+		std::atomic<us> until{};
+		std::atomic<word> budget{}, quiet{}, opened{}, matched{}, resumed{};
+
+		void begin(bool use)
+		{
+			until = 0;
+			budget = 0;
+			quiet = opened = matched = resumed = 0;
+			enabled = use;
+		}
+
+		void open(us now)
+		{
+			budget.store(64, std::memory_order_relaxed);
+			until.store(now + 500'000, std::memory_order_release);
+			opened.fetch_add(1, std::memory_order_relaxed);
+		}
+
+		bool pending() const
+		{
+			return until.load(std::memory_order_relaxed) != 0;
+		}
+
+		word snapshot(bool consume)
+		{
+			const auto read = [consume](auto& n)
+			{
+				return (std::min)(255u, consume ? n.exchange(0, std::memory_order_relaxed) : n.load(std::memory_order_relaxed));
+			};
+			return read(quiet) | (read(opened) << 8) | (read(matched) << 16) | (read(resumed) << 24);
+		}
+	};
+	inline transition_handoff transition33;
+
+	// Frame-thread state, independent of pairing. A boot, pause gap,
+	// static silent opening, movie decoder or new pipeline is not a cue.
+	// Group intervals so the mixer and quiet counters can differ by one
+	// at the sample boundary. No inspection of picture or audio data.
+	struct transition_probe
+	{
+		us start{}, last{};
+		word mixed{}, silent{}, video{}, pipelines{}, frames{}, uploads{}, peak{}, prior{}, stable{};
+		bool heard{}, attempted{}, blocked{};
+
+		template<class Counts>
+		void frame(us now, const Counts& c, transition_handoff& h)
+		{
+			if (!h.enabled.load(std::memory_order_relaxed)) return;
+			if (!last || now < last || now - last > 250'000)
+			{
+				*this = {};
+				h.until = 0;
+			}
+			last = now;
+			const auto& g = c.rsx.graphics;
+			const auto advance = [&]
+			{
+				start = now;
+				mixed = c.mixed;
+				silent = c.quiet;
+				video = c.video_output;
+				pipelines = c.pipelines;
+				frames = uploads = peak = 0;
+				blocked = false;
+			};
+			if (!start) { advance(); return; }
+			++frames;
+			if (g.host_upload_bytes >= (3u << 20) && g.geometry_draws >= 128)
+			{
+				++uploads;
+				peak = (std::max)(peak, g.geometry_draws);
+			}
+			blocked |= g.skipped_draws || c.video_output != video || c.pipelines != pipelines;
+			const word blocks = c.mixed - mixed, quiet = c.quiet - silent;
+			const bool audible = blocks > quiet && blocks - quiet >= 8;
+			const auto deadline = h.until.load(std::memory_order_relaxed);
+			if (deadline && (blocked || audible || now >= deadline)) h.until = 0;
+			if (now - start < 500'000) return;
+			if (audible)
+			{
+				if (attempted) h.resumed.fetch_add(1, std::memory_order_relaxed);
+				attempted = false;
+				heard = true;
+			}
+			if (!blocked && heard && frames >= 8 && uploads * 4 >= frames &&
+				blocks >= 60 && blocks < 160 && quiet >= blocks - 1 && quiet <= blocks + 1)
+			{
+				if (prior && ((std::max)(peak, prior) - (std::min)(peak, prior)) <= prior / 16)
+				{
+					++stable;
+					h.quiet.fetch_add(1, std::memory_order_relaxed);
+					if (stable == 2 || stable == 8 || stable == 32)
+					{
+						h.open(now);
+						attempted = true;
+					}
+				}
+				else stable = 0;
+				prior = peak;
+			}
+			else prior = stable = 0;
+			advance();
+		}
+	};
+
 	// The VM notifier hashes multiple reservations to the same bucket.
 	// Check the full 128-byte line in the SPU waiter registry as well.
 	template<typename Slots>
@@ -934,6 +1046,21 @@ namespace uwp_pacing
 			if ((entry & 127u) && (entry & ~127u) == line) return true;
 		}
 		return false;
+	}
+
+	// Called only for a changed store with real VM waiters. Check the
+	// complete line before spending credit. Never generate an event,
+	// forge a label, inspect guest bytes, or skip the notifier claim.
+	template<class Slots>
+	inline bool transition_prompt(transition_handoff& h, word address, us now, const Slots& slots)
+	{
+		const auto deadline = h.until.load(std::memory_order_acquire);
+		if (now >= deadline || deadline - now > 500'000 || address < 128 || address >= 0xc000'0000) return false;
+		auto credits = h.budget.load(std::memory_order_relaxed);
+		if (!credits || !has_spu_waiter(address & ~127u, slots) || h.until.load(std::memory_order_relaxed) != deadline ||
+			!h.budget.compare_exchange_strong(credits, credits - 1, std::memory_order_relaxed)) return false;
+		h.matched.fetch_add(1, std::memory_order_relaxed);
+		return true;
 	}
 
 	// This is a scheduling hint only. Always recheck the normal guest
@@ -1190,6 +1317,8 @@ namespace uwp_pacing
 	{
 		label_pressure.reset(false, false);
 		writers.reset();
+		transition33.enabled = false;
+		transition33.until = 0;
 		active = false;
 		assist_lbp2 = false;
 		redirect_late_writers = false;
@@ -1220,6 +1349,7 @@ namespace uwp_pacing
 		active = low_latency;
 		assist_lbp2 = adaptive;
 		redirect_late_writers = adaptive || (low_latency && uwp_spu::lbp3_release(id));
+		transition33.begin(low_latency && uwp_spu::lbp3_release(id));
 		prioritize_scene = low_latency;
 		label_pressure.reset(adaptive, low_latency && !adaptive, id == "BCUS98148");
 	}

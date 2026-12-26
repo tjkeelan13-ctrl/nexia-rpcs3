@@ -3792,13 +3792,16 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 		const auto expedite = [&]()
 		{
 			if (new_data == old_data) return false;
-			if (uwp_pacing::signal_pending()) return true;
-			audio_only = uwp_pacing::audio_deadline.load(std::memory_order_relaxed) && uwp_pacing::audio_pending(get_system_time());
-			return audio_only;
+			const auto& slots = spu_thread::g_spu_waiters_by_value;
+			const bool rendering = uwp_pacing::signal_pending();
+			if (!rendering)
+				audio_only = uwp_pacing::audio_deadline.load(std::memory_order_relaxed) && uwp_pacing::audio_pending(get_system_time());
+			if (rendering || audio_only) return uwp_pacing::prompt_spu(addr, true, slots, audio_only);
+			return uwp_pacing::transition33.pending() &&
+				uwp_pacing::transition_prompt(uwp_pacing::transition33, addr, get_system_time(), slots);
 		};
-		if (is_liblv2_or_null && (uwp_pacing::signal_pending() || uwp_pacing::audio_deadline.load(std::memory_order_relaxed)) &&
-			vm::reservation_notifier_count(addr, rtime) && expedite() &&
-			uwp_pacing::prompt_spu(addr, true, spu_thread::g_spu_waiters_by_value, audio_only))
+		if (is_liblv2_or_null && (uwp_pacing::signal_pending() || uwp_pacing::audio_deadline.load(std::memory_order_relaxed) ||
+			uwp_pacing::transition33.pending()) && vm::reservation_notifier_count(addr, rtime) && expedite())
 		{
 			if (auto waiter = vm::reservation_notifier_notify(addr, rtime, true))
 			{
@@ -3828,11 +3831,10 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 				// Which consists of multiple used addresses
 				bool postpone = ppu.res_notify_postpone_streak <= 4;
 #ifdef RPCS3_UWP
-				// During an outstanding LBP label wait, a worker may need this
-				// store before it can finish the frame. Take the normal immediate
+				// A renderer, mixer or quiet transition may be waiting on
+				// the worker for this line. Take the normal immediate
 				// notification path, preserving any earlier deferred wake below.
-				if (postpone && (!notify || (notify & -128) == (addr & -128)) &&
-					expedite() && uwp_pacing::prompt_spu(addr, true, spu_thread::g_spu_waiters_by_value, audio_only))
+				if (postpone && (!notify || (notify & -128) == (addr & -128)) && expedite())
 				{
 					postpone = false;
 					if (audio_only) uwp_pacing::record(uwp_pacing::audio_prompts);

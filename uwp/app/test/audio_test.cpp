@@ -61,6 +61,61 @@ namespace
 int main()
 {
 	{
+		// .32 can spend all earned lead on the last two audible slots.
+		// An independent late writer gets one chance on its current
+		// index. Test the same guard and commit paths as the mixer.
+		using namespace uwp_polling_audio;
+		constexpr us tick = 5333, due = 500'000;
+		auto& detail = uwp_protected_park::audio_detail;
+		detail.recovery33(true);
+		uwp_continuity::counters stats;
+		uwp_continuity::writer_guard w;
+		stream s;
+		for (unsigned i = 8; i; --i)
+		{
+			const us now = due - i * tick;
+			s.commit(1, false, true, i > 1, false, false, false, 0,
+				{now, tick, false, false, false, true, false, i <= 2});
+			w.finish(now, 1, 0, 1, stats);
+		}
+		assert(!s.credit && !s.lease && !s.recent_refills && s.next == due);
+		assert(!s.deadline(1, due, tick, 45'000, 0) && !s.funded_deadline(1, due, tick, 45'000, 0));
+		assert(!s.supply_deadline(1, due, tick, 35'999, 0));
+		assert(!s.supply_deadline(1, due, tick, 65'000, 0));
+		assert(!s.supply_deadline(1, due, tick, 45'000, 1));
+		assert(!s.supply_deadline(2, due, tick, 45'000, 0));
+		assert(!s.supply_deadline(1, due - 1001, tick, 45'000, 0));
+		assert(!s.supply_deadline(1, due + tick, tick, 55'000, 0));
+		assert(s.supply_deadline(1, due, tick, 36'000, 0) == due + 667);
+		assert(s.supply_deadline(1, due, tick, 45'000, 0) == due + tick / 2);
+		assert(s.supply_deadline(1, due + 500, tick, 55'000, 0) == due + tick);
+		const auto guard = [&](uwp_continuity::writer_guard& writer, us t, us depth,
+			word ahead = 0, bool pressure = false, bool signal = false)
+		{
+			return writer.check_single(t, depth, 1, 1, ahead, pressure, signal, stats, false, 0, tick,
+				0, s.supply_deadline(1, t, tick, depth, 0));
+		};
+		assert(!guard(w, due, 45'000, 1));
+		assert(!guard(w, due, 45'000, 0, true));
+		assert(!guard(w, due, 45'000, 0, false, true));
+		auto baseline = w;
+		assert(guard(w, due, 55'000) && w.until == due + tick);
+		assert(guard(w, due + 500, 45'000) && w.until == due + tick / 2);
+		assert(guard(w, due + 1000, 55'000) && w.until == due + tick / 2);
+		assert(!guard(w, due + 1500, 35'000));
+		w.finish(due + 1500, 1, 1, 0, stats);
+		assert(!w.supply_check && w.lanes[0].retry > due);
+		for (unsigned i = 1; i <= 4; ++i) w.finish(due + i * tick, 1, 0, 1, stats);
+		assert(!w.check_single(due + 5 * tick, 42'000, 1, 1, 0, false, false, stats,
+			false, 0, tick, 0, due + 6 * tick));
+		assert(guard(baseline, due, 45'000));
+		baseline.finish(due + 500, 1, 0, 1, stats);
+		assert(detail.recovery33(false)[0] == 0x10002u);
+		assert(detail.recovery33(true)[0] == 0x10002u && !detail.recovery33(false)[0]);
+		s.commit(1, false, false, false, false, false, false, 0, {due, tick, false, false, false, true});
+		assert(!s.supply_watch && !s.supply_deadline(1, due + tick, tick, 45'000, 0));
+	}
+	{
 		using namespace uwp_polling_audio;
 		constexpr us tick = 5333;
 		// A newly returning batch can have a late write at the back

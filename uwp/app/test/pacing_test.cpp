@@ -1008,8 +1008,92 @@ static void check_io_overlap()
 	end_session();
 }
 
+static void check_quiet_transition()
+{
+	using namespace uwp_pacing;
+	struct counters
+	{
+		word mixed{}, quiet{}, video_output{}, pipelines{};
+		struct { struct { word host_upload_bytes{}, geometry_draws{}, skipped_draws{}; } graphics; } rsx;
+	} c;
+	auto& h = transition33;
+	transition_probe probe;
+	us now = 100;
+	const auto half = [&](bool sound, word peak = 778)
+	{
+		// Alternate large uploads with short animation flips. The quiet
+		// Xbox interval ran at about 29.4 fps and produced 187.5 mixes/s.
+		for (unsigned i = 0; i < 15; ++i)
+		{
+			now += 33'334;
+			c.mixed += 6;
+			if (!sound) c.quiet += 6;
+			c.rsx.graphics.geometry_draws = i % 2 ? peak : 33;
+			c.rsx.graphics.host_upload_bytes = i % 2 ? 11'059'200 : 0;
+			probe.frame(now, c, h);
+		}
+	};
+
+	standard = true;
+	begin("BCUS98362", "");
+	assert(!h.enabled);
+	standard = false;
+	begin("BCUS98372", "");
+	assert(!h.enabled);
+	begin("BCUS98362", "");
+	assert(h.enabled);
+	probe.frame(now, c, h);
+	for (unsigned i = 0; i < 6; ++i) half(false);
+	assert(!h.snapshot(false)); // startup
+	half(true);
+	for (unsigned i = 0; i < 6; ++i) { ++c.video_output; half(false); }
+	for (unsigned i = 0; i < 6; ++i) { ++c.pipelines; half(false); }
+	for (unsigned i = 0; i < 6; ++i) half(false, i % 2 ? 800 : 500);
+	c.rsx.graphics.skipped_draws = 1;
+	for (unsigned i = 0; i < 6; ++i) half(false);
+	c.rsx.graphics.skipped_draws = 0;
+	assert(!h.snapshot(false));
+	half(false);
+	half(false);
+	assert(!h.pending());
+	half(false);
+	assert(h.pending() && h.snapshot(false) == 0x102);
+	std::atomic<us> slots[6]{};
+	slots[5] = (us{0xabcd} << 32) | 0x120081;
+	assert(!transition_prompt(h, 0x210080, now, slots)); // same VM bucket
+	assert(!transition_prompt(h, 0x120080, now - 1, slots));
+	assert(!transition_prompt(h, 0x120080, now + 500'000, slots));
+	assert(!transition_prompt(h, 0, now, slots));
+	assert(!transition_prompt(h, 0x120100, now, slots));
+	for (unsigned i = 0; i < 64; ++i)
+		assert(transition_prompt(h, 0x1200fc, now, slots));
+	assert(!transition_prompt(h, 0x1200fc, now, slots));
+	assert(h.snapshot(true) == 0x400102 && !h.snapshot(false));
+	for (unsigned i = 0; i < 320; ++i) half(false);
+	assert(!h.pending() && h.snapshot(false) == 0x2ff);
+	half(true);
+	assert(h.snapshot(true) == 0x10002ff);
+	half(false); half(false); half(false);
+	assert(h.pending());
+	now += 300'000;
+	probe.frame(now, c, h);
+	half(false);
+	assert(!h.pending());
+	for (unsigned i = 0; i < 6; ++i) half(false);
+	assert(h.snapshot(true) == 0x102);
+	half(true);
+	half(false); half(false); half(false);
+	assert(h.pending());
+	end_session();
+	assert(!h.enabled && !h.pending());
+	begin("BCUS98119", "");
+	assert(!h.snapshot(false) && !h.enabled);
+	end_session();
+}
+
 int main()
 {
+	check_quiet_transition();
 	check_foreground_reads();
 	check_io_overlap();
 	assert(!uwp_pacing::foreground_reads);
