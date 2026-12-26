@@ -16,6 +16,21 @@
 #include "vkutils/scratch.h"
 
 #include "Emu/RSX/rsx_methods.h"
+#ifdef RPCS3_UWP
+#include "Emu/RSX/uwp_rsx_wake.h"
+#include "Emu/CPU/CPUThread.h"
+#include "uwp/app/uwp_pacing.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_shell_recovery.h"
+#include "uwp/app/uwp_quit_progress.h"
+#include "uwp/app/uwp_gpu_submit.h"
+#include "uwp/app/uwp_ready_draw.h"
+#include "uwp/app/uwp_rsx_inputs.h"
+#include "uwp/app/uwp_scanout.h"
+#include <chrono>
+#include <mutex>
+#include <thread>
+#endif
 #include "Emu/RSX/Core/RSXRendererFactory.h"
 #include "Emu/RSX/Host/MM.h"
 #include "Emu/RSX/Host/RSXDMAWriter.h"
@@ -28,12 +43,41 @@
 #include "Emu/cache_utils.hpp"
 #include <vulkan/vulkan_core.h>
 
+#ifdef RPCS3_UWP
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "uwp/app/uwp_storage.h"
+#include "Crypto/sha256.h"
+#include "../rsx_cache.h"
+
+bool uwp_shader::replace_cache_file(const std::string& path, const void* data, std::size_t size)
+{
+	// Optional cache writes must tolerate a full or unplugged drive. Use
+	// the nonfatal Windows path, and replace only after a complete write.
+	if (fs::is_symlink(path)) return false;
+	const auto temp = fs::generate_neighboring_path(path, 0);
+	fs::file file{temp, fs::write_new};
+	if (!file) return false;
+	const bool complete = uwp_storage::write_all(file, data, size);
+	file.close();
+	if (complete && fs::rename(temp, path, true)) return true;
+	fs::remove_file(temp);
+	return false;
+}
+#endif
+
 namespace vk
 {
 	VkCompareOp get_compare_func(rsx::comparison_function op, bool reverse_direction = false);
 
 	void on_device_lost()
 	{
+#ifdef RPCS3_UWP
+		// A failed queue must not be mistaken for a presentation-only fault.
+		if (uwp_impact::tracked(uwp_diagnostics::game_code.load()))
+			uwp_shell_recovery::backend.lost();
+#endif
 		// Raise backend intr to replace the renderer
 		if (const auto rsxthr = rsx::get_current_renderer())
 		{
@@ -243,7 +287,16 @@ namespace vk
 		if (ctx->draw_state.input_assembly.restart_index_enabled &&
 			!current_draw.is_disjoint_primitive &&
 			current_draw.command == rsx::draw_command::indexed &&
+#ifdef RPCS3_UWP
+			// The indexed uploader joins guest triangle strips with
+			// degenerate triangles. Avoid a Dozen strip-cut PSO variant.
+			current_draw.primitive != rsx::primitive_type::triangle_strip &&
+			// A closed loop is emitted as a line strip with restart
+			// separators. Expanded triangle lists contain no separators.
+			(!emulated_primitive || current_draw.primitive == rsx::primitive_type::line_loop) &&
+#else
 			!emulated_primitive &&
+#endif
 			!vk::emulate_primitive_restart(current_draw.primitive))
 		{
 			state.restart_index_enabled = VK_TRUE;
@@ -505,9 +558,7 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 		return;
 	}
 
-	bool gpu_found = false;
-	std::string adapter_name = g_cfg.video.vk.adapter;
-
+	const std::string adapter_name = g_cfg.video.vk.adapter;
 	display_handle_t display = m_frame->handle();
 
 #ifdef HAVE_X11
@@ -520,20 +571,19 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	}, display);
 #endif
 
-	for (auto &gpu : gpus)
+	auto selected_gpu = adapter_name.empty()
+		? gpus.end()
+		: std::ranges::find(gpus, adapter_name, FN(x.get_name()));
+
+	if (selected_gpu == gpus.end())
 	{
-		if (gpu.get_name() == adapter_name)
-		{
-			m_swapchain.reset(m_instance.create_swapchain(display, gpu));
-			gpu_found = true;
-			break;
-		}
+		selected_gpu = gpus.begin();
+		g_cfg.video.vk.adapter.set(selected_gpu->get_name());
+		rsx_log.warning("Configured GPU '%s' not found. Falling back to '%s'", adapter_name, selected_gpu->get_name());
 	}
 
-	if (!gpu_found || adapter_name.empty())
-	{
-		m_swapchain.reset(m_instance.create_swapchain(display, gpus[0]));
-	}
+	ensure(selected_gpu != gpus.end());
+	m_swapchain.reset(m_instance.create_swapchain(display, *selected_gpu));
 
 	if (!m_swapchain)
 	{
@@ -685,6 +735,36 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	);
 
 	m_shaders_cache = std::make_unique<vk::shader_cache>(*m_prog_buffer, "vulkan", "v1.95");
+#ifdef RPCS3_UWP
+	// This optional per-executable sidecar never supplies programs, only
+	// reuse order. Avoid opening anything during a draw or loading screen.
+	if (shadermode == shader_mode::async_recompiler && !g_cfg.video.shader_compiler_threads_count &&
+		!g_cfg.video.disable_on_disk_shader_cache && !g_uwp_pipeline_cache_path.empty() &&
+		!uwp_work::custom_pipeline_limit)
+	{
+		auto& plan = m_prog_buffer->predictions();
+		// Avoid removable storage on the renderer shutdown path.
+		m_uwp_order_path = uwp_shader::driver_cache::path(fs::get_config_dir(), g_uwp_pipeline_cache_path,
+			[](std::string_view source, auto& key)
+			{
+				return mbedtls_sha256_ret(reinterpret_cast<const u8*>(source.data()), source.size(), key.data(), 0) == 0;
+			});
+		plan.enabled = !m_uwp_order_path.empty() && !fs::is_symlink(fs::get_parent_dir(m_uwp_order_path));
+		if (plan.enabled) m_uwp_order_path += ".order";
+		const auto& path = m_uwp_order_path;
+		if (fs::stat_t stat{}; plan.enabled && fs::get_stat(path, stat) && !stat.is_directory && !stat.is_symlink &&
+			stat.size && stat.size <= plan.max_bytes && stat.size % sizeof(u64) == 0)
+		{
+			fs::file file{path};
+			std::vector<uwp_shader::scene_plan::id> words(stat.size / sizeof(u64));
+			if (file && file.read(words.data(), stat.size) == stat.size)
+				plan.restore(words);
+		}
+	}
+	m_uwp_graphics.pipelines.keep_lbp1 = m_prog_buffer->predictions().enabled && Emu.GetTitleID() == "BCUS98148";
+	m_uwp_graphics.pipelines.keep_lbp2 = m_prog_buffer->predictions().enabled && Emu.GetTitleID() == "BCUS98372";
+	m_uwp_graphics.pipelines.keep_lbp3 = m_prog_buffer->predictions().enabled && uwp_rsx::is_lbp3(Emu.GetTitleID());
+#endif
 
 	for (u32 i = 0; i < m_swapchain->get_swap_image_count(); ++i)
 	{
@@ -732,6 +812,14 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 		m_config.supports_hw_a2c_1spp = true;
 		m_config.supports_hw_a2one = m_device->get_alpha_to_one_support();
 	}
+
+#ifdef RPCS3_UWP
+	m_uwp_blits.begin(Emu.GetTitleID(), uwp_pacing::active.load(std::memory_order_relaxed));
+	rsx_log.notice("UWP transparency diagnostics: MSAA mode=%u alpha-to-one=%u hardware MSAA resolve=%u color writeback=%u resolution scale=%u",
+		static_cast<u32>(g_cfg.video.antialiasing_level.get()), static_cast<u32>(m_device->get_alpha_to_one_support()),
+		static_cast<u32>(!!g_cfg.video.force_hw_MSAA_resolve), static_cast<u32>(!!g_cfg.video.write_color_buffers),
+		static_cast<u32>(g_cfg.video.resolution_scale_percent.get()));
+#endif
 
 	// Framebufferless rendering. Zero-attachment subpasses can only rasterize at the sample counts reported for them.
 	const VkSampleCountFlags required_sample_counts = (g_cfg.video.antialiasing_level == msaa_level::_auto)
@@ -891,8 +979,14 @@ VKGSRender::~VKGSRender()
 	}
 
 	//Wait for device to finish up with resources
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::device_idle);
+#endif
 	vkDeviceWaitIdle(*m_device);
 
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::scheduler);
+#endif
 	// Globals. TODO: Refactor lifetime management
 	if (auto async_scheduler = g_fxo->try_get<vk::AsyncTaskScheduler>())
 	{
@@ -914,10 +1008,44 @@ VKGSRender::~VKGSRender()
 
 	// Shaders
 	vk::destroy_pipe_compiler();        // Ensure no pending shaders being compiled
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::scene_order);
+	if (auto& plan = m_prog_buffer->predictions(); plan.enabled)
+	{
+		const auto data = plan.save();
+		if (!data.empty())
+		{
+			const auto dir = fs::get_parent_dir(m_uwp_order_path);
+			const auto bytes = data.size() * sizeof(data[0]);
+			fs::device_stat info{};
+			if (fs::create_path(dir) && !fs::is_symlink(dir) && fs::statfs(dir, info) &&
+				uwp_shader::driver_cache::fits(bytes, fs::get_dir_size(dir, 4096), info.avail_free))
+				uwp_shader::replace_cache_file(m_uwp_order_path, data.data(), bytes);
+		}
+		rsx_log.notice("UWP: scene order %u previous, %u observed, %u predicted requests, %u ready before use, %u repeat misses",
+			plan.previous(), plan.recorded(), plan.scheduled, plan.ready_hits, plan.reclaims);
+		rsx_log.notice("UWP: scene hints %u inferred, %u unused preloads retired, %u repeat preload misses, %u new states, %u pipelines needing new shader stages",
+			plan.inferred(), plan.unseen_retired, plan.from_preload, plan.new_states, plan.new_stages);
+	}
+	// No new pipeline jobs. Keep the writer and all its data alive until
+	// the join after the GPU cleanup below.
+	uwp_quit_progress::mark(uwp_quit_progress::shader_pack);
+	if (m_shaders_cache) m_shaders_cache->begin_drain();
+	uwp_quit_progress::mark(uwp_quit_progress::compiler_finalize);
+#endif
 	spirv::finalize_compiler_context(); // Shut down the glslang compiler
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::shaders);
+#endif
 	m_prog_buffer->clear();             // Delete shader objects
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::interpreter);
+#endif
 	m_shader_interpreter.destroy();
 
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::heaps);
+#endif
 	m_persistent_attribute_storage.reset();
 	m_volatile_attribute_storage.reset();
 
@@ -938,6 +1066,9 @@ VKGSRender::~VKGSRender()
 		m_current_frame->grab_resources(m_aux_frame_context);
 	}
 
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::frame_objects);
+#endif
 	// CPU frame contexts
 	for (auto &ctx : m_frame_context_storage)
 	{
@@ -950,25 +1081,63 @@ VKGSRender::~VKGSRender()
 	m_stencil_mirror_sampler.reset();
 
 	// Queries
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::query_objects);
+#endif
 	m_occlusion_query_manager.reset();
 	m_cond_render_buffer.reset();
 
 	// Command buffer
+#ifdef RPCS3_UWP
+	// Both pools are idle and private to their chains. Free the allocated
+	// buffers in each pool together, then release the per-buffer fences.
+	uwp_quit_progress::record_primary_usage(m_primary_cb_list.primary_usage());
+	uwp_quit_progress::release_idle_chain(m_command_buffer_pool, m_primary_cb_list,
+		uwp_quit_progress::primary_pool, uwp_quit_progress::primary_fences);
+	uwp_quit_progress::release_idle_chain(m_secondary_command_buffer_pool, m_secondary_cb_list,
+		uwp_quit_progress::secondary_pool, uwp_quit_progress::secondary_fences);
+	uwp_quit_progress::mark(uwp_quit_progress::shader_writer);
+	m_shaders_cache.reset();
+#else
 	m_primary_cb_list.destroy();
 	m_secondary_cb_list.destroy();
 
 	m_command_buffer_pool.destroy();
 	m_secondary_command_buffer_pool.destroy();
+#endif
 
 	// Descriptors
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::descriptors);
+#endif
 	vk::descriptors::flush();
 
+#ifdef RPCS3_UWP
+	// The UWP swapchain is three image/readback pairs owned by this renderer.
+	// Join the copier and free them with the allocator and accounting still live.
+	// Keep the device for global teardown, then destroy it in the full pass.
+	uwp_quit_progress::mark(uwp_quit_progress::readback);
+	m_swapchain->destroy(false);
+	m_prog_buffer.reset();
+	g_uwp_pipeline_cache_path.clear();
+#endif
+
 	// Global resources
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::globals);
+#endif
 	vk::destroy_global_resources();
 
 	// Device handles/contexts
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::device);
+#endif
 	m_swapchain->destroy();
 	m_instance.destroy();
+#ifdef RPCS3_UWP
+	uwp_quit_progress::mark(uwp_quit_progress::complete);
+	rsx_log.notice("UWP: renderer shutdown complete (frame copier, swapchain, shader caches and Vulkan device released)");
+#endif
 
 #if defined(HAVE_X11) && defined(HAVE_VULKAN)
 	if (m_display_handle)
@@ -994,9 +1163,34 @@ std::string VKGSRender::configured_logical_id() const
 
 	// An empty adapter selects the default GPU, which is the one in use
 	const std::string adapter = g_cfg.video.vk.adapter.to_string();
-	return adapter.empty()
-		? logical_id()
-		: "Vulkan | " + adapter;
+	if (adapter.empty())
+	{
+		// Default config. Return running config.
+		return logical_id();
+	}
+
+	const std::string configured_id = "Vulkan | " + adapter;
+	if (!m_device) [[ unlikely ]]
+	{
+		return configured_id;
+	}
+
+	const auto current_gpu = m_device->gpu().get_name();
+	if (adapter == current_gpu) [[ likely ]]
+	{
+		return configured_id;
+	}
+
+	// Adapter name does not match what we are currently running. Check if the selected GPU name is actually legit
+	if (!m_instance.is_gpu(adapter))
+	{
+		// Invalid config. Return running config
+		g_cfg.video.vk.adapter.set(current_gpu);
+		return logical_id();
+	}
+
+	// Real configuration change happened.
+	return configured_id;
 }
 
 bool VKGSRender::on_access_violation(rsx::context* ctx, u32 address, bool is_writing)
@@ -1024,6 +1218,16 @@ bool VKGSRender::on_access_violation(rsx::context* ctx, u32 address, bool is_wri
 		return false;
 	}
 
+#ifdef RPCS3_UWP
+	// Count handled reads even if a predicted download is already staged.
+	if (!is_writing && uwp_rsx::inputs.enabled.load(std::memory_order_relaxed))
+	{
+		const auto* reader = cpu_thread::get_current();
+		uwp_rsx::inputs.read_fault(address, reader && reader->get_class() == thread_class::spu,
+			reader && reader->get_class() == thread_class::ppu);
+	}
+#endif
+
 	if (result.num_flushable > 0)
 	{
 		if (g_fxo->get<rsx::dma_manager>().is_current_thread())
@@ -1038,6 +1242,9 @@ bool VKGSRender::on_access_violation(rsx::context* ctx, u32 address, bool is_wri
 			g_fxo->get<rsx::dma_manager>().set_mem_fault_flag();
 			m_queue_status |= flush_queue_state::deadlock;
 			RSX(m_ctx)->raise_backend_interrupt();
+#ifdef RPCS3_UWP
+			uwp_pacing::notify_renderer_work();
+#endif
 
 			// Wait for deadlock to clear
 			while (m_queue_status & flush_queue_state::deadlock)
@@ -1076,6 +1283,11 @@ bool VKGSRender::on_access_violation(rsx::context* ctx, u32 address, bool is_wri
 
 		if (has_queue_ref)
 		{
+#ifdef RPCS3_UWP
+			// Publish only after releasing m_flush_queue_mutex. The RSX
+			// consumer needs to be able to take it on the first wake.
+			uwp_pacing::notify_renderer_work();
+#endif
 			// Wait for the RSX thread to process request if it hasn't already
 			m_flush_requests.producer_wait();
 
@@ -1135,6 +1347,23 @@ void VKGSRender::on_semaphore_acquire_wait()
 	{
 		RSX(m_ctx)->do_local_task(rsx::FIFO::state::lock_wait);
 	}
+#ifdef RPCS3_UWP
+	else if (uwp_pacing::active.load(std::memory_order_relaxed) &&
+		uwp_pacing::clock.waiting && uwp_pacing::clock.servicing && !uwp_pacing::clock.flip &&
+		(m_uwp_graphics.pending || m_uwp_graphics.upload_ready(true)) && !m_ctx->in_begin_end && !m_occlusion_query_active &&
+		!vk::is_uninterruptible() && !(m_queue_status & flush_queue_state::flushing) &&
+		!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
+			vk::command_buffer::cb_has_conditional_render)))
+	{
+		// Submit only previously recorded commands. The normal command
+		// queue preserves DMA order and the guest label is still required.
+		const auto age = get_system_time() - uwp_pacing::clock.start;
+		if (m_uwp_graphics.at_label_wait(age))
+			flush_command_queue();
+		else if (age >= 1'000 && !m_uwp_graphics.pending)
+			uwp_try_submit_uploads();
+	}
+#endif
 }
 
 bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
@@ -1263,15 +1492,16 @@ void VKGSRender::uwp_trim_texture_cache()
 		return;
 	}
 
-	static u64 s_next_check = 0;
 	const u64 now = get_system_time();
-	if (now < s_next_check)
+	if (now < m_uwp_next_trim_check)
 	{
 		return;
 	}
 
 	const auto mem_info = m_device->get_memory_mapping();
 	const u64 used = vk::vmm_get_application_memory_usage(mem_info.device_local);
+	m_uwp_graphics.current.used_mib = static_cast<u32>(used >> 20);
+	m_uwp_graphics.current.budget_mib = static_cast<u32>(mem_info.device_local_total_bytes >> 20);
 	if (!mem_info.device_local_total_bytes || used < (mem_info.device_local_total_bytes / 100) * 85)
 	{
 		return;
@@ -1280,10 +1510,11 @@ void VKGSRender::uwp_trim_texture_cache()
 	if (!resources->texture_cache.is_overallocated())
 	{
 		// Something else fills the memory; look again in a second
-		s_next_check = now + 1'000'000;
+		m_uwp_next_trim_check = now + 1'000'000;
 		return;
 	}
 
+	const u64 trim_start = get_system_time();
 	// Hard sync first, as on_vram_exhausted does, so nothing in flight still uses the textures
 	flush_command_queue(true, true);
 	g_fxo->get<vk::driver_manager_thread>().drain();
@@ -1317,11 +1548,13 @@ void VKGSRender::uwp_trim_texture_cache()
 		m_samplers_dirty.store(true);
 	}
 
+	m_uwp_graphics.current.trimmed = true;
+	m_uwp_graphics.current.trim_us = get_system_time() - trim_start;
 	rsx_log.warning("UWP: video memory at %lluM of %lluM, trimmed the texture cache on the frame boundary (%s)",
 		used >> 20, mem_info.device_local_total_bytes >> 20, relieved ? "textures evicted" : "nothing to evict");
 
 	// Evicting costs a hard sync and re-uploads. Don't repeat it every frame if it doesn't help.
-	s_next_check = now + (relieved ? 1'000'000 : 10'000'000);
+	m_uwp_next_trim_check = now + (relieved ? 1'000'000 : 10'000'000);
 }
 #endif
 
@@ -1383,6 +1616,10 @@ void VKGSRender::set_viewport()
 	m_viewport.y = 0;
 	m_viewport.width = clip_width;
 	m_viewport.height = clip_height;
+#ifdef RPCS3_UWP
+	if (res()->texture_cache.uwp_reflections.pair.wide)
+		m_viewport.width *= 2;
+#endif
 
 	if (m_device->get_unrestricted_depth_range_support())
 	{
@@ -1415,6 +1652,14 @@ void VKGSRender::set_scissor()
 	m_scissor.extent.width = scissor.width();
 	m_scissor.offset.x = scissor.x1;
 	m_scissor.offset.y = scissor.y1;
+#ifdef RPCS3_UWP
+	if (res()->texture_cache.uwp_reflections.pair.wide)
+	{
+		// Both draws and attachment clears consume this rectangle.
+		m_scissor.offset.x *= 2;
+		m_scissor.extent.width *= 2;
+	}
+#endif
 
 	m_current_command_buffer->flags |= vk::command_buffer::cb_reload_dynamic_state;
 }
@@ -1495,12 +1740,33 @@ std::unique_ptr<rsx::context_resources> VKGSRender::create_context_resources(rsx
 
 	if (g_cfg.video.disable_vertex_cache)
 		resources->vertex_cache = std::make_unique<vk::null_vertex_cache>();
+#ifdef RPCS3_UWP
+	else if (uwp_rsx::hud_streams::supports(Emu.GetTitleID()))
+	{
+		using cache = uwp_rsx::hud_vertex_cache<vk::weak_vertex_cache, rsx::vertex_cache::uploaded_range>;
+		resources->vertex_cache = std::make_unique<cache>(resources->texture_cache.uwp_reflections.hud);
+	}
+#endif
 	else
 		resources->vertex_cache = std::make_unique<vk::weak_vertex_cache>();
 
 	resources->surface_cache.set_context(ctx);
 	resources->texture_cache.set_context(ctx);
 	resources->texture_cache.initialize(*m_device, m_device->get_graphics_queue(), m_texture_upload_buffer_ring_info);
+#ifdef RPCS3_UWP
+	resources->texture_cache.uwp_reflections.begin(Emu.GetTitleID(),
+		g_cfg.video.antialiasing_level == msaa_level::none, g_cfg.video.resolution_scale_percent.get());
+	if (auto& r = resources->texture_cache.uwp_reflections; r.enabled)
+	{
+		r.pair.requested = uwp_rsx::lbp1_glass &&
+			!g_cfg.video.write_color_buffers && !g_cfg.video.read_color_buffers &&
+			!g_cfg.video.write_depth_buffer && !g_cfg.video.read_depth_buffer &&
+			g_cfg.video.shadermode != shader_mode::interpreter_only &&
+			g_cfg.video.shadermode != shader_mode::async_with_interpreter;
+		rsx_log.notice("UWP glass: single-sample color snapshots and cube direction correction enabled, paired lighting=%u (requested=%u)",
+			static_cast<u32>(r.pair.requested), static_cast<u32>(uwp_rsx::lbp1_glass));
+	}
+#endif
 
 	return resources;
 }
@@ -1514,6 +1780,23 @@ rsx::device_status VKGSRender::check_device_status() const
 
 void VKGSRender::on_bind_context(rsx::context* ctx)
 {
+#ifdef RPCS3_UWP
+	m_uwp_arrays.invalidate();
+	m_uwp_arrays.lbp3 = ctx && uwp_rsx::is_lbp3(Emu.GetTitleID());
+	m_uwp_graphics.infamous = ctx && uwp_spu::is_infamous(Emu.GetTitleID());
+	m_uwp_graphics.mk9 = ctx && uwp_spu::mk9_edition(Emu.GetTitleID());
+	m_uwp_arrays.enabled = m_uwp_arrays.lbp3 || m_uwp_graphics.infamous || m_uwp_graphics.mk9;
+	m_uwp_sampler_checks = {};
+	m_uwp_geometry = {};
+	m_uwp_graphics.previous_stream = false;
+	m_uwp_graphics.short_stream = false;
+	m_uwp_graphics.costly_frames = 0;
+	m_uwp_graphics.dense_pressure = 0;
+	m_uwp_graphics.arena_pressure = 0;
+	m_uwp_graphics.geometry_pressure = 0;
+	m_uwp_graphics.dense_frames = 0;
+	m_uwp_graphics.submitted();
+#endif
 	m_vertex_layout.set_context(ctx);
 	m_shader_interpreter.set_context(ctx);
 
@@ -1537,6 +1820,37 @@ void VKGSRender::on_release_context_resources(rsx::context* ctx)
 	vkDeviceWaitIdle(*m_device);
 
 	const auto resources = res(ctx);
+#ifdef RPCS3_UWP
+	if (const auto& hud = resources->texture_cache.uwp_reflections.hud; hud.draws)
+		rsx_log.notice("UWP HUD: candidate draws=%u skipped for pipeline=%u vertex refreshes=%u bytes=%llu",
+			hud.draws, hud.skipped, hud.refreshed, static_cast<u64>(hud.refreshed_bytes));
+	if (const auto& r = resources->texture_cache.uwp_reflections; r.enabled)
+	{
+		rsx_log.notice("UWP glass: feedback=%u expanded=%u cubes=%u unnormalized=%u direct=%u stale=%u alpha changes=%u",
+				r.feedback, r.expanded, r.cubes, r.unnormalized, r.direct, r.stale, r.color_aliases);
+		const auto& p = r.pair;
+		rsx_log.notice("UWP glass: paired lighting=%u 720p 2x targets=%u mask draws none=%u even=%u odd=%u both=%u alpha coverage=%u",
+			static_cast<u32>(p.requested), p.targets, p.masks[0], p.masks[1], p.masks[2], p.masks[3], p.alpha_coverage);
+	}
+	if (const auto& jobs = resources->texture_cache.uwp_reflections.pipelines; jobs.requests || jobs.skipped_other)
+	{
+		rsx_log.notice("UWP pipelines: async requests=%u spare jobs=%u peak outstanding before dispatch=%u skipped draws none=%u even=%u odd=%u both=%u other=%u",
+			jobs.requests, jobs.spare_jobs, jobs.peak_outstanding,
+			jobs.skipped[0], jobs.skipped[1], jobs.skipped[2], jobs.skipped[3], jobs.skipped_other);
+	}
+	if (m_uwp_blits.enabled)
+		rsx_log.notice("UWP blit: %u large upload splits this session", m_uwp_blits.splits);
+	if (m_uwp_graphics.large_uploads || m_uwp_graphics.upload_splits)
+		rsx_log.notice("UWP texture: %u large deswizzles, %u early submissions",
+			m_uwp_graphics.large_uploads, m_uwp_graphics.upload_splits);
+	if (m_uwp_graphics.combined_splits)
+		rsx_log.notice("UWP texture: %u early submissions from grouped small uploads", m_uwp_graphics.combined_splits);
+	if (m_uwp_graphics.mixed_splits)
+		rsx_log.notice("UWP texture: %u early submissions from mixed draw and upload batches", m_uwp_graphics.mixed_splits);
+	if (m_uwp_graphics.upload_splits)
+		rsx_log.notice("UWP texture: %u submissions included plain uploads, %u included swaps, %u without pending draws",
+			m_uwp_graphics.plain_splits, m_uwp_graphics.swap_splits, m_uwp_graphics.before_draw_splits);
+#endif
 	resources->texture_cache.destroy(); // NOTE: Always destroy this first because surface cache owns some of the resources.
 	resources->surface_cache.destroy();
 
@@ -1756,12 +2070,18 @@ void VKGSRender::flush_command_queue(bool hard_sync, bool do_not_switch)
 {
 #ifdef RPCS3_UWP
 	rsx::uwp_rsx_scope uwp_scope(rsx::uwp_phase_submit);
+	if (hard_sync)
+		uwp_diagnostics::render(uwp_diagnostics::render_phase::sync, m_uwp_graphics.current.geometry_draws,
+			m_uwp_graphics.current.host_upload_bytes);
 #endif
 	close_and_submit_command_buffer();
 
 	if (hard_sync)
 	{
 		// wait for the latest instruction to execute
+#ifdef RPCS3_UWP
+		uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::render, 15, __LINE__ + 2);
+#endif
 		m_current_command_buffer->reset();
 
 		// Clear all command buffer statuses
@@ -1780,7 +2100,11 @@ void VKGSRender::flush_command_queue(bool hard_sync, bool do_not_switch)
 	{
 		// Grab next cb in line and make it usable
 		// NOTE: Even in the case of a hard sync, this is required to free any waiters on the CB (ZCULL)
+#ifdef RPCS3_UWP
+		m_current_command_buffer = m_primary_cb_list.next_primary();
+#else
 		m_current_command_buffer = m_primary_cb_list.next();
+#endif
 		m_current_command_buffer->reset();
 #ifdef RPCS3_UWP
 		m_primary_cb_list.trim();
@@ -1862,6 +2186,49 @@ bool VKGSRender::release_GCM_label(u32 type, u32 address, u32 args)
 
 	return true;
 }
+
+#ifdef RPCS3_UWP
+void VKGSRender::uwp_note_upload(const vk::command_buffer& cmd, u32 bytes, uwp_graphics::scheduler::upload_type type)
+{
+	// Only the RSX owner of the current primary command list can set a
+	// hint. Async and auxiliary transfers must retain their own ordering.
+	if (const auto renderer = rsx::get_current_renderer();
+		renderer && renderer->is_current_thread() && m_current_command_buffer == &cmd)
+	{
+		uwp_diagnostics::at(uwp_diagnostics::lane::draw, uwp_diagnostics::unit::render, 16, __LINE__ + 1);
+		m_uwp_graphics.uploaded(cmd.uwp_recording_id, bytes, type);
+		if (bytes >= (512u << 10))
+			uwp_diagnostics::render(uwp_diagnostics::render_phase::upload,
+				m_uwp_graphics.current.geometry_draws, m_uwp_graphics.current.host_upload_bytes);
+	}
+}
+
+// Only submit after transfer methods have returned and released their
+// locks. A DMA readback or a requested flush keeps its own ordering.
+bool VKGSRender::uwp_try_submit_uploads(upload_point point)
+{
+	if (!m_uwp_graphics.upload_ready(true)) return false;
+	auto* cmd = m_current_command_buffer;
+	if (!cmd || !cmd->is_recording() || m_occlusion_query_active) return false;
+	const bool pass_open = vk::is_renderpass_open(*cmd);
+	if (pass_open || vk::is_uninterruptible() || m_flush_requests.pending() || (m_queue_status & flush_queue_state::flushing) ||
+		(m_queue_status & flush_queue_state::deadlock) ||
+		(cmd->flags & (vk::command_buffer::cb_has_open_query | vk::command_buffer::cb_has_conditional_render |
+			vk::command_buffer::cb_has_dma_transfer)))
+		return false;
+	if (point != upload_point::blit_or_wait &&
+		(!m_current_frame || m_current_frame->swap_command_buffer || m_ctx->cond_render.hw_cond_active ||
+			(cmd->flags & vk::command_buffer::cb_load_occluson_task) ||
+			(m_ctx->program.fragment_program.ctrl & (RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING | RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)) ||
+			!uwp_pacing::active.load(std::memory_order_relaxed) || RSX(m_ctx)->capture_current_frame ||
+			RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested)))
+		return false;
+	if (!m_uwp_graphics.at_closed_upload(cmd->uwp_recording_id, point, m_ctx->in_begin_end, pass_open))
+		return false;
+	flush_command_queue();
+	return true;
+}
+#endif
 
 void VKGSRender::on_guest_texture_read(const vk::command_buffer& cmd)
 {
@@ -1991,6 +2358,41 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 				resources->texture_cache.do_update();
 			}
 			m_ctx->graphics_state.clear(rsx::pipeline_state::framebuffer_reads_dirty);
+#ifdef RPCS3_UWP
+			// post_draw_hook raised this interrupt after the entire guest
+			// clause, including subdraws and conditional rendering, ended.
+			using action = uwp_graphics::scheduler::clause_action;
+			const auto next = state == rsx::FIFO::state::running && m_current_command_buffer && m_current_command_buffer->is_recording()
+				? m_uwp_graphics.after_clause(m_uwp_geometry, m_current_command_buffer->uwp_recording_id,
+					[&] { return vk::is_renderpass_open(*m_current_command_buffer); })
+				: action::none;
+			if (next == action::upload)
+			{
+				uwp_try_submit_uploads(upload_point::after_clause);
+			}
+			else if ((next == action::dense || next == action::lead || next == action::pressure || next == action::paced) && m_current_frame &&
+				uwp_pacing::active.load(std::memory_order_relaxed) && !m_flush_requests.pending() &&
+				!m_current_frame->swap_command_buffer && !m_occlusion_query_active && !m_ctx->cond_render.hw_cond_active &&
+				!(m_ctx->program.fragment_program.ctrl & (RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING | RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)) &&
+				!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
+					vk::command_buffer::cb_has_conditional_render | vk::command_buffer::cb_has_dma_transfer |
+					vk::command_buffer::cb_load_occluson_task)) &&
+				!vk::is_uninterruptible() && !RSX(m_ctx)->capture_current_frame &&
+				!RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested))
+			{
+				if (next == action::lead) m_uwp_graphics.current.stream_leads = 1;
+				if (next == action::pressure) m_uwp_graphics.current.stream_dense = 1;
+				if (next == action::paced) m_uwp_graphics.current.dense17 = 1;
+				if (m_uwp_graphics.current.dense_splits == 1 && (next == action::paced || next == action::pressure) &&
+					m_uwp_graphics.space_geometry(m_uwp_geometry.units) && !m_uwp_graphics.upload_ready(true))
+					m_uwp_graphics.current.spaced_geometry = true;
+				if (m_uwp_geometry.front_loaded(m_uwp_graphics.current, m_uwp_graphics.dense_frames, m_uwp_graphics.remaining))
+					++m_uwp_graphics.current.early_dense;
+				if (m_uwp_graphics.upload_ready()) ++m_uwp_graphics.current.mixed_dense;
+				++m_uwp_graphics.current.dense_splits;
+				flush_command_queue();
+			}
+#endif
 		}
 	}
 
@@ -2000,6 +2402,30 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 bool VKGSRender::load_program()
 {
 	const auto shadermode = g_cfg.video.shadermode.get();
+#ifdef RPCS3_UWP
+	// Use the guest mask: the host multisample state is disabled. Shader
+	// variants use ctrl, part of both the resident and disk pipeline keys.
+	auto& glass = res()->texture_cache.uwp_reflections;
+	auto& pair = glass.pair;
+	auto& fp = m_ctx->program.fragment_program;
+	const u32 pair_ctrl = pair.candidate
+		? pair.draw(REGS(m_ctx)->msaa_sample_mask(), REGS(m_ctx)->msaa_alpha_to_coverage_enabled()) : 0;
+	const auto classify_hud = [&]
+	{
+		const auto& state = m_ctx->draw_state;
+		glass.hud.draw(m_draw_buffers.size() == 1, m_ctx->program.fp_metadata.referenced_textures_mask,
+			(state.blend.enable_mask & 1u) != 0, state.depth_stencil.depth_test_enabled && state.depth_stencil.depth_write_enabled,
+			!pair.wide || uwp_rsx::sample_pair::lanes(pair_ctrl) == 3);
+	};
+	// LBP1 vertex refresh needs the current state even on a fast return.
+	if (glass.hud.enabled) classify_hud();
+	if ((fp.ctrl & uwp_rsx::sample_pair::bits) != pair_ctrl)
+	{
+		fp.ctrl = (fp.ctrl & ~uwp_rsx::sample_pair::bits) | pair_ctrl;
+		m_ctx->program.cache_hint.invalidate_fragment_program(fp);
+		m_ctx->draw_state.dirty.set(rsx::draw_state_t::group::fragment_program);
+	}
+#endif
 
 	// TODO: EXT_dynamic_state should get rid of this sillyness soon (kd)
 	const auto vertex_state = vk::decode_vertex_input_assembly_state(m_ctx);
@@ -2089,6 +2515,12 @@ bool VKGSRender::load_program()
 	m_vertex_prog = nullptr;
 	m_fragment_prog = nullptr;
 
+#ifdef RPCS3_UWP
+	// Only a real lookup can block on a new input key. The two
+	// current-program return paths above cannot initiate compilation.
+	const bool input_producer = shadermode == shader_mode::async_recompiler &&
+		res()->texture_cache.uwp_writes_input(m_ctx->fb.layout.color_write_enabled);
+#endif
 	if (shadermode != shader_mode::interpreter_only) [[likely]]
 	{
 		vk::enter_uninterruptible();
@@ -2109,16 +2541,63 @@ bool VKGSRender::load_program()
 		// Load current program from cache
 		// The shader interpreter does not emulate the depth range; compile those programs synchronously instead
 		const bool allow_async = shadermode != shader_mode::recompiler &&
+#ifdef RPCS3_UWP
+			// Replaying this draw on a later frame cannot repair data the
+			// guest already consumed. Compile only a new input key inline.
+			!input_producer &&
+#endif
 			!(fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE);
 
+#ifdef RPCS3_UWP
+		// LBP2 only needs the hint when looking up a pipeline. Avoid
+		// classifying draws that reuse the currently bound program.
+		if (glass.hud.queue_only) classify_hud();
+		const uwp_work::ready_draw publication;
+		const auto previous_requests = glass.pipelines.requests;
+		const auto previous_spares = glass.pipelines.spare_jobs;
+		const auto input_start = input_producer ? get_system_time() : 0;
+#endif
 		std::tie(m_program, m_vertex_prog, m_fragment_prog) = m_prog_buffer->get_graphics_pipeline(
 			&m_ctx->program.cache_hint,
 			vertex_program,
 			fragment_program,
 			m_pipeline_properties,
-			allow_async, true);
+			allow_async, true
+#ifdef RPCS3_UWP
+			// A matching job may already be queued from another pass.
+			// Give that key the existing priority boost without relinking.
+			, glass.hud.prioritize || input_producer, &glass.pipelines
+#endif
+		);
 
+#ifdef RPCS3_UWP
+		m_uwp_graphics.current.pipeline_requests += glass.pipelines.requests - previous_requests;
+		m_uwp_graphics.current.spare_jobs += glass.pipelines.spare_jobs - previous_spares;
+#endif
 		vk::leave_uninterruptible();
+#ifdef RPCS3_UWP
+		if (input_producer)
+		{
+			uwp_rsx::inputs.producer.lookup(m_prog_buffer->check_cache_missed(),
+				m_program != nullptr, get_system_time() - input_start);
+		}
+		if (!m_program && !m_prog_buffer->last_draw_rejected() && shadermode == shader_mode::async_recompiler)
+		{
+			// Recheck every publication, even when the scene has already
+			// handed off several times waiting on the same compilation.
+			const bool automatic_scene = !g_cfg.video.shader_compiler_threads_count &&
+				uwp_pacing::prioritize_scene.load(std::memory_order_relaxed);
+			publication.retry(m_program, [&]() -> vk::glsl::program*
+			{
+				if (!m_vertex_prog || !m_fragment_prog) return nullptr;
+				return m_prog_buffer->find_published(*m_vertex_prog, *m_fragment_prog, m_pipeline_properties);
+			}, [&]
+			{
+				if (uwp_work::yield_on_miss(automatic_scene, glass.hud.prioritize, m_uwp_graphics.current.skipped_draws))
+					std::this_thread::yield();
+			});
+		}
+#endif
 
 		if (m_prog_buffer->check_cache_missed())
 		{
@@ -2137,7 +2616,13 @@ bool VKGSRender::load_program()
 		m_program = nullptr;
 	}
 
-	if (shadermode == shader_mode::async_with_interpreter || shadermode == shader_mode::interpreter_only)
+	// A rejected state cannot be repaired by submitting it to another
+	// compiler. Keep the normal interpreter path for work still pending.
+	if (shadermode == shader_mode::interpreter_only || (shadermode == shader_mode::async_with_interpreter
+#ifdef RPCS3_UWP
+		&& !m_prog_buffer->last_draw_rejected()
+#endif
+		))
 	{
 		const bool is_interpreter = !m_program;
 		const bool was_interpreter = m_shader_interpreter.is_interpreter(m_prev_program);
@@ -2178,6 +2663,20 @@ bool VKGSRender::load_program()
 	{
 		m_vs_binding_table = nullptr;
 		m_fs_binding_table = nullptr;
+#ifdef RPCS3_UWP
+		// No pipeline or interpreter is ready. end_draw skips this draw.
+		if (input_producer)
+		{
+			++uwp_rsx::inputs.producer.skipped;
+			uwp_rsx::inputs.missed.fetch_add(1, std::memory_order_relaxed);
+		}
+		glass.hud.skipped += glass.hud.prioritize;
+		if (pair.wide)
+			++glass.pipelines.skipped[uwp_rsx::sample_pair::lanes(pair_ctrl)];
+		else
+			++glass.pipelines.skipped_other;
+		++m_uwp_graphics.current.skipped_draws;
+#endif
 	}
 
 	return m_program != nullptr;
@@ -2242,13 +2741,31 @@ void VKGSRender::load_program_env()
 			return std::make_pair(m_instancing_buffer_ring_info.map(constants_data_table_offset, size), size);
 		});
 
-		const auto bound_vertex_prog = m_shader_interpreter.is_interpreter(m_program) ? nullptr : m_vertex_prog;
+		const auto bound_vertex_prog = is_interpreter ? nullptr : m_vertex_prog;
 		RSX(m_ctx)->draw_processor()->fill_constants_instancing_buffer(indirection_table_buf, constants_array_buf, bound_vertex_prog);
 		m_instancing_buffer_ring_info.unmap();
 
 		m_instancing_indirection_buffer_info = { *m_instancing_buffer_ring_info.heap, indirection_table_offset, indirection_table_buf.size() };
 		m_instancing_constants_array_buffer_info = { *m_instancing_buffer_ring_info.heap, constants_data_table_offset, constants_array_buf.size() };
 	}
+#ifdef RPCS3_UWP
+	else if (update_transform_constants && m_uwp_arrays.enabled && !is_interpreter)
+	{
+		const auto bytes = uwp_draw::upload_transforms(*m_transform_constants_allocator,
+			m_transform_constants_ring_info, m_xform_constants_dynamic_offset,
+			m_vertex_prog->has_indexed_constants, std::span<const u16>(m_vertex_prog->constant_ids),
+			[this](void* dst, std::span<const u16> ids)
+			{
+				RSX(m_ctx)->draw_processor()->fill_vertex_program_constants_data(dst, ids);
+			});
+		if (bytes)
+		{
+			uwp_rsx::select_transform_window(m_transform_constants_ring_info, m_vertex_constants_buffer_info,
+				m_xform_constants_dynamic_offset, bytes, gpu_limits.maxUniformBufferRange);
+			++m_uwp_graphics.current.reuse17;
+		}
+	}
+#endif
 	else if (update_transform_constants)
 	{
 		// Transform constants
@@ -2272,7 +2789,7 @@ void VKGSRender::load_program_env()
 		}
 	}
 
-	if (update_fragment_constants && !m_shader_interpreter.is_interpreter(m_program))
+	if (update_fragment_constants && !is_interpreter)
 	{
 		// Fragment constants
 		if (fragment_constants_size)
@@ -2280,8 +2797,8 @@ void VKGSRender::load_program_env()
 			m_fragment_constants_dynamic_offset = m_fragment_constants_allocator->alloc_bytes(fragment_constants_size);
 			auto buf = m_fragment_constants_ring_info.map(m_fragment_constants_dynamic_offset, fragment_constants_size);
 
-			m_prog_buffer->fill_fragment_constants_buffer({ reinterpret_cast<float*>(buf), fragment_constants_size },
-				*ensure(m_fragment_prog), m_ctx->program.fragment_program, true);
+			m_prog_buffer->fill_fragment_constants_buffer({ reinterpret_cast<float*>(buf), fragment_constants_size / sizeof(float) },
+				*ensure(m_fragment_prog), m_ctx->program.fragment_program, false);
 
 			m_fragment_constants_ring_info.unmap();
 
@@ -2367,7 +2884,7 @@ void VKGSRender::load_program_env()
 		m_program->bind_uniform(m_vertex_constants_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cbuf_location);
 	}
 
-	if (m_shader_interpreter.is_interpreter(m_program))
+	if (is_interpreter)
 	{
 		m_program->bind_uniform(m_vertex_instructions_buffer_info, vk::glsl::binding_set_index_vertex, m_shader_interpreter.get_vertex_instruction_location());
 		m_program->bind_uniform(m_fragment_instructions_buffer_info, vk::glsl::binding_set_index_fragment, m_shader_interpreter.get_fragment_instruction_location());
@@ -2397,12 +2914,12 @@ void VKGSRender::load_program_env()
 	}
 
 	// The interpreter embeds the fragment constants in its instruction block
-	if (!m_shader_interpreter.is_interpreter(m_program))
+	if (!is_interpreter)
 	{
 		m_stale_constants.clear(rsx::draw_state_t::group::fragment_constants);
 	}
 
-	if (m_shader_interpreter.is_interpreter(m_program))
+	if (is_interpreter)
 	{
 		ensure(m_vertex_constants_buffer_info.range >= 468 * 16);
 	}
@@ -2459,9 +2976,10 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 		u32 fs_texture_base_index;
 		u32 fs_stipple_pattern_offset;
 		u32 reserved;
-		s32 attrib_data[1];
+		s32 attrib_data[32]; // Two words for each of the 16 vertex inputs.
 	};
 #pragma pack(pop)
+	static_assert(sizeof(rsx_prog_vertex_layout_entry_t) == 168);
 
 	// Actual allocation must have been done previously
 	const u32 vs_constant_id_offset = static_cast<u32>(m_xform_constants_dynamic_offset) / 16u;
@@ -2531,14 +3049,18 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 	}
 
 	// Now actually fill in the data
-	RSX(m_ctx)->draw_processor()->fill_vertex_layout_state(
-		m_vertex_layout,
-		m_ctx->program.vp_metadata,
-		vertex_info.first_vertex,
-		vertex_info.allocated_vertex_count,
-		dst->attrib_data,
-		vertex_info.persistent_window_offset,
-		vertex_info.volatile_window_offset);
+	const auto fill = [&](s32* data, u32 offset)
+	{
+		RSX(m_ctx)->draw_processor()->fill_vertex_layout_state(
+			m_vertex_layout, m_ctx->program.vp_metadata, vertex_info.first_vertex,
+			vertex_info.allocated_vertex_count, data, offset, vertex_info.volatile_window_offset);
+	};
+#ifdef RPCS3_UWP
+	m_uwp_graphics.current.packed18 += m_uwp_arrays.write(dst->attrib_data,
+		vertex_info.persistent_window_offset, vertex_info.allocated_vertex_count, fill, &m_uwp_graphics.current.streams19);
+#else
+	fill(dst->attrib_data, vertex_info.persistent_window_offset);
+#endif
 
 	m_vertex_layout_ring_info.unmap();
 }
@@ -2561,8 +3083,14 @@ void VKGSRender::patch_transform_constants(rsx::context* /*ctx*/, u32 index, u32
 	// Buffer updates mid-pass violate the spec and destroy performance on NVIDIA
 	auto allocate_mem = [&](usz size) -> std::pair<void*, usz>
 	{
+#ifdef RPCS3_UWP
+		// Share the normal allocator so a subdraw cannot split a 64 KiB
+		// Dozen uniform window or misalign the next bulk allocation.
+		m_xform_constants_dynamic_offset = m_transform_constants_allocator->alloc_bytes(size);
+#else
 		const usz alignment = m_device->gpu().get_limits().minStorageBufferOffsetAlignment;
 		m_xform_constants_dynamic_offset = m_transform_constants_ring_info.alloc<1>(utils::align(size, alignment));
+#endif
 		return std::make_pair(m_transform_constants_ring_info.map(m_xform_constants_dynamic_offset, size), size);
 	};
 
@@ -2572,6 +3100,16 @@ void VKGSRender::patch_transform_constants(rsx::context* /*ctx*/, u32 index, u32
 	if (!iobuf.empty())
 	{
 		m_transform_constants_ring_info.unmap();
+#ifdef RPCS3_UWP
+		// VKDraw commits changed descriptors before each subdraw. The shader
+		// indexes vec4s relative to that descriptor, never to the whole ring.
+		uwp_rsx::select_transform_window(m_transform_constants_ring_info, m_vertex_constants_buffer_info,
+			m_xform_constants_dynamic_offset, iobuf.size(), m_device->gpu().get_limits().maxUniformBufferRange);
+		if (m_vs_binding_table && m_vs_binding_table->cbuf_location != umax)
+		{
+			m_program->bind_uniform(m_vertex_constants_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cbuf_location);
+		}
+#endif
 	}
 }
 
@@ -2585,7 +3123,17 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore 
 	// Workaround for deadlock occuring during RSX offloader fault
 	// TODO: Restructure command submission infrastructure to avoid this condition
 	const bool sync_success = g_fxo->get<rsx::dma_manager>().sync();
+#ifdef RPCS3_UWP
+	// LBP2's frame handoff immediately needs queue order for the readback
+	// fence. Avoid bouncing the submit through a worker and spinning for it.
+	// Use the same path for the resize fence, which is waited immediately.
+	// Apply this to the whole group so the primary cannot overtake a signal.
+	const bool immediate = pFence || (m_current_frame && m_current_frame->swap_command_buffer == m_current_command_buffer);
+	const VkBool32 force_flush = uwp_vk::submit_inline(sync_success,
+		uwp_pacing::assist_lbp2.load(std::memory_order_relaxed), immediate);
+#else
 	const VkBool32 force_flush = !sync_success;
+#endif
 
 	if (vk::test_status_interrupt(vk::heap_dirty))
 	{
@@ -2642,6 +3190,9 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore 
 		m_host_dma_ctrl->host_ctx()->on_label_release();
 	}
 
+#ifdef RPCS3_UWP
+	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::render, 13, __LINE__ + 2);
+#endif
 	m_current_command_buffer->end();
 	m_current_command_buffer->tag();
 
@@ -2676,7 +3227,24 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore 
 		primary_submit_info.queue_signal(signal_semaphore);
 	}
 
+#ifdef RPCS3_UWP
+	auto& frame = m_uwp_graphics.current;
+	++frame.primary_lists;
+	if (m_current_command_buffer->flags & vk::command_buffer::cb_has_occlusion_task)
+	{
+		const auto recording = m_current_command_buffer->uwp_recording_id;
+		const auto draws = m_uwp_geometry.same_recording(recording) ? m_uwp_geometry.draws : 0u;
+		m_current_command_buffer->uwp_query = {recording, get_system_time(), draws,
+			frame.primary_lists, frame.query_lead, frame.expediting};
+	}
+	frame.expediting = false;
+	uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::render, 14, __LINE__ + 2);
+#endif
 	m_current_command_buffer->submit(primary_submit_info, force_flush);
+#ifdef RPCS3_UWP
+	m_uwp_graphics.submitted();
+	m_uwp_blits.submitted();
+#endif
 
 	m_queue_status.clear(flush_queue_state::flushing);
 }
@@ -2686,6 +3254,22 @@ bool VKGSRender::is_framebuffer_bound() const
 	return !!m_draw_fbo;
 }
 
+#ifdef RPCS3_UWP
+bool VKGSRender::uwp_can_submit_query(bool before_query)
+{
+	const auto* cmd = m_current_command_buffer;
+	return cmd && m_current_frame && !m_current_frame->swap_command_buffer && !m_occlusion_query_active &&
+		(!!(cmd->flags & vk::command_buffer::cb_has_occlusion_task) != before_query) &&
+		!(cmd->flags & (vk::command_buffer::cb_load_occluson_task | vk::command_buffer::cb_has_open_query |
+			vk::command_buffer::cb_has_conditional_render | vk::command_buffer::cb_has_dma_transfer)) &&
+		m_uwp_geometry.same_recording(cmd->uwp_recording_id) && !m_uwp_geometry.feedback &&
+		!m_ctx->cond_render.hw_cond_active && !m_flush_requests.pending() && !vk::is_uninterruptible() &&
+		!(m_queue_status & flush_queue_state::deadlock) && !(m_queue_status & flush_queue_state::flushing) &&
+		cmd->is_recording() && uwp_pacing::active.load(std::memory_order_relaxed) &&
+		!RSX(m_ctx)->capture_current_frame && !RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested);
+}
+#endif
+
 bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 {
 	if (m_draw_fbo && layout.ignore_change)
@@ -2694,10 +3278,75 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 		return true;
 	}
 
+#ifdef RPCS3_UWP
+	uwp_graphics::stage_timer framebuffer_time(m_uwp_graphics.current,
+		&uwp_graphics::frame::framebuffer_us, [] { return get_system_time(); });
+	// Only predict between passes, after all draws to the old attachment
+	// have been recorded and before a new binding can reuse its address.
+	// The normal DMA flag handling below submits any predicted transfers.
+	const bool can_stage_inputs = m_draw_fbo && uwp_rsx::inputs.enabled.load(std::memory_order_relaxed) &&
+		!m_occlusion_query_active && !vk::is_uninterruptible() &&
+		!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
+			vk::command_buffer::cb_has_conditional_render));
+	res()->texture_cache.uwp_retire_inputs(can_stage_inputs ? m_current_command_buffer : nullptr, [&]
+	{
+		if (vk::is_renderpass_open(*m_current_command_buffer)) close_render_pass();
+	});
+	// Only split completed draws at a pass boundary. Keep the normal
+	// submission path, including DMA ordering, label releases and fences.
+	m_uwp_graphics.check_recording(m_current_command_buffer->uwp_recording_id);
+	const bool mixed = m_uwp_graphics.mixed_candidate() && m_current_frame && !m_current_frame->swap_command_buffer &&
+		m_uwp_geometry.same_recording(m_current_command_buffer->uwp_recording_id) && !m_uwp_geometry.feedback &&
+		!m_ctx->cond_render.hw_cond_active && !m_flush_requests.pending() && !(m_queue_status & flush_queue_state::deadlock) &&
+		m_current_command_buffer->is_recording() && !(m_current_command_buffer->flags & vk::command_buffer::cb_load_occluson_task) &&
+		uwp_pacing::active.load(std::memory_order_relaxed) && !RSX(m_ctx)->capture_current_frame;
+	const bool launch_query = m_uwp_graphics.query_candidate() && uwp_can_submit_query();
+	const bool start_lead = !launch_query && m_uwp_graphics.lead_candidate() &&
+		m_uwp_geometry.draws >= 96 && uwp_can_submit_query(true) && RSX(m_ctx)->is_current_thread();
+	if (!m_uwp_graphics.pending && m_uwp_graphics.upload_ready(true))
+	{
+		// The core sets in_begin_end before binding a new target and
+		// calls begin_draw afterwards. Only transfer-only work is eligible.
+		const bool before_draw = m_ctx->in_begin_end && !layout.ignore_change &&
+			m_ctx->fb.current_context == rsx::framebuffer_creation_context::context_draw;
+		uwp_try_submit_uploads(before_draw ? upload_point::before_draw : upload_point::blit_or_wait);
+	}
+	else if (m_draw_fbo && !layout.ignore_change && (m_uwp_graphics.active() || mixed || launch_query || start_lead || m_uwp_graphics.upload_ready()) &&
+		!m_occlusion_query_active && !vk::is_uninterruptible() && !(m_queue_status & flush_queue_state::flushing) &&
+		!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
+			vk::command_buffer::cb_has_conditional_render | vk::command_buffer::cb_has_dma_transfer)) &&
+		(m_uwp_graphics.at_upload_boundary() ||
+			(mixed && m_uwp_graphics.at_mixed_boundary(m_current_command_buffer->uwp_recording_id, m_uwp_geometry.draws)) ||
+			(launch_query && m_uwp_graphics.at_query_boundary()) ||
+			(start_lead && m_uwp_graphics.at_query_lead()) ||
+			m_uwp_graphics.at_target_change(get_system_time())))
+	{
+		flush_command_queue();
+	}
+#endif
+	auto host_width = m_ctx->fb.layout.width;
+	auto host_aa = m_ctx->fb.layout.aa_mode;
+#ifdef RPCS3_UWP
+	auto& reflection = res()->texture_cache.uwp_reflections;
+	auto& pair = reflection.pair;
+	const bool was_wide = pair.wide;
+	pair.bind(reflection.enabled && !m_ctx->graphics_state.test(rsx::rtt_config_no_attachments),
+		host_aa == rsx::surface_antialiasing::diagonal_centered_2_samples, host_width, layout.height);
+	if (pair.wide != was_wide)
+		m_ctx->draw_state.dirty.set(rsx::draw_state_t::group::scissor);
+	if (pair.wide)
+	{
+		// Two adjacent raster positions per pixel, including depth/stencil.
+		// The row byte count and guest aliases stay identical. The surface
+		// cache now exposes the physical grid directly even to feedback reads.
+		host_width *= 2;
+		host_aa = rsx::surface_antialiasing::center_1_sample;
+	}
+#endif
 	res()->surface_cache.prepare_render_target(*m_current_command_buffer,
 		m_ctx->fb.layout.color_format, m_ctx->fb.layout.depth_format,
-		m_ctx->fb.layout.width, m_ctx->fb.layout.height,
-		m_ctx->fb.layout.target, m_ctx->fb.layout.aa_mode, m_ctx->fb.layout.raster_type,
+		host_width, m_ctx->fb.layout.height,
+		m_ctx->fb.layout.target, host_aa, m_ctx->fb.layout.raster_type,
 		m_ctx->fb.layout.color_addresses, m_ctx->fb.layout.zeta_address,
 		m_ctx->fb.layout.actual_color_pitch, m_ctx->fb.layout.actual_zeta_pitch,
 		RSX(m_ctx)->resolution_scaling_config);
@@ -2750,11 +3399,28 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 	{
 		if (auto surface = std::get<1>(res()->surface_cache.m_bound_render_targets[index]))
 		{
+#ifdef RPCS3_UWP
+			// A matching pitch and Vulkan format preserve this allocation across
+			// an RSX format change. Refresh the alpha swizzle before sampling it.
+			if (auto& glass = res()->texture_cache.uwp_reflections;
+				glass.enabled && uwp_rsx::rebind_color_alias(*surface, layout.color_format, vk::get_compatible_surface_format))
+			{
+				m_ctx->textures.fragment_textures_dirty |= uwp_rsx::color_alias_units(m_fs_sampler_descriptors, surface->base_addr);
+				m_ctx->textures.vertex_textures_dirty |= uwp_rsx::color_alias_units(m_vs_sampler_descriptors, surface->base_addr);
+				if (++glass.color_aliases == 1)
+					rsx_log.notice("UWP glass: first alpha rebind %ux%u, RSX format=0x%x",
+						layout.width, layout.height, static_cast<u32>(layout.color_format));
+			}
+#endif
 			m_fbo_images.push_back(surface);
 
 			m_ctx->fb.surface_info[index].address = m_ctx->fb.layout.color_addresses[index];
 			m_ctx->fb.surface_info[index].pitch = m_ctx->fb.layout.actual_color_pitch[index];
 			ensure(surface->rsx_pitch == m_ctx->fb.layout.actual_color_pitch[index]);
+#ifdef RPCS3_UWP
+			uwp_rsx::inputs.bind(m_ctx->fb.surface_info[index].address, layout.width, layout.height,
+				m_ctx->fb.surface_info[index].pitch, color_bpp, static_cast<u32>(layout.color_format), false);
+#endif
 
 			res()->texture_cache.notify_surface_changed(m_ctx->fb.surface_info[index].get_memory_range(m_ctx->fb.layout.aa_factors));
 			m_draw_buffers.push_back(index);
@@ -2830,6 +3496,24 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 		if (!m_ctx->fb.surface_info[index].address || !m_ctx->fb.surface_info[index].pitch) continue;
 
 		const utils::address_range32 surface_range = m_ctx->fb.surface_info[index].get_memory_range();
+#ifdef RPCS3_UWP
+		// Track effect inputs with either global color writeback setting.
+		if (auto* surface = res()->surface_cache.m_bound_render_targets[index].second;
+			!pair.wide && samples == 1 && surface && surface->get_spp() == 1 &&
+			surface->resolution_scaling_config.scale_percent == 100 &&
+			surface->get_memory_range() == surface_range &&
+			uwp_rsx::inputs.writeback(surface_range.start, layout.width, layout.height,
+				m_ctx->fb.surface_info[index].pitch, color_bpp, static_cast<u32>(layout.color_format),
+				uwp_rsx::inputs.enabled.load(std::memory_order_relaxed) &&
+				uwp_rsx::input_trace::relocated(RSX(m_ctx)->iomap_table, surface_range.start, layout.width,
+					layout.height, m_ctx->fb.surface_info[index].pitch, color_bpp, static_cast<u32>(layout.color_format))))
+		{
+			res()->texture_cache.uwp_lock_input(*m_current_command_buffer, surface, surface_range,
+				layout.width, layout.height, m_ctx->fb.surface_info[index].pitch, index);
+			res()->surface_cache.uwp_track_input(index);
+			continue;
+		}
+#endif
 		if (g_cfg.video.write_color_buffers)
 		{
 			res()->texture_cache.lock_memory_region(
@@ -2883,7 +3567,7 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 	m_cached_renderpass = vk::get_renderpass(*m_device, m_current_renderpass_key);
 
 	// Search old framebuffers for this same configuration
-	const auto [fbo_width, fbo_height] = rsx::apply_resolution_scale<true>(RSX(m_ctx)->resolution_scaling_config, m_ctx->fb.layout.width, m_ctx->fb.layout.height);
+	const auto [fbo_width, fbo_height] = rsx::apply_resolution_scale<true>(RSX(m_ctx)->resolution_scaling_config, host_width, m_ctx->fb.layout.height);
 
 	if (m_draw_fbo)
 	{
@@ -2904,9 +3588,10 @@ bool VKGSRender::on_renderctl(u32 request_code, void* args)
 	{
 	case vk::rctrl_queue_submit:
 	{
-		const auto packet = reinterpret_cast<vk::queue_submit_t*>(args);
-		vk::queue_submit(packet);
-		free(packet);
+		// VKCommandStream transfers a new queue_submit_t to the offloader.
+		// On Xbox the guarded operator new returns an interior pointer.
+		const std::unique_ptr<vk::queue_submit_t> packet(static_cast<vk::queue_submit_t*>(args));
+		vk::queue_submit(packet.get());
 		return true;
 	}
 	default:
@@ -2916,10 +3601,18 @@ bool VKGSRender::on_renderctl(u32 request_code, void* args)
 
 bool VKGSRender::scaled_image_from_memory(const rsx::blit_src_info& src, const rsx::blit_dst_info& dst, bool interpolate)
 {
+#ifdef RPCS3_UWP
+	uwp_graphics::stage_timer blit_time(m_uwp_graphics.current,
+		&uwp_graphics::frame::blit_us, [] { return get_system_time(); });
+#endif
 	if (res()->texture_cache.blit(src, dst, interpolate, res()->surface_cache, *m_current_command_buffer))
 	{
 		m_samplers_dirty.store(true);
 		m_current_command_buffer->set_flag(vk::command_buffer::cb_has_blit_transfer);
+#ifdef RPCS3_UWP
+		uwp_rsx::inputs.bind(dst.rsx_address + dst.offset_y * dst.pitch + dst.offset_x * dst.bpp,
+			dst.clip_width, dst.clip_height, dst.pitch, dst.bpp, static_cast<u32>(dst.format), true);
+#endif
 
 		if (m_current_command_buffer->flags & vk::command_buffer::cb_has_dma_transfer)
 		{
@@ -2927,6 +3620,26 @@ bool VKGSRender::scaled_image_from_memory(const rsx::blit_src_info& src, const r
 			// This likely means that we're done with the tranfers to the target (writes_likely_completed=1)
 			flush_command_queue();
 		}
+#ifdef RPCS3_UWP
+		else if (m_uwp_blits.enabled && m_uwp_blits.record(dst.clip_width, dst.clip_height, dst.bpp,
+			!m_ctx->in_begin_end && !m_occlusion_query_active && !vk::is_uninterruptible() &&
+			!(m_queue_status & flush_queue_state::flushing) &&
+			!(m_current_command_buffer->flags & (vk::command_buffer::cb_has_open_query |
+				vk::command_buffer::cb_has_conditional_render))))
+		{
+			// Submit at a completed blit, outside the texture cache lock.
+			// Preserve FIFO order without waiting for the GPU or discarding textures.
+			if (m_uwp_blits.splits <= 3)
+				rsx_log.notice("UWP blit: split upload after %llu KiB", static_cast<u64>(m_uwp_blits.bytes >> 10));
+			flush_command_queue();
+		}
+		else if (m_uwp_graphics.upload_ready(true))
+		{
+			// Small output blits can require very large host sources.
+			// The ordinary blit split above always gets first refusal.
+			uwp_try_submit_uploads();
+		}
+#endif
 		return true;
 	}
 
@@ -2936,6 +3649,23 @@ bool VKGSRender::scaled_image_from_memory(const rsx::blit_src_info& src, const r
 void VKGSRender::begin_occlusion_query(rsx::reports::occlusion_query_info* query)
 {
 	ensure(!m_occlusion_query_active);
+
+#ifdef RPCS3_UWP
+	// A short report at the end of a long pass can miss the ordinary
+	// framebuffer-change opportunity. Submit only its completed prefix
+	// before opening the guest query. The query itself stays in one list.
+	if (m_uwp_graphics.entry_candidate(m_uwp_geometry.draws) && m_ctx && !m_ctx->in_begin_end &&
+		query->active && !query->owned && !query->num_draws &&
+		!(m_ctx->program.fragment_program.ctrl & (RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING | RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)) &&
+		uwp_can_submit_query(true) && RSX(m_ctx)->is_current_thread())
+	{
+		std::unique_lock lock(m_flush_queue_mutex, std::try_to_lock);
+		if (lock && uwp_can_submit_query(true) && m_uwp_graphics.at_query_entry(m_uwp_geometry.draws))
+		{
+			flush_command_queue();
+		}
+	}
+#endif
 
 	query->result = 0;
 	//query->sync_timestamp = get_system_time();
@@ -2970,6 +3700,26 @@ void VKGSRender::end_occlusion_query(rsx::reports::occlusion_query_info* query)
 
 	m_occlusion_query_active = false;
 	m_active_query_info = nullptr;
+#ifdef RPCS3_UWP
+	auto& ended = m_occlusion_map[query->slot_index];
+	if (ended.is_current(m_current_command_buffer) && !ended.indices.empty() &&
+		m_uwp_geometry.same_recording(ended.uwp_query_recording))
+		ended.uwp_draws_at_close = m_uwp_geometry.draws;
+
+	// read_report can begin another query before the next framebuffer
+	// change. Submit this completed report while its pass is still the
+	// end of the recording. Never wait for a slot or disturb a flush.
+	if (m_ctx && m_uwp_graphics.report_candidate(*query, m_ctx->in_begin_end) && uwp_can_submit_query() &&
+		RSX(m_ctx)->is_current_thread())
+	{
+		std::unique_lock lock(m_flush_queue_mutex, std::try_to_lock);
+		if (lock && !m_flush_requests.pending() && ended.is_current(m_current_command_buffer) &&
+			!ended.indices.empty() && m_uwp_graphics.at_query_boundary())
+		{
+			flush_command_queue();
+		}
+	}
+#endif
 }
 
 bool VKGSRender::check_occlusion_query_status(rsx::reports::occlusion_query_info* query)
@@ -2984,8 +3734,14 @@ bool VKGSRender::check_occlusion_query_status(rsx::reports::occlusion_query_info
 	if (data.is_current(m_current_command_buffer))
 		return false;
 
+#ifdef RPCS3_UWP
+	u32 result = query->result;
+	return uwp_graphics::probe_queries(data.indices, *m_occlusion_query_manager,
+		!!g_cfg.video.precise_zpass_count, result, m_uwp_graphics.current.queries[1]);
+#else
 	const u32 oldest = data.indices.front();
 	return m_occlusion_query_manager->check_query_status(oldest);
+#endif
 }
 
 void VKGSRender::get_occlusion_query_result(rsx::reports::occlusion_query_info* query)
@@ -2999,6 +3755,13 @@ void VKGSRender::get_occlusion_query_result(rsx::reports::occlusion_query_info* 
 
 	if (query->num_draws)
 	{
+#ifdef RPCS3_UWP
+		uwp_graphics::stage_timer query_time(m_uwp_graphics.current,
+			&uwp_graphics::frame::query_us, [] { return get_system_time(); });
+		auto& stats = m_uwp_graphics.current.queries;
+		++stats[0];
+		const auto before_submit = get_system_time();
+#endif
 		if (data.is_current(m_current_command_buffer))
 		{
 			std::lock_guard lock(m_flush_queue_mutex);
@@ -3015,6 +3778,54 @@ void VKGSRender::get_occlusion_query_result(rsx::reports::occlusion_query_info* 
 
 		data.sync();
 
+#ifdef RPCS3_UWP
+		const auto before_result = get_system_time();
+		stats[3] += static_cast<u32>(before_result - before_submit);
+		const auto probe = [&]
+		{
+			u32 later = 0;
+			return uwp_graphics::probe_queries(data.indices, *m_occlusion_query_manager,
+				!!g_cfg.video.precise_zpass_count, query->result, later);
+		};
+		u64 fence_us = 0, after_fence = 0;
+		const auto wait = [&]
+		{
+			// Only an unavailable mandatory read waits. A failed submission
+			// already triggered renderer recovery. Never wait on its query.
+			if (m_device->is_lost()) return false;
+			const auto start = get_system_time();
+			const auto status = data.command_buffer_to_wait->wait_for_queries(data.command_buffer_sync_id);
+			const auto end = get_system_time();
+			fence_us = end - start;
+			if (status == VK_SUCCESS) after_fence = end;
+			return status == VK_SUCCESS;
+		};
+		const auto pause = [](unsigned step)
+		{
+			if (step < 16) utils::pause();
+			else if (step < 32) std::this_thread::yield();
+			else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		};
+		bool warned = false;
+		const auto cancelled = [&]
+		{
+			// Completion of the command fence does not guarantee that
+			// Dozen has published the query fence yet. Never classify a
+			// delayed publication alone as device loss.
+			if (!warned && get_system_time() - before_result >= FRAME_PRESENT_TIMEOUT)
+			{
+				warned = true;
+				rsx_log.warning("UWP ZCULL result pending after command fence completion");
+			}
+			return m_device->is_lost() ||
+				uwp_diagnostics::shutdown_step.load(std::memory_order_relaxed) >= uwp_diagnostics::exit_step::stopping;
+		};
+		uwp_graphics::resolve_queries(probe, wait, pause, cancelled, stats[5]);
+		const auto finished = get_system_time();
+		m_uwp_graphics.current.finish_query(finished - before_result, fence_us, after_fence ? finished - after_fence : 0,
+			query->num_draws, data.indices.size() > 1, data.command_buffer_to_wait->uwp_query.describe(
+				data.uwp_query_recording, data.uwp_draws_at_close, before_result));
+#else
 		// Gather data
 		for (const auto occlusion_id : data.indices)
 		{
@@ -3025,6 +3836,7 @@ void VKGSRender::get_occlusion_query_result(rsx::reports::occlusion_query_info* 
 				break;
 			}
 		}
+#endif
 	}
 
 	m_occlusion_query_manager->free_queries(*m_current_command_buffer, data.indices);

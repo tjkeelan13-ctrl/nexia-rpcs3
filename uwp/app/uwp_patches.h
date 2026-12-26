@@ -31,6 +31,7 @@ namespace uwp_patches
 		std::string description;
 		std::string app_version; // the game version it is for, or "All"
 		std::string author, notes, patch_version, group;
+		std::string shared_hash; // A wildcard SPU row is scoped to one observed binary.
 		bool enabled = false;
 		bool configurable = false; // has adjustable values (their defaults apply)
 	};

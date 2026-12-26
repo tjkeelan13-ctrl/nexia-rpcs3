@@ -9,6 +9,9 @@
 #include "Emu/RSX/Overlays/overlay_user_list_dialog.h"
 
 #include "cellUserInfo.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_profiles.h"
+#endif
 
 #include "Utilities/StrUtil.h"
 #include "cellSysutil.h"
@@ -100,6 +103,9 @@ error_code cellUserInfoGetStat(u32 id, vm::ptr<CellUserInfoUserStat> stat)
 
 	if (stat)
 	{
+#ifdef RPCS3_UWP
+		if (id != Emu.GetUsrId()) uwp_pad_activity::note_link(uwp_pad_activity::link::stat);
+#endif
 		stat->id = id;
 		strcpy_trunc(stat->name, f.to_string());
 	}
@@ -197,6 +203,9 @@ error_code cellUserInfoSelectUser_ListType(vm::ptr<CellUserInfoTypeSet> listType
 				{
 					selectUser->id = selected_user_id;
 					strcpy_trunc(selectUser->name, selected_username);
+#ifdef RPCS3_UWP
+					uwp_profiles::record_selection(selected_user_id);
+#endif
 				}
 				funcSelect(ppu, callback_result, selectUser, userdata);
 				return CELL_OK;
@@ -306,6 +315,9 @@ error_code cellUserInfoSelectUser_SetList(vm::ptr<CellUserInfoListSet> setList, 
 				{
 					selectUser->id = selected_user_id;
 					strcpy_trunc(selectUser->name, selected_username);
+#ifdef RPCS3_UWP
+					uwp_profiles::record_selection(selected_user_id);
+#endif
 				}
 				funcSelect(ppu, callback_result, selectUser, userdata);
 				return CELL_OK;
@@ -390,6 +402,9 @@ error_code cellUserInfoGetList(vm::ptr<u32> listNum, vm::ptr<CellUserInfoUserLis
 
 	if (listBuf)
 	{
+#ifdef RPCS3_UWP
+		uwp_pad_activity::note_link(uwp_pad_activity::link::list);
+#endif
 		for (usz i = 0; i < CELL_USERINFO_USER_MAX; i++)
 		{
 			if (i < user_ids.size())

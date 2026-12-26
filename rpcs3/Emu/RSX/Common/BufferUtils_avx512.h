@@ -1,13 +1,15 @@
 #pragma once
 
+#include "AVX512Targets.h"
+
 #if defined(_MSC_VER) || !defined(__SSE2__)
 #define AVX512_SSE4_1_FUNC
 #define AVX512_AVX3_FUNC
 #define AVX512_ICL_FUNC
 #else
 #define AVX512_SSE4_1_FUNC __attribute__((__target__("sse4.1")))
-#define AVX512_AVX3_FUNC __attribute__((__target__("avx512f,avx512bw,avx512dq,avx512cd,avx512vl")))
-#define AVX512_ICL_FUNC __attribute__((__target__("avx512f,avx512bw,avx512dq,avx512cd,avx512vl,avx512bitalg,avx512ifma,avx512vbmi,avx512vbmi2,avx512vnni,avx512vpopcntdq")))
+#define AVX512_AVX3_FUNC __attribute__((__target__(RSX_AVX512_TARGET)))
+#define AVX512_ICL_FUNC __attribute__((__target__(RSX_AVX512_ICL_TARGET)))
 #endif
 
 namespace

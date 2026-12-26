@@ -1,6 +1,9 @@
 #pragma once
 
 #include "sys_sync.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_queue_trace.h"
+#endif
 
 #include "Emu/Memory/vm_ptr.h"
 
@@ -93,6 +96,9 @@ struct lv2_event_queue final : public lv2_obj
 
 	shared_mutex mutex;
 	std::deque<lv2_event> events;
+#ifdef RPCS3_UWP
+	uwp_queue_trace::pending uwp_full;
+#endif
 	spu_thread* sq{};
 	ppu_thread* pq{};
 

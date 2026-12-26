@@ -15,7 +15,7 @@ if [ ! -x "$native/bin/llvm-tblgen" ] || [ ! -x "$native/bin/llvm-min-tblgen" ];
 	cmake -S "$src" -B "$native" -G Ninja -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
 		-DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF
-	ninja -C "$native" llvm-tblgen llvm-min-tblgen
+	cmake --build "$native" --target llvm-tblgen llvm-min-tblgen
 fi
 
 cmake -S "$src" -B "$build" -G Ninja \
@@ -29,4 +29,4 @@ cmake -S "$src" -B "$build" -G Ninja \
 	-DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_LIBEDIT=OFF \
 	-DLLVM_ENABLE_LIBPFM=OFF -DLLVM_ENABLE_DIA_SDK=OFF -DLLVM_ENABLE_BINDINGS=OFF \
 	-DLLVM_USE_INTEL_JITEVENTS=OFF -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=OFF
-ninja -C "$build" install
+cmake --build "$build" --target install

@@ -10,6 +10,7 @@
 #include "XAudio2Backend.h"
 #include <Windows.h>
 #include <system_error>
+#include <chrono>
 
 #ifndef XAUDIO2_USE_DEFAULT_PROCESSOR
 #define XAUDIO2_USE_DEFAULT_PROCESSOR XAUDIO2_DEFAULT_PROCESSOR
@@ -120,7 +121,28 @@ bool XAudio2Backend::Initialized()
 
 bool XAudio2Backend::Operational()
 {
-	return m_source_voice != nullptr && !m_reset_req.observe();
+	const bool ready = m_source_voice != nullptr && !m_reset_req.observe();
+#ifdef RPCS3_UWP
+	// The mixer thread, not the XAudio processing callback, samples the
+	// engine-wide dropout count at a low rate. A full PCM queue alone
+	// cannot establish whether the host output actually glitched.
+	if (ready && m_xaudio2_instance)
+	{
+		const auto now = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count());
+		auto next = m_next_perf_query.load(std::memory_order_relaxed);
+		if (now >= next && m_next_perf_query.compare_exchange_strong(next, now + 2000, std::memory_order_relaxed))
+		{
+			XAUDIO2_PERFORMANCE_DATA data{};
+			m_xaudio2_instance->GetPerformanceData(&data);
+			const u32 previous = m_last_engine_glitches.exchange(data.GlitchesSinceEngineStarted, std::memory_order_relaxed);
+			const u32 count = data.GlitchesSinceEngineStarted >= previous ? data.GlitchesSinceEngineStarted - previous : data.GlitchesSinceEngineStarted;
+			uwp_audio::totals.engine_glitches.fetch_add(count, std::memory_order_relaxed);
+			uwp_audio::totals.engine_queries.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+#endif
+	return ready;
 }
 
 bool XAudio2Backend::DefaultDeviceChanged()
@@ -131,6 +153,7 @@ bool XAudio2Backend::DefaultDeviceChanged()
 
 void XAudio2Backend::Play()
 {
+	std::lock_guard lock(m_cb_mutex);
 	if (m_source_voice == nullptr)
 	{
 		XAudio.error("Play() called uninitialized");
@@ -139,9 +162,38 @@ void XAudio2Backend::Play()
 
 	if (m_playing) return;
 
-	std::lock_guard lock(m_cb_mutex);
+#ifdef RPCS3_UWP
+	if (m_voice_suspended)
+	{
+		if (FAILED(m_source_voice->Start()))
+		{
+			m_reset_req = true;
+			return;
+		}
+		m_voice_suspended = false;
+	}
+#endif
 	m_playing = true;
 }
+
+#ifdef RPCS3_UWP
+void XAudio2Backend::SuspendPlayback()
+{
+	std::lock_guard lock(m_cb_mutex);
+	if (!m_source_voice || !m_playing) return;
+
+	m_timing.reset();
+	// Stop preserves the current sample cursor and all submitted slots.
+	// OnBufferEnd still owns each slot until playback actually finishes.
+	m_playing = false;
+	if (FAILED(m_source_voice->Stop()))
+	{
+		m_reset_req = true;
+		return;
+	}
+	m_voice_suspended = true;
+}
+#endif
 
 void XAudio2Backend::CloseUnlocked()
 {
@@ -153,6 +205,12 @@ void XAudio2Backend::CloseUnlocked()
 		}
 
 		m_source_voice->DestroyVoice();
+#ifdef RPCS3_UWP
+		m_voice_suspended = false;
+		m_slots.reset();
+		m_timing.reset();
+		m_edges = {};
+#endif
 		m_source_voice = nullptr;
 	}
 
@@ -183,18 +241,25 @@ void XAudio2Backend::Close()
 
 void XAudio2Backend::Pause()
 {
-	if (m_source_voice == nullptr)
-	{
-		XAudio.error("Pause() called uninitialized");
-		return;
-	}
-
-	if (!m_playing) return;
-
 	{
 		std::lock_guard lock(m_cb_mutex);
+		if (m_source_voice == nullptr)
+		{
+			XAudio.error("Pause() called uninitialized");
+			return;
+		}
+
+#ifdef RPCS3_UWP
+		if (!m_playing && !m_voice_suspended) return;
+#else
+		if (!m_playing) return;
+#endif
 		m_playing = false;
 		m_last_sample.fill(0);
+#ifdef RPCS3_UWP
+		m_timing.reset();
+		m_edges = {};
+#endif
 	}
 
 	if (HRESULT hr = m_source_voice->FlushSourceBuffers(); FAILED(hr))
@@ -275,7 +340,29 @@ bool XAudio2Backend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSi
 	waveformatex.wBitsPerSample = get_sample_size() * 8;
 	waveformatex.cbSize = 0;
 
-	if (HRESULT hr = m_xaudio2_instance->CreateSourceVoice(&m_source_voice, &waveformatex, 0, XAUDIO2_DEFAULT_FREQ_RATIO, this); FAILED(hr))
+	auto create_source = [&](const WAVEFORMATEX* format)
+	{
+		return m_xaudio2_instance->CreateSourceVoice(&m_source_voice, format, 0, XAUDIO2_DEFAULT_FREQ_RATIO, this);
+	};
+	HRESULT source_result = E_FAIL;
+#ifdef RPCS3_UWP
+	// Plain WAVEFORMATEX leaves the >2-channel layout up to the device.
+	// Set speaker positions explicitly and preserve the legacy fallback.
+	if (const auto mask = uwp_audio::speaker_mask(waveformatex.nChannels))
+	{
+		WAVEFORMATEXTENSIBLE fmt{};
+		fmt.Format = waveformatex;
+		fmt.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+		fmt.Format.cbSize = sizeof(fmt) - sizeof(fmt.Format);
+		fmt.Samples.wValidBitsPerSample = waveformatex.wBitsPerSample;
+		fmt.dwChannelMask = mask;
+		fmt.SubFormat = GUID{waveformatex.wFormatTag, 0, 0x10, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+		source_result = create_source(&fmt.Format);
+	}
+#endif
+	if (FAILED(source_result))
+		source_result = create_source(&waveformatex);
+	if (const HRESULT hr = source_result; FAILED(hr))
 	{
 		XAudio.error("CreateSourceVoice() failed: %s (0x%08x)", std::system_category().message(hr), static_cast<u32>(hr));
 		CloseUnlocked();
@@ -301,7 +388,12 @@ bool XAudio2Backend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSi
 		XAudio.error("SetVolume() failed: %s (0x%08x)", std::system_category().message(hr), static_cast<u32>(hr));
 	}
 
-	m_data_buf.resize(get_sampling_rate() * get_sample_size() * get_channels() * INTERNAL_BUF_SIZE_MS / 1000);
+	const auto capacity = get_sampling_rate() * get_sample_size() * get_channels() * INTERNAL_BUF_SIZE_MS / 1000;
+#ifdef RPCS3_UWP
+	m_data_buf.resize(capacity * uwp_audio::slot_pool::count);
+#else
+	m_data_buf.resize(capacity);
+#endif
 
 	if (use_default_device)
 	{
@@ -345,8 +437,70 @@ f64 XAudio2Backend::GetCallbackFrameLen()
 void XAudio2Backend::OnVoiceProcessingPassStart(UINT32 BytesRequired) noexcept
 {
 	std::unique_lock lock(m_cb_mutex, std::defer_lock);
-	if (BytesRequired && !m_reset_req.observe() && lock.try_lock_for(std::chrono::microseconds{50}) && m_write_callback && m_playing)
+#ifdef RPCS3_UWP
+	if (!BytesRequired || m_reset_req.observe()) return;
+	const auto entry = uwp_device_timing::now();
+	uwp_device_timing::requests.fetch_add(1, std::memory_order_relaxed);
+	if (!lock.try_lock_for(std::chrono::microseconds{50}))
 	{
+		// This may be a control transition rather than a dropout. Report
+		// it separately; do not claim that the device consumed silence.
+		++uwp_audio::totals.callback_lock_misses;
+		return;
+	}
+	if (m_write_callback && m_playing)
+#else
+	if (BytesRequired && !m_reset_req.observe() && lock.try_lock_for(std::chrono::microseconds{50}) && m_write_callback && m_playing)
+#endif
+	{
+#ifdef RPCS3_UWP
+		const auto capacity = m_data_buf.size() / uwp_audio::slot_pool::count;
+		const u32 stride = get_sample_size() * get_channels();
+		if (BytesRequired > capacity || !stride || BytesRequired % stride)
+		{
+			++uwp_audio::totals.rejected;
+			return;
+		}
+		const auto index = m_slots.claim();
+		if (index == uwp_audio::slot_pool::count)
+		{
+			++uwp_audio::totals.rejected;
+			return;
+		}
+		u8* data = m_data_buf.data() + index * capacity;
+		const u32 requested = BytesRequired / stride;
+		const u32 supplied = std::min(m_write_callback(BytesRequired, data), BytesRequired) / stride;
+		if (get_convert_to_s16())
+			m_edges.finish<s16>(data, m_last_sample.data(), get_channels(), get_sampling_rate(), requested, supplied);
+		else
+			m_edges.finish<f32>(data, m_last_sample.data(), get_channels(), get_sampling_rate(), requested, supplied);
+
+		// The voice owns the data after SubmitSourceBuffer. Compute the
+		// level now, then publish the counts only for accepted data.
+		auto measure = m_edges.meter;
+		const auto level = get_convert_to_s16() ?
+			measure.submitted<s16>(data, requested, get_channels(), get_sampling_rate()) :
+			measure.submitted<f32>(data, requested, get_channels(), get_sampling_rate());
+
+		XAUDIO2_BUFFER buffer{};
+		buffer.AudioBytes = BytesRequired;
+		buffer.pAudioData = data;
+		buffer.pContext = &m_slots.taken[index];
+		m_timing.sending(index, uwp_device_timing::now());
+		if (FAILED(m_source_voice->SubmitSourceBuffer(&buffer)))
+		{
+			m_timing.failed(index);
+			uwp_audio::slot_pool::release(buffer.pContext);
+			++uwp_audio::totals.rejected;
+		}
+		else
+		{
+			m_timing.sent(entry, uwp_device_timing::now(), requested, get_sampling_rate());
+			m_edges.meter = measure;
+			level.publish(uwp_continuity::totals);
+			uwp_audio::totals.output(requested, supplied, get_sampling_rate());
+		}
+#else
 		ensure(BytesRequired <= m_data_buf.size(), "XAudio internal buffer is too small. Report to developers!");
 
 		const u32 sample_size = get_sample_size() * get_channels();
@@ -368,6 +522,7 @@ void XAudio2Backend::OnVoiceProcessingPassStart(UINT32 BytesRequired) noexcept
 		buffer.pAudioData = static_cast<const BYTE*>(m_data_buf.data());
 		// Avoid logging in callback and assume that this always succeeds, all errors are caught by error callback anyway
 		m_source_voice->SubmitSourceBuffer(&buffer);
+#endif
 	}
 }
 

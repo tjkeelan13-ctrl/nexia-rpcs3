@@ -42,6 +42,7 @@ namespace vk
 		bool can_allocate_heap(const vk::memory_type_info& target_heap, usz size, int max_usage_percent);
 
 		void* map_impl(usz offset, usz size);
+		void unmap_forced();
 
 	public:
 		std::unique_ptr<buffer> heap;
@@ -56,10 +57,22 @@ namespace vk
 		template <typename T = void>
 		T* map(usz offset, usz size)
 		{
+#ifdef RPCS3_UWP
+			// An unshadowed heap keeps its coherent mapping across draws.
+			// Never cache the address outside this heap. Growth forcibly
+			// unmaps it, and a shadow must register every dirty range.
+			if (_ptr && !shadow) [[likely]]
+				return reinterpret_cast<T*>(static_cast<u8*>(_ptr) + offset);
+#endif
 			return reinterpret_cast<T*>(map_impl(offset, size));
 		}
 
-		void unmap(bool force = false);
+		// Mappings stay live between draws. Keep the common no-op
+		// visible to callers in other translation units.
+		void unmap(bool force = false)
+		{
+			if (force) unmap_forced();
+		}
 
 		void sync(const vk::command_buffer& cmd);
 
@@ -107,6 +120,23 @@ namespace vk
 		// Properties
 		bool is_dirty() const;
 		bool has_shadow() const { return !!shadow; }
+#ifdef RPCS3_UWP
+		// Opportunistic atlas staging must never grow this frame's heap,
+		// consume its reserve or require a shadow-buffer synchronization.
+		bool can_stage_atlas(usz bytes) const
+		{
+			if (!heap || shadow || !bytes || bytes > (4u << 20) || !can_alloc<512>(bytes))
+				return false;
+
+			// The reserve may straddle the end of the ring even when this
+			// allocation does not. Count wasted tail bytes only on a wrap.
+			const usz available = m_get_pos >= m_put_pos ? m_get_pos - m_put_pos : m_size - m_put_pos + m_get_pos;
+			const usz span = utils::align(bytes, 512);
+			const usz start = utils::align(m_put_pos, 512);
+			const usz end = start + span < m_size ? start + span : m_size + span;
+			return end - m_put_pos + m_min_guard_size <= available;
+		}
+#endif
 	};
 
 	extern data_heap* get_upload_heap();

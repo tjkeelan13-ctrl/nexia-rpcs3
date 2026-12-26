@@ -510,6 +510,9 @@ namespace vk
 		u32 tile_base_offset;
 		u32 tile_rw_offset;
 		u32 tile_size;
+#ifdef RPCS3_UWP
+		u32 tile_window_bytes = 0;
+#endif
 		u32 tile_pitch;
 		u32 bank;
 
@@ -571,7 +574,11 @@ namespace vk
 				{ "%set", "set = 0" },
 				{ "%push_block", "push_constant" },
 				{ "%ws", std::to_string(optimal_group_size) },
+#ifdef RPCS3_UWP
+				{ "%op", std::to_string(Op) + "\n#define UWP_TILE_WINDOW" }
+#else
 				{ "%op", std::to_string(Op) }
+#endif
 			};
 
 			m_src = fmt::replace_all(m_src, syntax_replace);
@@ -607,12 +614,18 @@ namespace vk
 			if constexpr (Op == RSX_detiler_op::decode)
 			{
 				this->in_block_length = tile_aligned_height * config.tile_pitch;
+#ifdef RPCS3_UWP
+				if (config.tile_window_bytes) this->in_block_length = config.tile_window_bytes;
+#endif
 				this->out_block_length = config.image_height * config.image_pitch;
 			}
 			else
 			{
 				this->in_block_length = config.image_height * config.image_pitch;
 				this->out_block_length = tile_aligned_height * config.tile_pitch;
+#ifdef RPCS3_UWP
+				if (config.tile_window_bytes) this->out_block_length = config.tile_window_bytes;
+#endif
 			}
 
 			auto get_prime_factor = [](u32 pitch) -> std::pair<u32, u32>
@@ -644,16 +657,36 @@ namespace vk
 			params.tile_base_address = config.tile_base_address;
 			params.tile_rw_offset = config.tile_rw_offset;
 			params.tile_size = config.tile_size;
+#ifdef RPCS3_UWP
+			// SSBO accesses are word-sized, even on R8 and R16. Include
+			// the last linear word and exclude any partial tiled word.
+			auto& linear_bytes = (Op == RSX_detiler_op::encode) ? in_block_length : out_block_length;
+			auto& tiled_bytes = (Op == RSX_detiler_op::encode) ? out_block_length : in_block_length;
+			linear_bytes = utils::align(linear_bytes, 4u);
+			if (config.tile_rw_offset >= config.tile_size) return;
+			tiled_bytes = std::min(tiled_bytes, config.tile_size - config.tile_rw_offset) & ~3u;
+			if (!tiled_bytes) return;
+			params.tile_size = config.tile_rw_offset + tiled_bytes;
+#endif
 			params.tile_address_offset = config.tile_base_offset;
 			params.tile_pitch = config.tile_pitch;
 			params.tile_bank = config.bank;
 			params.image_width = config.image_width;
+#ifdef RPCS3_UWP
+			params.image_height = (Op == RSX_detiler_op::decode)
+				? std::min<u32>(config.image_height, tile_aligned_height) : config.image_height;
+#else
 			params.image_height = (Op == RSX_detiler_op::decode) ? tile_aligned_height : config.image_height;
+#endif
 			params.image_pitch = config.image_pitch;
 			params.image_bpp = config.image_bpp;
 
 			const u32 subtexels_per_invocation = (config.image_bpp < 4) ? (4 / config.image_bpp) : 1;
+#ifdef RPCS3_UWP
+			const u32 virtual_width = utils::aligned_div(static_cast<u32>(config.image_width), subtexels_per_invocation);
+#else
 			const u32 virtual_width = config.image_width / subtexels_per_invocation;
+#endif
 			const u32 invocations_x = utils::aligned_div(virtual_width, optimal_group_size);
 			compute_task::run(cmd, invocations_x, config.image_height, 1);
 		}

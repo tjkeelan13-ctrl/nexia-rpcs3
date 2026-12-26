@@ -11,6 +11,12 @@
 #include "Utilities/mutex.h"
 #include "util/asm.hpp"
 
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_graphics.h"
+#include "uwp/app/uwp_retirement.h"
+#include <vector>
+#endif
+
 #include <optional>
 #include <thread>
 
@@ -50,6 +56,10 @@ namespace vk
 		u32 persistent_window_offset;
 		u32 volatile_window_offset;
 		std::optional<std::tuple<VkDeviceSize, VkIndexType>> index_info;
+#ifdef RPCS3_UWP
+		std::vector<u32> uwp_index_counts{};
+		u32 uwp_strip_cuts{};
+#endif
 	};
 
 	struct command_buffer_chunk : public vk::command_buffer
@@ -60,6 +70,7 @@ namespace vk
 #ifdef RPCS3_UWP
 		// Executed but not yet reset: the driver still holds this buffer's temporary resources
 		bool needs_trim = false;
+		uwp_graphics::query_dispatch uwp_query{};
 #endif
 
 		command_buffer_chunk() = default;
@@ -89,11 +100,11 @@ namespace vk
 		// when it reuses the buffer, up to 512 submissions later. A scene with many copies piles up
 		// gigabytes that way (GTA V). Resetting finished command buffers early returns that memory.
 		// Must run on the thread that records into this chain's pool.
-		void trim()
+		bool trim()
 		{
 			if (!poke())
 			{
-				return;
+				return false;
 			}
 
 			std::lock_guard lock(guard_mutex);
@@ -103,6 +114,7 @@ namespace vk
 				vk::command_buffer::reset();
 				needs_trim = false;
 			}
+			return !is_pending && !needs_trim && !is_open;
 		}
 #endif
 
@@ -120,6 +132,21 @@ namespace vk
 				return false;
 			}
 
+#ifdef RPCS3_UWP
+			if (m_submit_fence->uwp_submission != VK_SUCCESS)
+			{
+				lock.upgrade();
+				// No submission, and hence no completion watermark. The
+				// device gate prevents this buffer from being resubmitted.
+				if (is_pending)
+				{
+					m_submit_fence->flushed.release(false);
+					is_pending = false;
+					eid_tag = 0;
+				}
+				return true;
+			}
+#endif
 			const auto status = vkGetFenceStatus(pool->get_owner(), m_submit_fence->handle);
 			switch (status)
 			{
@@ -128,9 +155,14 @@ namespace vk
 			case VK_NOT_READY:
 				return false;
 			default:
+#ifdef RPCS3_UWP
+				vk::finish_pending_fence(m_submit_fence, status);
+				break;
+#else
 				// A lost device never signals the fence. Retire the work so that waiters are released.
 				if (vk::die_with_error(status)) break;
 				return false;
+#endif
 			}
 
 			lock.upgrade();
@@ -161,7 +193,24 @@ namespace vk
 				return VK_SUCCESS;
 			}
 
-			const auto ret = vk::wait_for_fence(m_submit_fence, timeout);
+			auto ret = vk::wait_for_fence(m_submit_fence, timeout);
+#ifdef RPCS3_UWP
+			if (m_submit_fence->uwp_submission != VK_SUCCESS)
+			{
+				lock.upgrade();
+				if (is_pending)
+				{
+					m_submit_fence->flushed.release(false);
+					is_pending = false;
+					eid_tag = 0;
+				}
+				return ret;
+			}
+			// Untimed waits already perform this check. A timed wait can
+			// expire with the GPU still using the fence and command buffer.
+			if (timeout && ret != VK_SUCCESS)
+				ret = vk::finish_pending_fence(m_submit_fence, ret);
+#else
 			switch (ret)
 			{
 			case VK_SUCCESS:
@@ -172,6 +221,7 @@ namespace vk
 				if (vk::die_with_error(ret)) break;
 				return ret;
 			}
+#endif
 
 			lock.upgrade();
 
@@ -192,6 +242,18 @@ namespace vk
 			return ret;
 		}
 
+#ifdef RPCS3_UWP
+		// A query can outlive its command buffer recording. A newer
+		// recording has no dependency on this read. Leave fence reset
+		// and retirement to the usual owner of the command buffer.
+		VkResult wait_for_queries(u64 recording)
+		{
+			reader_lock lock(guard_mutex);
+			if (!is_pending || reset_id != recording) return VK_SUCCESS;
+			return vk::wait_for_fence(m_submit_fence);
+		}
+#endif
+
 		void flush()
 		{
 			reader_lock lock(guard_mutex);
@@ -210,6 +272,10 @@ namespace vk
 		rsx::simple_array<u32> indices;
 		command_buffer_chunk* command_buffer_to_wait = nullptr;
 		u64 command_buffer_sync_id = 0;
+#ifdef RPCS3_UWP
+		u64 uwp_query_recording{};
+		u32 uwp_draws_at_close = UINT32_MAX;
+#endif
 
 		bool is_current(command_buffer_chunk* cmd) const
 		{
@@ -220,6 +286,10 @@ namespace vk
 		{
 			command_buffer_to_wait = cmd;
 			command_buffer_sync_id = cmd->reset_id;
+#ifdef RPCS3_UWP
+			uwp_query_recording = cmd->uwp_recording_id;
+			uwp_draws_at_close = UINT32_MAX;
+#endif
 		}
 
 		void sync()
@@ -355,8 +425,20 @@ namespace vk
 
 		void create(command_pool& pool, vk::command_buffer::access_type_hint access)
 		{
+#ifdef RPCS3_UWP
+			m_retirement = {};
+			m_current_index = 0;
+			// Only the primary chain has a single recording owner. Allocate
+			// every secondary entry before concurrent access is possible.
+			const auto initial = access == vk::command_buffer::access_type_hint::flush_only
+				? uwp_vk::retirement<Count>::reserve : m_cb_list.size();
+			for (usz i = 0; i < initial; ++i)
+			{
+				auto& cb = m_cb_list[i];
+#else
 			for (auto& cb : m_cb_list)
 			{
+#endif
 				cb.create(pool);
 				cb.access_hint = access;
 			}
@@ -405,19 +487,36 @@ namespace vk
 		}
 
 #ifdef RPCS3_UWP
-		// Reset every finished command buffer except the current one (see command_buffer_chunk::trim)
+		// Every switch of the primary pool passes here, including hard syncs.
+		// Secondary buffers can be used from other threads and still use next().
+		command_buffer_chunk* next_primary()
+		{
+			const auto slot = m_retirement.next_primary(m_current_index % Count);
+			auto* result = &m_cb_list[slot];
+			if (slot >= uwp_vk::retirement<Count>::reserve && !static_cast<VkCommandBuffer>(*result))
+			{
+				// The reserve may overflow during a GPU burst. Keep the
+				// full capacity without waiting on a busy earlier slot.
+				result->create(m_cb_list.front().get_command_pool());
+				result->access_hint = m_cb_list.front().access_hint;
+			}
+			m_current_index = static_cast<u32>(slot);
+			if (!result->poke())
+			{
+				rsx_log.error("CB chain has run out of free entries!");
+			}
+			return result;
+		}
+
+		const auto& primary_usage() const { return m_retirement; }
+
 		void trim()
 		{
-			const u32 current = m_current_index % Count;
-
-			for (u32 i = 0; i < Count; i++)
-			{
-				if (i != current)
-				{
-					m_cb_list[i].trim();
-				}
-			}
+			m_retirement.visit([this](usz i) { return m_cb_list[i].trim(); });
 		}
+
+	private:
+		uwp_vk::retirement<Count> m_retirement;
 #endif
 	};
 }

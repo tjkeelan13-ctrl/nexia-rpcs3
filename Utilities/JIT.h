@@ -527,6 +527,7 @@ namespace llvm
 	class MemoryBuffer;
 	class Module;
 	class StringRef;
+	namespace object { class ObjectFile; }
 }
 
 enum class thread_state : u32;
@@ -550,6 +551,12 @@ public:
 	jit_compiler(const std::unordered_map<std::string, u64>& _link, std::string_view _cpu, u32 flags = 0, std::function<u64(const std::string&)> symbols_cement = {}) noexcept;
 	jit_compiler& operator=(thread_state) noexcept;
 	~jit_compiler() noexcept;
+
+#ifdef RPCS3_UWP
+	// Auxiliary compiler for newly built Home objects only.
+	static constexpr u32 home_codegen = 0x4;
+	std::function<void(const char*, usz)> on_cached;
+#endif
 
 	// Get LLVM context
 	auto& get_context()
@@ -576,13 +583,17 @@ public:
 
 	// Add object (path to obj file)
 	bool add(const std::string& path);
-	bool add(std::unique_ptr<llvm::MemoryBuffer> object, const std::string& path);
+	bool add(std::unique_ptr<llvm::MemoryBuffer> object, const std::string& path,
+		std::unique_ptr<llvm::object::ObjectFile>* parsed = nullptr);
 
 	// Update global mapping for a single value
 	void update_global_mapping(const std::string& name, u64 addr);
 
 	// Load object file
-	static std::unique_ptr<llvm::MemoryBuffer> load_object(const std::string& path);
+	// A caller linking the exact same buffer can retain the validated
+	// object view. It borrows the buffer until both move into MCJIT.
+	static std::unique_ptr<llvm::MemoryBuffer> load_object(const std::string& path,
+		std::unique_ptr<llvm::object::ObjectFile>* parsed = nullptr);
 
 	// Finalize
 	void fin();

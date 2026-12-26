@@ -295,6 +295,9 @@ public:
 	atomic_t<ppu_join_status> joiner; // Joining thread or status
 	u32 hw_sleep_time = 0; // Very specific delay for hardware threads switching, see lv2_obj::awake_unlocked for more details
 	u64 event_wakeup_time = 0;
+#ifdef RPCS3_UWP
+	atomic_t<u64> uwp_event_delivery_ticket{0};
+#endif
 
 	lf_fifo<atomic_t<cmd64>, 127> cmd_queue; // Command queue for asynchronous operations.
 
@@ -387,6 +390,11 @@ public:
 	ppu_thread* next_cpu{}; // LV2 sleep queues' node link
 	ppu_thread* next_ppu{}; // LV2 PPU running queue's node link
 	bool ack_suspend = false;
+#ifdef RPCS3_UWP
+	// Local-only mirror of the last LV2 sleep. The observer must never
+	// inspect start_time or end_time outside the scheduler lock.
+	atomic_t<u64> uwp_sleep_stamp{0};
+#endif
 
 	be_t<u64>* get_stack_arg(s32 i, u64 align = alignof(u64));
 	void exec_task();

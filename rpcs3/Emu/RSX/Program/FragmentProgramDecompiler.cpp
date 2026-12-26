@@ -1298,7 +1298,7 @@ bool FragmentProgramDecompiler::handle_tex_srb(u32 opcode)
 std::string FragmentProgramDecompiler::Decompile()
 {
 	auto graph = deconstruct_fragment_program(m_prog);
-	m_is_valid_ucode = true;
+	m_is_valid_ucode = graph.valid;
 
 	if (!graph.blocks.empty())
 	{
@@ -1319,13 +1319,15 @@ std::string FragmentProgramDecompiler::Decompile()
 			rop_block->insert_pred(tail_block);
 		}
 
+		// First, run the block annotation pass. ROP block does not require this, only native code does.
+		FP::RegisterAnnotationPass annotation_pass{ m_prog, { .skip_delay_slots = true } };
+		m_is_valid_ucode = m_is_valid_ucode && annotation_pass.run(graph);
+
+		// NOTE: Annotation pass will rebuild block inputs, so we need to add the ROP inputs after it has run.
 		const auto rop_inputs = get_fragment_program_output_set(m_prog.ctrl, m_prog.mrt_buffers_count);
 		rop_block->input_list.insert(rop_block->input_list.end(), rop_inputs.begin(), rop_inputs.end());
 
-		FP::RegisterAnnotationPass annotation_pass{ m_prog, { .skip_delay_slots = true } };
 		FP::RegisterDependencyPass dependency_pass{};
-
-		m_is_valid_ucode = m_is_valid_ucode && annotation_pass.run(graph);
 		m_is_valid_ucode = m_is_valid_ucode && dependency_pass.run(graph);
 	}
 
@@ -1334,6 +1336,16 @@ std::string FragmentProgramDecompiler::Decompile()
 	m_loop_count = 0;
 	m_code_level = 1;
 	m_constant_offsets.clear();
+
+	// Do not walk a rejected graph: unsupported opcodes or invalid
+	// register dependencies can otherwise throw again during emission.
+	if (!m_is_valid_ucode)
+	{
+		m_size = m_prog.ucode_length;
+		auto shader = BuildCode();
+		main.clear();
+		return shader;
+	}
 
 	// For GLSL scope wind/unwind. We store the min scope depth and loop count for each block and "unwind" to it.
 	// This should recover information lost when multiple nodes converge on a single merge node or even skip a merge node as is the case with "ELSE" nodes.

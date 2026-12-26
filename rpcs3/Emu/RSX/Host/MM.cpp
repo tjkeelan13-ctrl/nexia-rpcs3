@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "MM.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_protection.h"
+#endif
 #include <Emu/RSX/Common/simple_array.hpp>
 #include <Emu/RSX/RSXOffload.h>
 #include <Emu/RSX/Utils/rsx_utils.h>
@@ -165,6 +168,16 @@ namespace rsx
 			return;
 		}
 
+#ifdef RPCS3_UWP
+		// RPCS3 #16449. Cover direct texture writes as well as NV3089 CPU blits.
+		if (prot == utils::protection::ro && uwp_rsx::texture_watches.try_read_only(
+			[&] { return mm_find_conflict_internal(FN(x.overlaps(range))); },
+			mm_flush_mprotect_queue_internal,
+			[&] { utils::memory_protect(ptr, length, prot); }))
+		{
+			return;
+		}
+#endif
 		// No, Ro, etc.
 		mm_defer_mprotect_internal(start, length, prot);
 	}

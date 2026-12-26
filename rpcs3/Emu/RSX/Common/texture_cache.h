@@ -9,6 +9,16 @@
 #include "texture_cache_helpers.h"
 #include "texture_cache_blit_helpers.h"
 
+#ifdef RPCS3_UWP
+#include "Emu/Memory/vm.h"
+#include "Emu/Cell/timers.hpp"
+#include "uwp/app/uwp_cube_cache.h"
+#include "uwp/app/uwp_scanout.h"
+#include "uwp/app/uwp_input_writes.h"
+#include "uwp/app/uwp_rsx_inputs.h"
+#include "uwp/app/uwp_rsx_transfer.h"
+#endif
+
 #include <unordered_map>
 
 #define RSX_GCM_FORMAT_IGNORED 0
@@ -22,6 +32,10 @@ namespace rsx
 	{
 	public:
 		using traits = _traits;
+#ifdef RPCS3_UWP
+		uwp_rsx::reflection_sampling uwp_reflections{};
+		uwp_rsx::dma_timing uwp_dma{};
+#endif
 
 		using commandbuffer_type   = typename traits::commandbuffer_type;
 		using section_storage_type = typename traits::section_storage_type;
@@ -398,6 +412,11 @@ namespace rsx
 			using deferred_subresource_type = deferred_subresource;
 
 			image_view_type image_handle = 0;
+#ifdef RPCS3_UWP
+			// Non-owning identity only. Lookup the live surface before
+			// consulting a view whose parent could have been evicted.
+			image_resource_type uwp_color_source = nullptr;
+#endif
 			deferred_subresource external_subresource_desc = {};
 			bool flag = false;
 
@@ -653,6 +672,9 @@ namespace rsx
 		ranged_storage m_storage;
 		std::unordered_multimap<u32, std::pair<deferred_subresource, image_view_type>> m_temporary_subresource_cache;
 		std::vector<image_view_type> m_uncached_subresources;
+#ifdef RPCS3_UWP
+		uwp_rsx::temporary_views<image_view_type> m_uwp_temporary_views;
+#endif
 		predictor_type m_predictor;
 
 		atomic_t<u64> m_cache_update_tag = {0};
@@ -668,6 +690,22 @@ namespace rsx
 
 		//Store of all objects in a flush_always state. A lazy readback is attempted every draw call
 		std::unordered_map<address_range32, section_storage_type*> m_flush_always_cache;
+#ifdef RPCS3_UWP
+		// RSX thread only, owned by the same context as the attachment.
+		// Remember exact ranges, never pointers into recycled cache storage.
+		address_range32 m_uwp_inputs[rsx::limits::color_buffers_count]{};
+		std::array<u8, rsx::limits::color_buffers_count> m_uwp_input_slots{};
+		u32 m_uwp_input_count = 0;
+
+		// Publish just the queued page protections covering this input.
+		// This does not submit GPU work or wait for a readback.
+		static void uwp_publish_input_protection(const address_range32& range)
+		{
+			const auto host = utils::address_range64::start_length(
+				reinterpret_cast<u64>(vm::base(range.start)), range.length());
+			rsx::mm_flush({ host });
+		}
+#endif
 		u64 m_flush_always_update_timestamp = 0;
 
 		//Memory usage
@@ -1856,6 +1894,9 @@ namespace rsx
 
 		virtual void on_frame_end()
 		{
+#ifdef RPCS3_UWP
+			m_uwp_temporary_views.begin(0, [this](image_view_type view) { release_temporary_subresource(view); });
+#endif
 			// Must manually release each cached entry
 			for (auto& entry : m_temporary_subresource_cache)
 			{
@@ -1939,6 +1980,19 @@ namespace rsx
 					// We must validate
 					tex.sync_protection();
 
+#ifdef RPCS3_UWP
+					// An exact-range cube alias may still be sampled, including
+					// when a volume of depth six occupies the same bytes. A read
+					// invalidation preserves locked read-only sections. Never
+					// hand one to create_new_texture for overwriting.
+					// A compressed material at the same base can likewise be
+					// locked for a different pitch or mip chain in inFamous.
+					if ((attr.depth == 6 || (uwp_reflections.sky_enabled && attr.depth == 1 &&
+						helpers::is_compressed_gcm_format(attr.gcm_format))) &&
+						create_if_not_found && confirm_dimensions && allow_dirty &&
+						(tex.is_locked() || tex.get_mipmaps() != attr.mipmaps))
+						continue;
+#endif
 					if (allow_dirty || !tex.is_dirty())
 					{
 						if (!confirm_dimensions || tex.matches(attr.gcm_format, attr.width, attr.height, attr.depth, attr.mipmaps))
@@ -2024,6 +2078,70 @@ namespace rsx
 
 			return nullptr;
 		}
+
+#ifdef RPCS3_UWP
+		// RSX thread only. The list follows the actual framebuffer lifetime,
+		// including reused bindings for which the backend skips setup.
+		bool uwp_writes_input(const std::array<bool, rsx::limits::color_buffers_count>& writable) const
+		{
+			return uwp_rsx::input_trace::writes_input(writable, m_uwp_input_slots, m_uwp_input_count);
+		}
+
+		// Use the ordinary framebuffer path (including format conversion,
+		// tiling and protection), without changing the global WCB policy.
+		template <typename Surface>
+		void uwp_lock_input(commandbuffer_type& cmd, Surface* image, const address_range32& range,
+			u16 width, u16 height, u32 pitch, u8 slot)
+		{
+			ensure(m_uwp_input_count < rsx::limits::color_buffers_count && slot < rsx::limits::color_buffers_count);
+			{
+				std::lock_guard lock(m_cache_mutex);
+				lock_memory_region_impl(cmd, image, range, true, width, height, pitch, image);
+				m_uwp_input_slots[m_uwp_input_count] = slot;
+				m_uwp_inputs[m_uwp_input_count++] = range;
+			}
+			uwp_publish_input_protection(range);
+		}
+
+		template <typename EndPass>
+		void uwp_retire_inputs(commandbuffer_type* predict_cmd, EndPass end_pass)
+		{
+			if (!m_uwp_input_count) return;
+			if (g_cfg.video.write_color_buffers)
+			{
+				// The ordinary color buffer loop will retire and predict
+				// every attachment. Only forget our selected slots here.
+				m_uwp_input_count = 0;
+				return;
+			}
+			std::lock_guard lock(m_cache_mutex);
+			for (u32 i = 0; i < m_uwp_input_count; ++i)
+			{
+				// A guest write or a superseding surface may already have
+				// invalidated the section. Only demote live, exact matches.
+				const auto it = m_flush_always_cache.find(m_uwp_inputs[i]);
+				if (it == m_flush_always_cache.end()) continue;
+				auto& section = *it->second;
+				update_flush_always_cache(section, false);
+				section.set_memory_read_flags(memory_read_flags::flush_once, false);
+
+				// As in flush_if_cache_miss_likely, stage a recurring read in
+				// the primary command buffer. Stay under the existing exclusive
+				// lock and use the retiring section itself, never a second lookup
+				// by address that could find a recycled image or a blit.
+				if (predict_cmd && m_uwp_inputs[i].start < 0xc0000000u &&
+					!section.is_dirty() && section.is_flushable() && !section.is_synchronized() &&
+					section.should_flush() && section.tracked_by_predictor() &&
+					m_flushes_this_frame + m_speculations_this_frame <= m_predict_max_flushes_per_frame &&
+					m_predictor.predict(section))
+				{
+					end_pass();
+					section.copy_texture(*predict_cmd, false);
+				}
+			}
+			m_uwp_input_count = 0;
+		}
+#endif
 
 		template <typename ...FlushArgs, typename ...Args>
 		void lock_memory_region(commandbuffer_type& cmd, image_storage_type* image, const address_range32& rsx_range, bool is_active_surface, u16 width, u16 height, u32 pitch, Args&&... extras)
@@ -2381,6 +2499,37 @@ namespace rsx
 
 		image_view_type create_temporary_subresource(commandbuffer_type &cmd, deferred_subresource& desc)
 		{
+#ifdef RPCS3_UWP
+			// Include the cache lookup, synchronization and temporary image
+			// work. Early hits are part of binding cost too.
+			struct temporary_timer
+			{
+				u64 begin;
+				bool refresh = false;
+				bool hit = true;
+
+				void miss()
+				{
+					hit = false;
+					if (!begin) return;
+					const auto end = get_system_time();
+					auto& trace = uwp_rsx::scanout.tiles;
+					if (end > begin) trace.lookup_us.fetch_add(end - begin, std::memory_order_relaxed);
+					trace.misses.fetch_add(1, std::memory_order_relaxed);
+				}
+
+				~temporary_timer()
+				{
+					if (!begin) return;
+					const auto end = get_system_time();
+					if (end <= begin) return;
+					auto& trace = uwp_rsx::scanout.tiles;
+					trace.temporary_us.fetch_add(end - begin, std::memory_order_relaxed);
+					if (refresh) trace.refresh_us.fetch_add(end - begin, std::memory_order_relaxed);
+					else if (hit) trace.lookup_us.fetch_add(end - begin, std::memory_order_relaxed);
+				}
+			} timer{uwp_rsx::scanout.tiles.lbp3() ? get_system_time() : 0};
+#endif
 			if (!desc.do_not_cache) [[likely]]
 			{
 				const auto desc_key = desc.encoded_properties();
@@ -2390,8 +2539,39 @@ namespace rsx
 					if (It->second.first.encoded_properties() != desc_key)
 						continue;
 
+#ifdef RPCS3_UWP
+					if ((desc.op == deferred_request_command::cubemap_gather || desc.op == deferred_request_command::cubemap_unwrap) &&
+						!uwp_cube_cache::same_faces(It->second.first, desc))
+					{
+						uwp_cube_cache::aliases.fetch_add(1, std::memory_order_relaxed);
+						continue;
+					}
+
+					// The same LBP3 address can be assembled from different live
+					// surfaces in one frame. Never dereference a cached source.
+					// Mip chains and volumes can share the key even when the
+					// slice origins, mip contributors or backing pitch differ.
+					const bool volume_or_mips = desc.op == deferred_request_command::_3d_gather ||
+						desc.op == deferred_request_command::_3d_unwrap || desc.op == deferred_request_command::mipmap_gather;
+					if (uwp_rsx::scanout.tiles.lbp3() &&
+						(volume_or_mips || desc.op == deferred_request_command::atlas_gather ||
+						 desc.op == deferred_request_command::blit_image_static ||
+						 desc.op == deferred_request_command::copy_image_static) &&
+						!uwp_cube_cache::same_faces(It->second.first, desc))
+					{
+						uwp_rsx::scanout.tiles.aliases.fetch_add(1, std::memory_order_relaxed);
+						if (volume_or_mips)
+							uwp_rsx::scanout.tiles.image_flags.fetch_or(uwp_rsx::tile_trace::volume_alias, std::memory_order_relaxed);
+						continue;
+					}
+#endif
 					if (desc.op == deferred_request_command::copy_image_dynamic)
+					{
+#ifdef RPCS3_UWP
+						timer.refresh = true;
+#endif
 						update_image_contents(cmd, It->second.second, desc);
+					}
 
 					if (It->second.first.remap.encoded != desc.remap.encoded)
 					{
@@ -2403,7 +2583,19 @@ namespace rsx
 				}
 			}
 
+#ifdef RPCS3_UWP
+			timer.miss();
+			const auto lock_start = timer.begin ? get_system_time() : 0;
+#endif
 			std::lock_guard lock(m_cache_mutex);
+#ifdef RPCS3_UWP
+			if (lock_start)
+			{
+				const auto acquired = get_system_time();
+				if (acquired > lock_start)
+					uwp_rsx::scanout.tiles.lock_us.fetch_add(acquired - lock_start, std::memory_order_relaxed);
+			}
+#endif
 			image_view_type result = 0;
 
 			switch (desc.op)
@@ -2485,10 +2677,18 @@ namespace rsx
 		{
 			for (auto& view : m_uncached_subresources)
 			{
+#ifdef RPCS3_UWP
+				if (m_uwp_temporary_views.retire(view)) continue;
+#endif
 				release_temporary_subresource(view);
 			}
 
 			m_uncached_subresources.clear();
+#ifdef RPCS3_UWP
+			// All samplers have been resolved. No other sampler from this
+			// binding pass can now take an image needed by the same draw.
+			m_uwp_temporary_views.finish_bindings();
+#endif
 		}
 
 		void notify_surface_changed(const utils::address_range32& range)
@@ -2498,7 +2698,10 @@ namespace rsx
 				const auto& desc = It->second.first;
 				if (range.overlaps(desc.cache_range))
 				{
-					release_temporary_subresource(It->second.second);
+#ifdef RPCS3_UWP
+					if (!m_uwp_temporary_views.retire(It->second.second))
+#endif
+						release_temporary_subresource(It->second.second);
 					It = m_temporary_subresource_cache.erase(It);
 				}
 				else
@@ -2519,10 +2722,49 @@ namespace rsx
 			rsx::texture_dimension_extended extended_dimension,
 			SurfaceStoreType& m_rtts, Args&&... /*extras*/)
 		{
+#ifdef RPCS3_UWP
+			const auto cube_compatible = [&](const auto& tex)
+			{
+				return uwp_cube_cache::compatible(tex, attr,
+					extended_dimension == rsx::texture_dimension_extended::texture_dimension_cubemap,
+					tex.get_image_type() == rsx::texture_dimension_extended::texture_dimension_cubemap);
+			};
+#endif
 			if (options.is_compressed_format) [[likely]]
 			{
 				// Most mesh textures are stored as compressed to make the most of the limited memory
-				if (auto cached_texture = find_texture_from_dimensions(attr.address, attr.gcm_format, attr.width, attr.height, attr.depth))
+				const auto lookup = [&]() -> section_storage_type*
+				{
+#ifdef RPCS3_UWP
+					if (attr.depth == 6)
+					{
+						// A different layout can legally coexist at this address.
+						// Continue past it to avoid uploading the same cube again.
+						for (auto& tex : m_storage.block_for(attr.address))
+						{
+							if (!tex.is_dirty() && tex.matches(attr.address, attr.gcm_format, attr.width, attr.height, attr.depth, 0) &&
+								cube_compatible(tex) && tex.sync_protection()) return &tex;
+						}
+						return nullptr;
+					}
+					if (uwp_reflections.sky_enabled && extended_dimension == texture_dimension_extended::texture_dimension_2d)
+					{
+						bool hit = false;
+						auto* found = m_storage.materials.lookup(m_storage.block_for(attr.address), attr.address,
+							[&](auto& tex)
+							{
+								return !tex.is_dirty() && tex.matches(attr.address, attr.gcm_format, attr.width,
+									attr.height, attr.depth, 0) &&
+									uwp_cube_cache::material_compatible(tex, attr, tex.get_image_type() == extended_dimension) &&
+									tex.sync_protection();
+							}, hit);
+						uwp_cube_cache::streaming.probes.fetch_add(hit ? 0x100000001ull : 1ull, std::memory_order_relaxed);
+						return found;
+					}
+#endif
+					return find_texture_from_dimensions(attr.address, attr.gcm_format, attr.width, attr.height, attr.depth);
+				};
+				if (auto cached_texture = lookup())
 				{
 					return
 					{
@@ -2538,17 +2780,50 @@ namespace rsx
 				return {};
 			}
 
+#ifdef RPCS3_UWP
+			// Keep this on the normal deferred-copy path. It carries the guest
+			// remap and offsets and refreshes active targets on each bind.
+			auto snapshot_color = [&](auto* target, bool bound, u32 x, u32 y)
+			{
+				if (!uwp_reflections.enabled || !target || target->is_depth_surface() ||
+					extended_dimension != texture_dimension_extended::texture_dimension_2d ||
+					attr.mipmaps != 1 || attr.bpp != target->get_bpp() ||
+					helpers::is_gcm_depth_format(attr.gcm_format) ||
+					!uwp_reflections.copy_color(bound, target->samples(), target->get_spp(), attr.bpp,
+						x, y, attr.width, attr.height))
+				{
+					return false;
+				}
+
+				auto& count = bound ? uwp_reflections.feedback : uwp_reflections.expanded;
+				if (++count == 1)
+				{
+					rsx_log.notice("UWP glass: first color snapshot %ux%u at %u,%u, guest spp=%u, bound=%u",
+						attr.width, attr.height, x, y, target->get_spp(), static_cast<u32>(bound));
+				}
+				return true;
+			};
+#endif
+
 			// Fast lookup for cyclic reference
 			if (m_rtts.address_is_bound(attr.address)) [[unlikely]]
 			{
 				if (auto texptr = m_rtts.get_surface_at(attr.address);
 					helpers::check_framebuffer_resource(texptr, attr, extended_dimension))
 				{
-					const bool force_convert = !render_target_format_is_compatible(texptr, attr.gcm_format);
+					bool force_convert = !render_target_format_is_compatible(texptr, attr.gcm_format);
+#ifdef RPCS3_UWP
+					force_convert = force_convert || snapshot_color(texptr, true, 0, 0);
+#endif
 
 					auto result = helpers::process_framebuffer_resource_fast<sampled_image_descriptor>(
 						cmd, texptr, attr, {}, scale, extended_dimension, remap, true, force_convert);
 
+#ifdef RPCS3_UWP
+					if (uwp_reflections.enabled && !texptr->is_depth_surface() && texptr->samples() == 1 &&
+						extended_dimension == texture_dimension_extended::texture_dimension_2d && attr.mipmaps == 1)
+						result.uwp_color_source = texptr;
+#endif
 					if (!options.skip_texture_barriers && result.is_cyclic_reference)
 					{
 						// A texture barrier is only necessary when the rendertarget is going to be bound as a shader input.
@@ -2569,14 +2844,40 @@ namespace rsx
 
 				if (!last.is_clipped) //<- A non-clipped hit fully contains the requested box. We're good to go with the framebuffer processing.
 				{
-					const bool force_convert = !render_target_format_is_compatible(last.surface, attr.gcm_format);
+					bool force_convert = !render_target_format_is_compatible(last.surface, attr.gcm_format);
 
 					// Need to check for cyclic ref since we now allow offsets.
 					const bool surface_is_rop_target = m_rtts.address_is_bound(last.base_address);
+#ifdef RPCS3_UWP
+					const bool grid_candidate = !force_convert && !surface_is_rop_target && !last.surface->is_depth_surface() &&
+						attr.bpp == last.surface->get_bpp() && !helpers::is_gcm_depth_format(attr.gcm_format) &&
+						(options.uwp_grid_point || options.uwp_grid_linear) &&
+						uwp_reflections.copy_color(false, last.surface->samples(), last.surface->get_spp(), attr.bpp,
+							last.src_area.x, last.src_area.y, attr.width, attr.height) &&
+						uwp_reflections.direct_grid(false, last.surface->get_spp(), last.src_area.x, last.src_area.y,
+							attr.width, attr.height, last.surface->width(), last.surface->height());
+					force_convert = force_convert || (!grid_candidate && snapshot_color(last.surface, surface_is_rop_target, last.src_area.x, last.src_area.y));
+#endif
 
 					auto result = helpers::process_framebuffer_resource_fast<sampled_image_descriptor>(
 						cmd, last.surface, attr, position2u(last.src_area.x, last.src_area.y), scale, extended_dimension, remap, surface_is_rop_target, force_convert);
 
+#ifdef RPCS3_UWP
+					if (uwp_reflections.enabled && !last.surface->is_depth_surface() && last.surface->samples() == 1 &&
+						extended_dimension == texture_dimension_extended::texture_dimension_2d && attr.mipmaps == 1)
+						result.uwp_color_source = last.surface;
+
+					if (grid_candidate && result.image_handle)
+					{
+						++uwp_reflections.direct;
+						if (options.uwp_grid_linear)
+						{
+							// The third scale/bias pair is unused on 2D fragment views.
+							result.texcoord_xform.scale[2] = -static_cast<float>(last.surface->width());
+							result.texcoord_xform.bias[2] = last.surface->get_spp() == 4 ? -static_cast<float>(last.surface->height()) : 0.f;
+						}
+					}
+#endif
 					if (!options.skip_texture_barriers && result.is_cyclic_reference)
 					{
 						ensure(surface_is_rop_target);
@@ -2625,6 +2926,9 @@ namespace rsx
 						// The possibility that a texture will be split into parts on the CPU like this is very rare
 						continue;
 					}
+#endif
+#ifdef RPCS3_UWP
+					if (attr.depth == 6 && !cube_compatible(*cached_texture)) continue;
 #endif
 					if (attr.swizzled != cached_texture->is_swizzled())
 					{
@@ -2760,10 +3064,20 @@ namespace rsx
 					(result.external_subresource_desc.op == deferred_request_command::copy_image_dynamic) ||
 					(result.external_subresource_desc.op == deferred_request_command::blit_image_static);
 
-				if (attr.edge_clamped &&
-					!g_cfg.video.strict_rendering_mode &&
+				bool can_clip = attr.edge_clamped && !g_cfg.video.strict_rendering_mode &&
 					is_simple_subresource_copy &&
-					render_target_format_is_compatible(result.external_subresource_desc.src0(), attr.gcm_format))
+					render_target_format_is_compatible(result.external_subresource_desc.src0(), attr.gcm_format);
+#ifdef RPCS3_UWP
+				// A merged subregion must not be folded back into a live attachment
+				// or clipped using host pixel counts for guest sample coordinates.
+				if (can_clip && uwp_reflections.enabled)
+				{
+					const auto& section = result.external_subresource_desc.sections_to_copy[0];
+					if (auto* target = dynamic_cast<typename SurfaceStoreType::surface_type>(section.src))
+						can_clip = !snapshot_color(target, m_rtts.address_is_bound(target->base_addr), section.src_x, section.src_y);
+				}
+#endif
+				if (can_clip)
 				{
 					helpers::convert_image_transfer_to_clip_descriptor(result, remap, false);
 
@@ -2880,9 +3194,29 @@ namespace rsx
 		template <typename surface_store_type, typename RsxTextureType>
 		bool test_if_descriptor_expired(commandbuffer_type& cmd, surface_store_type& surface_cache, sampled_image_descriptor* descriptor, const RsxTextureType& tex)
 		{
+#ifdef RPCS3_UWP
+			if (uwp_reflections.enabled && descriptor->uwp_color_source &&
+				surface_cache.cache_tag > descriptor->surface_cache_tag &&
+				surface_cache.get_surface_at(descriptor->ref_address) != descriptor->uwp_color_source)
+			{
+				++uwp_reflections.stale;
+				return true;
+			}
+#endif
 			auto result = descriptor->is_expired(surface_cache);
 			if (result.second && descriptor->is_cyclic_reference)
 			{
+#ifdef RPCS3_UWP
+				if (uwp_reflections.enabled && !result.second->is_depth_surface() && result.second->samples() == 1)
+				{
+					// A previously read-only view can become bound without a sampler
+					// change. Re-run lookup to preserve clip, remap and sample layout.
+					// A deferred copy is already marked dynamic by is_expired().
+					if (descriptor->image_handle) return true;
+					if (descriptor->external_subresource_desc.op == deferred_request_command::copy_image_dynamic)
+						return result.first;
+				}
+#endif
 				/* NOTE: All cyclic descriptors updated via fast update must have a barrier check
 				 * It is possible for the following sequence of events to break common-sense tests
 				 * 1. Cyclic ref occurs normally in upload_texture
@@ -3086,27 +3420,32 @@ namespace rsx
 			auto extended_dimension = tex.get_extended_texture_dimension();
 
 			options.is_compressed_format = helpers::is_compressed_gcm_format(attributes.gcm_format);
+#ifdef RPCS3_UWP
+			if constexpr (requires { tex.max_aniso(); })
+			{
+				if (uwp_reflections.enabled && attributes.mipmaps == 1 &&
+					extended_dimension == texture_dimension_extended::texture_dimension_2d &&
+					tex.max_aniso() == texture_max_anisotropy::x1 && !g_cfg.video.strict_rendering_mode)
+				{
+					// The warp preserves point/linear results but not derivatives
+					// for mixed filters, anisotropic fetches or mip selection.
+					const auto mag = tex.mag_filter();
+					const auto minification = tex.min_filter();
+					options.uwp_grid_point = mag == texture_magnify_filter::nearest &&
+						(minification == texture_minify_filter::nearest || minification == texture_minify_filter::nearest_nearest ||
+							minification == texture_minify_filter::nearest_linear);
+					options.uwp_grid_linear = mag == texture_magnify_filter::linear &&
+						(minification == texture_minify_filter::linear || minification == texture_minify_filter::linear_nearest ||
+							minification == texture_minify_filter::linear_linear);
+				}
+			}
+#endif
 
 			u32 tex_size = 0, required_surface_height = 1;
 			u8 subsurface_count = 1;
 			size3f scale{ 1.f, 1.f, 1.f };
 
-			if (is_unnormalized)
-			{
-				switch (extended_dimension)
-				{
-				case rsx::texture_dimension_extended::texture_dimension_3d:
-				case rsx::texture_dimension_extended::texture_dimension_cubemap:
-					scale.depth /= attributes.depth;
-					[[ fallthrough ]];
-				case rsx::texture_dimension_extended::texture_dimension_2d:
-					scale.height /= attributes.height;
-					[[ fallthrough ]];
-				default:
-					scale.width /= attributes.width;
-					break;
-				}
-			}
+			const u16 decoded_width = attributes.width;
 
 			const auto packed_pitch = get_format_packed_pitch(attributes.gcm_format, attributes.width, !tex.border_type(), attributes.swizzled);
 			if (!attributes.swizzled) [[likely]]
@@ -3169,6 +3508,31 @@ namespace rsx
 					attributes.address, static_cast<s32>(extended_dimension),
 					attributes.width, attributes.height, attributes.depth);
 				return {};
+			}
+
+#ifdef RPCS3_UWP
+			if (extended_dimension == rsx::texture_dimension_extended::texture_dimension_cubemap)
+			{
+				uwp_reflections.cube_direction(scale, is_unnormalized, decoded_width, attributes.height);
+			}
+			else
+#endif
+			if (is_unnormalized)
+			{
+				switch (extended_dimension)
+				{
+				case rsx::texture_dimension_extended::texture_dimension_cubemap:
+					fmt::throw_exception("Unnormalized cubemap textures are not supported");
+				case rsx::texture_dimension_extended::texture_dimension_3d:
+					scale.depth /= attributes.depth;
+					[[ fallthrough ]];
+				case rsx::texture_dimension_extended::texture_dimension_2d:
+					scale.height /= attributes.height;
+					[[ fallthrough ]];
+				default:
+					scale.width /= decoded_width;
+					break;
+				}
 			}
 
 			if (options.is_compressed_format)
@@ -3315,6 +3679,9 @@ namespace rsx
 
 			// Do direct upload from CPU as the last resort
 			m_texture_upload_misses_this_frame++;
+#ifdef RPCS3_UWP
+			const auto miss_start = uwp_reflections.sky_enabled || uwp_rsx::scanout.tiles.lbp3() ? get_system_time() : 0;
+#endif
 
 			const auto subresources_layout = get_subresources_layout(m_ctx, tex);
 			const auto format_class = classify_format(attributes.gcm_format);
@@ -3324,15 +3691,36 @@ namespace rsx
 				tex_size = static_cast<u32>(get_texture_size(tex));
 			}
 
+#ifdef RPCS3_UWP
+			if (extended_dimension == rsx::texture_dimension_extended::texture_dimension_cubemap)
+			{
+				tex_size = uwp_cube_cache::upload_span(subresources_layout, attributes.mipmaps, attributes.address, tex_size,
+					[](u32 addr, u32 length){ return vm::check_addr(addr, vm::page_readable, length); });
+				if (!tex_size) return {};
+			}
+			else if (uwp_reflections.sky_enabled && options.is_compressed_format &&
+				extended_dimension == rsx::texture_dimension_extended::texture_dimension_2d && attributes.mipmaps > 1)
+			{
+				tex_size = uwp_cube_cache::material_span(subresources_layout, attributes.mipmaps, attributes.address, tex_size,
+					[](u32 addr, u32 length){ return vm::check_addr(addr, vm::page_readable, length); });
+				if (!tex_size) return {};
+			}
+#endif
 			lock.upgrade();
 
 			// Invalidate
 			const address_range32 tex_range = address_range32::start_length(attributes.address, tex_size);
 			invalidate_range_impl_base(cmd, tex_range, invalidation_cause::read, {}, std::forward<Args>(extras)...);
 
+#ifdef RPCS3_UWP
+			const auto transfer_start = miss_start ? get_system_time() : 0;
+#endif
 			// Upload from CPU. Note that sRGB conversion is handled in the FS
 			auto uploaded = upload_image_from_cpu(cmd, tex_range, attributes.width, attributes.height, attributes.depth, tex.get_exact_mipmap_count(), attributes.pitch, attributes.gcm_format,
 				texture_upload_context::shader_read, subresources_layout, extended_dimension, attributes.swizzled);
+#ifdef RPCS3_UWP
+			if (miss_start) uwp_cube_cache::streaming.upload(miss_start, transfer_start, get_system_time());
+#endif
 
 			return
 			{
@@ -3871,7 +4259,30 @@ namespace rsx
 				AUDIT(section.get_context() == texture_upload_context::framebuffer_storage);
 				AUDIT(section.get_memory_read_flags() == memory_read_flags::flush_always);
 
-				section.reprotect(utils::protection::no);
+#ifdef RPCS3_UWP
+				// Use the actual section under the lock, once even when
+				// multiple writable slots alias the same exact range.
+				bool tracked = false;
+				for (u32 i = 0; i < m_uwp_input_count; ++i)
+				{
+					if (m_uwp_inputs[i] != It.first) continue;
+					tracked = true;
+					break;
+				}
+				if (tracked)
+				{
+					uwp_rsx::input_writes::relock(*section.get_render_target(),
+						[&] { section.reprotect(utils::protection::no); },
+						[] { return rsx::get_shared_tag(); });
+					uwp_publish_input_protection(It.first);
+					uwp_rsx::inputs.renewals.fetch_add(1, std::memory_order_relaxed);
+					++uwp_rsx::inputs.producer.rearms;
+				}
+				else
+#endif
+				{
+					section.reprotect(utils::protection::no);
+				}
 				update_tag = true;
 			}
 

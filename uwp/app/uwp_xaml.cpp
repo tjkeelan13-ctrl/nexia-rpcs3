@@ -11,13 +11,18 @@
 
 #include "stdafx.h"
 #include "uwp_xaml.h"
+#include "uwp_diagnostics.h"
+#include "uwp_frame_timing.h"
+#include "uwp_profiles.h"
 #include "uwp_frontend.h"
+#include "uwp_search.h"
 #include "uwp_update.h"
 #include "winrt_xaml_abi.h"
 
 #include <dxgi1_3.h>
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <optional>
 #include <unordered_map>
@@ -449,6 +454,36 @@ namespace uwp_xaml
 
 		std::atomic<bool> g_pause_requested{false};
 
+		// Poll only the visible field from the existing UI timer. This covers
+		// both the Xbox keyboard and physical keyboard edits, including paste.
+		struct search_bar
+		{
+			com<ITextBox> box;
+			com<ITextBlock> count;
+			uwp_search::query query;
+
+			bool poll()
+			{
+				HSTRING text = nullptr;
+				if (!box || FAILED(box->get_Text(&text))) return false;
+				return query.set(take_string(text));
+			}
+
+			bool clear()
+			{
+				poll();
+				if (query.value.empty() || !box) return false;
+				// Leave the last value in query so poll() sees the change.
+				return SUCCEEDED(box->put_Text(nullptr));
+			}
+
+			void results(usz n)
+			{
+				set_text(count, query.value.empty() ? std::string{} : n == 0 ? "No matches" :
+					std::to_string(n) + (n == 1 ? " match" : " matches"));
+			}
+		};
+
 		// ---- The shell ----
 		struct shell
 		{
@@ -457,7 +492,7 @@ namespace uwp_xaml
 			// Tree.
 			com<IFrameworkElement> root;
 			// The game picture's swap chain and the panel size (DIPs) its transform was set for.
-			IDXGISwapChain2* game_sc = nullptr;
+			com<IDXGISwapChain2> game_sc;
 			double game_panel_w = 0, game_panel_h = 0;
 			com<IUIElement> game_panel, menu_layer, loading_layer, loading_backdrop, job_layer, dialog_layer, pause_layer, error_layer;
 			com<IControl> pivot_ctl, pause_scroll_ctl;
@@ -467,12 +502,16 @@ namespace uwp_xaml
 			com<IListViewBase> games_lv, install_lv;
 			com<IPanel> settings_panel, pause_settings_panel;
 			com<IUIElement> games_list_el, games_empty_el, details_el, install_list_el, install_empty_el, usb_hint_el, update_el, games_busy_el, install_busy_el;
-			com<ITextBlock> t_firmware, t_version, t_update, t_telemetry, t_status, t_games_empty, t_install_empty;
-			com<ITextBlock> t_detail_title, t_detail_id, t_detail_kind, t_detail_version, t_detail_source, t_detail_placeholder;
-			com<IImage> detail_icon;
+			com<ITextBlock> t_firmware, t_version, t_update, t_status, t_games_empty, t_install_empty;
+			com<ITextBlock> t_background_update;
+			std::string last_background_update;
+			com<ITextBlock> t_detail_title, t_detail_id, t_detail_kind, t_detail_version, t_detail_source, t_detail_placeholder, t_detail_actions;
+			com<IImage> detail_icon, job_code;
+			std::shared_ptr<const uwp_frontend::icon_data> shown_code;
 			com<ITextBlock> t_loading_title, t_loading_detail, t_job_title, t_job_detail, t_dialog_title, t_dialog_text, t_error;
 			com<IRangeBase> loading_bar_range, job_bar_range;
 			com<IProgressBar> loading_bar, job_bar;
+			com<IControl> job_background;
 			com<IContentControl> dialog_accept, dialog_cancel;
 			com<IUIElement> screen_layer, text_layer, text_error_el;
 			com<IControl> screen_scroll_ctl, text_ok_ctl, text_cancel_ctl;
@@ -485,6 +524,16 @@ namespace uwp_xaml
 			uwp_frontend::snapshot snap;
 			u64 seen_serial = 0;
 			std::string games_sig, installs_sig;
+			search_bar games_search, install_search, settings_search, list_search;
+			com<IUIElement> list_search_bar;
+			com<IControl> dlc_search;
+			std::optional<u32> dlc_search_index;
+			std::string list_title;
+			bool list_searchable = false, focus_results = false;
+			// Keep the actual displayed objects paired with their rows. Filtering,
+			// failed XAML creation and a second USB scan can all shift indices.
+			std::vector<uwp_frontend::game_view> game_rows;
+			bool checked_initial_tab = false;
 			std::vector<com<IInspectable>> game_items, install_items_v;
 			std::unordered_map<const uwp_frontend::icon_data*, com<IImageSource>> icon_cache;
 			std::string selected_game_path;
@@ -498,10 +547,13 @@ namespace uwp_xaml
 			bool pause_open = false;
 			// The pause pane, opened from the Games tab with Menu, showing one game's own settings (no game runs).
 			bool game_cfg_open = false;
+			std::string game_cfg_path; // The exact copy for which the Menu button was pressed.
 			u64 game_cfg_serial = 0; // uwp_frontend::game_settings_serial() the page was built at
 			std::optional<u32> game_cfg_row; // the row last used on the game's page, focused again when it is rebuilt
 			bool game_cfg_rebuild = false;   // show_pause_page() builds the same page again
-			bool job_visible = false;
+			bool job_visible = false, job_offer_background = false;
+			// Avoid transferring a double press of A between the library and the job card.
+			std::chrono::steady_clock::time_point next_activation{};
 			std::optional<uwp_frontend::dialog_view> dialog;
 			std::deque<uwp_frontend::dialog_view> dialog_queue;
 			com<IInspectable> dialog_return_focus;
@@ -565,13 +617,14 @@ namespace uwp_xaml
 				t_version = find_el<ITextBlock>(root, L"VersionText");
 				t_update = find_el<ITextBlock>(root, L"UpdateText");
 				update_el = find_el<IUIElement>(root, L"UpdateText");
-				t_telemetry = find_el<ITextBlock>(root, L"TelemetryIdText");
 				t_status = find_el<ITextBlock>(root, L"StatusText");
+				t_background_update = find_el<ITextBlock>(root, L"BackgroundUpdate");
 				t_detail_title = find_el<ITextBlock>(root, L"DetailTitle");
 				t_detail_id = find_el<ITextBlock>(root, L"DetailId");
 				t_detail_kind = find_el<ITextBlock>(root, L"DetailKind");
 				t_detail_version = find_el<ITextBlock>(root, L"DetailVersion");
 				t_detail_source = find_el<ITextBlock>(root, L"DetailSource");
+				t_detail_actions = find_el<ITextBlock>(root, L"DetailActions");
 				t_detail_placeholder = find_el<ITextBlock>(root, L"DetailPlaceholder");
 				detail_icon = find_el<IImage>(root, L"DetailIcon");
 
@@ -580,9 +633,11 @@ namespace uwp_xaml
 				loading_bar_range = find_el<IRangeBase>(root, L"LoadingBar");
 				loading_bar = find_el<IProgressBar>(root, L"LoadingBar");
 				t_job_title = find_el<ITextBlock>(root, L"JobTitle");
+				job_code = find_el<IImage>(root, L"JobCode");
 				t_job_detail = find_el<ITextBlock>(root, L"JobDetail");
 				job_bar_range = find_el<IRangeBase>(root, L"JobBar");
 				job_bar = find_el<IProgressBar>(root, L"JobBar");
+				job_background = find_el<IControl>(root, L"JobBackground");
 				t_dialog_title = find_el<ITextBlock>(root, L"DialogTitle");
 				t_dialog_text = find_el<ITextBlock>(root, L"DialogText");
 				dialog_accept = find_el<IContentControl>(root, L"DialogAccept");
@@ -660,7 +715,38 @@ namespace uwp_xaml
 					if (const auto button = find_el<IButtonBase>(root, name))
 						button->add_Click(make_handler<routed_handler>([fn = std::move(fn)](IInspectable*, IRoutedEventArgs*) { fn(); }).get(), &token);
 				};
+				const auto bind_search = [&](search_bar& bar, const wchar_t* field, const wchar_t* count)
+				{
+					bar.box = find_el<ITextBox>(root, field);
+					bar.count = find_el<ITextBlock>(root, count);
+					if (const auto el = bar.box.as<IUIElement>())
+						el->add_KeyDown(make_handler<key_handler>([this](IInspectable*, IKeyRoutedEventArgs* e)
+						{
+							VirtualKey key{};
+							if (e && SUCCEEDED(e->get_Key(&key)) && key == VirtualKey::Enter)
+							{
+								e->put_Handled(true);
+								focus_results = true;
+							}
+						}).get(), &token);
+				};
+				bind_search(games_search, L"GamesSearch", L"GamesSearchCount");
+				bind_search(install_search, L"InstallSearch", L"InstallSearchCount");
+				bind_search(settings_search, L"SettingsSearch", L"SettingsSearchCount");
+				bind_search(list_search, L"ListSearch", L"ListSearchCount");
+				list_search_bar = find_el<IUIElement>(root, L"ListSearchBar");
+				dlc_search = find_el<IControl>(root, L"DlcSearch");
+				on_click(L"DlcSearch", [this]() { open_dlc_search(); });
+				on_click(L"JobBackground", [this]() { run_in_background(); });
 				// The rest of RPCS3's home menu: lists open as screens over the pause menu (B goes back to it).
+				on_click(L"PauseSavedData", [this]() { show_pause_page(pause_page::saves); });
+				on_click(L"PauseBackup", [this]() { screen_last = 0; uwp_frontend::open_savedata(); });
+				on_click(L"PauseProfiles", [this]() { screen_last = 0; uwp_frontend::open_profiles(); });
+				on_click(L"PauseTest", [this]()
+				{
+					uwp_timing::start_test();
+					close_pause();
+				});
 				on_click(L"PauseSettings", [this]() { show_pause_page(pause_page::groups); });
 				on_click(L"PauseTrophies", [this]() { screen_last = 0; uwp_frontend::open_trophies(); });
 				on_click(L"PauseFriends", [this]() { screen_last = 0; uwp_frontend::open_friends(); });
@@ -673,7 +759,7 @@ namespace uwp_xaml
 				});
 				on_click(L"PauseSaveState", [this]()
 				{
-					show_dialog({"Save state?", "Saves the whole game as it is now, to load it again later from this menu. The game restarts from the state right away. Save states don't work in every game; the game's own saves are safer.", "Save state", [this]()
+					show_dialog({"Save game now?", "The game may advance briefly while RPCS3 finds a safe point. It normally restarts from the snapshot. Some games cannot resume this way. Keep using in-game saves too.", "Save state", [this]()
 					{
 						pause_open = false;
 						set_visible(pause_layer, false);
@@ -700,10 +786,33 @@ namespace uwp_xaml
 					root_el->add_KeyDown(make_handler<key_handler>([this](IInspectable*, IKeyRoutedEventArgs* e)
 					{
 						VirtualKey key{};
-						if (!e || FAILED(e->get_Key(&key)) || !menu_visible || modal_open())
+						if (!e || FAILED(e->get_Key(&key)) || dialog || job_visible || text_open() || loading_shown || error_shown)
 							return;
+						if (key == VirtualKey::GamepadLeftThumbstickButton || key == VirtualKey::F3)
+						{
+							if (screen_open && dlc_search_index)
+								open_dlc_search();
+							else if (auto* search = active_search())
+								request_focus(search->box.as<IInspectable>());
+							else return;
+							e->put_Handled(true);
+							return;
+						}
+						if (!menu_visible || modal_open() || editing_search()) return;
 						if (key == VirtualKey::GamepadY || key == VirtualKey::F5)
 							uwp_frontend::request_rescan();
+						else if (key == VirtualKey::GamepadX || key == VirtualKey::Delete)
+						{
+							int32_t page = -1, idx = -1;
+							pivot->get_SelectedIndex(&page);
+							games_sel->get_SelectedIndex(&idx);
+							if (page == 0 && idx >= 0 && idx < static_cast<int32_t>(game_rows.size()))
+							{
+								e->put_Handled(true);
+								if (auto prompt = uwp_frontend::uninstall_prompt(game_rows[idx].path))
+									show_dialog(std::move(*prompt));
+							}
+						}
 						// Menu on the Games tab: the selected game's own settings (F2 on a keyboard).
 						else if (key == VirtualKey::GamepadMenu || key == VirtualKey::F2)
 						{
@@ -717,6 +826,30 @@ namespace uwp_xaml
 						}
 					}).get(), &token);
 				}
+			}
+
+			search_bar* active_search()
+			{
+				if (screen_open) return list_searchable ? &list_search : nullptr;
+				if (!menu_visible || modal_open()) return nullptr;
+				int32_t page = -1;
+				pivot->get_SelectedIndex(&page);
+				return page == 0 ? &games_search : page == 1 ? &install_search : page == 2 ? &settings_search : nullptr;
+			}
+
+			bool editing_search()
+			{
+				const auto* bar = active_search();
+				return bar && same_object(bar->box.get(), focused_element().get());
+			}
+
+			void open_dlc_search()
+			{
+				if (!screen_open || !dlc_search_index || text_open() || dialog || job_visible) return;
+				const auto page = uwp_frontend::get_screen();
+				const auto i = *dlc_search_index;
+				if (page && page->title == list_title && i < page->items.size() && page->items[i].label == "Search DLC")
+					uwp_frontend::screen_select(i);
 			}
 
 			// ---- Focus ----
@@ -771,7 +904,10 @@ namespace uwp_xaml
 					target = first_setting.as<IInspectable>();
 				}
 				if (!target)
-					target = pivot_ctl.as<IInspectable>();
+				{
+					if (auto* bar = active_search()) target = bar->box.as<IInspectable>();
+					else target = pivot_ctl.as<IInspectable>();
+				}
 				request_focus(target);
 			}
 
@@ -783,8 +919,12 @@ namespace uwp_xaml
 			{
 				// Controls behind an overlay must not take the focus: disabled controls can't have it.
 				set_enabled(pivot_ctl, menu_visible && !dialog && !job_visible && !pause_open && !game_cfg_open && !loading_shown && !error_shown && !screen_open && !text_open());
-				set_enabled(pause_scroll_ctl, !dialog && !screen_open && !text_open());
-				set_enabled(screen_scroll_ctl, !dialog && !job_visible && !text_open());
+				set_enabled(pause_scroll_ctl, !dialog && !screen_open && !text_open() && !job_visible);
+				set_enabled(job_background, job_offer_background && !dialog && !error_shown);
+				const bool screen_enabled = !dialog && !job_visible && !text_open();
+				set_enabled(screen_scroll_ctl, screen_enabled);
+				set_enabled(list_search.box.as<IControl>(), screen_enabled);
+				set_enabled(dlc_search, screen_enabled);
 				const bool text_enabled = !dialog && !job_visible;
 				set_enabled(text_field_ctl, text_enabled);
 				set_enabled(text_ok_ctl, text_enabled);
@@ -794,12 +934,21 @@ namespace uwp_xaml
 			// Focus for the top layer once an overlay over it has gone: the text field, the screen, or the menu.
 			void focus_top()
 			{
-				if (text_open())
+				if (job_visible)
+				{
+					if (job_offer_background && !dialog && !error_shown)
+						request_focus(job_background.as<IInspectable>());
+				}
+				else if (text_open())
 					request_focus(text_field_ctl.as<IInspectable>());
 				else if (screen_open && !screen_buttons.empty())
 					request_focus(screen_buttons[std::min<usz>(screen_last, screen_buttons.size() - 1)]);
+				else if (screen_open && list_searchable)
+					request_focus(list_search.box.as<IInspectable>());
+				else if (screen_open && dlc_search_index)
+					request_focus(dlc_search.as<IInspectable>());
 				else if (pause_open)
-					request_focus(find_el<IInspectable>(root, L"PauseResume"));
+					request_focus(find_el<IInspectable>(root, pause_at == pause_page::saves ? L"PauseSaveState" : L"PauseResume"));
 				else if (game_cfg_open)
 					show_pause_page(pause_at, pause_group);
 				else if (menu_visible)
@@ -810,6 +959,8 @@ namespace uwp_xaml
 			std::string subtitle(const uwp_frontend::game_view& g)
 			{
 				std::string sub = g.title_id.empty() || g.title_id == "?" ? g.kind : g.title_id + "  ·  " + g.kind;
+				if (!g.update.empty())
+					sub = g.update + "  ·  " + sub;
 				if (!g.source.empty())
 					sub += "  ·  " + g.source;
 				return sub;
@@ -852,7 +1003,7 @@ namespace uwp_xaml
 			{
 				std::wstring markup = k_xaml_install_item;
 				replace_all(markup, L"$TITLE$", xml_text(i.title));
-				replace_all(markup, L"$SUBTITLE$", xml_text(fmt::format("%s  ·  %.1f MB  ·  %s", i.kind, i.size / 1048576.0, i.path)));
+				replace_all(markup, L"$SUBTITLE$", xml_text(i.subtitle));
 				return load_xaml(markup, "install item");
 			}
 
@@ -861,8 +1012,9 @@ namespace uwp_xaml
 				set_text(t_detail_title, g.title);
 				set_text(t_detail_id, g.title_id == "?" ? std::string() : g.title_id);
 				set_text(t_detail_kind, g.kind);
-				set_text(t_detail_version, g.version);
+				set_text(t_detail_version, g.update.empty() ? g.version : g.version + "  ·  " + g.update);
 				set_text(t_detail_source, g.source);
+				set_text(t_detail_actions, g.can_uninstall ? "A  Start       X  Uninstall" : "A  Start");
 				const com<IImageSource> src = icon_source(g.icon);
 				if (detail_icon)
 					detail_icon->put_Source(src.get());
@@ -875,18 +1027,25 @@ namespace uwp_xaml
 					return;
 				int32_t idx = -1;
 				games_sel->get_SelectedIndex(&idx);
-				if (idx >= 0 && idx < static_cast<int32_t>(snap.games.size()))
+				if (idx >= 0 && idx < static_cast<int32_t>(game_rows.size()))
 				{
-					selected_game_path = snap.games[idx].path;
-					update_details(snap.games[idx]);
+					selected_game_path = game_rows[idx].path;
+					update_details(game_rows[idx]);
 				}
 			}
 
 			static int index_of(const std::vector<com<IInspectable>>& items, IInspectable* clicked)
 			{
+				if (!clicked) return -1;
 				for (usz i = 0; i < items.size(); i++)
 				{
 					if (same_object(items[i].get(), clicked))
+						return static_cast<int>(i);
+					// With explicit ListViewItems, XAML can report the row's Content
+					// (Grid or StackPanel). Only accept content from a live row.
+					const auto row = items[i].as<IContentControl>();
+					com<IInspectable> content;
+					if (row && SUCCEEDED(row->get_Content(content.put())) && same_object(content.get(), clicked))
 						return static_cast<int>(i);
 				}
 				return -1;
@@ -894,12 +1053,14 @@ namespace uwp_xaml
 
 			void on_game_clicked(IItemClickEventArgs* e)
 			{
+				if (rebuilding || modal_open()) return;
 				int idx = -1;
 				IInspectable* clicked = nullptr;
 				if (e && SUCCEEDED(e->get_ClickedItem(&clicked)) && clicked)
 				{
 					idx = index_of(game_items, clicked);
 					clicked->Release();
+					if (idx < 0) return; // A click from a row replaced during a scan.
 				}
 				if (idx < 0)
 				{
@@ -907,18 +1068,20 @@ namespace uwp_xaml
 					games_sel->get_SelectedIndex(&sel);
 					idx = sel;
 				}
-				if (idx >= 0 && idx < static_cast<int>(snap.games.size()))
-					uwp_frontend::start_game(snap.games[idx].path);
+				if (idx >= 0 && idx < static_cast<int>(game_rows.size()) && accept_activation())
+					uwp_frontend::start_game(game_rows[idx].path);
 			}
 
 			void on_install_clicked(IItemClickEventArgs* e)
 			{
+				if (rebuilding || modal_open()) return;
 				int idx = -1;
 				IInspectable* clicked = nullptr;
 				if (e && SUCCEEDED(e->get_ClickedItem(&clicked)) && clicked)
 				{
 					idx = index_of(install_items_v, clicked);
 					clicked->Release();
+					if (idx < 0) return; // A click from a row replaced during a scan.
 				}
 				if (idx < 0)
 				{
@@ -926,32 +1089,38 @@ namespace uwp_xaml
 					install_sel->get_SelectedIndex(&sel);
 					idx = sel;
 				}
-				if (idx >= 0 && idx < static_cast<int>(snap.installs.size()))
+				if (idx >= 0 && idx < static_cast<int>(install_paths.size()))
 				{
-					if (auto prompt = uwp_frontend::install_prompt(snap.installs[idx].path))
+					if (auto prompt = uwp_frontend::install_prompt(install_paths[idx]))
 						show_dialog(std::move(*prompt));
 				}
 			}
 
 			void sync_games()
 			{
-				std::string sig;
+				std::string sig = games_search.query.value + '\x1e';
 				for (const auto& g : snap.games)
 				{
 					sig += g.path;
 					sig += '\x1f';
-					sig += g.title;
+					sig += g.title + "\x1f" + subtitle(g) + "\x1f" + g.version + "\x1f" + g.update;
+					sig += g.can_uninstall ? "+" : "-";
 					sig += '\x1e';
 				}
 
 				if (sig != games_sig)
 				{
 					games_sig = std::move(sig);
+					// An update badge can replace the focused row during navigation.
+					const bool active = active_search() == &games_search;
+					const auto focus = focused_element();
+					const bool restore = active && (same_object(focus.get(), games_list_el.get()) || index_of(game_items, focus.get()) >= 0);
 					rebuilding = true;
 					const auto items = items_of(games_items);
 					if (items)
 						items->Clear();
 					game_items.clear();
+					game_rows.clear();
 
 					// Keep only the icons of the listed games.
 					std::unordered_map<const uwp_frontend::icon_data*, com<IImageSource>> kept;
@@ -967,48 +1136,67 @@ namespace uwp_xaml
 
 					for (const auto& g : snap.games)
 					{
+						if (!games_search.query.matches({g.title, g.title_id, g.source, g.version, g.kind, g.update})) continue;
 						com<IInspectable> item = make_game_item(g);
-						if (item && items)
-							items->Append(item.get());
+						if (!item || !items || FAILED(items->Append(item.get()))) continue;
+						game_rows.push_back(g);
 						game_items.push_back(std::move(item));
 					}
 					rebuilding = false;
 
+					games_search.results(game_rows.size());
 					// Select the same game again, else the last played one (first listing only), else the top entry.
 					int idx = -1;
-					for (usz i = 0; i < snap.games.size() && !selected_game_path.empty(); i++)
+					for (usz i = 0; i < game_rows.size() && !selected_game_path.empty(); i++)
 					{
-						if (snap.games[i].path == selected_game_path)
+						if (game_rows[i].path == selected_game_path)
 							idx = static_cast<int>(i);
 					}
 					const bool first_selection = !initial_select_done;
 					if (!initial_select_done)
 					{
-						for (usz i = 0; i < snap.games.size() && !snap.select_path.empty(); i++)
+						for (usz i = 0; i < game_rows.size() && !snap.select_path.empty(); i++)
 						{
-							if (snap.games[i].path == snap.select_path)
+							if (game_rows[i].path == snap.select_path)
 								idx = static_cast<int>(i);
 						}
 						// Wait for the scan to list the last played game before settling on the top entry.
 						if (idx >= 0 || !snap.scanning)
 						{
 							initial_select_done = true;
-							if (idx < 0 && !snap.games.empty())
+							if (idx < 0 && !game_rows.empty())
 								idx = 0;
 						}
 					}
+					if (idx < 0 && !game_rows.empty() && !games_search.query.value.empty()) idx = 0;
 					if (idx >= 0)
 					{
 						games_sel->put_SelectedIndex(idx);
 						if (games_lv && game_items[idx])
 							games_lv->ScrollIntoView(game_items[idx].get());
 						on_game_selected();
-						if (first_selection && menu_visible && !modal_open())
+						if (restore || (active && first_selection && games_search.query.value.empty()))
 							focus_menu();
 					}
 				}
 
-				const bool have = !snap.games.empty();
+				const bool have = !game_rows.empty();
+				// An uninstall can clear the old selection during the first
+				// pass. The final USB pass may have exactly the same rows.
+				if (have && !snap.scanning)
+				{
+					int32_t idx = -1;
+					games_sel->get_SelectedIndex(&idx);
+					if (idx < 0)
+					{
+						games_sel->put_SelectedIndex(0);
+						initial_select_done = true;
+						on_game_selected();
+						int32_t page = -1;
+						pivot->get_SelectedIndex(&page);
+						if (page == 0 && menu_visible && !modal_open() && !editing_search()) focus_menu();
+					}
+				}
 				set_visible(games_list_el, have);
 				set_visible(details_el, have);
 				// While the first scan runs, a spinning ring stands in for the empty list.
@@ -1016,24 +1204,35 @@ namespace uwp_xaml
 				set_visible(games_empty_el, !have && !snap.scanning);
 				if (!have && !snap.scanning)
 				{
-					set_text(t_games_empty,
+					set_text(t_games_empty, !games_search.query.value.empty() ? "No matching games. Press B to clear the search." :
 						"No games found.\n\n"
-						"Copy a game folder (with PS3_GAME inside, or PARAM.SFO + USRDIR) or an .iso into the app's LocalState\\games folder with the Device Portal's File explorer, "
-						"or put games in a GAMES folder on a USB drive. Press Y to look again.");
+						"Open Install to download your own ISO or PKG or browse a shared folder.\n\nOn USB, use PS3ISO for disc images or GAMES for folders. Press Y to refresh.");
 				}
 			}
 
+			std::vector<std::string> install_paths;
+
 			void sync_installs()
 			{
-				std::string sig;
+				std::string sig = install_search.query.value + '\x1e';
 				for (const auto& i : snap.installs)
 				{
 					sig += i.path;
+					sig += '\x1f';
+					sig += i.title + "\x1f" + i.subtitle;
 					sig += '\x1e';
 				}
 				if (sig != installs_sig)
 				{
 					installs_sig = std::move(sig);
+					const auto focus = focused_element();
+					const bool restore = active_search() == &install_search &&
+						(same_object(focus.get(), install_list_el.get()) || index_of(install_items_v, focus.get()) >= 0);
+					// A late USB result may insert a firmware row above the install actions.
+					int32_t selected = -1;
+					install_sel->get_SelectedIndex(&selected);
+					const auto previous = selected >= 0 && selected < static_cast<int>(install_paths.size()) ? install_paths[selected] : std::string{};
+					install_paths.clear();
 					rebuilding = true;
 					const auto items = items_of(install_items);
 					if (items)
@@ -1041,39 +1240,67 @@ namespace uwp_xaml
 					install_items_v.clear();
 					for (const auto& i : snap.installs)
 					{
+						if (!install_search.query.matches({i.title, i.subtitle, i.path.substr(i.path.find_last_of("/\\") + 1)})) continue;
 						com<IInspectable> item = make_install_item(i);
-						if (item && items)
-							items->Append(item.get());
+						if (!item || !items || FAILED(items->Append(item.get()))) continue;
+						install_paths.push_back(i.path);
 						install_items_v.push_back(std::move(item));
 					}
 					rebuilding = false;
-					if (!snap.installs.empty())
-						install_sel->put_SelectedIndex(0);
+					install_search.results(install_paths.size());
+					if (!install_paths.empty())
+					{
+						const auto it = std::find(install_paths.begin(), install_paths.end(), previous);
+						install_sel->put_SelectedIndex(it == install_paths.end() ? 0 : static_cast<int32_t>(it - install_paths.begin()));
+						if (restore) focus_menu();
+					}
 				}
 
-				const bool have = !snap.installs.empty();
+				// Wait for the first local scan before choosing a tab. Returning players keep their game selection.
+				if (!checked_initial_tab && !snap.installs.empty())
+				{
+					checked_initial_tab = true;
+					int32_t page = -1;
+					pivot->get_SelectedIndex(&page);
+					if (page == 0 && snap.firmware.empty() && snap.select_path.empty() && menu_visible && !modal_open() && !uwp_frontend::in_game())
+						pivot->put_SelectedIndex(1);
+				}
+
+				const bool have = !install_paths.empty();
 				set_visible(install_list_el, have);
 				set_visible(install_busy_el, !have && snap.scanning);
 				set_visible(install_empty_el, !have && !snap.scanning);
 				if (!have && !snap.scanning)
-					set_text(t_install_empty, "Nothing to install found. Press Y to look again.");
+					set_text(t_install_empty, !install_search.query.value.empty() ? "No matches. Press B to clear the search." : "Nothing to install found. Press Y to look again.");
 			}
 
 			void sync_header()
 			{
-				set_text(t_firmware, snap.firmware.empty() ? "Firmware: not installed (built-in libraries)" : "Firmware " + snap.firmware);
-				set_text(t_telemetry, snap.telemetry_id.empty() ? std::string() : "Anonymous ID " + snap.telemetry_id + (snap.telemetry_on ? "" : " (log sending off)"));
+				set_text(t_firmware, snap.firmware.empty() ? "Set up firmware on the Install tab" : "Firmware " + snap.firmware);
 				if (t_firmware)
 					t_firmware->put_Foreground(brush[snap.firmware.empty() ? 2 : 1].get());
-				set_text(t_version, "Version " + snap.app_version);
+				const bool attention = snap.update.needs_attention();
+				set_text(t_version, "v" + snap.app_version + "   " + snap.update.badge());
 				if (t_version)
-					t_version->put_Foreground(brush[!snap.update_checked ? 0 : snap.update_outdated ? 2 : 1].get());
-				set_text(t_update, snap.update_outdated ? fmt::format("Update %s available:\n%s", snap.update_latest, uwp_update::releases_page) : std::string());
-				set_visible(update_el, snap.update_outdated);
+					t_version->put_Foreground(brush[attention ? 2 : snap.update.state == uwp_update::status::current ? 1 : 0].get());
+				set_text(t_update, attention ? "Settings > Nexia updates" : "");
+				set_visible(update_el, attention);
 				set_visible(usb_hint_el, snap.scanning_usb);
 				set_text(t_status, snap.status);
 				if (t_status)
 					t_status->put_Foreground(brush[static_cast<u32>(snap.status_color)].get());
+			}
+
+			// Transfer progress changes without invalidating the library snapshot.
+			// Keep warnings and errors on the normal status line throughout.
+			void sync_background_update()
+			{
+				auto line = uwp_frontend::background_update_status();
+				if (line == last_background_update) return;
+				set_text(t_background_update, line);
+				if (line.empty() != last_background_update.empty())
+					set_visible(t_background_update.as<IUIElement>(), !line.empty());
+				last_background_update = std::move(line);
 			}
 
 			// ---- Settings ----
@@ -1093,11 +1320,13 @@ namespace uwp_xaml
 				const std::vector<uwp_frontend::setting_view> settings = per_game ? uwp_frontend::get_game_settings() : uwp_frontend::get_settings();
 				const auto set = per_game ? &uwp_frontend::set_game_setting : &uwp_frontend::set_setting;
 				std::string section;
+				usz visible = 0;
 				for (u32 i = 0; i < settings.size(); i++)
 				{
 					const auto& s = settings[i];
 					if (in_game_only ? !s.in_game : s.pause_only)
 						continue;
+					if (!in_game_only && !settings_search.query.matches({s.section, s.label, s.note, s.value})) continue;
 					if (only_section && s.section != *only_section)
 						continue;
 					if (in_game_only && !only_section && !s.section.empty() && s.section != section)
@@ -1192,8 +1421,9 @@ namespace uwp_xaml
 						if (first && (!*first || focus_row == i))
 							*first = combo.as<IControl>();
 					}
-					children->Append(row_el.get());
+					if (SUCCEEDED(children->Append(row_el.get()))) ++visible;
 				}
+				if (!in_game_only) settings_search.results(visible);
 			}
 
 			// ---- Dialogs ----
@@ -1220,7 +1450,7 @@ namespace uwp_xaml
 					accept_el->put_Visibility(confirm ? Visibility::Visible : Visibility::Collapsed);
 				set_visible(dialog_layer, true);
 				update_gating();
-				request_focus(confirm ? dialog_accept.as<IInspectable>() : dialog_cancel.as<IInspectable>());
+				request_focus(confirm && !dialog->cancel_first ? dialog_accept.as<IInspectable>() : dialog_cancel.as<IInspectable>());
 			}
 
 			void close_dialog(bool accepted)
@@ -1235,19 +1465,21 @@ namespace uwp_xaml
 					d.on_accept();
 				else if (!accepted && d.on_cancel)
 					d.on_cancel();
-				// The first-start telemetry question changes a setting, and the Settings page was built
-				// on the first tick, before it was answered.
 				if (d.refresh_settings && settings_built)
+				{
 					build_settings(settings_panel, false, &first_setting);
+					// The old control is detached. Focus a live element on return.
+					dialog_return_focus.reset();
+				}
 				if (!dialog_queue.empty())
 				{
 					show_next_dialog();
 					return;
 				}
-				if (dialog_return_focus && (screen_open || text_open()))
+				if (job_visible || (dialog_return_focus && (screen_open || text_open())))
 					focus_top(); // the screen may have been rebuilt meanwhile
 				else if (pause_open)
-					request_focus(find_el<IInspectable>(root, L"PauseResume"));
+					request_focus(find_el<IInspectable>(root, pause_at == pause_page::saves ? L"PauseSaveState" : L"PauseResume"));
 				else if (game_cfg_open && pending_focus)
 				{
 					// The answer rebuilt the page, which picked its focus (the old button is gone).
@@ -1260,6 +1492,7 @@ namespace uwp_xaml
 			}
 
 			// ---- The menu logic's screen (RPCN account) ----
+			std::string last_screen_header;
 			void sync_screen()
 			{
 				std::optional<uwp_frontend::screen_view> sv = menu_visible || pause_open ? uwp_frontend::get_screen() : std::nullopt;
@@ -1271,12 +1504,19 @@ namespace uwp_xaml
 					if (!open)
 					{
 						screen_sig.clear();
+						list_title.clear();
+						list_searchable = false;
+						dlc_search_index.reset();
+						list_search.clear();
+						last_screen_header.clear();
 						screen_buttons.clear();
 						if (const auto children = children_of(screen_items_panel))
 							children->Clear();
 						// The screen changes what its settings row shows (the account name).
 						if (settings_built)
 							build_settings(settings_panel, false, &first_setting);
+						if (pause_open && pause_at == pause_page::main)
+							sync_profile_detail();
 						update_gating();
 						if (!dialog && !job_visible && !text_open())
 							focus_top();
@@ -1287,15 +1527,43 @@ namespace uwp_xaml
 				if (!open)
 					return;
 
-				std::string sig = sv->title + '\x1f' + sv->header;
+				// Live trigger feedback should not recreate buttons or steal focus.
+				if (last_screen_header != sv->header)
+				{
+					last_screen_header = sv->header;
+					set_text(t_screen_header, sv->header);
+				}
+				const bool changed_page = list_title != sv->title;
+				if (changed_page)
+				{
+					list_title = sv->title;
+					list_search.clear();
+					list_search.poll();
+					list_searchable = false;
+				}
+				const bool typing = list_searchable && list_search.poll();
+				std::string sig = sv->title + '\x1f' + list_search.query.value + '\x1e';
 				for (const auto& item : sv->items)
 					sig += '\x1f' + item.label + '\x1e' + item.detail;
 				if (sig == screen_sig)
 					return;
+				const bool keep_input = !changed_page && editing_search();
+				if (changed_page || typing) screen_last = 0;
 				screen_sig = std::move(sig);
+				// The DLC action searches the whole catalog, including other pages.
+				// Generic filtering must never hide pagination or batch-install scope.
+				dlc_search_index.reset();
+				const bool dlc = sv->title == "DLC & Updates" || sv->title.starts_with("Add-ons");
+				if (dlc && dlc_search)
+				{
+					for (u32 i = 0; i < sv->items.size(); ++i)
+						if (sv->items[i].label == "Search DLC") { dlc_search_index = i; break; }
+				}
+				list_searchable = !dlc && (sv->title == "My game library" || sv->items.size() >= 8 || !list_search.query.value.empty());
+				set_visible(list_search_bar, list_searchable);
+				set_visible(dlc_search.as<IUIElement>(), dlc_search_index.has_value());
 
 				set_text(t_screen_title, sv->title);
-				set_text(t_screen_header, sv->header);
 				const auto children = children_of(screen_items_panel);
 				if (!children)
 					return;
@@ -1303,6 +1571,8 @@ namespace uwp_xaml
 				screen_buttons.clear();
 				for (u32 i = 0; i < sv->items.size(); i++)
 				{
+					if (dlc_search_index == i) continue;
+					if (list_searchable && !list_search.query.matches({sv->items[i].label, sv->items[i].detail})) continue;
 					std::wstring markup = k_xaml_screen_item;
 					replace_all(markup, L"$LABEL$", xml_text(sv->items[i].label));
 					replace_all(markup, L"$DETAIL$", xml_text(sv->items[i].detail));
@@ -1312,16 +1582,21 @@ namespace uwp_xaml
 					if (!el || !button)
 						continue;
 					int64_t token = 0;
-					button->add_Click(make_handler<routed_handler>([this, i](IInspectable*, IRoutedEventArgs*)
+					const u32 visible_index = static_cast<u32>(screen_buttons.size());
+					button->add_Click(make_handler<routed_handler>([this, i, visible_index, label = sv->items[i].label](IInspectable* sender, IRoutedEventArgs*)
 					{
-						// The next tick shows what the entry opened (the list may be rebuilt, this button with it).
-						screen_last = i;
+						// Focus uses the visible index. The model always gets the source index.
+						if (!screen_open || job_visible || text_open() || dialog || visible_index >= screen_buttons.size() ||
+							!same_object(sender, screen_buttons[visible_index].get())) return;
+						const auto current = uwp_frontend::get_screen();
+						if (!current || current->title != list_title || i >= current->items.size() || current->items[i].label != label) return;
+						screen_last = visible_index;
 						uwp_frontend::screen_select(i);
 					}).get(), &token);
-					children->Append(el.get());
-					screen_buttons.push_back(item);
+					if (SUCCEEDED(children->Append(el.get()))) screen_buttons.push_back(item);
 				}
-				if (!dialog && !job_visible && !text_open())
+				if (list_searchable) list_search.results(screen_buttons.size());
+				if (!dialog && !job_visible && !text_open() && !keep_input)
 					focus_top();
 			}
 
@@ -1412,8 +1687,9 @@ namespace uwp_xaml
 			// ---- Pause menu ----
 			void open_pause()
 			{
-				if (pause_open || !uwp_frontend::in_game() || loading_shown || error_shown)
+				if (pause_open || job_visible || dialog || !uwp_frontend::in_game() || loading_shown || error_shown)
 					return;
+				uwp_frontend::set_paused(true);
 				pause_open = true;
 				// Entries for what the game has.
 				set_visible(find_el<IUIElement>(root, L"PauseTrophies"), uwp_frontend::has_trophies());
@@ -1421,15 +1697,20 @@ namespace uwp_xaml
 				show_pause_page(pause_page::main);
 				set_visible(pause_layer, true);
 				update_gating();
-				uwp_frontend::set_paused(true);
 				request_focus(find_el<IInspectable>(root, L"PauseResume"));
 				xaml_log.notice("Pause menu opened");
 			}
 
 			// The pause pane's pages: the actions, the settings groups, one group's settings.
-			enum class pause_page { main, groups, group };
+			enum class pause_page { main, saves, groups, group };
 			pause_page pause_at = pause_page::main;
 			std::string pause_group;
+
+			void sync_profile_detail()
+			{
+				set_text(find_el<ITextBlock>(root, L"PauseProfilesDetail"), "Player 1    " + uwp_profiles::display_name() +
+					"    /    Game saves this run    " + std::to_string(uwp_profiles::writes.load()));
+			}
 
 			void show_pause_page(pause_page page, std::string group = {})
 			{
@@ -1437,15 +1718,27 @@ namespace uwp_xaml
 				pause_at = page;
 				pause_group = std::move(group);
 				set_visible(find_el<IUIElement>(root, L"PauseMain"), page == pause_page::main);
-				set_visible(pause_settings_panel.as<IUIElement>(), page != pause_page::main);
+				set_visible(find_el<IUIElement>(root, L"PauseSaves"), page == pause_page::saves);
+				set_visible(pause_settings_panel.as<IUIElement>(), page == pause_page::groups || page == pause_page::group);
 				const bool rebuild = std::exchange(game_cfg_rebuild, false);
 				if (const auto scroll = pause_scroll_ctl.as<IScrollViewer>(); scroll && !rebuild)
 					scroll->ScrollToVerticalOffset(0);
 
+				if (page == pause_page::saves)
+				{
+					set_text(t_pause_title, "Saved Data Utility (PS3)");
+					set_text(t_pause_subtitle, uwp_profiles::display_name() + "    /    Game saves this run    " +
+						std::to_string(uwp_profiles::writes.load()));
+					request_focus(find_el<IInspectable>(root, L"PauseSaveState"));
+					return;
+				}
+
 				if (page == pause_page::main)
 				{
 					set_text(t_pause_title, "Paused");
-					set_text(t_pause_subtitle, {});
+					set_text(t_pause_subtitle, uwp_timing::pause_summary());
+					sync_profile_detail();
+					set_text(find_el<ITextBlock>(root, L"PauseTestDetail"), uwp_timing::test_summary());
 					if (const auto children = children_of(pause_settings_panel))
 						children->Clear();
 					return;
@@ -1484,6 +1777,12 @@ namespace uwp_xaml
 					return;
 				children->Clear();
 				std::vector<std::string> groups;
+				if (game_cfg_open)
+				{
+					groups.emplace_back("Start game");
+					groups.emplace_back("DLC & Updates");
+					if (uwp_frontend::has_lbp_online()) groups.emplace_back("LittleBigPlanet Online");
+				}
 				for (const auto& v : game_cfg_open ? uwp_frontend::get_game_settings() : uwp_frontend::get_settings())
 				{
 					if (v.in_game && !v.section.empty() && std::find(groups.begin(), groups.end(), v.section) == groups.end())
@@ -1495,9 +1794,9 @@ namespace uwp_xaml
 					std::wstring markup = k_xaml_pause_entry;
 					replace_all(markup, L"$LABEL$", xml_text(g));
 					// Segoe MDL2 Assets glyphs, as Windows' own Settings app uses them.
-					const wchar_t* glyph = g == "Video" ? L"&#xE7F4;" : g == "Audio" ? L"&#xE767;" : g == "Stats overlay" ? L"&#xE9D9;"
+					const wchar_t* glyph = g == "Start game" ? L"&#xE768;" : g == "DLC & Updates" ? L"&#xE896;" : g == "Video" ? L"&#xE7F4;" : g == "Audio" ? L"&#xE767;" : g == "Stats overlay" ? L"&#xE9D9;"
 						: g == "Notifications" ? L"&#xEA8F;" : g == "Input" ? L"&#xE7FC;" : g == "Debug" ? L"&#xEBE8;" : g.starts_with("Advanced") ? L"&#xE950;"
-						: g == "CPU" ? L"&#xE964;" : g == "Network" ? L"&#xE968;" : g == "Patches" ? L"&#xE90F;" : L"&#xE713;";
+						: g == "CPU" ? L"&#xE964;" : (g == "Network" || g == "LittleBigPlanet Online") ? L"&#xE968;" : g == "Patches" ? L"&#xE90F;" : L"&#xE713;";
 					replace_all(markup, L"$GLYPH$", glyph);
 					const com<IInspectable> entry = load_xaml(markup, "pause entry");
 					const auto button = entry.as<IButtonBase>();
@@ -1507,7 +1806,24 @@ namespace uwp_xaml
 					int64_t token = 0;
 					button->add_Click(make_handler<routed_handler>([this, g](IInspectable*, IRoutedEventArgs*)
 					{
-						show_pause_page(pause_page::group, g);
+						if (game_cfg_open && g == "Start game")
+						{
+							if (dialog || job_visible || screen_open || text_open() || !accept_activation()) return;
+							const auto path = game_cfg_path;
+							close_game_cfg();
+							uwp_frontend::start_game(path);
+						}
+						else if (game_cfg_open && g == "DLC & Updates")
+						{
+							screen_last = 0;
+							uwp_frontend::open_game_addons();
+						}
+						else if (game_cfg_open && g == "LittleBigPlanet Online")
+						{
+							screen_last = 0;
+							uwp_frontend::open_game_online();
+						}
+						else show_pause_page(pause_page::group, g);
 					}).get(), &token);
 					children->Append(el.get());
 					if (!focus || g == from)
@@ -1544,18 +1860,20 @@ namespace uwp_xaml
 					return;
 				int32_t idx = -1;
 				games_sel->get_SelectedIndex(&idx);
-				if (idx < 0 || idx >= static_cast<int32_t>(snap.games.size()))
+				if (idx < 0 || idx >= static_cast<int32_t>(game_rows.size()))
 					return;
-				if (!uwp_frontend::open_game_settings(snap.games[idx].path))
+				if (uwp_frontend::show_background_update()) return;
+				if (!uwp_frontend::open_game_settings(game_rows[idx].path))
 				{
 					show_dialog({"No settings for this entry", "Only games have settings of their own. The PS3 system menu and programs use the settings of the Settings tab.", {}, {}});
 					return;
 				}
+				game_cfg_path = game_rows[idx].path;
 				game_cfg_open = true;
 				show_pause_page(pause_page::groups);
 				set_visible(pause_layer, true);
 				update_gating();
-				xaml_log.notice("Game settings opened for %s", snap.games[idx].title_id);
+				xaml_log.notice("Game settings opened for %s", game_rows[idx].title_id);
 			}
 
 			void close_game_cfg()
@@ -1563,6 +1881,7 @@ namespace uwp_xaml
 				if (!game_cfg_open)
 					return;
 				game_cfg_open = false;
+				game_cfg_path.clear();
 				set_visible(pause_layer, false);
 				if (const auto children = children_of(pause_settings_panel))
 					children->Clear();
@@ -1589,6 +1908,9 @@ namespace uwp_xaml
 			// The user confirmed "Stop game": drop the pause menu, stop the emulation.
 			void after_stop_chosen()
 			{
+				uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::xaml, 38, __LINE__ + 1);
+				uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::confirmed;
+				uwp_diagnostics::wake_fatal_monitor();
 				pause_open = false;
 				set_visible(pause_layer, false);
 				uwp_frontend::screen_close(); // a trophies / friends / save state list over it
@@ -1613,15 +1935,22 @@ namespace uwp_xaml
 				if (dialog)
 					close_dialog(false);
 				else if (job_visible)
-					return;
+					uwp_frontend::cancel_download();
 				else if (text_open())
 					cancel_text();
+				else if (auto* bar = active_search(); bar && bar->clear())
+					focus_results = true;
 				else if (screen_open)
-					uwp_frontend::screen_close();
+					uwp_frontend::screen_back();
 				else if (game_cfg_open && pause_at == pause_page::group)
 					show_pause_page(pause_page::groups, pause_group);
 				else if (game_cfg_open)
 					close_game_cfg();
+				else if (pause_open && pause_at == pause_page::saves)
+				{
+					show_pause_page(pause_page::main);
+					request_focus(find_el<IInspectable>(root, L"PauseSavedData"));
+				}
 				else if (pause_open && pause_at == pause_page::group)
 					show_pause_page(pause_page::groups, pause_group);
 				else if (pause_open && pause_at == pause_page::groups)
@@ -1634,28 +1963,58 @@ namespace uwp_xaml
 			}
 
 			// ---- Overlays ----
+			bool accept_activation()
+			{
+				const auto now = std::chrono::steady_clock::now();
+				if (now < next_activation) return false;
+				next_activation = now + std::chrono::milliseconds(300);
+				return true;
+			}
+
+			void run_in_background()
+			{
+				// A completion or a launch request may have changed the job since the last tick.
+				if (job_offer_background && !dialog && !error_shown && uwp_frontend::get_job().can_background && accept_activation())
+					uwp_frontend::background_current_update();
+			}
+
 			void sync_job()
 			{
 				const uwp_frontend::job_view job = uwp_frontend::get_job();
-				if (job.active != job_visible)
+				const bool offer = job.active && job.can_background;
+				if (job.active != job_visible || offer != job_offer_background)
 				{
 					job_visible = job.active;
+					job_offer_background = offer;
 					set_visible(job_layer, job.active);
+					set_visible(job_background.as<IUIElement>(), offer);
 					update_gating();
+					if (offer) focus_top();
 					// The install is over: the controls behind the progress card get the focus back
 					// (a result dialog may follow and takes it).
 					if (!job.active && !dialog && !pause_open && !loading_shown && !error_shown)
 						focus_top();
 				}
+				if (job_code && shown_code != job.code)
+				{
+					shown_code = job.code;
+					const auto image = shown_code ? make_bitmap(*shown_code) : com<IImageSource>{};
+					job_code->put_Source(image.get());
+					set_visible(job_code.as<IUIElement>(), !!image);
+				}
 				if (!job.active)
 					return;
+				set_visible(job_bar.as<IUIElement>(), !job.receiving_link);
 				set_text(t_job_title, job.title);
 				if (job_bar_range && job_bar)
 				{
 					job_bar->put_IsIndeterminate(job.total == 0);
 					job_bar_range->put_Value(job.total ? 100.0 * std::min(job.done, job.total) / job.total : 0.0);
 				}
-				set_text(t_job_detail, job.server ? std::string("Waiting for the server...") : job.total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(job.done, job.total)} * 100 / job.total)) : std::string("Checking the file (this takes a moment)..."));
+				std::string detail = !job.detail.empty() ? job.detail : job.server ? "Waiting for the server..." : job.total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(job.done, job.total)} * 100 / job.total)) : "Checking the file...";
+				if (job.can_cancel)
+					detail += job.automatic ? "     B  Stop automatic updates" : job.receiving_link ? "\nB  Close" : "     B  Cancel download";
+				set_text(t_job_detail, detail);
 			}
 
 			void sync_overlay()
@@ -1712,22 +2071,57 @@ namespace uwp_xaml
 				}
 			}
 
+			// SetSwapChain belongs to this XAML thread. The panel and
+			// game_sc both retain the old chain (and thus its device).
+			bool bind_game_picture(bool replace)
+			{
+				if (!h.create_swap_chain) return false;
+				com<ISwapChainPanelNative> native;
+				const auto panel = game_panel.as<IInspectable>();
+				if (!panel || FAILED(panel->QueryInterface(IID_ISwapChainPanelNative, reinterpret_cast<void**>(native.put()))) || !native)
+				{
+					xaml_log.error("The game panel has no ISwapChainPanelNative");
+					return false;
+				}
+				if (replace)
+				{
+					const HRESULT detached = native->SetSwapChain(nullptr);
+					xaml_log.notice("SwapChainPanel detach: 0x%08x", static_cast<u32>(detached));
+					if (FAILED(detached)) return false;
+					game_sc.reset();
+					game_panel_w = game_panel_h = 0;
+				}
+
+				com<IDXGISwapChain1> chain(h.create_swap_chain());
+				if (!chain) return false;
+				const HRESULT hr = native->SetSwapChain(chain.get());
+				xaml_log.notice("SwapChainPanel.SetSwapChain: 0x%08x", static_cast<u32>(hr));
+				if (FAILED(hr)) return false;
+				const HRESULT scale = chain->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(game_sc.put()));
+				if (FAILED(scale) || !game_sc)
+				{
+					xaml_log.error("Game panel IDXGISwapChain2 unavailable: 0x%08x", static_cast<u32>(scale));
+					return false;
+				}
+				return true;
+			}
+
 			// A swap chain in a SwapChainPanel is shown one buffer pixel per DIP, and the Xbox lays XAML out with
 			// a scale factor (200% on a 1080p screen: 960x540 DIPs), so a 1920x1080 buffer showed only its top-left quarter.
 			// Scale the buffer to the panel's size instead.
-			void fit_game_picture()
+			bool fit_game_picture()
 			{
 				const auto fe = game_panel ? game_panel.as<IFrameworkElement>() : com<IFrameworkElement>{};
 				if (!game_sc || !fe)
-					return;
+					return false;
 				double w = 0, h = 0;
 				fe->get_ActualWidth(&w);
 				fe->get_ActualHeight(&h);
-				if (w <= 0 || h <= 0 || (w == game_panel_w && h == game_panel_h))
-					return;
+				if (w <= 0 || h <= 0) return false;
+				if (w == game_panel_w && h == game_panel_h) return true;
 				DXGI_SWAP_CHAIN_DESC1 desc{};
 				if (FAILED(game_sc->GetDesc1(&desc)) || !desc.Width || !desc.Height)
-					return;
+					return false;
 				game_panel_w = w;
 				game_panel_h = h;
 				DXGI_MATRIX_3X2_F m{};
@@ -1735,12 +2129,15 @@ namespace uwp_xaml
 				m._22 = static_cast<float>(h / desc.Height);
 				const HRESULT hr = game_sc->SetMatrixTransform(&m);
 				xaml_log.notice("Game panel %.0fx%.0f DIPs, swap chain %ux%u: scale %.3f x %.3f (0x%08x)", w, h, desc.Width, desc.Height, m._11, m._22, static_cast<u32>(hr));
+				return SUCCEEDED(hr);
 			}
 
 			// ---- Tick ----
 			void tick()
 			{
-				fit_game_picture();
+				const bool rebind = h.begin_rebind && h.finish_rebind && h.begin_rebind();
+				const bool ready = (!rebind || bind_game_picture(true)) && fit_game_picture();
+				if (rebind) h.finish_rebind(ready);
 
 				if (uwp_frontend::model_ready())
 				{
@@ -1749,6 +2146,11 @@ namespace uwp_xaml
 						settings_built = true;
 						build_settings(settings_panel, false, &first_setting);
 					}
+
+					auto* search = active_search();
+					const bool edited = search && search != &list_search && search->poll();
+					if (edited && search == &settings_search)
+						build_settings(settings_panel, false, &first_setting);
 
 					const u64 serial = uwp_frontend::model_serial();
 					if (serial != seen_serial || seen_serial == 0)
@@ -1759,9 +2161,19 @@ namespace uwp_xaml
 						sync_installs();
 						sync_header();
 					}
+					else if (edited && search == &games_search) sync_games();
+					else if (edited && search == &install_search) sync_installs();
 
 					// Results of RPCN server calls arrive here; they may open a field or a message.
 					uwp_frontend::pump();
+					if (uwp_frontend::take_snapshot_load() && pause_open)
+					{
+						pause_open = false;
+						set_visible(pause_layer, false);
+						uwp_frontend::screen_close();
+						update_gating();
+						pending_focus.reset();
+					}
 					sync_job();
 
 					if (!dialog)
@@ -1769,6 +2181,7 @@ namespace uwp_xaml
 						if (auto d = uwp_frontend::take_pending_dialog())
 							show_dialog(std::move(*d));
 					}
+					if (menu_visible && !modal_open() && !editing_search()) uwp_frontend::pump_game_updates();
 				}
 
 				const bool game = uwp_frontend::in_game();
@@ -1803,8 +2216,14 @@ namespace uwp_xaml
 
 				if (uwp_frontend::model_ready())
 				{
+					if (menu_visible) sync_background_update();
 					sync_screen();
 					sync_text();
+					if (focus_results)
+					{
+						focus_results = false;
+						if (!dialog && !job_visible && !text_open() && active_search()) focus_top();
+					}
 				}
 
 				sync_overlay();
@@ -1996,27 +2415,8 @@ namespace uwp_xaml
 					return S_OK;
 				}
 
-				// Game picture: the shell's composition swap chain goes into the panel.
-				if (sh.h.create_swap_chain)
-				{
-					if (IDXGISwapChain1* swap_chain = sh.h.create_swap_chain())
-					{
-						ISwapChainPanelNative* native = nullptr;
-						if (const auto panel = sh.game_panel.as<IInspectable>(); panel && SUCCEEDED(panel->QueryInterface(IID_ISwapChainPanelNative, reinterpret_cast<void**>(&native))) && native)
-						{
-							const HRESULT hr = native->SetSwapChain(swap_chain);
-							xaml_log.notice("SwapChainPanel.SetSwapChain: 0x%08x", static_cast<u32>(hr));
-							if (SUCCEEDED(hr))
-								swap_chain->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(&sh.game_sc));
-							native->Release();
-						}
-						else
-						{
-							xaml_log.error("The game panel has no ISwapChainPanelNative");
-						}
-						swap_chain->Release();
-					}
-				}
+				// The UI owns the game panel throughout its lifetime.
+				sh.bind_game_picture(false);
 
 				const auto windows = get_factory<IWindowStatics>(L"Windows.UI.Xaml.Window");
 				com<IWindow> window;

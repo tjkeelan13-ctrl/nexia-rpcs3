@@ -9,6 +9,9 @@
 #include "Emu/Audio/AudioDumper.h"
 #include "Emu/Audio/audio_resampler.h"
 #include "Emu/system_config_types.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_audio.h"
+#endif
 
 struct lv2_event_queue;
 struct lv2_memory;
@@ -291,6 +294,10 @@ struct cell_audio_config
 
 	// We need to be able to set a dynamic frequency ratio to be able to do time stretching
 	bool time_stretching_enabled = false;
+#ifdef RPCS3_UWP
+	bool uwp_recovery_enabled = false;
+	bool uwp_lbp_media = false;
+#endif
 
 	f32 time_stretching_threshold = 0.0f; // we only apply time stretching below this buffer fill rate (adjusted for average period)
 	static constexpr f32 time_stretching_step = 0.1f; // will only reduce/increase the frequency ratio in steps of at least this value
@@ -349,6 +356,9 @@ public:
 	~audio_ringbuffer();
 
 	void play();
+#ifdef RPCS3_UWP
+	void suspend_playback();
+#endif
 	void flush();
 	u64 update(bool emu_is_paused);
 	void enqueue(bool enqueue_silence = false, bool force = false);
@@ -362,6 +372,12 @@ public:
 
 	u64 get_enqueued_samples() const;
 	u64 get_enqueued_playtime() const;
+#ifdef RPCS3_UWP
+	bool has_block_space() const
+	{
+		return cb_ringbuf.get_free_size() >= u64{AUDIO_BUFFER_SAMPLES} * cfg.backend_ch_cnt * cfg.audio_sample_size;
+	}
+#endif
 
 	bool is_playing() const
 	{
@@ -396,11 +412,16 @@ private:
 	std::unique_ptr<audio_ringbuffer> ringbuffer{};
 	be_t<f32>* get_buffer(const audio_port& port, s32 offset = 0) const;
 
+	bool current_port(const audio_port& port) const;
 	void reset_ports(s32 offset = 0);
-	void advance(u64 timestamp);
+	bool consume_ports(u64 timestamp);
+#ifdef RPCS3_UWP
+	bool consume_empty_ports(u64 timestamp);
+#endif
+	void advance(u64 timestamp, bool consumed = false);
 	std::tuple<u32, u32, u32, u32> count_port_buffer_tags();
 	template <AudioChannelCnt channels, AudioChannelCnt downmix>
-	void mix(float* out_buffer, s32 offset = 0);
+	bool mix(float* out_buffer, u64 timestamp);
 	void finish_port_volume_stepping();
 
 	void update_config(bool backend_changed);
@@ -452,6 +473,23 @@ public:
 	// port. Deliberately not serialized: a savestate that reloads into the same condition may report it
 	// again, which is harmless and arguably useful.
 	std::array<bool, AUDIO_PORT_COUNT> m_front_only_reported{};
+#ifdef RPCS3_UWP
+	// Pending starts are protected by mutex. The mixer takes them at
+	// the tag scan so that mix, clear and advance see the same lifetime.
+	u32 m_uwp_pending_starts{}, m_uwp_starts_seen{};
+	void prepare_lbp_port(audio_port& port, bool clear);
+	// Transient history, deliberately outside the bitwise-serialized port.
+	std::array<uwp_audio::tag_history, AUDIO_PORT_COUNT> m_uwp_tags{};
+	std::array<uwp_audio::port_history, AUDIO_PORT_COUNT> m_uwp_history{};
+
+	// Written and read exclusively by the mixer during the same tag check.
+	u32 m_uwp_open_mask{}, m_uwp_sound_mask{};
+	u32 m_uwp_started_mask{}, m_uwp_missing_mask{}, m_uwp_front_mask{};
+	u32 m_uwp_queue_pressure{};
+	u32 m_uwp_ahead{};
+	bool m_uwp_near_wrap{}, m_uwp_polling{};
+	uwp_audio::polling_lookahead m_uwp_lookahead{};
+#endif
 
 	// Periods since each port last moved one of its buffer tags, saturating. Tells a port that fills only
 	// its front channels apart from one that is merely between two passes of a channel by channel write,

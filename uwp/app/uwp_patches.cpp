@@ -1,6 +1,8 @@
 #include "stdafx.h"
 #include "uwp_patches.h"
-#include "uwp_telemetry.h"
+#include "uwp_spu_images.h"
+#include <tuple>
+#include "uwp_tls.h"
 #include "uwp_update.h"
 #include "Utilities/bin_patch.h"
 #include "Utilities/File.h"
@@ -44,7 +46,7 @@ namespace uwp_patches
 			if (!c)
 				return answer;
 			const std::string agent = fmt::format("RPCS3Xbox/%s", uwp_update::app_version());
-			const std::string_view roots = uwp_telemetry::tls_roots();
+			const std::string_view roots = uwp_tls::roots();
 			curl_blob blob{const_cast<char*>(roots.data()), roots.size(), CURL_BLOB_NOCOPY};
 			char error[CURL_ERROR_SIZE]{};
 			curl_easy_setopt(c, CURLOPT_URL, url.c_str());
@@ -99,21 +101,32 @@ namespace uwp_patches
 			return app_version.empty() || patch_version == patch_key::all || patch_version == app_version;
 		}
 
-		// Calls fn(config_values, description, info, patch_version) for every entry of `serial`.
+		// Only include All-title entries for a full SPU hash the loader observed in
+		// this game version. Preserve the scope when toggling a row or a group.
 		template <typename F>
-		void for_serial(const std::string& serial, F&& fn)
+		void for_serial(const std::string& serial, const std::string& app_version, F&& fn)
 		{
+			const auto seen = uwp_spu_images::discovered.snapshot({serial, app_version});
+			const std::string local;
 			for (auto& [hash, container] : g_map)
 			{
+				const bool observed = seen.contains(hash);
 				for (auto& [description, info] : container.patch_info_map)
 				{
 					for (auto& [title, serials] : info.titles)
 					{
-						const auto it = serials.find(serial);
+						const bool shared = title == patch_key::all;
+						if (shared && !observed)
+							continue;
+						const auto it = shared ? serials.find(patch_key::all) : serials.find(serial);
 						if (it == serials.end())
 							continue;
 						for (auto& [version, values] : it->second)
-							fn(values, description, info, version);
+						{
+							if (uwp_spu_images::managed_key(hash, serial, description, values.enabled))
+								continue;
+							fn(values, description, info, version, shared ? hash : local);
+						}
 					}
 				}
 			}
@@ -233,8 +246,9 @@ namespace uwp_patches
 	{
 		load_all();
 		game_patches out;
-		std::map<std::pair<std::string, std::string>, patch_row> rows; // by description and version
-		for_serial(serial, [&](const patch_engine::patch_config_values& values, const std::string& description, const patch_engine::patch_info& info, const std::string& version)
+		std::map<std::tuple<std::string, std::string, std::string>, patch_row> rows;
+		for_serial(serial, app_version, [&](const patch_engine::patch_config_values& values, const std::string& description,
+			const patch_engine::patch_info& info, const std::string& version, const std::string& shared_hash)
 		{
 			if (!version_matches(version, app_version))
 			{
@@ -242,10 +256,11 @@ namespace uwp_patches
 					out.other_versions.push_back(version);
 				return;
 			}
-			patch_row& row = rows[{description, version}];
+			patch_row& row = rows[{description, version, shared_hash}];
 			if (row.description.empty())
 			{
 				row.description = description;
+				row.shared_hash = shared_hash;
 				row.app_version = version;
 				row.author = info.author;
 				row.notes = info.notes;
@@ -266,8 +281,11 @@ namespace uwp_patches
 	{
 		load_all();
 		bool others = false;
-		for_serial(serial, [&](patch_engine::patch_config_values& values, const std::string& description, const patch_engine::patch_info& info, const std::string& version)
+		for_serial(serial, app_version, [&](patch_engine::patch_config_values& values, const std::string& description,
+			const patch_engine::patch_info& info, const std::string& version, const std::string& shared_hash)
 		{
+			if (shared_hash != row.shared_hash)
+				return;
 			if (description == row.description && version == row.app_version)
 				values.enabled = on;
 			else if (on && values.enabled && !row.group.empty() && info.patch_group == row.group && version_matches(version, app_version))

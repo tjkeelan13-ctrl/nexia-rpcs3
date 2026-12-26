@@ -16,6 +16,11 @@
 #include "Emu/system_config.h"
 
 #include "cellSaveData.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_profiles.h"
+#include "uwp/app/uwp_manual_save.h"
+#include "uwp/app/uwp_savedata.h"
+#endif
 #include "cellMsgDialog.h"
 
 #include "Loader/PSF.h"
@@ -308,6 +313,9 @@ static error_code select_and_delete(ppu_thread& ppu)
 	{
 		return CELL_SAVEDATA_ERROR_BUSY;
 	}
+#ifdef RPCS3_UWP
+	uwp_manual_save::native_operation save_activity;
+#endif
 
 	const std::string base_dir = vfs::get(fmt::format("/dev_hdd0/home/%08u/savedata/", Emu.GetUsrId()));
 
@@ -364,6 +372,9 @@ static error_code select_and_delete(ppu_thread& ppu)
 
 		if (res != CELL_OK)
 		{
+#ifdef RPCS3_UWP
+			uwp_manual_save::report(uwp_manual_save::issue::confirmation);
+#endif
 			return CELL_SAVEDATA_ERROR_INTERNAL;
 		}
 
@@ -372,6 +383,9 @@ static error_code select_and_delete(ppu_thread& ppu)
 			// Remove directory
 			const std::string path = base_dir + save_entries[selected].escaped;
 			fs::remove_all(path);
+#ifdef RPCS3_UWP
+			uwp_savedata::recent.commit(base_dir, entry.dirName, false);
+#endif
 
 			// Remove entry from the list and reset the selection
 			save_entries.erase(save_entries.cbegin() + selected);
@@ -399,6 +413,12 @@ static error_code select_and_delete(ppu_thread& ppu)
 				return 0;
 			}
 		}
+#ifdef RPCS3_UWP
+		else
+		{
+			uwp_manual_save::record(uwp_manual_save::event::declined);
+		}
+#endif
 	}
 
 	return CELL_CANCEL;
@@ -413,18 +433,33 @@ static error_code display_callback_result_error_message(ppu_thread& ppu, const C
 	switch (result.result)
 	{
 	case CELL_SAVEDATA_CBRESULT_ERR_NOSPACE:
+#ifdef RPCS3_UWP
+		uwp_manual_save::report(uwp_manual_save::issue::no_space);
+#endif
 		msg = get_localized_string(localized_string_id::CELL_SAVEDATA_CB_NO_SPACE, "%d", result.errNeedSizeKB);
 		break;
 	case CELL_SAVEDATA_CBRESULT_ERR_FAILURE:
+#ifdef RPCS3_UWP
+		uwp_manual_save::report(uwp_manual_save::issue::failed);
+#endif
 		msg = get_localized_string(localized_string_id::CELL_SAVEDATA_CB_FAILURE);
 		break;
 	case CELL_SAVEDATA_CBRESULT_ERR_BROKEN:
+#ifdef RPCS3_UWP
+		uwp_manual_save::report(uwp_manual_save::issue::broken);
+#endif
 		msg = get_localized_string(localized_string_id::CELL_SAVEDATA_CB_BROKEN);
 		break;
 	case CELL_SAVEDATA_CBRESULT_ERR_NODATA:
+#ifdef RPCS3_UWP
+		uwp_manual_save::report(uwp_manual_save::issue::no_data);
+#endif
 		msg = get_localized_string(localized_string_id::CELL_SAVEDATA_CB_NO_DATA);
 		break;
 	case CELL_SAVEDATA_CBRESULT_ERR_INVALID:
+#ifdef RPCS3_UWP
+		uwp_manual_save::report(uwp_manual_save::issue::invalid);
+#endif
 		if (result.invalidMsg)
 			use_invalid_message = true;
 		break;
@@ -766,6 +801,9 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 	{
 		return CELL_SAVEDATA_ERROR_BUSY;
 	}
+#ifdef RPCS3_UWP
+	uwp_manual_save::native_operation save_activity;
+#endif
 
 	// Simulate idle time while data is being sent to VSH
 	const auto lv2_sleep = [](ppu_thread& ppu, usz sleep_time)
@@ -799,7 +837,8 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 
 	// userId(0) = CELL_SYSUTIL_USERID_CURRENT;
 	// path of the specified user (00000001 by default)
-	const std::string base_dir = vfs::get(fmt::format("/dev_hdd0/home/%08u/savedata/", userId ? userId : Emu.GetUsrId()));
+	const u32 save_owner = userId ? userId : Emu.GetUsrId();
+	const std::string base_dir = vfs::get(fmt::format("/dev_hdd0/home/%08u/savedata/", save_owner));
 
 	if (userId && !fs::is_dir(base_dir))
 	{
@@ -1028,11 +1067,17 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 				selected_list.emplace(listSet->fixedList[i].dirName);
 			}
 
+#ifdef RPCS3_UWP
+			uwp_manual_save::observe(uwp_manual_save::slot_event::before_filter, save_entries.size());
+#endif
 			// Clean save data list
 			save_entries.erase(std::remove_if(save_entries.begin(), save_entries.end(), [&selected_list](const SaveDataEntry& entry) -> bool
 			{
 				return selected_list.count(entry.dirName) == 0;
 			}), save_entries.end());
+#ifdef RPCS3_UWP
+			uwp_manual_save::observe(uwp_manual_save::slot_event::offered, save_entries.size());
+#endif
 
 			if (listSet->newData)
 			{
@@ -1203,6 +1248,18 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 			}
 		}
 
+#ifdef RPCS3_UWP
+		// PS3 focus positions refer to game entries. The controller overlay
+		// also includes the optional New Saved Data row in its indices.
+		const auto list_focus = [&](s32 entry, bool focus_new)
+		{
+			const bool has_new = listSet && listSet->newData;
+			return uwp_manual_save::display_index(entry, save_entries.size(), has_new,
+				has_new && listSet->newData->iconPosition == CELL_SAVEDATA_ICONPOS_HEAD, focus_new);
+		};
+		if (funcList) focused = list_focus(focused, listSet->focusPosition == CELL_SAVEDATA_FOCUSPOS_NEWDATA);
+#endif
+
 		const auto delete_save = [&]()
 		{
 			const SaveDataEntry& entry = ::at32(save_entries, selected);
@@ -1238,6 +1295,9 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 					fmt::throw_exception("Failed to move directory %s (%s)", del_path, fs::g_tls_error);
 				}
 
+#ifdef RPCS3_UWP
+				uwp_savedata::recent.commit(base_dir, entry.dirName, false);
+#endif
 				// Cleanup
 				fs::remove_all(old_path);
 			}
@@ -1318,15 +1378,23 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 
 			if (res != CELL_OK)
 			{
+#ifdef RPCS3_UWP
+				uwp_manual_save::report(uwp_manual_save::issue::confirmation);
+#endif
 				return CELL_SAVEDATA_ERROR_INTERNAL;
 			}
 
 			if (return_code != CELL_MSGDIALOG_BUTTON_YES)
 			{
+#ifdef RPCS3_UWP
+				uwp_manual_save::record(uwp_manual_save::event::declined);
+				focused = list_focus(selected, selected == -1);
+#else
 				if (selected >= 0)
 				{
 					focused = selected;
 				}
+#endif
 				continue;
 			}
 
@@ -1449,11 +1517,17 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 
 				if (res != CELL_OK)
 				{
+#ifdef RPCS3_UWP
+					uwp_manual_save::report(uwp_manual_save::issue::confirmation);
+#endif
 					return CELL_SAVEDATA_ERROR_INTERNAL;
 				}
 
 				if (return_code != CELL_MSGDIALOG_BUTTON_YES)
 				{
+#ifdef RPCS3_UWP
+					uwp_manual_save::record(uwp_manual_save::event::declined);
+#endif
 					return CELL_CANCEL;
 				}
 
@@ -1679,7 +1753,8 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 		}
 
 		statGet->sysSizeKB = 35; // always reported as 35 regardless of actual file sizes
-		statGet->sizeKB = !save_entry.isNew ? ::narrow<s32>((size_bytes / 1024) + statGet->sysSizeKB) : 0;
+		// The functions without userdata (flag 0x2 clear) leave sysSizeKB out
+		statGet->sizeKB = !save_entry.isNew ? ::narrow<s32>((size_bytes / 1024) + (unk_op_flags & 0x2 ? static_cast<s32>(statGet->sysSizeKB) : 0)) : 0;
 
 		std::memset(result.get_ptr(), 0, ::offset32(&CellSaveDataCBResult::userdata));
 
@@ -1907,6 +1982,9 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 	u64 delay_save_until = 0;
 	u64 file_ops = 0;
 	u64 secure_file_ops = 0;
+#ifdef RPCS3_UWP
+	bool supplied_save_bytes = false;
+#endif
 
 	while (funcFile)
 	{
@@ -2094,6 +2172,9 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 
 			// Read from memory file to vm
 			const u64 rr = lv2_file::op_read(file->second, fileSet->fileBuf, fileSet->fileSize, pos);
+#ifdef RPCS3_UWP
+			supplied_save_bytes |= rr != 0;
+#endif
 			fileGet->excSize = ::narrow<u32>(rr);
 			break;
 		}
@@ -2271,6 +2352,16 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 			fmt::throw_exception("Failed to move directory %s (%s)", new_path, fs::g_tls_error);
 		}
 
+		// Only report a completed PS3 commit, never an attempted or failed save.
+#ifdef RPCS3_UWP
+		const bool auto_save = operation == SAVEDATA_OP_AUTO_SAVE || operation == SAVEDATA_OP_LIST_AUTO_SAVE;
+		if (auto_save || operation == SAVEDATA_OP_LIST_SAVE || operation == SAVEDATA_OP_FIXED_SAVE)
+			uwp_savedata::recent.commit(base_dir, save_entry.dirName, auto_save);
+		if (auto_save) uwp_manual_save::observe(uwp_manual_save::slot_event::auto_commit);
+		uwp_profiles::record_save(save_owner);
+		uwp_manual_save::record(uwp_manual_save::event::saved);
+#endif
+
 		// Remove backup again (TODO: may be changed to persistent backup implementation)
 		fs::remove_all(old_path);
 	}
@@ -2286,6 +2377,17 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 	}
 
 	lv2_sleep_until(ppu, delay_save_until);
+#ifdef RPCS3_UWP
+	// A directory lookup or a failed callback is not a successful load.
+	// Count a real read only once the guest's load operation succeeds.
+	if (!savedata_result && supplied_save_bytes &&
+		(operation == SAVEDATA_OP_AUTO_LOAD || operation == SAVEDATA_OP_LIST_AUTO_LOAD ||
+		 operation == SAVEDATA_OP_LIST_LOAD || operation == SAVEDATA_OP_FIXED_LOAD))
+	{
+		uwp_profiles::record_load(save_owner);
+		uwp_manual_save::record(uwp_manual_save::event::loaded);
+	}
+#endif
 
 	return savedata_result;
 }
@@ -2417,7 +2519,7 @@ error_code cellSaveDataListSave(ppu_thread& ppu, u32 version, PSetList setList, 
 	cellSaveData.warning("cellSaveDataListSave(version=%d, setList=*0x%x, setBuf=*0x%x, funcList=*0x%x, funcStat=*0x%x, funcFile=*0x%x, container=0x%x)",
 		version, setList, setBuf, funcList, funcStat, funcFile, container);
 
-	return savedata_op(ppu, SAVEDATA_OP_LIST_SAVE, version, vm::null, CELL_SAVEDATA_ERRDIALOG_ALWAYS, setList, setBuf, funcList, vm::null, funcStat, funcFile, container, 2, vm::null, 0, vm::null);
+	return savedata_op(ppu, SAVEDATA_OP_LIST_SAVE, version, vm::null, CELL_SAVEDATA_ERRDIALOG_ALWAYS, setList, setBuf, funcList, vm::null, funcStat, funcFile, container, 0, vm::null, 0, vm::null);
 }
 
 error_code cellSaveDataListLoad(ppu_thread& ppu, u32 version, PSetList setList, PSetBuf setBuf, PFuncList funcList,
@@ -2426,7 +2528,7 @@ error_code cellSaveDataListLoad(ppu_thread& ppu, u32 version, PSetList setList, 
 	cellSaveData.warning("cellSaveDataListLoad(version=%d, setList=*0x%x, setBuf=*0x%x, funcList=*0x%x, funcStat=*0x%x, funcFile=*0x%x, container=0x%x)",
 		version, setList, setBuf, funcList, funcStat, funcFile, container);
 
-	return savedata_op(ppu, SAVEDATA_OP_LIST_LOAD, version, vm::null, CELL_SAVEDATA_ERRDIALOG_ALWAYS, setList, setBuf, funcList, vm::null, funcStat, funcFile, container, 2, vm::null, 0, vm::null);
+	return savedata_op(ppu, SAVEDATA_OP_LIST_LOAD, version, vm::null, CELL_SAVEDATA_ERRDIALOG_ALWAYS, setList, setBuf, funcList, vm::null, funcStat, funcFile, container, 0, vm::null, 0, vm::null);
 }
 
 error_code cellSaveDataFixedSave2(ppu_thread& ppu, u32 version, PSetList setList, PSetBuf setBuf, PFuncFixed funcFixed,
@@ -2453,7 +2555,7 @@ error_code cellSaveDataFixedSave(ppu_thread& ppu, u32 version, PSetList setList,
 	cellSaveData.warning("cellSaveDataFixedSave(version=%d, setList=*0x%x, setBuf=*0x%x, funcFixed=*0x%x, funcStat=*0x%x, funcFile=*0x%x, container=0x%x)",
 		version, setList, setBuf, funcFixed, funcStat, funcFile, container);
 
-	return savedata_op(ppu, SAVEDATA_OP_FIXED_SAVE, version, vm::null, CELL_SAVEDATA_ERRDIALOG_ALWAYS, setList, setBuf, vm::null, funcFixed, funcStat, funcFile, container, 2, vm::null, 0, vm::null);
+	return savedata_op(ppu, SAVEDATA_OP_FIXED_SAVE, version, vm::null, CELL_SAVEDATA_ERRDIALOG_ALWAYS, setList, setBuf, vm::null, funcFixed, funcStat, funcFile, container, 0, vm::null, 0, vm::null);
 }
 
 error_code cellSaveDataFixedLoad(ppu_thread& ppu, u32 version, PSetList setList, PSetBuf setBuf, PFuncFixed funcFixed,
@@ -2462,7 +2564,7 @@ error_code cellSaveDataFixedLoad(ppu_thread& ppu, u32 version, PSetList setList,
 	cellSaveData.warning("cellSaveDataFixedLoad(version=%d, setList=*0x%x, setBuf=*0x%x, funcFixed=*0x%x, funcStat=*0x%x, funcFile=*0x%x, container=0x%x)",
 		version, setList, setBuf, funcFixed, funcStat, funcFile, container);
 
-	return savedata_op(ppu, SAVEDATA_OP_FIXED_LOAD, version, vm::null, CELL_SAVEDATA_ERRDIALOG_ALWAYS, setList, setBuf, vm::null, funcFixed, funcStat, funcFile, container, 2, vm::null, 0, vm::null);
+	return savedata_op(ppu, SAVEDATA_OP_FIXED_LOAD, version, vm::null, CELL_SAVEDATA_ERRDIALOG_ALWAYS, setList, setBuf, vm::null, funcFixed, funcStat, funcFile, container, 0, vm::null, 0, vm::null);
 }
 
 error_code cellSaveDataAutoSave2(ppu_thread& ppu, u32 version, vm::cptr<char> dirName, u32 errDialog, PSetBuf setBuf,
@@ -2489,7 +2591,7 @@ error_code cellSaveDataAutoSave(ppu_thread& ppu, u32 version, vm::cptr<char> dir
 	cellSaveData.warning("cellSaveDataAutoSave(version=%d, dirName=%s, errDialog=%d, setBuf=*0x%x, funcStat=*0x%x, funcFile=*0x%x, container=0x%x)",
 		version, dirName, errDialog, setBuf, funcStat, funcFile, container);
 
-	return savedata_op(ppu, SAVEDATA_OP_AUTO_SAVE, version, dirName, errDialog, vm::null, setBuf, vm::null, vm::null, funcStat, funcFile, container, 2, vm::null, 0, vm::null);
+	return savedata_op(ppu, SAVEDATA_OP_AUTO_SAVE, version, dirName, errDialog, vm::null, setBuf, vm::null, vm::null, funcStat, funcFile, container, 0, vm::null, 0, vm::null);
 }
 
 error_code cellSaveDataAutoLoad(ppu_thread& ppu, u32 version, vm::cptr<char> dirName, u32 errDialog, PSetBuf setBuf,
@@ -2498,7 +2600,7 @@ error_code cellSaveDataAutoLoad(ppu_thread& ppu, u32 version, vm::cptr<char> dir
 	cellSaveData.warning("cellSaveDataAutoLoad(version=%d, dirName=%s, errDialog=%d, setBuf=*0x%x, funcStat=*0x%x, funcFile=*0x%x, container=0x%x)",
 		version, dirName, errDialog, setBuf, funcStat, funcFile, container);
 
-	return savedata_op(ppu, SAVEDATA_OP_AUTO_LOAD, version, dirName, errDialog, vm::null, setBuf, vm::null, vm::null, funcStat, funcFile, container, 2, vm::null, 0, vm::null);
+	return savedata_op(ppu, SAVEDATA_OP_AUTO_LOAD, version, dirName, errDialog, vm::null, setBuf, vm::null, vm::null, funcStat, funcFile, container, 0, vm::null, 0, vm::null);
 }
 
 error_code cellSaveDataListAutoSave(ppu_thread& ppu, u32 version, u32 errDialog, PSetList setList, PSetBuf setBuf, PFuncFixed funcFixed, PFuncStat funcStat, PFuncFile funcFile, u32 container, vm::ptr<void> userdata)
@@ -2640,6 +2742,9 @@ error_code cellSaveDataListDelete(ppu_thread& ppu, PSetList setList, PSetBuf set
 
 error_code cellSaveDataListImport(ppu_thread& /*ppu*/, PSetList setList, u32 maxSizeKB, PFuncDone funcDone, u32 container, vm::ptr<void> userdata)
 {
+#ifdef RPCS3_UWP
+	uwp_manual_save::report(uwp_manual_save::issue::import_request);
+#endif
 	cellSaveData.todo("cellSaveDataListImport(setList=*0x%x, maxSizeKB=%d, funcDone=*0x%x, container=0x%x, userdata=*0x%x)", setList, maxSizeKB, funcDone, container, userdata);
 
 	if (const auto ecode = savedata_check_args(SAVEDATA_OP_LIST_IMPORT, CELL_SAVEDATA_VERSION_OLD, vm::null, CELL_SAVEDATA_ERRDIALOG_NONE,
@@ -2655,6 +2760,9 @@ error_code cellSaveDataListImport(ppu_thread& /*ppu*/, PSetList setList, u32 max
 
 error_code cellSaveDataListExport(ppu_thread& /*ppu*/, PSetList setList, u32 maxSizeKB, PFuncDone funcDone, u32 container, vm::ptr<void> userdata)
 {
+#ifdef RPCS3_UWP
+	uwp_manual_save::report(uwp_manual_save::issue::export_request);
+#endif
 	cellSaveData.todo("cellSaveDataListExport(setList=*0x%x, maxSizeKB=%d, funcDone=*0x%x, container=0x%x, userdata=*0x%x)", setList, maxSizeKB, funcDone, container, userdata);
 	
 	if (const auto ecode = savedata_check_args(SAVEDATA_OP_LIST_EXPORT, CELL_SAVEDATA_VERSION_OLD, vm::null, CELL_SAVEDATA_ERRDIALOG_NONE,
@@ -2670,6 +2778,9 @@ error_code cellSaveDataListExport(ppu_thread& /*ppu*/, PSetList setList, u32 max
 
 error_code cellSaveDataFixedImport(ppu_thread& /*ppu*/, vm::cptr<char> dirName, u32 maxSizeKB, PFuncDone funcDone, u32 container, vm::ptr<void> userdata)
 {
+#ifdef RPCS3_UWP
+	uwp_manual_save::report(uwp_manual_save::issue::import_request);
+#endif
 	cellSaveData.todo("cellSaveDataFixedImport(dirName=%s, maxSizeKB=%d, funcDone=*0x%x, container=0x%x, userdata=*0x%x)", dirName, maxSizeKB, funcDone, container, userdata);
 
 	if (const auto ecode = savedata_check_args(SAVEDATA_OP_FIXED_IMPORT, CELL_SAVEDATA_VERSION_OLD, dirName, CELL_SAVEDATA_ERRDIALOG_NONE,
@@ -2685,6 +2796,9 @@ error_code cellSaveDataFixedImport(ppu_thread& /*ppu*/, vm::cptr<char> dirName, 
 
 error_code cellSaveDataFixedExport(ppu_thread& /*ppu*/, vm::cptr<char> dirName, u32 maxSizeKB, PFuncDone funcDone, u32 container, vm::ptr<void> userdata)
 {
+#ifdef RPCS3_UWP
+	uwp_manual_save::report(uwp_manual_save::issue::export_request);
+#endif
 	cellSaveData.todo("cellSaveDataFixedExport(dirName=%s, maxSizeKB=%d, funcDone=*0x%x, container=0x%x, userdata=*0x%x)", dirName, maxSizeKB, funcDone, container, userdata);
 
 	if (const auto ecode = savedata_check_args(SAVEDATA_OP_FIXED_EXPORT, CELL_SAVEDATA_VERSION_OLD, dirName, CELL_SAVEDATA_ERRDIALOG_NONE,
@@ -2716,6 +2830,9 @@ error_code cellSaveDataUserListDelete(ppu_thread& ppu, u32 userId, PSetList setL
 
 error_code cellSaveDataUserListImport(ppu_thread& /*ppu*/, u32 userId, PSetList setList, u32 maxSizeKB, PFuncDone funcDone, u32 container, vm::ptr<void> userdata)
 {
+#ifdef RPCS3_UWP
+	uwp_manual_save::report(uwp_manual_save::issue::import_request);
+#endif
 	cellSaveData.todo("cellSaveDataUserListImport(userId=%d, setList=*0x%x, maxSizeKB=%d, funcDone=*0x%x, container=0x%x, userdata=*0x%x)", userId, setList, maxSizeKB, funcDone, container, userdata);
 
 	if (const auto ecode = savedata_check_args(SAVEDATA_OP_LIST_IMPORT, CELL_SAVEDATA_VERSION_OLD, vm::null, CELL_SAVEDATA_ERRDIALOG_NONE,
@@ -2731,6 +2848,9 @@ error_code cellSaveDataUserListImport(ppu_thread& /*ppu*/, u32 userId, PSetList 
 
 error_code cellSaveDataUserListExport(ppu_thread& /*ppu*/, u32 userId, PSetList setList, u32 maxSizeKB, PFuncDone funcDone, u32 container, vm::ptr<void> userdata)
 {
+#ifdef RPCS3_UWP
+	uwp_manual_save::report(uwp_manual_save::issue::export_request);
+#endif
 	cellSaveData.todo("cellSaveDataUserListExport(userId=%d, setList=*0x%x, maxSizeKB=%d, funcDone=*0x%x, container=0x%x, userdata=*0x%x)", userId, setList, maxSizeKB, funcDone, container, userdata);
 
 	if (const auto ecode = savedata_check_args(SAVEDATA_OP_LIST_EXPORT, CELL_SAVEDATA_VERSION_OLD, vm::null, CELL_SAVEDATA_ERRDIALOG_NONE,
@@ -2746,6 +2866,9 @@ error_code cellSaveDataUserListExport(ppu_thread& /*ppu*/, u32 userId, PSetList 
 
 error_code cellSaveDataUserFixedImport(ppu_thread& /*ppu*/, u32 userId, vm::cptr<char> dirName, u32 maxSizeKB, PFuncDone funcDone, u32 container, vm::ptr<void> userdata)
 {
+#ifdef RPCS3_UWP
+	uwp_manual_save::report(uwp_manual_save::issue::import_request);
+#endif
 	cellSaveData.todo("cellSaveDataUserFixedImport(userId=%d, dirName=%s, maxSizeKB=%d, funcDone=*0x%x, container=0x%x, userdata=*0x%x)", userId, dirName, maxSizeKB, funcDone, container, userdata);
 
 	if (const auto ecode = savedata_check_args(SAVEDATA_OP_FIXED_IMPORT, CELL_SAVEDATA_VERSION_OLD, dirName, CELL_SAVEDATA_ERRDIALOG_NONE,
@@ -2761,6 +2884,9 @@ error_code cellSaveDataUserFixedImport(ppu_thread& /*ppu*/, u32 userId, vm::cptr
 
 error_code cellSaveDataUserFixedExport(ppu_thread& /*ppu*/, u32 userId, vm::cptr<char> dirName, u32 maxSizeKB, PFuncDone funcDone, u32 container, vm::ptr<void> userdata)
 {
+#ifdef RPCS3_UWP
+	uwp_manual_save::report(uwp_manual_save::issue::export_request);
+#endif
 	cellSaveData.todo("cellSaveDataUserFixedExport(userId=%d, dirName=%s, maxSizeKB=%d, funcDone=*0x%x, container=0x%x, userdata=*0x%x)", userId, dirName, maxSizeKB, funcDone, container, userdata);
 
 	if (const auto ecode = savedata_check_args(SAVEDATA_OP_FIXED_EXPORT, CELL_SAVEDATA_VERSION_OLD, dirName, CELL_SAVEDATA_ERRDIALOG_NONE,

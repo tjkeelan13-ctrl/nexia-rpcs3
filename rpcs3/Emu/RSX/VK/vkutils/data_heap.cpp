@@ -221,18 +221,15 @@ namespace vk
 		return static_cast<u8*>(_ptr) + offset;
 	}
 
-	void data_heap::unmap(bool force)
+	void data_heap::unmap_forced()
 	{
-		if (force)
-		{
-			if (shadow)
-				shadow->unmap();
-			else
-				heap->unmap();
+		if (shadow)
+			shadow->unmap();
+		else
+			heap->unmap();
 
-			mapped = false;
-			_ptr = nullptr;
-		}
+		mapped = false;
+		_ptr = nullptr;
 	}
 
 	void data_heap::sync(const vk::command_buffer& cmd)

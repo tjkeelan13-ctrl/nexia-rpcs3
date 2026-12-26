@@ -12,6 +12,21 @@
 #include "Emu/RSX/Program/RSXFragmentProgram.h"
 #include "Overlays/Shaders/shader_loading_dialog.h"
 
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_shader_cache.h"
+#include "uwp/app/uwp_scene_prediction.h"
+#include "uwp/app/uwp_spu_defaults.h"
+#include "uwp/app/uwp_pipeline_store.h"
+#include "uwp/app/uwp_spirv_cache.h"
+#include <thread>
+
+namespace uwp_shader
+{
+	// VKGSRender.cpp keeps the Windows I/O declarations out of shared RSX headers.
+	bool replace_cache_file(const std::string& path, const void* data, std::size_t size);
+}
+#endif
+
 #include <chrono>
 
 #include "util/sysinfo.hpp"
@@ -73,6 +88,47 @@ namespace rsx
 		lf_fifo<std::unique_ptr<u8[]>, 100> fragment_program_data;
 
 		backend_storage& m_storage;
+#ifdef RPCS3_UWP
+		uwp_shader::link_schedule link_order;
+		uwp_shader::recent_files vertex_files, fragment_files;
+		uwp_shader::recent_descriptors<pipeline_data> descriptor_files;
+		uwp_shader::write_queue<pipeline_data> writes;
+		std::thread writer;
+		bool draining = false;
+		std::shared_ptr<uwp_shader::spirv_cache> compiled_shaders;
+
+		bool replace_file(const std::string& path, const void* data, usz size)
+		{
+			if (uwp_shader::replace_cache_file(path, data, size))
+				return true;
+			// The drive may have disappeared. Recheck both stages on retry.
+			fragment_files.invalidate_owned();
+			vertex_files.invalidate_owned();
+			return false;
+		}
+
+		void write_shaders()
+		{
+			thread_ctrl::scoped_priority low_priority(-1);
+			writes.run([this](bool fragment, u64 hash, const void* data, usz size)
+			{
+				auto& files = fragment ? fragment_files : vertex_files;
+				return files.check_owned(hash, size, [&]
+				{
+					const auto path = fmt::format("%s/raw/%llX.%s", root_path, hash, fragment ? "fp" : "vp");
+					if (fs::stat_t stat{}; fs::get_stat(path, stat) && !stat.is_directory && !stat.is_symlink && stat.size == size)
+						return true;
+					return replace_file(path, data, size);
+				});
+			}, [this](const pipeline_data& data)
+			{
+				if (!replace_file(descriptor_path(data), &data, sizeof(data)))
+					return false;
+				descriptor_files.remember(data);
+				return true;
+			});
+		}
+#endif
 
 		static std::string get_message(u32 index, u32 processed, u32 entry_count)
 		{
@@ -83,6 +139,19 @@ namespace rsx
 		    shader_loading_dialog* dlg)
 		{
 			atomic_t<u32> processed(0);
+#ifdef RPCS3_UWP
+			uwp_shader::preload reads;
+			// Each worker owns its directory position. The last-write time
+			// is already in the listing and requires no additional file I/O.
+			std::vector<uwp_shader::scene_plan::stamp> hints;
+			if constexpr (requires { m_storage.predictions(); })
+			{
+				const auto& plan = m_storage.predictions();
+				const bool full_story = Emu.GetTitleID() == "BCUS98372" && entry_count <= uwp_shader::scene_plan::capacity;
+				if (plan.enabled && (plan.previous() < uwp_shader::scene_plan::capacity || full_story))
+					hints.resize(std::min<u32>(entry_count, uwp_shader::scene_plan::capacity));
+			}
+#endif
 
 			std::function<void(u32)> shader_load_worker = [&](u32 stop_at)
 			{
@@ -109,15 +178,63 @@ namespace rsx
 					}
 
 					pipeline_data pdata{};
-					f.read(&pdata, f.size());
+					if (f.read(&pdata, sizeof(pdata)) != sizeof(pdata))
+						continue;
 
+#ifdef RPCS3_UWP
+					// Old and new descriptor filenames share the same binary format.
+					// Never reuse an attachment pointer from a previous process.
+					if constexpr (requires { pdata.pipeline_properties.state.cs.pAttachments = pdata.pipeline_properties.state.att_state; })
+					{
+						auto& state = pdata.pipeline_properties.state;
+						if (state.cs.attachmentCount > std::size(state.att_state))
+							continue;
+						state.cs.pAttachments = state.att_state;
+					}
+					auto entry = unpack(pdata, &reads);
+#else
 					auto entry = unpack(pdata);
+#endif
 
 					if (std::get<1>(entry).data.empty() || !std::get<2>(entry).ucode_length)
 					{
 						continue;
 					}
 
+#ifdef RPCS3_UWP
+					// Both raw programs were read successfully. Compare the on-disk
+					// descriptor form, without its temporary attachment pointer.
+					if constexpr (requires { pdata.pipeline_properties.state.cs.pAttachments = nullptr; })
+						pdata.pipeline_properties.state.cs.pAttachments = nullptr;
+					descriptor_files.remember(pdata);
+					// Select the startup variant on the decoded copy only. Compute
+					// the order hint and link from the same input assembly.
+					if constexpr (requires { m_storage.prepare_preload(std::get<0>(entry)); })
+					{
+						if (!m_storage.prepare_preload(std::get<0>(entry)))
+						{
+							m_storage.preload_programs(nullptr, std::get<1>(entry), std::get<2>(entry));
+							continue;
+						}
+					}
+					if constexpr (requires { m_storage.scene_hint(std::get<1>(entry), std::get<2>(entry), std::get<0>(entry)); })
+					{
+						if (pos < hints.size() && tmp.mtime > 0)
+							hints[pos] = {tmp.mtime, m_storage.scene_hint(std::get<1>(entry), std::get<2>(entry), std::get<0>(entry))};
+					}
+					if constexpr (requires { m_storage.preload_stages(std::get<1>(entry), std::get<2>(entry)); })
+					{
+						if (!link_order.keys.empty())
+						{
+							const auto stages = m_storage.preload_stages(std::get<1>(entry), std::get<2>(entry));
+							const auto slot = unpacked.push_begin();
+							link_order.keys[slot] = stages;
+							if (pos < hints.size()) link_order.hints[slot] = hints[pos].second;
+							unpacked[slot] = std::move(entry);
+							continue;
+						}
+					}
+#endif
 					m_storage.preload_programs(nullptr, std::get<1>(entry), std::get<2>(entry));
 
 					unpacked[unpacked.push_begin()] = std::move(entry);
@@ -127,6 +244,10 @@ namespace rsx
 			};
 
 			await_workers(nb_workers, 0, shader_load_worker, processed, entry_count, dlg);
+#ifdef RPCS3_UWP
+			if constexpr (requires { m_storage.predictions(); })
+				m_storage.predictions().seed(hints, hints.size() == entry_count, Emu.GetTitleID() == "BCUS98372");
+#endif
 		}
 
 		template <typename... Args>
@@ -136,11 +257,18 @@ namespace rsx
 
 			std::function<void(u32)> shader_comp_worker = [&](u32 stop_at)
 			{
+#ifdef RPCS3_UWP
+				uwp_shader::link_scope scope;
+#endif
 				u32 pos;
 				// Processed is incremented before work starts in order to avoid two workers working on the same shader
 				while (((pos = processed++) < stop_at) && !Emu.IsStopped() && !dlg->skip_requested())
 				{
+#ifdef RPCS3_UWP
+					auto& entry = unpacked[link_order.index(pos)];
+#else
 					auto& entry = unpacked[pos];
+#endif
 					m_storage.add_pipeline_entry(std::get<1>(entry), std::get<2>(entry), std::get<0>(entry), std::forward<Args>(args)...);
 				}
 				// Do not account for an extra shader that was never processed
@@ -163,6 +291,24 @@ namespace rsx
 				}
 			};
 
+#ifdef RPCS3_UWP
+			uwp_shader::progress_gate gate;
+			const auto report = [&](u32 value)
+			{
+				using namespace std::chrono;
+				const auto start = steady_clock::now();
+				if (!gate.due(value, entry_count, duration_cast<microseconds>(start.time_since_epoch()).count(), skip_enabled))
+				{
+					uwp_shader::launch19.combined.fetch_add(1, std::memory_order_relaxed);
+					return;
+				}
+				dlg->set_progress(step, get_message(step, value, entry_count), value);
+				const auto elapsed = duration_cast<microseconds>(steady_clock::now() - start).count();
+				gate.presented(elapsed);
+				uwp_shader::launch19.progress_us.fetch_add(elapsed, std::memory_order_relaxed);
+				uwp_shader::launch19.presented.fetch_add(1, std::memory_order_relaxed);
+			};
+#endif
 			if (nb_workers == 1)
 			{
 				steady_clock::time_point last_update;
@@ -179,8 +325,12 @@ namespace rsx
 					steady_clock::time_point now = steady_clock::now();
 					if ((std::chrono::duration_cast<std::chrono::milliseconds>(now - last_update) > 16ms) || (stop_at == entry_count))
 					{
+#ifdef RPCS3_UWP
+						report(stop_at);
+#else
 						dlg->update_msg(step, get_message(step, stop_at, entry_count));
 						dlg->set_value(step, stop_at);
+#endif
 						last_update = now;
 					}
 
@@ -209,8 +359,12 @@ namespace rsx
 					if (last_update_progress != current_progress)
 					{
 						last_update_progress = current_progress;
+#ifdef RPCS3_UWP
+						report(current_progress);
+#else
 						dlg->update_msg(step, get_message(step, current_progress, entry_count));
 						dlg->set_value(step, current_progress);
+#endif
 					}
 				}
 			}
@@ -233,13 +387,45 @@ namespace rsx
 				if (std::string cache_path = rpcs3::cache::get_ppu_cache(); !cache_path.empty())
 				{
 					root_path = std::move(cache_path) + "shaders_cache/";
+#ifdef RPCS3_UWP
+					if (pipeline_class_name == "vulkan")
+						compiled_shaders = uwp_shader::begin_spirv_cache(Emu.GetTitleID());
+					writer = std::thread([this] { write_shaders(); });
+#endif
 				}
 			}
 		}
 
+#ifdef RPCS3_UWP
+		// Renderer thread only, once the pipeline producers have joined.
+		// The writer consumes owned raw bytes and descriptors and never
+		// touches m_storage. It can drain while GPU objects are released.
+		void begin_drain()
+		{
+			if (draining || !writer.joinable()) return;
+			draining = true;
+			writes.close();
+			if (compiled_shaders) uwp_shader::end_spirv_cache(compiled_shaders);
+		}
+
+		~shaders_cache()
+		{
+			if (!writer.joinable()) return;
+			begin_drain();
+			writer.join();
+			const auto stats = writes.report();
+			rsx_log.notice("UWP: shader writer saved %u, failed %u, merged %u, skipped %u, peak backlog %u",
+				stats.saved, stats.failed, stats.merged, stats.skipped, stats.peak);
+		}
+#endif
+
 		template <typename... Args>
 		void load(shader_loading_dialog* dlg, Args&& ...args)
 		{
+#ifdef RPCS3_UWP
+			uwp_shader::lbp2_preload.reset();
+			uwp_shader::launch19.reset();
+#endif
 			if (root_path.empty())
 			{
 				return;
@@ -262,6 +448,11 @@ namespace rsx
 			{
 				if (tmp.is_directory)
 					continue;
+#ifdef RPCS3_UWP
+				// An interrupted atomic replacement is never a live descriptor.
+				if (tmp.name.ends_with(".tmp"))
+					continue;
+#endif
 
 				entries.push_back(tmp);
 			}
@@ -271,7 +462,9 @@ namespace rsx
 			if (!entry_count)
 				return;
 
+#ifndef RPCS3_UWP
 			root.rewind();
+#endif
 
 			// Progress dialog
 			std::unique_ptr<shader_loading_dialog> fallback_dlg;
@@ -296,12 +489,49 @@ namespace rsx
 			unpacked_type unpacked;
 			uint nb_workers = g_cfg.video.renderer == video_renderer::vulkan ? utils::get_thread_count() : 1;
 
+#ifdef RPCS3_UWP
+			if constexpr (requires { m_storage.predictions(); })
+				link_order.begin(entry_count, nb_workers, m_storage.predictions().enabled &&
+					(Emu.GetTitleID() == "BCUS98372" || uwp_spu::mk9_edition(Emu.GetTitleID())));
+			const auto read_start = steady_clock::now();
+#endif
 			load_shaders(nb_workers, unpacked, directory_path, entries, entry_count, dlg);
 
 			// Account for any invalid entries
 			entry_count = unpacked.size();
+#ifdef RPCS3_UWP
+			rsx_log.notice("UWP: shader preload %u descriptors, %u link candidates in %u ms",
+				entries.size(), entry_count, std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - read_start).count());
+			// Stage-only records have no second pass. Avoid a zero progress range.
+			if (!entry_count)
+			{
+				dlg->close();
+				return;
+			}
+			const auto read_ms = std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - read_start).count();
+			uwp_shader::launch19.read_ms = static_cast<u32>(read_ms);
+			if constexpr (requires { m_storage.predictions().later_variant(u64{}); })
+				link_order.prepare(entry_count, read_ms, [&](u64 token) { return m_storage.predictions().later_variant(token); });
+			else
+				link_order.prepare(entry_count, read_ms);
+			dlg->set_limit(1, entry_count);
+			const auto link_start = steady_clock::now();
+#endif
 
 			compile_shaders(nb_workers, unpacked, entry_count, dlg, skip_after, std::forward<Args>(args)...);
+#ifdef RPCS3_UWP
+			const auto link_ms = std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - link_start).count();
+			uwp_shader::launch19.link_ms = static_cast<u32>(link_ms);
+			link_order.finish(link_ms);
+			rsx_log.notice("UWP: shader link pass %u ms", link_ms);
+			if constexpr (requires { m_storage.predictions(); })
+			{
+				auto& plan = m_storage.predictions();
+				plan.finish_preload();
+				if (plan.postponed)
+					rsx_log.notice("UWP: deferred %u cold pipeline links for scene prediction", plan.postponed);
+			}
+#endif
 
 			dlg->refresh();
 			dlg->close();
@@ -322,6 +552,15 @@ namespace rsx
 
 			pipeline_data data = pack(pipeline, vp, fp);
 
+#ifdef RPCS3_UWP
+			if constexpr (requires { data.pipeline_properties.state.cs.pAttachments = nullptr; })
+				data.pipeline_properties.state.cs.pAttachments = nullptr;
+			if (descriptor_files.matches(data))
+				return;
+			// Only owned bytes cross threads. No backend, guest memory, shader
+			// module or callback needs to stay alive while the device writes.
+			writes.submit(data, fp.get_data(), fp.ucode_length, vp.data.data(), vp.data.size() * sizeof(u32));
+#else
 			std::string fp_name = root_path + "/raw/" + fmt::format("%llX.fp", data.fragment_program_hash);
 			std::string vp_name = root_path + "/raw/" + fmt::format("%llX.vp", data.vertex_program_hash);
 
@@ -337,6 +576,12 @@ namespace rsx
 				fs::write_file(vp_name, fs::rewrite, vp.data);
 			}
 
+			fs::write_file(descriptor_path(data), fs::rewrite, &data, sizeof(data));
+#endif
+		}
+
+		std::string descriptor_path(const pipeline_data& data) const
+		{
 			const u32 state_params[] =
 			{
 				data.vp_ctrl0,
@@ -354,11 +599,15 @@ namespace rsx
 				data.fp_multisampled_textures,
 				data.fp_mrt_count,
 			};
+#ifdef RPCS3_UWP
+			// The live vertex program comparison also distinguishes jump targets.
+			const usz state_hash = rpcs3::hash64(rpcs3::hash_array(state_params), rpcs3::hash_array(data.vp_jump_table));
+#else
 			const usz state_hash = rpcs3::hash_array(state_params);
+#endif
 
 			const std::string pipeline_file_name = fmt::format("%llX+%llX+%llX+%llX.bin", data.vertex_program_hash, data.fragment_program_hash, data.pipeline_storage_hash, state_hash);
-			const std::string pipeline_path = root_path + "/pipelines/" + pipeline_class_name + "/" + version_prefix + "/" + pipeline_file_name;
-			fs::write_file(pipeline_path, fs::rewrite, &data, sizeof(data));
+			return root_path + "/pipelines/" + pipeline_class_name + "/" + version_prefix + "/" + pipeline_file_name;
 		}
 
 		RSXVertexProgram load_vp_raw(u64 program_hash) const
@@ -391,13 +640,39 @@ namespace rsx
 			return fp;
 		}
 
-		std::tuple<pipeline_storage_type, RSXVertexProgram, RSXFragmentProgram> unpack(pipeline_data &data)
+		std::tuple<pipeline_storage_type, RSXVertexProgram, RSXFragmentProgram> unpack(pipeline_data &data
+#ifdef RPCS3_UWP
+			, uwp_shader::preload* reads = nullptr
+#endif
+		)
 		{
 			std::tuple<pipeline_storage_type, RSXVertexProgram, RSXFragmentProgram> result;
 			auto& [pipeline, vp, fp] = result;
 
-			vp = load_vp_raw(data.vertex_program_hash);
-			fp = load_fp_raw(data.fragment_program_hash);
+#ifdef RPCS3_UWP
+			if (reads)
+			{
+				vp.data = reads->vertex.read(data.vertex_program_hash, [&]
+				{
+					return fs::file(fmt::format("%s/raw/%llX.vp", root_path, data.vertex_program_hash));
+				});
+				if (vp.data.empty())
+					return result;
+
+				// The entry owns its bytes through the link phase, after reads is gone.
+				fp.data.local_storage = reads->fragment.read(data.fragment_program_hash, [&]
+				{
+					return fs::file(fmt::format("%s/raw/%llX.fp", root_path, data.fragment_program_hash));
+				});
+				fp.data.data_ptr = fp.data.local_storage.data();
+				fp.ucode_length = ::size32(fp.data.local_storage);
+			}
+			else
+#endif
+			{
+				vp = load_vp_raw(data.vertex_program_hash);
+				fp = load_fp_raw(data.fragment_program_hash);
+			}
 			pipeline = data.pipeline_properties;
 
 			vp.ctrl = data.vp_ctrl0;

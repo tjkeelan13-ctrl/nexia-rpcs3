@@ -21,6 +21,9 @@ namespace rsx
 			};
 
 			std::vector<u32> m_entry_ids;
+#ifdef RPCS3_UWP
+			std::function<void(u32)> m_guest_confirm;
+#endif
 			std::unique_ptr<overlay_element> m_dim_background;
 			std::unique_ptr<list_view> m_list;
 			std::unique_ptr<label> m_description;

@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "RSXDrawCommands.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_transfer.h"
+#endif
 
 #include "Emu/RSX/Common/BufferUtils.h"
 #include "Emu/RSX/Common/buffer_stream.hpp"
@@ -753,7 +756,7 @@ namespace rsx
 
 		if (fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING)
 		{
-			const auto blend_enable_mask = REGS(m_ctx)->blend_enabled_mask() & REGS(m_ctx)->surface_color_target_mask();
+			const auto blend_enable_mask = REGS(m_ctx)->blend_enabled_mask() & REGS(m_ctx)->color_write_enabled_mask() & REGS(m_ctx)->surface_color_target_mask();
 			rop_control.set_blend_target_mask(blend_enable_mask);
 		}
 
@@ -864,6 +867,22 @@ namespace rsx
 				continue;
 			}
 
+#ifdef RPCS3_UWP
+			if (instance_config.additional_constants.any())
+			{
+				// All barriers have been decoded. Read each changed register once,
+				// after its final write, keeping prior instances immutable.
+				uwp_rsx::visit_transform_writes(instance_config, redirection_table_size, reloc_table,
+					[&](u32 dst, u32 src)
+					{
+						const u32 loc = ::size32(constants_data);
+						constants_data.resize(loc + 1);
+						std::memcpy(constants_data.data() + loc, &REGS(m_ctx)->transform_constants[src], sizeof(u128));
+						instancing_indirection_table[dst] = loc;
+					});
+				continue;
+			}
+#endif
 			const int translated_offset = full_reupload
 				? instance_config.patch_load_offset
 				: prog->translate_constants_range(instance_config.patch_load_offset, instance_config.patch_load_count);

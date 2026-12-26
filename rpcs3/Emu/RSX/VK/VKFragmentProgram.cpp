@@ -5,6 +5,9 @@
 #include "vkutils/device.h"
 #include "Emu/system_config.h"
 #include "../Program/GLSLCommon.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_transfer.h"
+#endif
 
 std::string VKFragmentDecompilerThread::getFloatTypeName(usz elementCount)
 {
@@ -408,7 +411,8 @@ void VKFragmentDecompilerThread::insertGlobalFunctions(std::stringstream &OS)
 	m_shader_props.disable_early_discard = !vk::is_NVIDIA(vk::get_driver_vendor());
 	m_shader_props.supports_native_fp16 = device_props.has_native_half_support;
 
-	m_shader_props.ROP_output_rounding = (g_cfg.video.shader_precision != gpu_preset_level::low) && !!(m_prog.ctrl & RSX_SHADER_CONTROL_8BIT_FRAMEBUFFER);
+	m_shader_props.ROP_output_8bit = !!(m_prog.ctrl & RSX_SHADER_CONTROL_8BIT_FRAMEBUFFER);
+	m_shader_props.ROP_output_rounding = (g_cfg.video.shader_precision != gpu_preset_level::low) && m_shader_props.ROP_output_8bit;
 	m_shader_props.ROP_sRGB_packing = !!(m_prog.ctrl & RSX_SHADER_CONTROL_SRGB_FRAMEBUFFER);
 	m_shader_props.ROP_alpha_test = !!(m_prog.ctrl & RSX_SHADER_CONTROL_ALPHA_TEST);
 	m_shader_props.ROP_alpha_to_coverage_test = !!(m_prog.ctrl & RSX_SHADER_CONTROL_ALPHA_TO_COVERAGE);
@@ -520,7 +524,15 @@ void VKFragmentDecompilerThread::insertMainStart(std::stringstream & OS)
 		OS << "	vec4 ssa = gl_FrontFacing ? vec4(1.) : vec4(-1.);\n";
 
 	if (properties.in_register_mask & in_wpos)
+	{
 		OS << "	vec4 wpos = get_wpos();\n";
+#ifdef RPCS3_UWP
+		// Undo only the extra X scale. Preserve the RSX integer-center
+		// bias and window origin applied by get_wpos().
+		if (m_prog.ctrl & uwp_rsx::sample_pair::active)
+			OS << "	wpos.x -= 0.5 * gl_FragCoord.x * abs(wpos_scale);\n";
+#endif
+	}
 
 	if (properties.in_register_mask & in_fogc)
 		OS << "	vec4 fogc = fetch_fog_value(fog_mode);\n";
@@ -582,6 +594,19 @@ void VKFragmentDecompilerThread::insertMainEnd(std::stringstream & OS)
 	::glsl::insert_rop_init(OS, m_prog.mrt_buffers_count);
 
 	OS << "\n" << "	fs_main();\n\n";
+
+#ifdef RPCS3_UWP
+	// Kill after the guest program so texture derivatives still see full
+	// quads. Discard also inhibits depth and stencil writes to the other lane.
+	if (m_prog.ctrl & uwp_rsx::sample_pair::active)
+	{
+		const auto mask = uwp_rsx::sample_pair::lanes(m_prog.ctrl);
+		if (!mask)
+			OS << "	discard;\n";
+		else if (mask != 3)
+			OS << "	if ((uint(gl_FragCoord.x) & 1u) != " << (mask - 1u) << "u) discard;\n";
+	}
+#endif
 
 	if (m_prog.ctrl & RSX_SHADER_CONTROL_DISABLE_EARLY_Z)
 	{

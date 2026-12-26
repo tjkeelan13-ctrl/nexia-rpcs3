@@ -1,6 +1,15 @@
 #include "stdafx.h"
 #include "VKAsyncScheduler.h"
 #include "VKCompute.h"
+#ifdef RPCS3_UWP
+#include "Emu/Cell/timers.hpp"
+#include "Emu/Memory/vm.h"
+#include "uwp/app/uwp_scanout.h"
+#include "uwp/app/uwp_cube_cache.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_pacing.h"
+#include "uwp/app/uwp_rsx_transfer.h"
+#endif
 #include "VKDMA.h"
 #include "VKHelpers.h"
 #include "VKFormats.h"
@@ -1168,6 +1177,49 @@ namespace vk
 
 		auto& cmd2 = prepare_for_transfer(cmd, dst_image, image_setup_flags);
 
+#ifdef RPCS3_UWP
+		using schedule = uwp_graphics::scheduler;
+		schedule::host_color host;
+		host.valid = schedule::track_upload(uwp_pacing::active.load(std::memory_order_relaxed), &cmd2 == &cmd,
+			dst_image->aspect() == VK_IMAGE_ASPECT_COLOR_BIT && flags == VK_IMAGE_ASPECT_COLOR_BIT,
+			!!(image_setup_flags & source_is_gpu_resident) || !!(image_setup_flags & source_is_userptr), layer_count);
+		auto& trace = uwp_rsx::scanout.tiles;
+		const auto begin_upload = host.valid && trace.lbp3() ? get_system_time() : 0;
+		const bool stage_linear = host.valid && uwp_rsx::scanout.stage_linear();
+		bool linear_load = false;
+		const bool blocks = host.valid && rsx::is_compressed_host_format(caps, format);
+		const u32 block_bytes = !host.valid ? 0u : (blocks ? rsx::get_format_block_size_in_bytes(format)
+			: vk::get_format_texel_width(dst_image->format()));
+
+		// A material often arrives with a complete chain of tiny levels.
+		// Snapshot the current guest data once into fresh frame storage,
+		// retaining one copy region per mip and the normal image barriers.
+		bool staged_chain = false;
+		if (blocks && !heap_align && subresource_layout.size() > 1 &&
+			uwp_diagnostics::game_code.load(std::memory_order_relaxed) == 4 &&
+			(image_setup_flags & initialize_image_layout) && !(image_setup_flags & upload_contents_async) &&
+			!requires_depth_processing && dst_image->type() == VK_IMAGE_TYPE_2D && dst_image->samples() == 1 &&
+			dst_image->current_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+			(format == CELL_GCM_TEXTURE_COMPRESSED_DXT1 || format == CELL_GCM_TEXTURE_COMPRESSED_DXT23 ||
+				format == CELL_GCM_TEXTURE_COMPRESSED_DXT45))
+		{
+			const auto bytes = uwp_cube_cache::mip_bytes(subresource_layout, block_bytes, dst_image->mipmaps());
+			const auto src = uptr(subresource_layout.front().data.raw().first) - uptr(vm::g_base_addr);
+			if (bytes && src <= UINT32_MAX && bytes - 1 <= UINT32_MAX - src &&
+				upload_heap.can_stage_atlas(bytes) && vm::check_addr(static_cast<u32>(src), vm::page_readable, bytes))
+			{
+				const auto [offset, mapped] = upload_heap.alloc_and_map<512, u8>(bytes);
+				std::memcpy(mapped, vm::get_super_ptr(static_cast<u32>(src)), bytes);
+				upload_heap.unmap();
+				offset_in_upload_buffer = offset;
+				upload_buffer = upload_heap.heap.get();
+				staged_chain = true;
+				uwp_cube_cache::streaming.bytes.fetch_add(bytes, std::memory_order_relaxed);
+				uwp_cube_cache::streaming.levels.fetch_add(::size32(subresource_layout), std::memory_order_relaxed);
+			}
+			uwp_cube_cache::streaming.staged.fetch_add(staged_chain ? 1ull : 1ull << 32, std::memory_order_relaxed);
+		}
+#endif
 		for (const rsx::subresource_layout &layout : subresource_layout)
 		{
 			if (layout.level >= dst_image->mipmaps())
@@ -1181,6 +1233,21 @@ namespace vk
 
 			// Calculate estimated memory utilization for this subresource
 			image_linear_size = row_pitch * layout.depth * (rsx::is_compressed_host_format(caps, format) ? layout.height_in_block : layout.height_in_texel);
+#ifdef RPCS3_UWP
+			host.add(layout.layer, layout.level, layout.depth,
+				blocks ? layout.width_in_block : layout.width_in_texel, blocks ? layout.height_in_block : layout.height_in_texel,
+				block_bytes, row_pitch, image_linear_size);
+			if (staged_chain)
+			{
+				auto& part = copy_regions.emplace_back();
+				part.bufferOffset = offset_in_upload_buffer;
+				part.bufferRowLength = upload_pitch_in_texel;
+				part.imageSubresource = {flags, layout.level, 0, 1};
+				part.imageExtent = {layout.width_in_texel, layout.height_in_texel, 1};
+				offset_in_upload_buffer += image_linear_size;
+				continue;
+			}
+#endif
 
 			// Only do GPU-side conversion if occupancy is good
 			if (check_hw_caps)
@@ -1255,6 +1322,56 @@ namespace vk
 					src_address = uptr(base_addr) - uptr(vm::g_base_addr);
 				}
 
+#ifdef RPCS3_UWP
+				// Repeated linear color uploads otherwise traverse host DMA,
+				// device scratch, a shuffle dispatch and the final image copy.
+				// Fuse the swap into the host copy on the normal frame heap.
+				// No shared DMA memory or pending GPU-visible bytes are reused.
+				if (stage_linear && subresource_layout.size() == 1 && !blocks && !is_swizzled &&
+					!requires_depth_processing && dst_image->type() == VK_IMAGE_TYPE_2D && dst_image->samples() == 1 &&
+					dst_image->current_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+					src_address <= UINT32_MAX && data_length && data_length - 1 <= UINT32_MAX - src_address)
+				{
+					// LBP3 also initializes some temporary images inline, after
+					// entering the destination layout. For validated single-plane
+					// transfers, carry just the live texels in each aligned row.
+					using staging = uwp_rsx::atlas_background;
+					const bool direct = block_bytes == 4 && (image_setup_flags & initialize_image_layout) &&
+						staging::linear(layout, opt, row_pitch, image_linear_size);
+					const u32 stride = direct ? row_pitch : trace.lbp3() && !(image_setup_flags & upload_contents_async)
+						? staging::compact_pitch(layout, opt, row_pitch, image_linear_size, block_bytes) : 0;
+					const u32 bytes = stride * layout.height_in_texel;
+					if (stride && upload_heap.can_stage_atlas(bytes) &&
+						vm::check_addr(src_address, vm::page_readable, data_length))
+					{
+						const auto src = vm::get_super_ptr(static_cast<u32>(src_address));
+						const auto [offset, mapped] = upload_heap.alloc_and_map<512, u8>(bytes);
+						staging plan;
+						plan.count = 1;
+						const u32 row_bytes = layout.width_in_texel * block_bytes;
+						plan.gaps[0] = {0, 0, row_bytes / 4, layout.height_in_texel, 0, stride};
+						const bool streamed = trace.lbp3() && (opt.element_size == 2
+							? staging::stream_linear<2>(mapped, src, row_bytes, layout.height_in_texel, row_pitch, stride)
+							: staging::stream_linear<4>(mapped, src, row_bytes, layout.height_in_texel, row_pitch, stride));
+						if (streamed) trace.streamed.fetch_add(1, std::memory_order_relaxed);
+						else if (opt.element_size == 2) plan.stage<2>(mapped, src, row_pitch);
+						else plan.stage<4>(mapped, src, row_pitch);
+						upload_heap.unmap();
+						// Row length is in texels, even when one texel has
+						// multiple scalar words. Preserve the image extent.
+						copy_info.bufferRowLength = stride / block_bytes;
+						copy_info.bufferOffset = offset;
+						opt.require_upload = opt.require_swap = false;
+						linear_load = true;
+						if (!direct)
+						{
+							trace.compact_loads.fetch_add(1, std::memory_order_relaxed);
+							trace.compact_bytes.fetch_add(row_bytes * layout.height_in_texel, std::memory_order_relaxed);
+						}
+						continue;
+					}
+				}
+#endif
 				auto dma_mapping = vk::map_dma(static_cast<u32>(src_address), static_cast<u32>(data_length));
 
 				ensure(dma_mapping.second->size() >= (dma_mapping.first + data_length));
@@ -1292,6 +1409,35 @@ namespace vk
 						scratch_buf_size += (image_linear_size * 5) / 4;
 					}
 
+#ifdef RPCS3_UWP
+					// Large color uploads can otherwise round to 65 MiB for
+					// a 16 MiB base level, twice over on alternating buffers.
+					if (opt.require_deswizzle && !requires_depth_processing && layer_count == 1 &&
+						image_linear_size >= (4u << 20) && !rsx::is_compressed_host_format(caps, format) &&
+						!(image_setup_flags & source_is_gpu_resident) && opt.element_size > 0 && opt.block_length > 0)
+					{
+						uwp_rsx::upload_plan plan;
+						for (const auto& part : subresource_layout)
+						{
+							if (part.level >= dst_image->mipmaps()) continue;
+							const auto stride = calculate_upload_pitch(format, heap_align, dst_image, part, caps).first;
+							const u64 rows = static_cast<u64>(part.depth) * part.height_in_texel;
+							plan.add(part.layer, part.level, rows * stride,
+								rows * part.width_in_texel * opt.element_size * opt.block_length);
+						}
+
+						const auto needed = plan.bytes(scratch_buf_size);
+						if (needed < scratch_buf_size)
+						{
+							static std::atomic<unsigned> reports{};
+							if (reports.load(std::memory_order_relaxed) < 6 && reports.fetch_add(1, std::memory_order_relaxed) < 6)
+								rsx_log.notice("UWP upload: %ux%u, %u levels, scratch %llu -> %llu KiB",
+									layout.width_in_texel, layout.height_in_texel, plan.levels, scratch_buf_size >> 10,
+									static_cast<u64>(needed >> 10));
+							scratch_buf_size = needed;
+						}
+					}
+#endif
 					scratch_buf = vk::get_scratch_buffer(cmd2, scratch_buf_size, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 					buffer_copies.reserve(subresource_layout.size());
 				}
@@ -1422,8 +1568,26 @@ namespace vk
 			dst_image->queue_release(cmd2, cmd.get_queue_family(), dst_image->current_layout);
 		}
 
+#ifdef RPCS3_UWP
+		if (begin_upload && host.valid && host.bytes >= (512u << 10) && host.levels == subresource_layout.size())
+		{
+			const auto end = get_system_time();
+			(linear_load ? trace.linear_loads : trace.other_loads).fetch_add(1, std::memory_order_relaxed);
+			if (end > begin_upload) trace.upload_us.fetch_add(end - begin_upload, std::memory_order_relaxed);
+		}
+#endif
 		if (auto rsxthr = static_cast<VKGSRender*>(rsx::get_current_render_backend()))
 		{
+#ifdef RPCS3_UWP
+			// Exactly one hint after the full image, including all its
+			// mip levels, has been recorded. No submission under this lock.
+			if (host.valid && host.bytes && host.levels == subresource_layout.size())
+			{
+				using kind = schedule::upload_type;
+				rsxthr->uwp_note_upload(cmd2, host.bytes, opt.require_deswizzle ? kind::deswizzle :
+					opt.require_swap ? kind::swap : kind::plain);
+			}
+#endif
 			rsxthr->on_guest_texture_read(cmd2);
 		}
 	}
@@ -1432,20 +1596,38 @@ namespace vk
 		const utils::address_range32& range, u16 width, u16 height, u8 bpp)
 	{
 		// Calculate the true length of the usable memory section
+#ifdef RPCS3_UWP
+		// Keep the actual image origin separate from the permuted banks.
+		const u32 pitch = tiled_region.tile->pitch;
+		const u32 origin = range.start - tiled_region.base_address;
+		const u32 block = pitch * 64;
+		const u32 first = origin - (origin % block);
+		const u32 rows = (origin - first) / pitch + height;
+		const auto banks = uwp_rsx::tile_banks(tiled_region.tile->size, first, pitch * utils::align(rows, 64u));
+		const u32 section_length = banks.length;
+		const u32 dma_start = tiled_region.base_address + banks.offset;
+#else
 		const auto available_tile_size = tiled_region.tile->size - (range.start - tiled_region.base_address);
 		const auto max_content_size = tiled_region.tile->pitch * utils::align<u32>(height, 64);
 		const auto section_length = std::min(max_content_size, available_tile_size);
 
+		const u32 dma_start = range.start;
+#endif
 		// Sync the DMA layer
-		const auto dma_mapping = vk::map_dma(range.start, section_length);
-		vk::load_dma(range.start, section_length);
+		const auto dma_mapping = vk::map_dma(dma_start, section_length);
+		vk::load_dma(dma_start, section_length);
 
 		// Allocate scratch and prepare for the GPU job
-		const auto scratch_buf = vk::get_scratch_buffer(cmd, section_length * 3,       // 0 = linear data, 1 = padding (deswz), 2 = tiled data
+#ifdef RPCS3_UWP
+		const u32 output_space = std::max(section_length, utils::align(static_cast<u32>(width) * height * bpp, 256u));
+		const auto tiled_data_scratch_offset = output_space * 2;
+#else
+		const auto tiled_data_scratch_offset = section_length * 2;
+#endif
+		const auto scratch_buf = vk::get_scratch_buffer(cmd, tiled_data_scratch_offset + section_length,
 			VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
-		const auto tiled_data_scratch_offset = section_length * 2;
 		const auto linear_data_scratch_offset = 0u;
 
 		// Schedule the job
@@ -1453,15 +1635,18 @@ namespace vk
 		{
 			.tile_base_address = tiled_region.base_address,
 			.tile_base_offset = range.start - tiled_region.base_address,
-			.tile_rw_offset = range.start - tiled_region.base_address,   // TODO
+			.tile_rw_offset = dma_start - tiled_region.base_address,
 			.tile_size = tiled_region.tile->size,
+#ifdef RPCS3_UWP
+			.tile_window_bytes = section_length,
+#endif
 			.tile_pitch = tiled_region.tile->pitch,
 			.bank = tiled_region.tile->bank,
 
 			.dst = scratch_buf,
 			.dst_offset = linear_data_scratch_offset,
 			.src = scratch_buf,
-			.src_offset = section_length * 2,
+			.src_offset = tiled_data_scratch_offset,
 
 			.image_width = width,
 			.image_height = height,

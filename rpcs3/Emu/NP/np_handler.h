@@ -120,7 +120,7 @@ namespace np
 
 		const SceNpId& get_npid() const;
 		const SceNpOnlineId& get_online_id() const;
-		const SceNpOnlineName& get_online_name() const;
+		SceNpOnlineName get_online_name() const;
 		const SceNpAvatarUrl& get_avatar_url() const;
 
 		// handles async messages from server(only needed for RPCN)

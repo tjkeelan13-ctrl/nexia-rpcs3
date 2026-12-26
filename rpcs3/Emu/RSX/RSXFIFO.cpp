@@ -10,6 +10,9 @@
 #include "NV47/HW/context.h"
 
 #include "util/asm.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_pacing.h"
+#endif
 
 #include <thread>
 
@@ -104,6 +107,29 @@ namespace rsx
 				return m_ctrl->put.and_fetch(~3);
 			}
 		}
+
+#ifdef RPCS3_UWP
+		bool FIFO_control::try_uwp_put_monitor(u64 idle_since, u32 sleep_us) const
+		{
+			// A jump-to-self watches the command, not PUT. Preserve its
+			// normal backoff. On a partial packet, PUT is the next word.
+			if (m_memwatch_addr || !m_ctrl || sleep_us != 200 ||
+				!uwp_pacing::active.load(std::memory_order_relaxed) || !utils::has_um_wait()) return false;
+			const auto now = get_system_time();
+			if (now < idle_since || now - idle_since < 1000) return false;
+			const auto observed = m_ctrl->put.load();
+			const auto expected = m_fifo_pos + (m_remaining_commands ? 4u : 0u);
+			const bool waiting = (static_cast<u32>(observed) & ~3u) == expected;
+			// PUT advanced between read() and this last check. Retry the FIFO
+			// immediately, even if the hardware monitor budget is exhausted.
+			if (!waiting) return true;
+			if (!uwp_pacing::fifo_probe.take(now, true, true, sleep_us, true)) return false;
+			// The monitor rechecks the value after arming. Return to the
+			// ordinary FIFO read after a write, spurious wake or timeout.
+			utils::spin_on_cacheline_once(m_ctrl->put, observed, uwp_pacing::fifo_probe_budget::probe);
+			return true;
+		}
+#endif
 
 		std::pair<bool, u32> FIFO_control::fetch_u32(u32 addr)
 		{
@@ -409,6 +435,21 @@ namespace rsx
 			fmt::throw_exception("Unreachable");
 		}
 
+		// The Xbox default is Atomic. Keep the frequent cached reads in the
+		// packet parser, away from the out-of-line reservation and retry logic.
+		// The cache boundary already reflects PUT, page and jump truncation.
+		FORCE_INLINE std::pair<bool, u32> FIFO_control::packet_word(u32 addr)
+		{
+#ifdef RPCS3_UWP
+			const u32 offset = addr - m_cache_addr;
+			if (offset < m_cache_size && addr < m_cache_addr + m_cache_size) [[likely]]
+			{
+				return {true, read_from_ptr_unsafe<be_t<u32>>(+m_cache[0], offset)};
+			}
+#endif
+			return fetch_u32(addr);
+		}
+
 		bool FIFO_control::read_unsafe(register_pair& data)
 		{
 			// Fast read with no processing, only safe inside a PACKET_BEGIN+count block
@@ -419,9 +460,9 @@ namespace rsx
 
 				m_fifo_pos += 4;
 
-				if (g_cfg.core.rsx_fifo_accuracy) [[ unlikely ]]
+				if (g_cfg.core.rsx_fifo_accuracy)
 				{
-					std::tie(ok, arg) = fetch_u32(m_fifo_pos);
+					std::tie(ok, arg) = packet_word(m_fifo_pos);
 
 					if (!ok)
 					{
@@ -517,7 +558,7 @@ namespace rsx
 				m_memwatch_cmp = 0;
 			}
 
-			if (!g_cfg.core.rsx_fifo_accuracy) [[ likely ]]
+			if (!g_cfg.core.rsx_fifo_accuracy)
 			{
 				const u32 put = read_put();
 
@@ -540,7 +581,7 @@ namespace rsx
 			}
 			else
 			{
-				if (auto [ok, arg] = fetch_u32(m_fifo_pos); ok)
+				if (auto [ok, arg] = packet_word(m_fifo_pos); ok)
 				{
 					m_cmd = arg;
 				}
@@ -595,7 +636,7 @@ namespace rsx
 			{
 				m_fifo_pos += 4;
 
-				auto [ok, arg] = fetch_u32(m_fifo_pos);
+				auto [ok, arg] = packet_word(m_fifo_pos);
 
 				if (!ok)
 				{
@@ -606,8 +647,12 @@ namespace rsx
 					}
 					else
 					{
+						// Rewind to the header so read_unsafe() resumes from the first argument
+						// (it pre-increments both the FIFO position and the method register)
 						data.reg = FIFO_EMPTY;
-						m_command_reg = m_cmd & 0xfffc;
+						m_fifo_pos -= 4;
+						m_command_inc = ((m_cmd & RSX_METHOD_NON_INCREMENT_CMD_MASK) == RSX_METHOD_NON_INCREMENT_CMD) ? 0 : 4;
+						m_command_reg = (m_cmd & 0xfffc) - m_command_inc;
 						m_remaining_commands++;
 					}
 
@@ -859,6 +904,9 @@ namespace rsx
 				}
 				else
 				{
+#ifdef RPCS3_UWP
+					if (!fifo_ctrl->try_uwp_put_monitor(performance_counters.FIFO_idle_timestamp, g_uwp_rsx_idle_sleep_us))
+#endif
 					uwp_idle_backoff(performance_counters.FIFO_idle_timestamp);
 				}
 
@@ -982,9 +1030,17 @@ namespace rsx
 			}
 
 			// Update performance counters with time spent in idle mode
-			performance_counters.idle_time += (get_system_time() - performance_counters.FIFO_idle_timestamp);
+			const auto elapsed = get_system_time() - performance_counters.FIFO_idle_timestamp;
+			performance_counters.idle_time += elapsed;
+#ifdef RPCS3_UWP
+			if (state == FIFO::state::spinning) uwp_pacing::work.jump += elapsed;
+			else uwp_pacing::work.fifo += elapsed;
+#endif
 		}
 
+#ifdef RPCS3_UWP
+		const bool trace_commands = g_uwp_on_rsx_thread;
+#endif
 		do
 		{
 			if (capture_current_frame) [[unlikely]]
@@ -1087,7 +1143,7 @@ namespace rsx
 			const u32 value = command.value;
 
 #ifdef RPCS3_UWP
-			g_uwp_fifo.commands++;
+			if (trace_commands) [[unlikely]] ++g_uwp_fifo.commands;
 #endif
 			m_ctx->register_state->decode(reg, value);
 
@@ -1101,12 +1157,17 @@ namespace rsx
 			if (auto method = methods[reg])
 			{
 #ifdef RPCS3_UWP
-				g_uwp_rsx_where.release((u32{uwp_phase_method} << 16) | reg);
-				method(m_ctx, reg, value);
-				g_uwp_rsx_where.release(u32{uwp_phase_fifo} << 16);
-#else
-				method(m_ctx, reg, value);
+				if (trace_commands) [[unlikely]]
+				{
+					g_uwp_rsx_where.release((u32{uwp_phase_method} << 16) | reg);
+					method(m_ctx, reg, value);
+					g_uwp_rsx_where.release(u32{uwp_phase_fifo} << 16);
+				}
+				else
 #endif
+				{
+					method(m_ctx, reg, value);
+				}
 
 				if (state & cpu_flag::again)
 				{

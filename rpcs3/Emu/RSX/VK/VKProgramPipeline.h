@@ -6,6 +6,11 @@
 #include "vkutils/descriptors.h"
 #include "vkutils/ex.h"
 
+#include <atomic>
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_pipeline_store.h"
+#endif
+#include <memory>
 #include <string>
 #include <vector>
 #include <variant>
@@ -117,6 +122,12 @@ namespace vk
 			VkShaderModule m_handle = VK_NULL_HANDLE;
 			std::string m_source;
 			std::vector<u32> m_compiled;
+#ifdef RPCS3_UWP
+			std::shared_ptr<const std::vector<u32>> m_cached_words;
+			uwp_shader::stage_id m_stage_id{};
+			bool m_stage_identified = false;
+			VkShaderModule compile_module(bool deferred);
+#endif
 
 		public:
 			shader() = default;
@@ -128,6 +139,12 @@ namespace vk
 #ifdef RPCS3_UWP
 			// compile() once, from any thread (a pipeline compiler thread for deferred shaders).
 			VkShaderModule compile_once();
+			const uwp_shader::stage_id* stage_identity() const
+			{
+				return m_stage_identified ? &m_stage_id : nullptr;
+			}
+			// False means the lock was busy. A failed compile still counts as an attempt.
+			bool try_compile_once(VkShaderModule& module);
 #endif
 
 			void destroy();
@@ -176,12 +193,24 @@ namespace vk
 
 			VkDescriptorSet allocate_descriptor_set();
 			VkDescriptorSet commit();
+#ifdef RPCS3_UWP
+			bool m_uwp_fixed_buffers = false;
+			uwp_descriptors::draw_key m_uwp_key;
+			uwp_descriptors::recent_sets<VkDescriptorSet> m_uwp_recent;
+			uwp_descriptors::immediate_writes<VkWriteDescriptorSet> m_uwp_immediate_writes;
+			VkDescriptorSet commit_draw(const vk::command_buffer& cmd);
+#endif
 
 			template <typename T>
 			inline void notify_descriptor_slot_updated(u32 slot, const T& data)
 			{
-				m_descriptors_dirty[slot] = true;
+#ifdef RPCS3_UWP
+				m_uwp_key.changed(slot);
+				m_uwp_immediate_writes.assign(m_descriptor_slots[slot], data);
+#else
 				m_descriptor_slots[slot] = data;
+#endif
+				m_descriptors_dirty[slot] = true;
 				m_any_descriptors_dirty = true;
 			}
 		};
@@ -205,7 +234,10 @@ namespace vk
 		public:
 #ifdef RPCS3_UWP
 			// Last lookup time (us), for evicting programs that have not been used for a while (Xbox memory budget).
-			u64 uwp_last_use = 0;
+			std::atomic<u64> uwp_last_use{};
+			u64 uwp_hint{}; // Immutable after publication. Never a key for drawing.
+			u64 uwp_driver_us{}; // Duration of this program's graphics pipeline call.
+			bool uwp_observed{}, uwp_predicted{}, uwp_returned{}; // RSX producer only after publication.
 #endif
 		private:
 			VkDevice m_device = VK_NULL_HANDLE;
@@ -229,14 +261,34 @@ namespace vk
 			program(program&& other) = delete;
 			~program();
 
-			program& link(VkPipelineCache pipeline_cache, bool separate_stages);
+			program& link(VkPipelineCache pipeline_cache, bool separate_stages, bool guest_strip = false);
 			program& bind(const vk::command_buffer& cmd, VkPipelineBindPoint bind_point);
 
 			bool has_uniform(program_input_type type, std::string_view uniform_name);
 			std::pair<u32, u32> get_uniform_location(::glsl::program_domain domain, program_input_type type, std::string_view uniform_name);
 
 			void bind_uniform(const VkDescriptorImageInfoEx& image_descriptor, u32 set_id, u32 binding_point);
+#ifdef RPCS3_UWP
+			bool reuse_draw(const vk::command_buffer& cmd) const
+			{
+				return cmd.reuse_graphics_draw(m_pipeline, m_pipeline_layout,
+					m_sets[binding_set_index_vertex], m_sets[binding_set_index_fragment]);
+			}
+			void bind_draw_image(const auto& view, const auto& sampler, u32 set_id, u32 binding_point)
+			{
+				uwp_descriptors::bind_image<VkDescriptorImageInfoEx>(m_sets[set_id], binding_point, view, sampler);
+			}
+			void bind_draw_view(const auto& view, u32 binding_point)
+			{
+				uwp_descriptors::bind_view<VkDescriptorBufferViewEx>(m_sets[binding_set_index_vertex], binding_point, view);
+			}
+			void bind_uniform(const VkDescriptorBufferInfoEx& buffer_descriptor, u32 set_id, u32 binding_point)
+			{
+				uwp_descriptors::bind_buffer(m_sets[set_id], binding_point, buffer_descriptor);
+			}
+#else
 			void bind_uniform(const VkDescriptorBufferInfoEx& buffer_descriptor, u32 set_id, u32 binding_point);
+#endif
 			void bind_uniform(const VkDescriptorBufferViewEx& buffer_view, u32 set_id, u32 binding_point);
 
 			void bind_uniform_array(const std::span<const VkDescriptorImageInfoEx>& image_descriptors,u32 set_id, u32 binding_point);

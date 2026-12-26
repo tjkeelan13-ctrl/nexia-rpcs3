@@ -1,5 +1,10 @@
 #include "stdafx.h"
 #include "SPURecompiler.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_spu_cache.h"
+#include "Crypto/sha256.h"
+#include <chrono>
+#endif
 
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -15,7 +20,9 @@
 #include "SPUAnalyser.h"
 #include "SPUInterpreter.h"
 #include <algorithm>
+#include <bit>
 #include <thread>
+#include <optional>
 
 #include "util/v128.hpp"
 #include "util/simd.hpp"
@@ -38,7 +45,15 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
 #pragma GCC diagnostic ignored "-Wmissing-noreturn"
 #pragma GCC diagnostic ignored "-Wstrict-aliasing"
 #endif
+#ifdef RPCS3_UWP
+#include <llvm/Config/llvm-config.h>
+#include <llvm/ExecutionEngine/ObjectCache.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/raw_ostream.h>
+#include <llvm/Target/TargetMachine.h>
+#endif
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/PostDominators.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Verifier.h>
@@ -90,10 +105,255 @@ void spu_llvm_set_compile_context(spu_llvm_compile_context* context) noexcept
 }
 #endif
 
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+namespace
+{
+	// Hash the same complete LLVM text as before, in bounded chunks. Each
+	// worker can avoid building and re-reading a module-sized string.
+	class spu_ir_digest final : public llvm::raw_ostream
+	{
+		mbedtls_sha256_context context{};
+		std::uint64_t offset = 0;
+		bool ok;
+
+		void write_impl(const char* data, std::size_t size) override
+		{
+			if (ok) ok = mbedtls_sha256_update_ret(&context, reinterpret_cast<const u8*>(data), size) == 0;
+			offset += size;
+		}
+
+		std::uint64_t current_pos() const override { return offset; }
+
+	public:
+		spu_ir_digest()
+		{
+			mbedtls_sha256_init(&context);
+			ok = mbedtls_sha256_starts_ret(&context, 0) == 0;
+			SetBufferSize(4096);
+		}
+
+		~spu_ir_digest() override
+		{
+			flush();
+			mbedtls_sha256_free(&context);
+		}
+
+		bool finish(uwp_spu::object_pack::key& id)
+		{
+			flush();
+			return ok && mbedtls_sha256_finish_ret(&context, id.data()) == 0;
+		}
+	};
+
+	// Run the ordinary SPU analyser, IR transforms, verifier and symbol setup
+	// on every boot. Cache only LLVM's relocatable output. MCJIT applies the
+	// current dispatcher, branch patchpoints and other external mappings.
+	class spu_replay_cache final : public llvm::ObjectCache
+	{
+		uwp_spu::object_pack& objects;
+		const llvm::Module* module;
+		const std::size_t words; // Admission priority only. Never part of the object key.
+		const bool timer;
+		using clock = std::chrono::steady_clock;
+		std::optional<clock::time_point> missed;
+		uwp_spu::object_pack::key id{};
+		bool valid{};
+
+	public:
+		spu_replay_cache(uwp_spu::object_pack& pack, const llvm::Module& source, const llvm::TargetMachine& target,
+			std::size_t size, bool inline_timer)
+			: objects(pack), module(&source), words(size), timer(inline_timer)
+		{
+			// Full optimized IR includes all immediates, even embedded host
+			// addresses and timer constants. A changed literal must miss.
+			if (uwp_spu::object_abi.empty()) return;
+			spu_ir_digest out;
+			out << "xbox-spu-gameplay-v1\n" << uwp_spu::object_abi << '\n' << LLVM_VERSION_STRING << '\n'
+				<< target.getTargetCPU() << '\n' << target.getTargetFeatureString() << '\n';
+			source.print(out, nullptr);
+			valid = out.finish(id);
+		}
+
+		std::unique_ptr<llvm::MemoryBuffer> getObject(const llvm::Module* source) override
+		{
+			if (!valid || source != module) return nullptr;
+			std::unique_ptr<llvm::WritableMemoryBuffer> buffer;
+			if (!objects.lookup_into(id, [&](std::size_t size) -> std::span<char>
+			{
+				buffer = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(size, source->getName());
+				if (!buffer) return {};
+				return {buffer->getBufferStart(), buffer->getBufferSize()};
+			}, words))
+			{
+				missed = clock::now();
+				return nullptr;
+			}
+			return buffer;
+		}
+
+		void notifyObjectCompiled(const llvm::Module* source, llvm::MemoryBufferRef image) override
+		{
+			if (!valid || source != module) return;
+			if (missed)
+			{
+				const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - *missed);
+				objects.note_backend(timer, words, static_cast<std::uint64_t>(elapsed.count()));
+				missed.reset();
+			}
+			objects.insert(id, {image.getBufferStart(), image.getBufferSize()}, words);
+		}
+	};
+}
+#endif
+
 class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 {
-	// JIT Instance
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+	// Recover the byte address only for the CB*/CH*/CW*/CD* index form
+	// (~address >> log2(stride)) & (lanes - 1). The caller checks the AND.
+	static llvm::Value* spu_insert_address(llvm::Value* value, unsigned stride)
+	{
+		if (stride > 1)
+		{
+			auto* shift = llvm::dyn_cast<llvm::BinaryOperator>(value);
+			if (!shift || shift->getOpcode() != llvm::Instruction::LShr) return nullptr;
+			auto* bits = llvm::dyn_cast<llvm::ConstantInt>(shift->getOperand(1));
+			if (!bits || !bits->equalsInt(std::countr_zero(stride))) return nullptr;
+			value = shift->getOperand(0);
+		}
+		auto* inv = llvm::dyn_cast<llvm::BinaryOperator>(value);
+		if (!inv || inv->getOpcode() != llvm::Instruction::Xor) return nullptr;
+		auto* ones = llvm::dyn_cast<llvm::ConstantInt>(inv->getOperand(1));
+		return ones && ones->equalsInt(0xffffffffu) ? inv->getOperand(0) : nullptr;
+	}
+
+	// Match SHUFB against the original CB*/CH*/CW*/CD* mask first. Only
+	// after translation, lower surviving variable inserts in both the mask
+	// and the data to a register blend. AVX2 otherwise spills the vector,
+	// writes a narrow lane and immediately reloads the entire stack slot.
+	static void lower_spu_dynamic_inserts(llvm::Function& function)
+	{
+		for (auto& block : function)
+		{
+			for (auto it = block.begin(); it != block.end();)
+			{
+				auto* ins = llvm::dyn_cast<llvm::InsertElementInst>(&*it++);
+				if (!ins || ins->use_empty()) continue;
+
+				auto* type = llvm::dyn_cast<llvm::FixedVectorType>(ins->getType());
+				if (!type) continue;
+				const auto lanes = type->getNumElements();
+				auto* element = type->getElementType();
+				if ((lanes != 2 && lanes != 4 && lanes != 8 && lanes != 16) || !element->isIntegerTy(128 / lanes)) continue;
+
+				// Only touch a known, in-range SPU lane. Keep immediates and
+				// unrecognized index expressions on the ordinary LLVM path.
+				auto* index = llvm::dyn_cast<llvm::BinaryOperator>(ins->getOperand(2));
+				if (!index || index->getOpcode() != llvm::Instruction::And || !index->getType()->isIntegerTy(32)) continue;
+				auto* limit = llvm::dyn_cast<llvm::ConstantInt>(index->getOperand(1));
+				if (!limit || !limit->equalsInt(lanes - 1)) continue;
+
+				llvm::IRBuilder<> ir(ins);
+				llvm::SmallVector<llvm::Constant*, 16> order;
+				llvm::Value* selector = index;
+				const unsigned stride = 16 / lanes;
+				if (auto* address = spu_insert_address(index->getOperand(0), stride))
+				{
+					// Compare byte offsets. Reverse the lane numbering in the
+					// constant, saving a NOT and dynamic bit extract. An aligned
+					// displacement can rotate that constant too. Keep unaligned
+					// additions intact since low bits can carry into the lane.
+					unsigned offset = 0;
+					if (auto* add = llvm::dyn_cast<llvm::BinaryOperator>(address);
+						add && add->getOpcode() == llvm::Instruction::Add)
+					{
+						if (auto* imm = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1));
+							imm && !(imm->getZExtValue() & (stride - 1)))
+						{
+							offset = static_cast<unsigned>(imm->getZExtValue()) & 15;
+							address = add->getOperand(0);
+						}
+					}
+					selector = ir.CreateAnd(address, 16 - stride);
+					uwp_spu::byte_selectors.fetch_add(1, std::memory_order_relaxed);
+					if (offset) uwp_spu::rotated_selectors.fetch_add(1, std::memory_order_relaxed);
+					for (unsigned lane = 0; lane < lanes; ++lane)
+						order.push_back(llvm::ConstantInt::get(element, ((lanes - 1 - lane) * stride - offset) & 15));
+				}
+				else
+				{
+					for (unsigned lane = 0; lane < lanes; ++lane)
+						order.push_back(llvm::ConstantInt::get(element, lane));
+				}
+
+				auto* indices = ir.CreateVectorSplat(lanes, ir.CreateZExtOrTrunc(selector, element));
+				auto* mask = ir.CreateICmpEQ(indices, llvm::ConstantVector::get(order));
+				auto* values = ir.CreateVectorSplat(lanes, ins->getOperand(1));
+				ins->replaceAllUsesWith(ir.CreateSelect(mask, values, ins->getOperand(0)));
+				ins->eraseFromParent();
+				uwp_spu::blends.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	}
+#endif
+
+	struct optimization_passes
+	{
+		// Analysis managers must be destroyed in reverse proxy order.
+		llvm::LoopAnalysisManager lam;
+		llvm::FunctionAnalysisManager fam;
+		llvm::CGSCCAnalysisManager cgam;
+		llvm::ModuleAnalysisManager mam;
+		llvm::PassBuilder pb;
+		llvm::FunctionPassManager fpm;
+
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+		std::unique_ptr<llvm::FunctionPassManager> cleanup;
+		explicit optimization_passes(bool split)
+#else
+		optimization_passes()
+#endif
+		{
+			using namespace llvm;
+			// Register all the basic analyses with the managers.
+			pb.registerModuleAnalyses(mam);
+			pb.registerCGSCCAnalyses(cgam);
+			pb.registerFunctionAnalyses(fam);
+			pb.registerLoopAnalyses(lam);
+			pb.crossRegisterProxies(lam, fam, cgam, mam);
+
+			// Basic optimizations
+			fpm.addPass(EarlyCSEPass(true));
+			fpm.addPass(SimplifyCFGPass());
+			fpm.addPass(InstCombinePass());
+			fpm.addPass(DSEPass());
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+			// Keep the usual single pipeline on live, debug and non-archive workers.
+			if (split) cleanup = std::make_unique<FunctionPassManager>();
+			auto& tail = cleanup ? *cleanup : fpm;
+#else
+			auto& tail = fpm;
+#endif
+			tail.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
+			tail.addPass(ADCEPass());
+		}
+	};
+
+#ifdef RPCS3_UWP
+	// Reuse Home's lighter backend only on explicitly bound game cache workers.
+	// The interpreter and live profiled recompiles use their usual codegen.
+	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()),
+		uwp_spu::startup_batch::quick() ? jit_compiler::home_codegen : 0u};
+	// Per compiler instance, lazily reused by both startup and runtime LLVM
+	// workers. Do not construct this for an interpreter-only instance.
+	std::unique_ptr<optimization_passes> m_cached_passes;
+#if defined(ARCH_X64)
+	// These flags belong to this compiler and the current guest block only.
+	bool m_inline_timer = false, m_archive_timer = false;
+#endif
+#else
 	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string())};
+#endif
 
 	// Interpreter table size power
 	const u8 m_interp_magn;
@@ -1684,8 +1944,16 @@ public:
 
 		reset_transforms();
 
-		const u32 start0 = _func.entry_point;
 		const usz func_size = _func.data.size();
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+		auto* const archive = g_cfg.core.spu_debug ? nullptr : uwp_spu::startup_batch::archive(func_size);
+		m_inline_timer = false;
+		m_archive_timer = archive != nullptr;
+
+		using replay_clock = std::chrono::steady_clock;
+		const auto replay_start = archive ? replay_clock::now() : replay_clock::time_point{};
+		replay_clock::time_point transforms_start{}, key_start{}, object_start{};
+#endif
 
 		const auto add_loc = m_spurt->add_empty(std::move(_func));
 
@@ -1696,16 +1964,33 @@ public:
 
 		const spu_program& func = add_loc->data;
 
-		if (func.entry_point != start0)
+		// Avoid building the same program more than once
+		for (auto state = add_loc->llvm_state.compare_and_swap(spu_item::llvm_build_state::pending, spu_item::llvm_build_state::building);
+			state != spu_item::llvm_build_state::pending;
+			state = add_loc->llvm_state.compare_and_swap(spu_item::llvm_build_state::pending, spu_item::llvm_build_state::building))
 		{
-			// Wait for the duplicate
-			while (!add_loc->compiled)
+			if (state == spu_item::llvm_build_state::built)
 			{
-				add_loc->compiled.wait(nullptr);
+				return add_loc->compiled;
 			}
 
-			return add_loc->compiled;
+			// Wait for another thread to finish building it
+			add_loc->llvm_state.wait(spu_item::llvm_build_state::building);
 		}
+
+		// Make sure to reset the state if the build failed (state is still building at the end of scope)
+		struct llvm_build_guard_t
+		{
+			atomic_t<spu_item::llvm_build_state>& state;
+
+			~llvm_build_guard_t()
+			{
+				if (state.compare_and_swap_test(spu_item::llvm_build_state::building, spu_item::llvm_build_state::pending))
+				{
+					state.notify_all();
+				}
+			}
+		} llvm_build_guard{add_loc->llvm_state};
 
 		bool add_to_file = false;
 
@@ -1758,16 +2043,26 @@ public:
 
 		std::string function_log;
 
+#ifdef RPCS3_UWP
+		const bool replay = uwp_spu::startup_batch::batched();
+#else
+		constexpr bool replay = false;
+#endif
 		bool to_log_func = false;
 
-		for (u32 data : func.data)
+		// Saved blocks can contain many copies of the same timer read. Keep
+		// debug and verification dumps, skip the routine disassembly on replay.
+		if (!replay)
 		{
-			const spu_opcode_t op{std::bit_cast<be_t<u32>>(data)};
-
-			if (op.ra == SPU_RdDec && g_spu_itype.decode(op.opcode) == spu_itype::RDCH)
+			for (u32 data : func.data)
 			{
-				to_log_func = true;
-				break;
+				const spu_opcode_t op{std::bit_cast<be_t<u32>>(data)};
+
+				if (op.ra == SPU_RdDec && g_spu_itype.decode(op.opcode) == spu_itype::RDCH)
+				{
+					to_log_func = true;
+					break;
+				}
 			}
 		}
 
@@ -3595,6 +3890,11 @@ public:
 			// Work on register stores.
 			// 1. Remove stores which are overwritten later.
 			// 2. Sink stores to post-dominating blocks.
+			// Neither optimization can use the source block itself.
+#ifdef RPCS3_UWP
+			if (replay && !uwp_spu::may_move_stores<s_reg_127 + 1>(m_blocks)) continue;
+#endif
+
 			llvm::PostDominatorTree pdt(*m_function);
 			llvm::DominatorTree dt(*m_function);
 
@@ -3621,6 +3921,10 @@ public:
 				has_gpr_memory_barriers |= b.has_gpr_memory_barriers;
 			}
 
+#ifdef RPCS3_UWP
+			std::optional<uwp_spu::store_writers<block_info, s_reg_127 + 1>> writers;
+			if (replay && block_q.size() >= 16) writers.emplace();
+#endif
 			for (usz bi = 0; bi < block_q.size(); bi++)
 			{
 				auto bqbi = block_q[bi].second;
@@ -3631,26 +3935,34 @@ public:
 					// Check if the store is beyond the last barrier
 					if (auto& bs = bqbi->store[i]; bs && !bqbi->does_gpr_barrier_proceed_last_store(i))
 					{
-						for (auto& [a, b] : m_blocks)
+						// Both searches must stop at the same first match as a full scan.
+						const auto scan_writers = [&](const auto& visit)
 						{
-							if (has_gpr_memory_barriers)
+#ifdef RPCS3_UWP
+							if (writers)
 							{
-								// Dive deeper and inspect GPR store barriers
-								break;
+								for (const auto* block : writers->get(i, block_q))
+									if (!visit(*block)) break;
+								return;
 							}
+#endif
+							for (const auto& entry : m_blocks)
+								if (!visit(entry.second)) break;
+						};
 
-							// Check if the store occurs before any barrier in the block
-							if (b.store[i] && b.store[i] != bs && b.store_context_first_id[i] == 1)
+						if (!has_gpr_memory_barriers)
+						{
+							scan_writers([&](const block_info& b)
 							{
-								if (pdt.dominates(b.store[i], bs))
-								{
-									spu_log.trace("Erased r%u store from block 0x%x (simple)", i, block_q[bi].first);
+								// Check if the store occurs before any barrier in the block.
+								if (!b.store[i] || b.store[i] == bs || b.store_context_first_id[i] != 1 ||
+									!pdt.dominates(b.store[i], bs)) return true;
 
-									bs->eraseFromParent();
-									bs = nullptr;
-									break;
-								}
-							}
+								spu_log.trace("Erased r%u store from block 0x%x (simple)", i, block_q[bi].first);
+								bs->eraseFromParent();
+								bs = nullptr;
+								return false;
+							});
 						}
 
 						if (!bs)
@@ -3659,7 +3971,7 @@ public:
 						// Set of store instructions which overwrite bs
 						std::vector<llvm::BasicBlock*> killers;
 
-						for (auto& [a, b] : m_blocks)
+						scan_writers([&](const block_info& b)
 						{
 							const auto si = b.store[i];
 
@@ -3673,10 +3985,11 @@ public:
 								{
 									// Reset: store is not the first in the set
 									killers.clear();
-									break;
+									return false;
 								}
 							}
-						}
+							return true;
+						});
 
 						if (killers.empty())
 							continue;
@@ -3997,7 +4310,7 @@ public:
 										}
 									}
 
-									spu_log.warning("Postponed r%u store from block 0x%x (single)", i, block_q[bi].first);
+									if (!replay) spu_log.warning("Postponed r%u store from block 0x%x (single)", i, block_q[bi].first);
 								}
 								else
 								{
@@ -4038,7 +4351,7 @@ public:
 										pdt.recalculate(*m_function);
 										dt.recalculate(*m_function);
 
-										spu_log.warning("Postponed r%u store from block 0x%x (multiple)", i, block_q[bi].first);
+										if (!replay) spu_log.warning("Postponed r%u store from block 0x%x (multiple)", i, block_q[bi].first);
 									}
 
 									ins = edge->getTerminator();
@@ -4054,8 +4367,14 @@ public:
 								bs->eraseFromParent();
 								bs = nullptr;
 
-								pdt.recalculate(*m_function);
-								dt.recalculate(*m_function);
+								// Inserting and erasing ordinary stores cannot change the
+								// control-flow graph. SplitEdge still refreshes both trees
+								// immediately above, before any dominance queries.
+								if (!replay)
+								{
+									pdt.recalculate(*m_function);
+									dt.recalculate(*m_function);
+								}
 								break;
 							}
 						}
@@ -4102,36 +4421,23 @@ public:
 			m_function_table->eraseFromParent();
 		}
 
-		// Create the analysis managers.
-		// These must be declared in this order so that they are destroyed in the
-		// correct order due to inter-analysis-manager references.
-		LoopAnalysisManager lam;
-		FunctionAnalysisManager fam;
-		CGSCCAnalysisManager cgam;
-		ModuleAnalysisManager mam;
-
-		// Create the new pass manager builder.
-		// Take a look at the PassBuilder constructor parameters for more
-		// customization, e.g. specifying a TargetMachine or various debugging
-		// options.
-		PassBuilder pb;
-
-		// Register all the basic analyses with the managers.
-		pb.registerModuleAnalyses(mam);
-		pb.registerCGSCCAnalyses(cgam);
-		pb.registerFunctionAnalyses(fam);
-		pb.registerLoopAnalyses(lam);
-		pb.crossRegisterProxies(lam, fam, cgam, mam);
-
-		FunctionPassManager fpm;
-		// Basic optimizations
-		fpm.addPass(EarlyCSEPass(true));
-		fpm.addPass(SimplifyCFGPass());
-		fpm.addPass(InstCombinePass());
-		fpm.addPass(DSEPass());
-		fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
-		fpm.addPass(ADCEPass());
-
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+		if (archive) transforms_start = replay_clock::now();
+#endif
+		// Keep registration and the pass pipeline private to a startup worker.
+		// All per-module results must be gone before LLVM frees the IR.
+#ifdef RPCS3_UWP
+#ifdef ARCH_X64
+		if (!m_cached_passes) m_cached_passes = std::make_unique<optimization_passes>(archive != nullptr);
+		const auto replay_functions = m_functions.size();
+		std::size_t straight_functions = 0;
+#else
+		if (!m_cached_passes) m_cached_passes = std::make_unique<optimization_passes>();
+#endif
+		auto& passes = *m_cached_passes;
+#else
+		optimization_passes passes;
+#endif
 		for (auto& f : *m_module)
 		{
 			run_transforms(f);
@@ -4140,8 +4446,37 @@ public:
 		for (const auto& func : m_functions)
 		{
 			const auto f = func.second.fn ? func.second.fn : func.second.chunk;
-			fpm.run(*f, fam);
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+			if (m_use_avx && !m_use_avx512 && utils::has_avx2())
+				lower_spu_dynamic_inserts(*f);
+#endif
+			passes.fpm.run(*f, passes.fam);
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+			if (passes.cleanup)
+			{
+				const auto observable_tail = [](const llvm::Instruction& value)
+				{
+					const auto* call = llvm::dyn_cast<llvm::CallInst>(&value);
+					if (!call || !call->isTailCall() || !call->mayWriteToMemory()) return false;
+					const auto* callee = call->getCalledFunction();
+					return callee && !callee->isIntrinsic();
+				};
+				if (archive && uwp_spu::complete_straight_line(*f, observable_tail))
+					++straight_functions;
+				else
+					passes.cleanup->run(*f, passes.fam);
+			}
+#endif
 		}
+#ifdef RPCS3_UWP
+		if (m_cached_passes)
+		{
+			passes.mam.clear();
+			passes.cgam.clear();
+			passes.fam.clear();
+			passes.lam.clear();
+		}
+#endif
 
 		if (m_test_state->use_empty())
 		{
@@ -4177,6 +4512,9 @@ public:
 		std::string verify_log;
 		raw_string_ostream verify_out(verify_log);
 
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+		const auto verify_start = archive ? replay_clock::now() : replay_clock::time_point{};
+#endif
 		if (verifyModule(*_module, &verify_out))
 		{
 			if (function_log.empty())
@@ -4275,6 +4613,22 @@ public:
 				// Testing only
 				m_jit.add(std::move(_module), m_spurt->get_cache_path() + "llvm/");
 			}
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+			else if (archive)
+			{
+				auto& engine = m_jit.get_engine();
+				key_start = replay_clock::now();
+				spu_replay_cache cache(*archive, *_module, *engine.getTargetMachine(), func_size, m_inline_timer);
+				object_start = replay_clock::now();
+				struct cache_scope
+				{
+					llvm::ExecutionEngine& owner;
+					~cache_scope() { owner.setObjectCache(nullptr); }
+				} scope{engine};
+				engine.setObjectCache(&cache);
+				m_jit.add(std::move(_module));
+			}
+#endif
 			else
 			{
 				m_jit.add(std::move(_module));
@@ -4287,11 +4641,30 @@ public:
 		// Register function pointer
 		const spu_function_t fn = reinterpret_cast<spu_function_t>(m_jit.get_engine().getPointerToFunction(main_func));
 
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+		if (archive)
+		{
+			const auto us = [](replay_clock::duration d)
+			{
+				return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
+			};
+			archive->note_replay({us(transforms_start - replay_start), us(key_start - transforms_start),
+				us(object_start - key_start), us(replay_clock::now() - object_start)},
+				replay_functions, straight_functions, us(key_start - verify_start));
+		}
+#endif
 		// Install unconditionally, possibly replacing existing one from spu_fast
 		add_loc->compiled = fn;
 
+		add_loc->llvm_state = spu_item::llvm_build_state::built;
+		add_loc->llvm_state.notify_all();
+
 		// Rebuild trampoline if necessary
+#ifdef RPCS3_UWP
+		if (!fn || (!uwp_spu::startup_batch::defer(func.data[0]) && !m_spurt->rebuild_ubertrampoline(func.data[0])))
+#else
 		if (!m_spurt->rebuild_ubertrampoline(func.data[0]))
+#endif
 		{
 			if (auto& cache = g_fxo->get<spu_cache>())
 			{
@@ -4708,11 +5081,18 @@ public:
 		std::string llvm_log;
 		raw_string_ostream out(llvm_log);
 
-		fmt::append(llvm_log, "LLVM IR (interpreter):\n");
-		out << *_module; // print IR
-		out << "\n\n";
+		// This module is built on every launch, before any replay workers
+		// start. Keep verification unconditional and defer only the dump.
+		std::string verify_log;
+		raw_string_ostream verify_out(verify_log);
+		const bool invalid = verifyModule(*_module, &verify_out);
+		if (invalid || g_cfg.core.spu_debug)
+		{
+			fmt::append(llvm_log, "LLVM IR (interpreter):\n");
+			out << *_module << "\n\n" << verify_out.str();
+		}
 
-		if (verifyModule(*_module, &out))
+		if (invalid)
 		{
 			out.flush();
 			spu_log.error("LLVM: Verification failed:\n%s", llvm_log);
@@ -4873,6 +5253,27 @@ public:
 		return exec_rdch(_spu, SPU_RdInMbox);
 	}
 
+#if defined(ARCH_X64) || defined(ARCH_ARM64)
+	llvm::Value* load_timebase_offset()
+	{
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+		m_inline_timer = true;
+		if (m_archive_timer)
+		{
+			// The executable can load at a new address on every launch.
+			// Bind this mutable global on every module, including cache
+			// hits. MCJIT resolves the data relocation as it loads the
+			// object. Keep the calibrated frequency literal and all of the
+			// inline timer math in the verified IR and its cache key.
+			auto* offset = m_module->getOrInsertGlobal("spu_timebase_offset", get_type<u64>());
+			m_engine->updateGlobalMapping("spu_timebase_offset", reinterpret_cast<u64>(&g_timebase_offs));
+			return m_ir->CreateLoad(get_type<u64>(), offset);
+		}
+#endif
+		return m_ir->CreateLoad(get_type<u64>(), m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&g_timebase_offs)), get_type<u64*>()));
+	}
+#endif
+
 	static u32 exec_read_dec(spu_thread* _spu)
 	{
 		const u32 res = _spu->read_dec().first;
@@ -5026,7 +5427,7 @@ public:
 #if defined(ARCH_X64) || defined(ARCH_ARM64)
 			if (utils::get_tsc_freq() && !(g_cfg.core.spu_loop_detection) && (g_cfg.core.clocks_scale == 100))
 			{
-				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&g_timebase_offs)), get_type<u64*>()));
+				const auto timebase_offs = load_timebase_offset();
 				const auto timestamp = m_ir->CreateLoad(get_type<u64>(), spu_ptr(&spu_thread::ch_dec_start_timestamp));
 				const auto dec_value = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::ch_dec_value));
 				const auto tsc = m_ir->CreateCall(get_intrinsic(llvm::Intrinsic::readcyclecounter));
@@ -5668,6 +6069,21 @@ public:
 
 					u32 stride = 16;
 
+#if defined(RPCS3_UWP) && defined(ARCH_X64)
+					// Use unaligned AVX loads and stores for short, constant-size GETs
+					// even if LLVM cannot prove the local-store address is aligned.
+					const bool fixed_get = m_use_avx && !must_use_cpp_functions &&
+						(cmd == MFC_GET_CMD || cmd == MFC_GETB_CMD || cmd == MFC_GETF_CMD) &&
+						csize >= 32 && csize <= 512 && !(csize % 16);
+					if (fixed_get)
+					{
+						uwp_spu::short_gets.fetch_add(1, std::memory_order_relaxed);
+						if (csize % 32) uwp_spu::tail_gets.fetch_add(1, std::memory_order_relaxed);
+					}
+#else
+					constexpr bool fixed_get = false;
+#endif
+
 #ifdef ARCH_X64
 					// Check if the LS address is constant and 256 bit aligned
 					u64 clsa = umax;
@@ -5677,7 +6093,7 @@ public:
 						clsa = ci->getZExtValue();
 					}
 
-					if (m_use_avx && csize >= 32 && !(clsa % 32))
+					if (fixed_get || (m_use_avx && csize >= 32 && !(clsa % 32)))
 					{
 						vtype = get_type<u8[32]>();
 						stride = 32;
@@ -5689,21 +6105,17 @@ public:
 						// Generate single copy operation
 						m_ir->CreateStore(m_ir->CreateLoad(vtype, src), dst);
 					}
-					else if (csize <= stride * 16 && !(csize % 32))
+					else if (fixed_get || (csize <= stride * 16 && !(csize % 32)))
 					{
+						const llvm::MaybeAlign alignment{fixed_get ? 1u : 16u};
 						// Generate fixed sequence of copy operations
 						for (u32 i = 0; i < csize; i += stride)
 						{
 							const auto _src = _ptr(src, i);
 							const auto _dst = _ptr(dst, i);
-							if (csize - i < stride)
-							{
-								m_ir->CreateStore(m_ir->CreateLoad(get_type<u8[16]>(), _src), _dst);
-							}
-							else
-							{
-								m_ir->CreateAlignedStore(m_ir->CreateAlignedLoad(vtype, _src, llvm::MaybeAlign{16}), _dst, llvm::MaybeAlign{16});
-							}
+							// A final quadword must not touch bytes beyond the guest buffer.
+							const auto chunk = csize - i < stride ? get_type<u8[16]>() : vtype;
+							m_ir->CreateAlignedStore(m_ir->CreateAlignedLoad(chunk, _src, alignment), _dst, alignment);
 						}
 					}
 					else if (csize)
@@ -5880,7 +6292,7 @@ public:
 #if defined(ARCH_X64) || defined(ARCH_ARM64)
 			if (utils::get_tsc_freq() && !(g_cfg.core.spu_loop_detection) && (g_cfg.core.clocks_scale == 100))
 			{
-				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&g_timebase_offs)), get_type<u64*>()));
+				const auto timebase_offs = load_timebase_offset();
 				const auto tsc = m_ir->CreateCall(get_intrinsic(llvm::Intrinsic::readcyclecounter));
 				const auto tscx = m_ir->CreateMul(m_ir->CreateUDiv(tsc, m_ir->getInt64(utils::get_tsc_freq())), m_ir->getInt64(80000000));
 				const auto tscm = m_ir->CreateUDiv(m_ir->CreateMul(m_ir->CreateURem(tsc, m_ir->getInt64(utils::get_tsc_freq())), m_ir->getInt64(80000000)), m_ir->getInt64(utils::get_tsc_freq()));

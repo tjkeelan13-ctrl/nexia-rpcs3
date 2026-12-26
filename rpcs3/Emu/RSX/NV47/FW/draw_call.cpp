@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "draw_call.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_transfer.h"
+#endif
 
 #include "Emu/RSX/rsx_methods.h" // FIXME
 #include "Emu/RSX/Utils/rsx_utils.h"
@@ -233,9 +236,13 @@ namespace rsx
 						return false;
 					}
 
+#ifdef RPCS3_UWP
+					uwp_rsx::record_transform_write(*instance_config, load, count);
+#else
 					instance_config->transform_constants_data_changed = true;
 					instance_config->patch_load_offset = load;
 					instance_config->patch_load_count = count;
+#endif
 					return true;
 				};
 

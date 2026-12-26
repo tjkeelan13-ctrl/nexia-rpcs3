@@ -21,6 +21,11 @@ namespace vk
 	struct fence
 	{
 		atomic_t<bool> flushed = false;
+#ifdef RPCS3_UWP
+		// Written by the submitting thread before releasing flushed.
+		// Readers must hold the fence alive and first observe that release.
+		VkResult uwp_submission = VK_SUCCESS;
+#endif
 		VkFence handle         = VK_NULL_HANDLE;
 		VkDevice owner         = VK_NULL_HANDLE;
 
@@ -164,5 +169,9 @@ namespace vk
 	};
 
 	VkResult wait_for_fence(fence* pFence, u64 timeout = 0ull);
+#ifdef RPCS3_UWP
+	// Only for accepted work whose buffer is about to be reused.
+	VkResult finish_pending_fence(fence* pFence, VkResult status);
+#endif
 	VkResult wait_for_event(event* pEvent, u64 timeout = 0ull);
 }

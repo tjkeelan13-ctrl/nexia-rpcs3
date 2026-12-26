@@ -7,6 +7,7 @@
 
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_input.h"
+#include "uwp/app/uwp_couch.h"
 #endif
 
 namespace XINPUT_INFO
@@ -72,7 +73,12 @@ xinput_pad_handler::xinput_pad_handler() : PadHandlerBase(pad_handler::xinput)
 	b_has_orientation = false;
 
 	m_name_string = "XInput Pad #";
+#ifdef RPCS3_UWP
+	static_assert(uwp_couch::ports <= MAX_GAMEPADS);
+	m_max_devices = uwp_couch::ports;
+#else
 	m_max_devices = XUSER_MAX_COUNT;
+#endif
 
 	m_trigger_threshold = trigger_max / 2;
 	m_thumb_threshold = thumb_max / 2;
@@ -199,7 +205,7 @@ int xinput_pad_handler::GetDeviceNumber(const std::string& padId)
 		return -1;
 
 	const int device_number = std::stoul(padId.substr(pos + 12)) - 1; // Controllers 1-n in GUI
-	if (device_number >= XUSER_MAX_COUNT)
+	if (device_number < 0 || static_cast<usz>(device_number) >= m_max_devices)
 		return -1;
 
 	return device_number;
@@ -432,7 +438,7 @@ std::vector<pad_list_entry> xinput_pad_handler::list_devices()
 	if (!Init())
 		return xinput_pads_list;
 
-	for (DWORD i = 0; i < XUSER_MAX_COUNT; i++)
+	for (DWORD i = 0; i < m_max_devices; i++)
 	{
 		DWORD result = ERROR_NOT_CONNECTED;
 

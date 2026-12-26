@@ -5,6 +5,10 @@
 #endif
 
 #include "Emu/Audio/AudioBackend.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_audio.h"
+#include "uwp/app/uwp_device_timing.h"
+#endif
 
 #include <initguid.h>
 #include <xaudio2.h>
@@ -33,6 +37,9 @@ public:
 
 	void Play() override;
 	void Pause() override;
+#ifdef RPCS3_UWP
+	void SuspendPlayback() override;
+#endif
 
 private:
 	static constexpr u32 INTERNAL_BUF_SIZE_MS = 25;
@@ -49,6 +56,14 @@ private:
 	bool m_default_dev_changed = false;
 
 	std::vector<u8> m_data_buf{};
+#ifdef RPCS3_UWP
+	bool m_voice_suspended = false;
+	uwp_audio::slot_pool m_slots;
+	uwp_device_timing::voice<uwp_audio::slot_pool::count> m_timing;
+	uwp_audio::edges m_edges;
+	std::atomic<u64> m_next_perf_query{};
+	std::atomic<u32> m_last_engine_glitches{};
+#endif
 	std::array<u8, sizeof(float) * static_cast<u32>(AudioChannelCnt::SURROUND_7_1)> m_last_sample{};
 
 	atomic_t<bool> m_reset_req = false;
@@ -57,8 +72,16 @@ private:
 	void OnVoiceProcessingPassStart(UINT32 BytesRequired) noexcept override;
 	void OnVoiceProcessingPassEnd() noexcept override {}
 	void OnStreamEnd() noexcept override {}
+#ifdef RPCS3_UWP
+	void OnBufferStart(void* context) noexcept override
+	{
+		m_timing.started(context, m_slots.taken, uwp_device_timing::now());
+	}
+	void OnBufferEnd(void* context) noexcept override { uwp_audio::slot_pool::release(context); }
+#else
 	void OnBufferStart(void* /* pBufferContext */) noexcept override {}
 	void OnBufferEnd(void* /* pBufferContext*/) noexcept override {}
+#endif
 	void OnLoopEnd(void* /* pBufferContext */) noexcept override {}
 	void OnVoiceError(void* /* pBufferContext */, HRESULT /* Error */) noexcept override {}
 

@@ -1,5 +1,15 @@
 #include "stdafx.h"
 #include "SPURecompiler.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_spu_cache.h"
+#include "uwp/app/uwp_spu_defaults.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_pacing.h"
+#include "Emu/Cell/timers.hpp"
+#include "Crypto/sha256.h"
+#include <memory>
+#include <zstd.h>
+#endif
 
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -672,7 +682,14 @@ extern void utilize_spu_data_segment(u32 vaddr, const void* ls_data_vaddr, u32 s
 	// SPU code mining is too important
 	size = std::min<u32>(SPU_LS_SIZE - vaddr, size);
 
+#ifdef RPCS3_UWP
+	// PPUModule already restricts this to embedded code in the main executable.
+	// Xbox disables the global LLVM scan to avoid compiling all of dev_flash.
+	if (!g_cfg.core.llvm_precompilation &&
+		(!g_cfg.core.spu_cache || g_cfg.core.spu_decoder != spu_decoder_type::llvm || Emu.IsVsh()))
+#else
 	if (!g_cfg.core.llvm_precompilation)
+#endif
 	{
 		return;
 	}
@@ -731,6 +748,9 @@ extern void utilize_spu_data_segment(u32 vaddr, const void* ls_data_vaddr, u32 s
 // For SPU cache validity check
 static u16 calculate_crc16(const uchar* data, usz length)
 {
+#ifdef RPCS3_UWP
+	return uwp_spu::crc16(data, length);
+#else
 	u16 crc = umax;
 
 	while (length--)
@@ -741,6 +761,7 @@ static u16 calculate_crc16(const uchar* data, usz length)
 	}
 
 	return crc;
+#endif
 }
 
 std::deque<spu_program> spu_cache::get()
@@ -753,6 +774,9 @@ std::deque<spu_program> spu_cache::get()
 	}
 
 	m_file.seek(0);
+#ifdef RPCS3_UWP
+	uwp_spu::reader input([&](u8* dest, usz count) { return m_file.read(dest, count); }, 1024 * 1024);
+#endif
 
 	// TODO: signal truncated or otherwise broken file
 	while (true)
@@ -764,7 +788,11 @@ std::deque<spu_program> spu_cache::get()
 			be_t<u32> addr;
 		} block_info{};
 
+#ifdef RPCS3_UWP
+		if (!input.take(&block_info, sizeof(block_info)))
+#else
 		if (!m_file.read(block_info))
+#endif
 		{
 			break;
 		}
@@ -780,7 +808,12 @@ std::deque<spu_program> spu_cache::get()
 
 		std::vector<u32> func;
 
+#ifdef RPCS3_UWP
+		func.resize(size);
+		if (!input.take(func.data(), func.size() * sizeof(u32)) || addr % 4)
+#else
 		if (!m_file.read(func, size))
+#endif
 		{
 			break;
 		}
@@ -876,15 +909,40 @@ void spu_cache::initialize(bool build_existing_cache)
 		return;
 	}
 
+#ifdef RPCS3_UWP
+	const bool game_start = build_existing_cache && g_cfg.core.spu_cache &&
+		g_cfg.core.spu_decoder == spu_decoder_type::llvm && !g_cfg.core.llvm_precompilation &&
+		!Emu.IsVsh() && !is_debug && !g_cfg.core.spu_debug;
+	const auto startup_mode = game_start ? uwp_spu::selected.load() : uwp_spu::mode::standard;
+	const auto session = uwp_spu::startup_generation();
+	uwp_spu::startup_report report{};
+	struct startup_display
+	{
+		bool enabled;
+		~startup_display() { if (enabled) uwp_spu::building = false; }
+	} display{game_start};
+	if (game_start)
+	{
+		uwp_spu::measured = false;
+		uwp_spu::peak = 0;
+		uwp_spu::building = true;
+	}
+#endif
 	// Read cache
 	auto func_list = cache.get();
 
+#ifdef RPCS3_UWP
+	const auto read_end = std::chrono::steady_clock::now();
+	uwp_spu::order_cached_programs(func_list);
+	const auto order_end = std::chrono::steady_clock::now();
+#else
 	// Remove duplicates (the runtime treats equal programs as the same function anyway)
 	std::sort(func_list.begin(), func_list.end());
 	func_list.erase(std::unique(func_list.begin(), func_list.end()), func_list.end());
 
 	// Build the biggest programs first, so that they don't end up running alone at the end
 	std::stable_sort(func_list.begin(), func_list.end(), FN(x.data.size() > y.data.size()));
+#endif
 
 	atomic_t<usz> fnext{};
 	atomic_t<u8> fail_flag{0};
@@ -899,7 +957,22 @@ void spu_cache::initialize(bool build_existing_cache)
 		total_precompile += sec.funcs.size();
 	}
 
+#ifdef RPCS3_UWP
+	// On a cold inFamous launch, learn SPU entries from execution. Keep
+	// saved blocks and explicit full precompilation on their normal paths.
+	const bool warm_game = build_existing_cache && func_list.empty() && total_precompile &&
+		g_cfg.core.spu_cache && g_cfg.core.spu_decoder == spu_decoder_type::llvm &&
+		!g_cfg.core.llvm_precompilation && !Emu.IsVsh() && !uwp_spu::is_infamous(Emu.GetTitleID());
+	const bool spu_precompilation_enabled = warm_game ||
+		(func_list.empty() && g_cfg.core.spu_cache && g_cfg.core.llvm_precompilation);
+	if (build_existing_cache)
+	{
+		uwp_diagnostics::spu_cached = ::narrow<u32>(func_list.size());
+		uwp_diagnostics::spu_built = 0;
+	}
+#else
 	const bool spu_precompilation_enabled = func_list.empty() && g_cfg.core.spu_cache && g_cfg.core.llvm_precompilation;
+#endif
 
 	if (spu_precompilation_enabled)
 	{
@@ -917,6 +990,71 @@ void spu_cache::initialize(bool build_existing_cache)
 	}
 
 	atomic_t<usz> data_indexer = 0;
+
+#ifdef RPCS3_UWP
+	// Small independent frames let workers inflate just the matching
+	// objects. The packed file stays bounded even on very large caches.
+	uwp_spu::object_pack objects(
+		[](std::string_view source)
+		{
+			std::string packed(ZSTD_compressBound(source.size()), '\0');
+			const auto size = ZSTD_compress(packed.data(), packed.size(), source.data(), source.size(), 1);
+			if (ZSTD_isError(size) || size >= source.size()) return std::string{};
+			return packed.substr(0, size);
+		},
+		[](std::string_view packed, std::span<char> output)
+		{
+			if (ZSTD_getFrameContentSize(packed.data(), packed.size()) != output.size()) return false;
+			// Reuse one decoder on each startup worker instead of allocating a
+			// fresh context for each of several thousand independent frames.
+			static thread_local const std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)>
+				decoder{ZSTD_createDCtx(), &ZSTD_freeDCtx};
+			const auto size = decoder
+				? ZSTD_decompressDCtx(decoder.get(), output.data(), output.size(), packed.data(), packed.size())
+				: ZSTD_decompress(output.data(), output.size(), packed.data(), packed.size());
+			return size == output.size();
+		});
+	std::string archive;
+	const auto checksum = [](std::string_view bytes)
+	{
+		uwp_spu::object_pack::key digest{};
+		if (mbedtls_sha256_ret(reinterpret_cast<const u8*>(bytes.data()), bytes.size(), digest.data(), 0) != 0)
+			return uwp_spu::object_pack::key{};
+		return digest;
+	};
+	// Cold speculative preparation also generates real relocatable objects.
+	// Retain those for the next launch without replacing a prior good pack
+	// with just a subset of the title's programs during a cold preparation.
+	if (game_start && startup_mode == uwp_spu::mode::gameplay && (!func_list.empty() || warm_game) && !Emu.IsStopped())
+		archive = uwp_spu::object_path(uwp_spu::private_root, Emu.GetTitleID());
+
+	fs::stat_t info{};
+	const bool exists = !archive.empty() && fs::get_stat(archive, info);
+	if (exists && (info.is_directory || info.is_symlink)) archive.clear();
+	const bool read_archive = exists && !archive.empty();
+	bool prefetch = false;
+	if (read_archive)
+	{
+		using gate = rpcs3::utils::uwp_compile_gate;
+		u64 limit = 0;
+		const auto probe = rpcs3::utils::g_uwp_app_memory;
+		const auto usage = probe ? probe(&limit) : 0;
+		prefetch = uwp_spu::overlap_pack_read(usage, limit, gate::headroom_mb, gate::job_mb);
+	}
+
+	bool loaded = false;
+	uwp_spu::pack_reader reader(read_archive, prefetch, [&]
+	{
+		// No compiler, runtime, title or shared configuration on this thread.
+		fs::file input{archive, fs::read};
+		if (!input) return;
+		const u64 size = input.size();
+		if (!size || size > uwp_spu::object_pack::max_file) return;
+		std::string bytes(static_cast<usz>(size), 0);
+		if (input.read(bytes.data(), size) == size) loaded = objects.load(bytes, checksum, warm_game);
+	});
+	const auto interpreter_start = std::chrono::steady_clock::now();
+#endif
 
 	if (g_cfg.core.spu_decoder == spu_decoder_type::dynamic || g_cfg.core.spu_decoder == spu_decoder_type::llvm)
 	{
@@ -940,6 +1078,13 @@ void spu_cache::initialize(bool build_existing_cache)
 		}
 	}
 
+#ifdef RPCS3_UWP
+	report.interpreter_ms = uwp_spu::startup_ms(std::chrono::steady_clock::now() - interpreter_start);
+	reader.finish(report);
+	if (read_archive && !loaded)
+		spu_log.warning("UWP SPU objects: incomplete or incompatible archive, rebuilding");
+#endif
+
 	u32 worker_count = 0;
 
 	std::optional<scoped_progress_dialog> progress_dialog;
@@ -956,6 +1101,24 @@ void spu_cache::initialize(bool build_existing_cache)
 		}
 
 		worker_count = std::min<u32>(rpcs3::utils::get_max_threads(), ::narrow<u32>(add_count));
+#ifdef RPCS3_UWP
+		if (game_start && startup_mode != uwp_spu::mode::standard && !func_list.empty() && !Emu.IsStopped())
+		{
+			using gate = rpcs3::utils::uwp_compile_gate;
+			u64 limit = 0;
+			const auto probe = rpcs3::utils::g_uwp_app_memory;
+			const u64 usage = probe ? probe(&limit) : 0;
+			const bool limited = uwp_spu::use_llvm_limit.load();
+			// Automatic can still be zero when selected since the last app
+			// restart. Apply the same baseline as uwp_main in that case.
+			const u32 normal = g_cfg.core.llvm_threads == 0 ? std::min(6u, worker_count) : worker_count;
+			worker_count = uwp_spu::startup_workers(startup_mode, limited, func_list.size(), normal,
+				::utils::get_thread_count(), usage, limit, gate::headroom_mb, gate::job_mb, Emu.GetTitleID());
+			spu_log.always()("UWP SPU startup: %s, %s, %u -> %u workers, memory %u/%u MiB",
+				uwp_spu::name(startup_mode), limited ? "LLVM limit" : "adaptive", normal, worker_count,
+				static_cast<u32>(usage >> 20), static_cast<u32>(limit >> 20));
+		}
+#endif
 	}
 
 	atomic_t<u32> pending_progress = 0;
@@ -968,6 +1131,15 @@ void spu_cache::initialize(bool build_existing_cache)
 		progress_dialog.emplace(get_localized_string(localized_string_id::PROGRESS_DIALOG_BUILDING_SPU_CACHE));
 	}
 
+#ifdef RPCS3_UWP
+	const uwp_spu::section_index<spu_cache::precompile_data_t> sections(data_list);
+	uwp_spu::startup_batch dispatch(worker_count ? startup_mode : uwp_spu::mode::standard,
+		archive.empty() ? nullptr : &objects, uwp_spu::replay_threshold(func_list));
+	// A soft time budget for cold starts only. Never interrupt LLVM mid-job.
+	const auto compile_start = std::chrono::steady_clock::now();
+	const auto warm_until = compile_start + std::chrono::seconds(6);
+	const auto warm_expired = [&]() { return warm_game && std::chrono::steady_clock::now() >= warm_until; };
+#endif
 	named_thread_group workers("SPU Worker ", worker_count, [&]() -> uint
 	{
 #ifdef __APPLE__
@@ -981,6 +1153,10 @@ void spu_cache::initialize(bool build_existing_cache)
 		// Set low priority
 		thread_ctrl::scoped_priority low_prio(-1);
 
+#ifdef RPCS3_UWP
+		// Scope the quick backend and dispatch batching to startup workers only.
+		uwp_spu::startup_batch::binding startup_worker(dispatch);
+#endif
 		// Initialize compiler instances for parallel compilation
 		std::unique_ptr<spu_recompiler_base> compiler;
 
@@ -1016,11 +1192,18 @@ void spu_cache::initialize(bool build_existing_cache)
 		{
 #ifdef RPCS3_UWP
 			rpcs3::utils::uwp_compile_gate mem_gate;
+			uwp_spu::compile_job active_job;
 #endif
 #ifdef ARCH_ARM64
 			return compile_spu_llvm_with_retry(compiler, program);
 #else
+#ifdef RPCS3_UWP
+			const auto compiled_program = compiler->compile(std::move(program));
+			if (compiled_program && build_existing_cache) ++uwp_diagnostics::spu_built;
+			return compiled_program;
+#else
 			return compiler->compile(std::move(program));
+#endif
 #endif
 		};
 
@@ -1072,8 +1255,20 @@ void spu_cache::initialize(bool build_existing_cache)
 					spu_log.notice("[0x%05x] Function: %s", func.entry_point, log);
 					logged_error++;
 				}
+#ifdef RPCS3_UWP
+				std::memset(ls.data() + start / 4, 0, 4 * size0);
+				continue;
+#endif
 			}
+#ifdef RPCS3_UWP
+			// After the full comparison, retain the exact-size vector in the
+			// runtime item and reuse the analysis allocation on this worker.
+			uwp_spu::startup_batch::recycle_words(func2.data);
+			func2.data = std::move(func_list[func_i].data);
+			if (!compile_program(std::move(func2)))
+#else
 			else if (!compile_program(std::move(func2)))
+#endif
 			{
 				// Likely, out of JIT memory. Signal to prevent further building.
 				fail_flag |= 1;
@@ -1081,7 +1276,11 @@ void spu_cache::initialize(bool build_existing_cache)
 			}
 
 			// Clear fake LS
+#ifdef RPCS3_UWP
+			std::memset(ls.data() + start / 4, 0, 4 * size0);
+#else
 			std::memset(ls.data() + start / 4, 0, 4 * (size0 - 1));
+#endif
 
 			result++;
 
@@ -1102,17 +1301,35 @@ void spu_cache::initialize(bool build_existing_cache)
 			}
 		}
 
+#ifdef RPCS3_UWP
+		const spu_cache::precompile_data_t* last_sec = nullptr;
+#else
 		u32 last_sec_idx = umax;
+#endif
 
 		for (func_i = data_indexer++;; func_i = data_indexer++, (showing_progress ? g_progr_pdone : pending_progress) += build_existing_cache ? 1 : 0)
 		{
-			usz passed_count = 0;
+#ifdef RPCS3_UWP
+			if (warm_expired() && func_i < total_precompile) continue;
+#endif
 			u32 func_addr = 0;
 			u32 next_func = 0;
 			u32 sec_addr = umax;
-			u32 sec_idx = 0;
 			std::span<const u32> inst_data;
 
+#ifdef RPCS3_UWP
+			const auto location = sections.find(func_i);
+			if (location.section)
+			{
+				const auto& sec = *location.section;
+				sec_addr = sec.vaddr;
+				func_addr = sec.funcs[location.index];
+				inst_data = { sec.inst_data.data(), sec.inst_data.size() };
+				next_func = uwp_spu::function_end(sec.funcs, location.index, ::narrow<u32>(sec_addr + inst_data.size() * 4));
+			}
+#else
+			usz passed_count = 0;
+			u32 sec_idx = 0;
 			// Try to get the data this index points to
 			for (auto& sec : data_list)
 			{
@@ -1129,6 +1346,7 @@ void spu_cache::initialize(bool build_existing_cache)
 				passed_count += sec.funcs.size();
 				sec_idx++;
 			}
+#endif
 
 			if (sec_addr == umax)
 			{
@@ -1141,6 +1359,14 @@ void spu_cache::initialize(bool build_existing_cache)
 				continue;
 			}
 
+#ifdef RPCS3_UWP
+			if (last_sec != location.section)
+			{
+				if (last_sec)
+				{
+					std::memset(ls.data() + last_sec->vaddr / 4, 0, last_sec->inst_data.size() * 4);
+				}
+#else
 			if (last_sec_idx != sec_idx)
 			{
 				if (last_sec_idx != umax)
@@ -1149,6 +1375,7 @@ void spu_cache::initialize(bool build_existing_cache)
 					auto& sec = data_list[last_sec_idx];
 					std::memset(ls.data() + sec.vaddr / 4, 0, sec.inst_data.size() * 4);
 				}
+#endif
 
 				// Initialize LS with the entire section data
 				for (u32 i = 0, pos = sec_addr; i < inst_data.size(); i++, pos += 4)
@@ -1156,7 +1383,11 @@ void spu_cache::initialize(bool build_existing_cache)
 					ls[pos / 4] =  std::bit_cast<be_t<u32>>(inst_data[i]);
 				}
 
+#ifdef RPCS3_UWP
+				last_sec = location.section;
+#else
 				last_sec_idx = sec_idx;
+#endif
 			}
 
 			u32 block_addr = func_addr;
@@ -1168,6 +1399,9 @@ void spu_cache::initialize(bool build_existing_cache)
 
 			while (!func2.data.empty())
 			{
+#ifdef RPCS3_UWP
+				if (warm_expired() || Emu.IsStopped() || fail_flag) break;
+#endif
 				const u32 last_inst = std::bit_cast<be_t<u32>>(func2.data.back());
 				const u32 prog_size = ::size32(func2.data);
 
@@ -1298,6 +1532,91 @@ void spu_cache::initialize(bool build_existing_cache)
 		built_total += workers[i];
 	}
 
+#ifdef RPCS3_UWP
+	const auto compile_end = std::chrono::steady_clock::now();
+	const auto keys = dispatch.keys();
+	if (!fail_flag && !Emu.IsStopped() && !keys.empty())
+	{
+		// Each key owns a separate dispatcher slot. The scratch vectors are
+		// thread-local, and the existing JIT allocator supports concurrent
+		// compilation. No worker may rebuild the same prefix twice.
+		std::atomic<usz> next{};
+		const u32 count = game_start && keys.size() >= 128 ? std::max(1u, std::min(4u, worker_count)) : 1u;
+		const auto finish_prefixes = [&]()
+		{
+			jit_write_guard guard;
+			for (usz i = next.fetch_add(1); i < keys.size() && !fail_flag && !Emu.IsStopped(); i = next.fetch_add(1))
+			{
+				if (!g_fxo->get<spu_runtime>().rebuild_ubertrampoline(keys[i]))
+				{
+					fail_flag |= 1;
+					break;
+				}
+			}
+		};
+		// Pass an owned callable to named_thread_group, whose constructor takes an rvalue.
+		named_thread_group finalizers("SPU Dispatch ", count - 1, [&finish_prefixes]() { finish_prefixes(); });
+		finish_prefixes();
+		finalizers.join();
+	}
+	const auto dispatch_end = std::chrono::steady_clock::now();
+	if (!archive.empty() && !fail_flag && !Emu.IsStopped())
+	{
+		bool saved = false;
+		fs::device_stat st{};
+		// Bound all private packs together without deleting another title.
+		// Reserve the free-space margin even while staging a replacement.
+		u32 packed_kib = 0;
+		if (objects.added && (!warm_game || !loaded) &&
+			fs::statfs(uwp_spu::private_root, st) && st.avail_free >= (256ull << 20))
+		{
+			const auto bytes = objects.save(checksum);
+			packed_kib = static_cast<u32>(bytes.size() >> 10);
+			fs::dir root{uwp_spu::private_root};
+			u64 remaining = root ? uwp_spu::object_pack::max_total : 0;
+			for (auto&& entry : root)
+			{
+				if (entry.is_directory || !entry.name.starts_with("spu-") || !entry.name.ends_with(".objects") ||
+					uwp_spu::private_root + entry.name == archive) continue;
+				remaining -= std::min<u64>(remaining, entry.size);
+			}
+			fs::pending_file output;
+			if (!bytes.empty() && bytes.size() <= remaining && st.avail_free - (256ull << 20) >= bytes.size() &&
+				output.open(archive) && output.file.write(bytes.data(), bytes.size()) == bytes.size())
+				saved = output.commit();
+		}
+		report.written = saved ? 1u : 0u;
+		report.save_ms = uwp_spu::startup_ms(std::chrono::steady_clock::now() - dispatch_end);
+		spu_log.always()("UWP SPU objects: %u hits, %u misses, %u new, %u skipped, %u invalid, %u KiB packed, replaced=%u in %.3fs",
+			objects.hits, objects.misses, objects.added, objects.skipped, objects.invalid, packed_kib, static_cast<u32>(saved),
+			std::chrono::duration<double>(std::chrono::steady_clock::now() - dispatch_end).count());
+	}
+	if (game_start)
+	{
+		report.mode = static_cast<u32>(startup_mode) + 1;
+		report.workers = worker_count;
+		report.read_ms = uwp_spu::startup_ms(read_end - init_start);
+		report.order_ms = uwp_spu::startup_ms(order_end - read_end);
+		report.compile_ms = uwp_spu::startup_ms(compile_end - compile_start);
+		report.dispatch_ms = uwp_spu::startup_ms(dispatch_end - compile_end);
+		report.hits = objects.hits;
+		report.misses = objects.misses;
+		report.added = objects.added;
+		report.skipped = objects.skipped;
+		report.invalid = objects.invalid + (read_archive && !loaded ? 1u : 0u);
+		report.record_backend(objects.timer_misses, objects.short_misses, objects.byte_skips, objects.oversize, objects.backend_us);
+		report.record_replay(objects.replay_us);
+		spu_log.always()("UWP SPU replay worker ms: translation %llu, optimization and verification %llu, object key %llu, JIT including backend %llu",
+			objects.replay_us[0] / 1000, objects.replay_us[1] / 1000, objects.replay_us[2] / 1000, objects.replay_us[3] / 1000);
+		spu_log.always()("UWP SPU replay optimization: %llu of %llu functions already live and straight-line, %llu worker ms in verification",
+			objects.straight_functions, objects.replay_functions, objects.verify_us / 1000);
+		spu_log.always()("UWP SPU object details: %u misses with inline timers, %u short misses, %u byte-cap skips, %u oversized, %u backend worker ms",
+			objects.timer_misses, objects.short_misses, objects.byte_skips, objects.oversize, report.backend_ms);
+		spu_log.always()("UWP SPU phases (ms): setup/read %u, dedup/order %u, interpreter %u, pack %u (%u waiting), compile %u, dispatch %u (%u prefixes), save %u",
+			report.read_ms, report.order_ms, report.interpreter_ms, report.pack_ms, report.pack_wait_ms,
+			report.compile_ms, report.dispatch_ms, ::size32(keys), report.save_ms);
+	}
+#endif
 	spu_log.notice("SPU Runtime: Workers built %u programs.", built_total);
 	spu_log.always()("SPU Runtime: %u workers built %u programs from %u cached functions in %.3fs", workers.size(), built_total, func_list.size(),
 		std::chrono::duration<double>(std::chrono::steady_clock::now() - init_start).count());
@@ -1319,6 +1638,21 @@ void spu_cache::initialize(bool build_existing_cache)
 		spu_log.success("SPU Runtime: Built %u functions.", func_list.size());
 	}
 
+#ifdef RPCS3_UWP
+	if (game_start)
+	{
+		report.saved = ::narrow<u32>(func_list.size());
+		report.built = uwp_diagnostics::spu_built.load();
+		report.peak = uwp_spu::peak.load();
+		report.elapsed_ms = uwp_spu::startup_ms(std::chrono::steady_clock::now() - init_start);
+		uwp_spu::publish_startup_report(session, report);
+		uwp_spu::cached = report.saved;
+		uwp_spu::built = report.built;
+		uwp_spu::elapsed_ms = report.elapsed_ms;
+		uwp_spu::last_mode = startup_mode;
+		uwp_spu::measured = true;
+	}
+#endif
 	// Initialize global cache instance
 	if (g_cfg.core.spu_cache && !spu_precompilation_enabled && cache)
 	{
@@ -2954,10 +3288,23 @@ struct block_reg_info
 	}
 };
 
+#ifdef RPCS3_UWP
+// Keep initialization and destruction in this translation unit. The Xbox
+// linker cannot resolve a dynamically initialized inline TLS vector.
+static std::vector<u32>& uwp_dispatch_words()
+{
+	static thread_local std::vector<u32> buffer;
+	return buffer;
+}
+#endif
+
 spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, std::map<u32, std::vector<u32>>* out_target_list)
 {
 	// Result: addr + raw instruction data
 	spu_program result;
+#ifdef RPCS3_UWP
+	if (!out_target_list) uwp_spu::startup_batch::borrow_words(result.data, &uwp_dispatch_words());
+#endif
 	result.data.reserve(10000);
 	result.entry_point = entry_point;
 	result.lower_bound = entry_point;
@@ -5723,9 +6070,13 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 				fmt::append(tracing, " of %d failures", fail_count);
 				spu_log.notice("%s\n%s", break_error, tracing);
 
+#ifdef RPCS3_UWP
+				// Keep analysis state and the cause above. Full disassembly remains
+				// available for debug, Standard, and live compilation.
+				if (uwp_spu::startup_batch::batched()) return;
+#endif
 				std::string block_dump;
 				this->dump(result, block_dump, previous.loop_pc, previous.loop_end + 1);
-	
 				spu_log.notice("SPU Block Dump:\n%s", block_dump);
 			}
 		};
@@ -9021,10 +9372,21 @@ void spu_recompiler_base::dump(const spu_program& result, std::string& out, u32 
 
 struct spu_llvm_worker
 {
+#ifdef RPCS3_UWP
+	atomic_t<u32> outstanding{0};
+#endif
 	lf_queue<std::pair<u64, const spu_program*>> registered;
 
 	void operator()()
 	{
+#ifdef RPCS3_UWP
+		// This is the asynchronous optimization tier, not the foreground
+		// boot compiler. Keep ready guest workers ahead of LLVM when the
+		// Xbox is running a supported title in low-latency mode.
+		// Worker creation may precede on_run. Do not depend on a title
+		// flag that can still be false when the thread is created.
+		thread_ctrl::scoped_priority guest_first(-1);
+#endif
 		// SPU LLVM Recompiler instance
 		std::unique_ptr<spu_recompiler_base> compiler;
 
@@ -9072,6 +9434,15 @@ struct spu_llvm_worker
 				break;
 			}
 
+#ifdef RPCS3_UWP
+			// Runtime LLVM workers share the startup compiler's memory budget.
+			// Fast-tier code is already installed, so optional optimization may
+			// wait for memory to recover without holding the guest dispatcher.
+			rpcs3::utils::uwp_compile_gate mem_gate(true);
+			if (thread_ctrl::state() == thread_state::aborting || Emu.IsStopped())
+				break;
+			uwp_spu::optimizer_job running;
+#endif
 			if (!compiler)
 			{
 				// Postponed initialization
@@ -9136,10 +9507,20 @@ struct spu_llvm_worker
 				bytes[7] = 0x90;
 
 				atomic_storage<u64>::release(*reinterpret_cast<u64*>(prog->first), result);
+#ifdef RPCS3_UWP
+				++uwp_diagnostics::spu_optimized;
+#endif
 			}
+#ifdef RPCS3_UWP
+			--outstanding;
+#endif
 
 			// Clear fake LS
+#ifdef RPCS3_UWP
+			std::memset(ls.data() + start / 4, 0, 4 * size0);
+#else
 			std::memset(ls.data() + start / 4, 0, 4 * (size0 - 1));
+#endif
 		}
 
 		if (set_relax_flag)
@@ -9175,6 +9556,9 @@ struct spu_llvm
 			return;
 		}
 
+#ifdef RPCS3_UWP
+		const auto initial_frame = uwp_diagnostics::frame_beat.read();
+#endif
 		while (!registered && thread_ctrl::state() != thread_state::aborting)
 		{
 			// Wait for the first SPU block before launching any thread
@@ -9186,8 +9570,23 @@ struct spu_llvm
 			return;
 		}
 
+#ifdef RPCS3_UWP
+		// The same compile gate protects every game. Always keep at least
+		// one worker. Respect Standard pacing and the existing Classic switch.
+		const auto policy = uwp_work::optimizer_for(Emu.GetTitleID(), !g_cfg.video.shader_compiler_threads_count);
+		u64 deferred = 0, audio_deferred = 0, stall_deferred = 0;
+		const auto adapt_workers = [lbp2 = policy.lbp2]
+		{
+			return (lbp2 ? uwp_pacing::assist_lbp2 : uwp_pacing::active).load(std::memory_order_relaxed);
+		};
+		uwp_spu::hot_queue<spu_item, atomic_t<u64>> enqueued;
+		std::atomic<bool> constrained{};
+		std::chrono::steady_clock::time_point next_probe{};
+		u32 width = 0;
+#else
 		// To compile (hash -> item)
 		std::unordered_multimap<u64, spu_item*, value_hash<u64>> enqueued;
+#endif
 
 		// Mini-profiler (hash -> number of occurrences)
 		std::unordered_map<u64, atomic_t<u64>, value_hash<u64>> samples;
@@ -9227,8 +9626,15 @@ struct spu_llvm
 					});
 				}
 
-				// Sleep for a short period if enabled
+				// Keep sampling as the queue drains, without polling the console
+				// at 50 kHz while all workers are occupied.
+#ifdef RPCS3_UWP
+				const bool blocked = adapt_workers() &&
+					(constrained.load(std::memory_order_relaxed) || uwp_work::memory_waiters.load(std::memory_order_relaxed) != 0);
+				thread_ctrl::wait_for(blocked ? 1'000 : 200, false);
+#else
 				thread_ctrl::wait_for(20, false);
+#endif
 			}
 		});
 
@@ -9255,9 +9661,11 @@ struct spu_llvm
 #endif
 
 		u32 worker_index = 0;
+#ifndef RPCS3_UWP
 		u32 notify_compile_count = 0;
 		u32 compile_pending = 0;
 		std::vector<u8> notify_compile(worker_count);
+#endif
 
 		m_workers = make_single<named_thread_group<spu_llvm_worker>>("SPUW.", worker_count);
 		auto workers_ptr = m_workers.load();
@@ -9265,6 +9673,19 @@ struct spu_llvm
 
 		while (thread_ctrl::state() != thread_state::aborting)
 		{
+#ifdef RPCS3_UWP
+			if (auto incoming = registered.pop_all())
+			{
+				// Interrupt the profiler once per burst. Rehashing samples keeps
+				// the referenced counters valid. Equal hashes share a counter.
+				const auto lock = prof_mutex.init_always([&]{});
+				for (const auto& pair : incoming)
+				{
+					auto& count = samples.try_emplace(pair.first, 0).first->second;
+					enqueued.push(pair.second, count);
+				}
+			}
+#else
 			for (const auto& pair : registered.pop_all())
 			{
 				enqueued.emplace(pair);
@@ -9275,9 +9696,11 @@ struct spu_llvm
 				// Register new blocks to collect samples
 				samples.emplace(pair.first, 0);
 			}
+#endif
 
 			if (enqueued.empty())
 			{
+#ifndef RPCS3_UWP
 				// Send pending notifications
 				if (notify_compile_count)
 				{
@@ -9290,15 +9713,82 @@ struct spu_llvm
 					}
 				}
 
+#endif
 				// Interrupt profiler thread and put it to sleep
 				static_cast<void>(prof_mutex.reset());
 				thread_ctrl::wait_on(registered.get_wait_atomic(), 0);
+#ifndef RPCS3_UWP
 				std::fill(notify_compile.begin(), notify_compile.end(), 0); // Reset notification flags
 				notify_compile_count = 0;
 				compile_pending = 0;
+#endif
 				continue;
 			}
 
+#ifdef RPCS3_UWP
+			// Leave hot candidates in the profiler instead of binding them to
+			// workers that will wait on the memory gate. Use a stable prefix
+			// to avoid constructing a different LLVM context for every slot.
+			const bool adaptive = adapt_workers();
+			if (adaptive)
+			{
+				const auto now = std::chrono::steady_clock::now();
+				if (!width || now >= next_probe)
+				{
+					next_probe = now + std::chrono::milliseconds(250);
+					using gate = rpcs3::utils::uwp_compile_gate;
+					const auto probe = rpcs3::utils::g_uwp_app_memory;
+					u64 limit = 0;
+					const auto usage = probe ? probe(&limit) : 0;
+					const u32 allowed = uwp_spu::runtime_workers(worker_count, usage, limit, gate::headroom_mb, gate::job_mb);
+					if (allowed != width)
+					{
+						width = allowed;
+						spu_log.notice("UWP optimizer: dispatching to %u of %u workers at %u MiB", width, worker_count, static_cast<u32>(usage >> 20));
+					}
+				}
+			}
+			const u32 slots = adaptive ? width : worker_count;
+			const auto load = [&](u32 index) { return (workers.begin() + index)->outstanding.load(); };
+			const u32 available = uwp_spu::next_worker(worker_index, slots, load);
+			// Only defer a new tier-2 job. Fast code is already live and the
+			// profiler can still reprioritize the queue. Recheck actual pipeline
+			// activity at dispatch time, independently of the 250 ms memory probe.
+			bool stalled = false;
+			if (policy.watch_stalls && adaptive && slots > 2 && enqueued.size() >= uwp_work::burst_threshold &&
+				!uwp_diagnostics::paused.load(std::memory_order_relaxed) && !uwp_diagnostics::suspended.load(std::memory_order_relaxed))
+			{
+				stalled = uwp_work::stalled_burst(enqueued.size(), initial_frame, uwp_diagnostics::frame_beat.read(),
+					uwp_diagnostics::millis(), uwp_diagnostics::event_retries.load(std::memory_order_relaxed) != 0);
+			}
+			const u32 pipelines = policy.share_cpu && adaptive && slots > 1 ? uwp_work::busy.load(std::memory_order_relaxed) : 0;
+			const bool audio = pipelines >= 3 && uwp_pacing::audio_pending(get_system_time());
+			const bool writer = pipelines >= 3 && uwp_pacing::signal_pending();
+			const u32 limit = uwp_work::optimizer_budget(slots, pipelines, writer, audio, stalled);
+			const bool limited = limit < worker_count;
+			if (limited != constrained.load(std::memory_order_relaxed))
+				constrained.store(limited, std::memory_order_relaxed);
+			const bool yield_slot = uwp_spu::defer_idle_worker(available, slots, limit, worker_count, load);
+			if (yield_slot)
+			{
+				++deferred;
+				audio_deferred += audio;
+				stall_deferred += stalled;
+				uwp_spu::live_deferred.store(static_cast<u32>(deferred), std::memory_order_relaxed);
+				if (stalled)
+					uwp_spu::live_stall_deferred.store(static_cast<u32>(stall_deferred), std::memory_order_relaxed);
+			}
+			if (available == slots || yield_slot)
+			{
+				const bool blocked = adaptive && uwp_work::memory_waiters.load(std::memory_order_relaxed) >= slots;
+				thread_ctrl::wait_for(blocked ? 2'000 : (yield_slot || slots < worker_count ? 500 : 200), false);
+				continue;
+			}
+			worker_index = available;
+			const auto item = enqueued.take(policy.prioritize_live(adaptive, enqueued.size()));
+			const spu_program& func = item->data;
+			const spu_function_t _old = item->compiled;
+#else
 			// Find the most used enqueued item
 			u64 sample_max = 0;
 			auto found_it  = enqueued.begin();
@@ -9322,7 +9812,13 @@ struct spu_llvm
 
 			// Remove item from the queue
 			enqueued.erase(found_it);
+#endif
 
+#ifdef RPCS3_UWP
+			auto& worker = *(workers.begin() + worker_index);
+			++worker.outstanding;
+			worker.registered.push(reinterpret_cast<u64>(_old), &func);
+#else
 			// Prefer using an inactive thread
 			for (usz i = 0; i < worker_count && !!(workers.begin() + (worker_index % worker_count))->registered; i++)
 			{
@@ -9358,9 +9854,16 @@ struct spu_llvm
 				compile_pending = 0;
 			}
 
+#endif
 			worker_index++;
 		}
 
+#ifdef RPCS3_UWP
+		uwp_spu::live_pending.store(0, std::memory_order_relaxed);
+		if (deferred)
+			spu_log.notice("UWP optimizer: deferred %u dispatch checks (%u with pipeline audio pressure, %u with stalled bursts)",
+				deferred, audio_deferred, stall_deferred);
+#endif
 		static_cast<void>(prof_mutex.init_always([&]{ samples.clear(); }));
 
 		m_workers.reset();
@@ -9405,6 +9908,9 @@ struct spu_fast : public spu_recompiler_base
 		fmt::throw_exception("Fast LLVM recompiler is unimplemented for architectures other than X86-64");
 #endif
 
+#ifdef RPCS3_UWP
+		uwp_spu::startup_batch::compact_live(_func.data, uwp_dispatch_words());
+#endif
 		const auto add_loc = m_spurt->add_empty(std::move(_func));
 
 		if (!add_loc)
@@ -9727,6 +10233,10 @@ struct spu_fast : public spu_recompiler_base
 		if (added)
 		{
 			// Send work to LLVM compiler thread
+#ifdef RPCS3_UWP
+			++uwp_diagnostics::spu_queued;
+			uwp_spu::live_pending.fetch_add(1, std::memory_order_relaxed);
+#endif
 			g_fxo->get<spu_llvm_thread>().registered.push(m_hash_start, add_loc);
 		}
 

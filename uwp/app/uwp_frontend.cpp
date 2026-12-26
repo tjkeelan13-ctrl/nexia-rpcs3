@@ -10,11 +10,39 @@
 
 #include "stdafx.h"
 #include "uwp_frontend.h"
+#include "uwp_scanout.h"
+#include "uwp_diagnostics.h"
+#include "uwp_certificate.h"
+#include "uwp_xmb.h"
+#include "uwp_spu_cache.h"
+#include "uwp_spu_defaults.h"
+#include "uwp_couch.h"
+#include "uwp_input.h"
+#include "uwp_profile_store.h"
+#include "uwp_savedata.h"
+#include "uwp_manual_save.h"
+#include <cstring>
+#include "uwp_recovery.h"
+#include "uwp_pacing.h"
+#include "uwp_output.h"
 #include "uwp_firmware.h"
+#include "uwp_game_download.h"
+#include "uwp_title_fetch.h"
+#include "uwp_addon_catalog.h"
+#include "uwp_addon_fetch.h"
+#include "uwp_disc_install.h"
+#include "uwp_addon_scan.h"
+#include "uwp_link_inbox.h"
+#include "uwp_lbp_online.h"
+#include "uwp_storage.h"
 #include "uwp_update.h"
 #include "uwp_patches.h"
 #include "uwp_rpcn.h"
-#include "uwp_telemetry.h"
+#include "uwp_rpcn_record.h"
+#include "uwp_lbp_patchwork.h"
+#include "uwp_game_location.h"
+#include "uwp_game_uninstall_win.h"
+#include "uwp_addon_files.h"
 #include "uwp_textinput.h"
 
 #include "Emu/System.h"
@@ -31,6 +59,9 @@
 #include "Emu/savestate_utils.hpp"
 #include "Emu/Cell/Modules/sceNpTrophy.h"
 #include "Crypto/unpkg.h"
+#include "uwp_addon_collection.h"
+#include "uwp_update_guard.h"
+#include "uwp_refresher_download.h"
 #include "Utilities/Thread.h"
 #include "Utilities/File.h"
 #include "Utilities/bin_patch.h"
@@ -483,6 +514,7 @@ namespace uwp_frontend
 			std::string version; // APP_VER
 			std::string kind;    // "Disc game", "HDD game", "ISO", "Program", ...
 			std::string source;  // where it was found
+			std::optional<uwp_game_uninstall::target> removal{};
 		};
 
 		// Something the Install tab can install.
@@ -491,6 +523,12 @@ namespace uwp_frontend
 			enum class kind
 			{
 				firmware, // PS3UPDAT.PUP
+				saved_firmware,
+				online_firmware,
+				link_inbox,
+				pending_disc,
+				game_download,
+				library,
 				package,  // .pkg (games, updates, DLC)
 				license,  // .rap (license for a PSN package)
 			} type;
@@ -498,6 +536,24 @@ namespace uwp_frontend
 			u64 size = 0;
 			std::string title; // from the package header, when it has one
 		};
+
+		std::string install_subtitle(const install_entry& item)
+		{
+			if (item.type == install_entry::kind::saved_firmware)
+				return "Saved on this drive  ·  Verified again before installation";
+			if (item.type == install_entry::kind::online_firmware)
+				return "PlayStation download  ·  197 MB";
+			if (item.type == install_entry::kind::link_inbox)
+				return "Scan the QR code  ·  Choose Xbox or USB after sending the link";
+			if (item.type == install_entry::kind::pending_disc)
+				return fmt::format("Waiting for a personal disc key  ·  %.2f GiB  ·  Retry without downloading", item.size / 1073741824.0);
+			if (item.type == install_entry::kind::game_download)
+				return "ISO, single-disc ZIP or PKG  ·  Enter a direct file link";
+			if (item.type == install_entry::kind::library)
+				return "Nexia Game Share  ·  PS3 game folders, ISO, ZIP and PKG files";
+			const char* kind = item.type == install_entry::kind::firmware ? "Firmware" : item.type == install_entry::kind::package ? "Package" : "License";
+			return fmt::format("%s  ·  %.1f MB  ·  %s", kind, item.size / 1048576.0, item.path);
+		}
 
 		enum class tab : u32
 		{
@@ -510,7 +566,7 @@ namespace uwp_frontend
 		struct setting_item
 		{
 			std::string label;
-			cfg::_base* node; // null: a screen that A opens (on_open), showing value()
+			cfg::_base* node; // null for screens and local choices stored outside config.yml
 			std::vector<std::string> values; // empty: the node's own list (enums, bools)
 			std::string note;
 			std::function<void()> on_open;
@@ -523,6 +579,9 @@ namespace uwp_frontend
 			// In a game: saved to config.yml but not applied until the game boots again (the live switch breaks Dozen).
 			bool on_restart = false;
 			std::string pending; // the saved value the running game doesn't use yet
+			// A local preference has two labels, in marker-absent / marker-present order.
+			std::atomic<bool>* local_flag = nullptr;
+			const char* marker = nullptr;
 		};
 
 		struct modal
@@ -534,6 +593,7 @@ namespace uwp_frontend
 			std::string cancel_label; // empty: "Cancel" (or "OK" when there is no accept button)
 			std::function<void()> on_cancel; // also B / Back
 			bool refresh_settings = false;   // the answer changes a setting shown in Settings
+			bool cancel_first = false;
 		};
 
 		// A text field (RPCN account details): typed on the system (Xbox) keyboard, or on the
@@ -547,6 +607,8 @@ namespace uwp_frontend
 				email,
 				token,    // 16 characters, digits and capital letters
 				host,     // server address (host or host:port)
+				game_url,
+				search,
 			} type;
 			std::string title;
 			std::string prompt;
@@ -574,6 +636,7 @@ namespace uwp_frontend
 			std::string title;
 			std::function<std::string()> header;
 			std::function<std::vector<menu_item>()> build;
+			std::function<void()> back;
 			int sel = 0;
 		};
 
@@ -592,6 +655,7 @@ namespace uwp_frontend
 		u32 g_status_color = col_dim;
 		atomic_t<u64> g_data_serial{1};
 		atomic_t<bool> g_scanning{false};
+		bool g_scan_again = false; // guarded by g_data_mutex
 		atomic_t<bool> g_scanning_usb{false}; // local entries are listed, USB drives still being read
 
 		std::unique_ptr<modal> g_pending_modal; // from worker threads, guarded by g_data_mutex
@@ -608,8 +672,32 @@ namespace uwp_frontend
 
 		// Running install job (firmware or package); done/total drive the progress bar.
 		std::unique_ptr<uwp_firmware::progress> g_job;
+		std::shared_ptr<uwp_game_download::progress> g_transfer;
+
+		struct addon_job
+		{
+			std::mutex mutex;
+			std::string title;
+			std::shared_ptr<uwp_game_download::progress> transfer;
+			bool automatic = false; // set once before handing this job to a worker
+			std::atomic<bool> stop{false};
+			// UI-only fields. Never read or write these from the transfer worker.
+			bool startup = false, background = false, failed = false;
+			std::string updating_id;
+			std::optional<game_entry> play_when_safe;
+
+			void step(std::string label, std::shared_ptr<uwp_game_download::progress> progress = {})
+			{
+				std::lock_guard lock(mutex);
+				title = std::move(label);
+				transfer = std::move(progress);
+				if (transfer && stop.load()) transfer->cancel();
+			}
+		};
+		std::shared_ptr<addon_job> g_addon_job; // UI thread owns this pointer
 		std::string g_job_title; // set on the UI thread before the job starts
 		atomic_t<bool> g_installing{false};
+		atomic_t<bool> g_uninstalling{false};
 
 		// UI-thread-only state.
 		struct ui_state
@@ -629,8 +717,6 @@ namespace uwp_frontend
 			bool dirty = true;
 			u32 held = 0;
 			std::chrono::steady_clock::time_point repeat_at{};
-			std::chrono::steady_clock::time_point combo_since{};
-			bool combo_fired = false;
 			IGamepadStatics* gamepads = nullptr;
 			bool gamepads_tried = false;
 			u32 last_job_done = umax;
@@ -645,25 +731,6 @@ namespace uwp_frontend
 			g_status_text = std::move(text);
 			g_status_color = color;
 			g_data_serial++;
-		}
-
-		// The telemetry question, once, on the first start (before other messages). g_data_mutex held.
-		std::unique_ptr<modal> take_consent_prompt()
-		{
-			static bool asked = false;
-			if (asked || !g_ready || uwp_telemetry::get_consent() != uwp_telemetry::consent::unknown)
-				return nullptr;
-			asked = true;
-			const auto answer = [](bool yes)
-			{
-				uwp_telemetry::set_consent(yes);
-				g_data_serial++;
-			};
-			auto m = std::make_unique<modal>(modal{uwp_telemetry::consent_title(), uwp_telemetry::consent_text(), "Yes, send logs", [answer]() { answer(true); }});
-			m->cancel_label = "No";
-			m->on_cancel = [answer]() { answer(false); };
-			m->refresh_settings = true;
-			return m;
 		}
 
 		void post_modal(std::string title, std::string text)
@@ -710,6 +777,7 @@ namespace uwp_frontend
 			if (!is_iso_file(path))
 				return false;
 
+			const auto marker = uwp_game_uninstall::windows_disk::identify(path);
 			std::string title, title_id = "?", version;
 			std::shared_ptr<icon_image> icon;
 			iso_archive archive(path);
@@ -729,7 +797,8 @@ namespace uwp_frontend
 			if (title.empty())
 				title = name;
 			std::replace(title.begin(), title.end(), '\n', ' ');
-			out.push_back({title, fmt::format("%s  ·  ISO  ·  %s", title_id, source), path, std::move(icon), title_id, version, "Disc image (ISO)", std::string(source)});
+			out.push_back({title, fmt::format("%s  ·  ISO  ·  %s", title_id, source), path, std::move(icon), title_id, version, "Disc image (ISO)", std::string(source),
+				uwp_game_uninstall::select(uwp_game_uninstall::format::image, path, g_host.local_dir, {}, title_id, marker)});
 			return true;
 		}
 
@@ -777,6 +846,7 @@ namespace uwp_frontend
 			else
 				return false;
 
+			const auto marker = uwp_game_uninstall::windows_disk::identify(sfo_path);
 			const psf::registry sfo = psf::load_object(sfo_path);
 			const std::string category{psf::get_string(sfo, "CATEGORY")};
 			// Patches, game data and system content can't be booted on their own.
@@ -796,9 +866,16 @@ namespace uwp_frontend
 			const std::string title_id{psf::get_string(sfo, "TITLE_ID", "?")};
 			const bool disc = sfo_path.ends_with("/PS3_GAME/PARAM.SFO");
 			out.push_back({title, fmt::format("%s  ·  %s", title_id, source), dir, std::move(icon), title_id,
-				std::string(psf::get_string(sfo, "APP_VER")), disc ? "Disc game (folder)" : "HDD game", std::string(source)});
+				std::string(psf::get_string(sfo, "APP_VER")), disc ? "Disc game (folder)" : "HDD game", std::string(source),
+				uwp_game_uninstall::select(disc ? uwp_game_uninstall::format::disc : uwp_game_uninstall::format::hdd,
+					dir, g_host.local_dir, rpcs3::utils::get_hdd0_dir(), title_id, marker)});
 			return true;
 		}
+
+		void rescan();
+		void start_patch_download(bool manual);
+		void queue_title_checks_locked();
+		std::string update_badge_locked(const game_entry& game, std::string& version);
 
 		// Publishes a scan result: sorted games (XMB on top), then loose and bundled programs.
 		void publish_scan(std::vector<game_entry> games, const std::vector<game_entry>& programs, std::vector<install_entry> installs, bool final_pass)
@@ -811,10 +888,20 @@ namespace uwp_frontend
 
 			games.insert(games.end(), programs.begin(), programs.end());
 
-			// Firmware first, then packages, then licenses.
+			const std::string fw = fs::is_file(g_cfg_vfs.get_dev_flash() + "sys/external/liblv2.sprx") ? utils::get_firmware_version() : std::string{};
+			const bool current = fw == uwp_firmware::official_version;
+			if (auto saved = uwp_firmware::saved_copy(); !saved.empty())
+				installs.push_back({install_entry::kind::saved_firmware, std::move(saved), uwp_firmware::download_size,
+					fmt::format("%s PS3 firmware %s from saved copy", current ? "Repair" : "Install", uwp_firmware::official_version)});
+			else
+				installs.push_back({install_entry::kind::online_firmware, uwp_firmware::official_url, uwp_firmware::download_size,
+					current ? fmt::format("Save PS3 firmware %s for offline use", uwp_firmware::official_version)
+						: fmt::format("Install PS3 firmware %s from PlayStation", uwp_firmware::official_version)});
+			installs.push_back({install_entry::kind::link_inbox, "nexia:inbox", 0, "Send from phone or PC"});
+			installs.push_back({install_entry::kind::game_download, "nexia:game", 0, "Install a game from a link"});
+			installs.push_back({install_entry::kind::library, "nexia:library", 0, "Browse a shared folder"});
 			std::stable_sort(installs.begin(), installs.end(), [](const install_entry& a, const install_entry& b) { return a.type < b.type; });
 
-			const std::string fw = utils::get_firmware_version();
 			ui_log.notice("UI: %u games/programs, %u installable files, installed firmware '%s'%s", games.size(), installs.size(), fw, final_pass ? "" : " (USB drives not scanned yet)");
 
 			std::lock_guard lock(g_data_mutex);
@@ -825,6 +912,12 @@ namespace uwp_frontend
 			{
 				g_scanning = false;
 				g_scanning_usb = false;
+				queue_title_checks_locked();
+				if (g_scan_again)
+				{
+					g_scan_again = false;
+					g_pending_ui.emplace_back(rescan);
+				}
 			}
 			g_data_serial++;
 		}
@@ -855,18 +948,22 @@ namespace uwp_frontend
 				if (e.name == "." || e.name == "..")
 					continue;
 				if (e.is_directory)
-					add_game_folder(games, games_dir + e.name, "games folder");
+					add_game_folder(games, games_dir + e.name, "Xbox local");
+				else if (e.name.starts_with("Nexia-") && e.name.ends_with(".awaitkey"))
+					installs.push_back({install_entry::kind::pending_disc, games_dir + e.name, e.size, "Retry disc  " + e.name});
 				else if (upper_ext(e.name) == ".ISO")
-					add_iso(games, games_dir + e.name, "games folder");
+					add_iso(games, games_dir + e.name, "Xbox local");
 				else if (is_program_file(e.name))
 					programs.push_back({e.name, "program  ·  games folder", games_dir + e.name, nullptr, {}, {}, "Program", "games folder"});
 			}
 
 			const std::string hdd_game = rpcs3::utils::get_hdd0_dir() + "game/";
+			const std::string hdd_label = hdd_game.starts_with(g_host.local_dir) ? "Xbox local" :
+				uwp_game_location::drive_label(hdd_game.front());
 			for (const auto& e : fs::dir(hdd_game))
 			{
 				if (e.is_directory && e.name != "." && e.name != "..")
-					add_game_folder(games, hdd_game + e.name, "installed");
+					add_game_folder(games, hdd_game + e.name, hdd_label);
 			}
 
 			for (const auto& e : fs::dir(boot_dir))
@@ -895,7 +992,7 @@ namespace uwp_frontend
 				if (!fs::is_dir(root))
 					continue;
 				ui_log.notice("UI: drive %s is accessible", root);
-				const std::string drive = fmt::format("USB %c:", d);
+				const std::string drive = uwp_game_location::drive_label(d);
 
 				for (const std::string& dir : {root + "GAMES/", root + "PS3ISO/", root})
 				{
@@ -905,6 +1002,8 @@ namespace uwp_frontend
 							continue;
 						if (e.is_directory && dir != root)
 							add_game_folder(games, dir + e.name, drive);
+						else if (!e.is_directory && dir == root + "PS3ISO/" && e.name.starts_with("Nexia-") && e.name.ends_with(".awaitkey"))
+							installs.push_back({install_entry::kind::pending_disc, dir + e.name, e.size, "Retry disc  " + e.name});
 						else if (!e.is_directory && upper_ext(e.name) == ".ISO")
 							add_iso(games, dir + e.name, drive);
 					}
@@ -918,14 +1017,29 @@ namespace uwp_frontend
 
 		void rescan()
 		{
+			std::lock_guard lock(g_data_mutex);
+			if (g_uninstalling) return; // A fresh scan always follows an uninstall.
 			if (g_scanning.exchange(true))
+			{
+				g_scan_again = true;
 				return;
+			}
 			std::thread(scan_worker).detach();
 		}
 
 		bool firmware_installed()
 		{
 			return fs::is_file(g_cfg_vfs.get_dev_flash() + "sys/external/liblv2.sprx");
+		}
+
+		bool firmware_has_roots(u64 requested)
+		{
+			const auto flash = g_cfg_vfs.get_dev_flash();
+			if (flash.empty() || !fs::is_dir(flash + "data/cert")) return false;
+			return uwp_firmware::has_certificate(requested, [&](unsigned id)
+			{
+				return fs::file{flash + cell_ssl::relative_path(id)};
+			});
 		}
 
 		void save_settings()
@@ -1044,6 +1158,8 @@ namespace uwp_frontend
 			return title_id.size() == 9 && ::utils::isalpha(title_id[0]);
 		}
 
+		void show_modal(std::string title, std::string text, std::string accept_label, std::function<void()> on_accept);
+
 		// Main thread: saves one setting changed while a game runs. g_cfg then also holds the game's own settings (its
 		// custom config or the built-in ones), so writing all of g_cfg would make them everyone's. When the game has
 		// that setting of its own it is changed there; otherwise in config.yml, on a copy read from the file.
@@ -1052,6 +1168,24 @@ namespace uwp_frontend
 			if (const std::string title_id = Emu.GetTitleID(); has_game_config(title_id))
 			{
 				const std::string path = rpcs3::utils::get_custom_config_path(title_id);
+				// This option has a title-specific default. Keep changes made
+				// from the pause menu scoped to this game, even on first use.
+				if (uwp_rsx::scanout_stats::tiled_default(title_id) && names == node_path(&g_cfg.video.handle_tiled_memory))
+				{
+					YAML::Node own(YAML::NodeType::Map);
+					if (fs::file f{path})
+					{
+						auto [doc, error] = yaml_load(f.to_string());
+						if (!error.empty() || !doc.IsMap()) return;
+						own.reset(doc);
+					}
+					else if (fs::is_file(path)) return;
+					yaml_set(own, names, 0, value);
+					fs::create_path(rpcs3::utils::get_custom_config_dir());
+					if (!write_config_file(path, yaml_text(own)))
+						post_ui([]() { show_modal("Game settings", "Could not save RSX memory tiling for this game. Check free space before trying again.", {}, {}); });
+					return;
+				}
 				if (fs::file f{path})
 				{
 					YAML::Node own = load_yaml_map(f.to_string());
@@ -1106,32 +1240,50 @@ namespace uwp_frontend
 		}
 
 		// ---- Firmware install ----
-		void start_firmware_install(const std::string& path)
+		void start_firmware_install(const std::string& path, bool saved, bool save_only,
+			std::function<void()> on_installed = {})
 		{
-			if (g_installing.exchange(true))
+			if (g_in_game || g_installing.exchange(true))
 				return;
 
 			g_job = std::make_unique<uwp_firmware::progress>();
-			g_job_title = "Installing PS3 firmware...";
-			set_status("Installing firmware...", col_warn);
+			const bool online = path == uwp_firmware::official_url;
+			g_job->download = online ? uwp_firmware::download_state::receiving :
+				saved ? uwp_firmware::download_state::verifying : uwp_firmware::download_state::idle;
+			g_job_title = save_only ? "Saving offline firmware" : "Installing PS3 firmware";
+			set_status(online ? "Downloading firmware from PlayStation" : saved ? "Checking saved firmware" : g_job_title, col_warn);
 
-			std::thread([path, prog = g_job.get()]()
+			std::thread([path, online, saved, save_only, on_installed, prog = g_job.get()]()
 			{
-				const std::string error = uwp_firmware::install(path, *prog);
+				const std::string error = online ? uwp_firmware::download_and_install(*prog, save_only) :
+					saved ? uwp_firmware::restore(path, *prog) : uwp_firmware::install(path, *prog);
 				const std::string version = prog->version;
 
 				// Unmount and pick the firmware up for the next boot, on the main thread.
-				g_host.run_on_main([error, version]()
+				g_host.run_on_main([error, version, save_only, online, on_installed]()
 				{
-					Emu.Init();
+					if (!version.empty())
+						Emu.Init();
 					g_installing = false;
 
-					if (error.empty())
+					if (error.empty() && save_only)
+					{
+						set_status("Firmware saved for offline use", col_ok);
+						post_modal("Firmware saved", "Your installed firmware is unchanged. You can repair it offline from the Install tab.");
+					}
+					else if (error.empty())
 					{
 						set_status(fmt::format("Firmware %s installed", version), col_ok);
-						post_modal("Firmware installed", fmt::format("PS3 firmware %s is installed. Games now use the firmware's libraries.", version));
-						if (g_ui)
-							g_ui->fonts_need_reload = true; // the firmware brings Japanese/Korean/Chinese fonts
+						post_ui([]() { g_ui->fonts_need_reload = true; });
+						if (on_installed)
+							post_ui(on_installed);
+						else
+							post_modal("Firmware installed", fmt::format("PS3 firmware %s is installed.%s", version,
+								online ? " A copy is saved for offline repair." : ""));
+					}
+					else if (error == "Download cancelled.")
+					{
+						set_status("Firmware download cancelled", col_dim);
 					}
 					else
 					{
@@ -1143,11 +1295,229 @@ namespace uwp_frontend
 			}).detach();
 		}
 
+		struct profile_disk
+		{
+			bool directory(const std::string& p) const { return fs::is_dir(p); }
+			bool file(const std::string& p) const { return fs::is_file(p); }
+			bool absent(const std::string& p) const { return !fs::exists(p) && fs::g_tls_error == fs::error::noent; }
+			bool mkdir(const std::string& p) const { return fs::create_dir(p); }
+			bool rename_dir(const std::string& from, const std::string& to) const { return fs::rename(from, to, false); }
+
+			bool plain_dir(const std::string& p) const
+			{
+				fs::stat_t info{};
+				return fs::get_stat(p, info) && info.is_directory && !info.is_symlink;
+			}
+
+			// Only used on a newly detached save directory. Never follow a
+			// junction on removable storage or reinterpret an entry as a path.
+			bool remove_tree(const std::string& p, unsigned depth = 0) const
+			{
+				if (depth > 64 || !plain_dir(p)) return false;
+				{
+					const auto dir = fs::dir(p);
+					if (!dir) return false;
+					for (const auto& item : dir)
+					{
+						if (item.name == "." || item.name == "..") continue;
+						if (item.name.empty() || item.name.find_first_of("/\\:") != std::string::npos) return false;
+						const auto child = p + "/" + item.name;
+						fs::stat_t entry{};
+						if (!fs::get_stat(child, entry) || entry.is_symlink) return false;
+						if (entry.is_directory ? !remove_tree(child, depth + 1) : !fs::remove_file(child)) return false;
+					}
+				}
+				return fs::remove_dir(p);
+			}
+
+			std::vector<std::string> subdirs(const std::string& p) const
+			{
+				std::vector<std::string> dirs;
+				for (const auto& item : fs::dir(p))
+					if (item.is_directory && item.name != "." && item.name != "..") dirs.push_back(item.name);
+				return dirs;
+			}
+
+			std::optional<std::string> read(const std::string& p, usz max) const
+			{
+				fs::file f{p};
+				if (!f) return {};
+				const auto size = f.size();
+				if (size > max) return {};
+				std::string value(static_cast<usz>(size), '\0');
+				if (f.read(value.data(), value.size()) != value.size()) return {};
+				return value;
+			}
+
+			bool write(const std::string& p, const std::string& text, bool overwrite) const
+			{
+				fs::pending_file next{p};
+				return uwp_storage::write_all(next.file, text.data(), text.size()) && next.commit(overwrite);
+			}
+		};
+
+		uwp_profiles::store<profile_disk> profiles()
+		{
+			const auto root = rpcs3::utils::get_hdd0_dir();
+			return {{}, root + "home/", fs::get_parent_dir(root) + "/nexia-players-v1"};
+		}
+
+		// Native PS3 data belongs to a specific local user. Stage copies on
+		// the same drive, outside the guest's live savedata directory.
+		bool g_loading_snapshot = false; // UI thread
+		struct savedata_disk : profile_disk
+		{
+			u64 snapshot = uwp_manual_save::generation.load();
+
+			bool rename_dir(const std::string& from, const std::string& to) const
+			{
+				return !(snapshot & 1u) && snapshot == uwp_manual_save::generation.load() &&
+					profile_disk::rename_dir(from, to);
+			}
+
+			std::optional<std::vector<uwp_savedata::file>> files(const std::string& path) const
+			{
+				const fs::dir dir(path);
+				if (!dir) return {};
+				std::vector<uwp_savedata::file> out;
+				for (const auto& item : dir)
+				{
+					if (item.name == "." || item.name == "..") continue;
+					if (!uwp_savedata::valid_name(item.name, false) || item.is_directory) return {};
+					fs::stat_t stat{};
+					if (!fs::get_stat(path + "/" + item.name, stat) || stat.is_symlink || stat.is_directory) return {};
+					out.push_back({item.name, stat.size, stat.mtime});
+				}
+				return out;
+			}
+
+			bool valid_sfo(const std::string& path, const std::string& folder) const
+			{
+				const auto meta = psf::load_object(path + "/PARAM.SFO");
+				return psf::get_string(meta, "SAVEDATA_DIRECTORY") == folder;
+			}
+
+			bool copy_checked(const std::string& src, const std::string& dst, const uwp_savedata::file& info) const
+			{
+				fs::stat_t stat{};
+				if (!fs::get_stat(src, stat) || stat.is_symlink || stat.is_directory ||
+					stat.size != info.size || stat.mtime != info.modified) return false;
+				fs::file input(src, fs::read + fs::isfile);
+				const auto has_size = [&](const fs::file& f)
+				{
+					LARGE_INTEGER bytes{};
+					return f && GetFileSizeEx(f.get_handle(), &bytes) && bytes.QuadPart >= 0 &&
+						static_cast<u64>(bytes.QuadPart) == info.size;
+				};
+				// Read synchronously at a known offset. Unplugging a USB drive
+				// during verification must not invoke the core's fatal I/O path.
+				const auto read_at = [](const fs::file& f, u64 offset, u8* out, usz n)
+				{
+					OVERLAPPED io{};
+					io.Offset = static_cast<DWORD>(offset);
+					io.OffsetHigh = static_cast<DWORD>(offset >> 32);
+					DWORD got{};
+					return ReadFile(f.get_handle(), out, static_cast<DWORD>(n), &got, &io) && got == n;
+				};
+				if (!has_size(input)) return false;
+				constexpr usz chunk = 128 * 1024;
+				std::vector<u8> a(chunk), b(chunk);
+				{
+					fs::file output(dst, fs::write_new);
+					if (!output) return false;
+					for (u64 left = info.size; left;)
+					{
+						const usz n = static_cast<usz>((std::min<u64>)(left, chunk));
+						if (!read_at(input, info.size - left, a.data(), n) ||
+							!uwp_storage::write_all(output, a.data(), n)) return false;
+						left -= n;
+					}
+					if (!FlushFileBuffers(output.get_handle())) return false;
+				}
+				{
+					fs::file verify(dst, fs::read + fs::isfile);
+					if (!has_size(verify)) return false;
+					for (u64 left = info.size; left;)
+					{
+						const usz n = static_cast<usz>((std::min<u64>)(left, chunk));
+						if (!read_at(input, info.size - left, a.data(), n) ||
+							!read_at(verify, info.size - left, b.data(), n) ||
+							std::memcmp(a.data(), b.data(), n)) return false;
+						left -= n;
+					}
+				}
+				fs::utime(dst, stat.atime, stat.mtime);
+				return has_size(input);
+			}
+		};
+
+		using native_store = uwp_savedata::store<savedata_disk>;
+
+		std::optional<native_store> native_saves(u32 user, bool create)
+		{
+			const auto name = uwp_profiles::folder(user);
+			if (name.empty()) return {};
+			const auto disk = profiles();
+			const std::string root = fs::get_parent_dir(rpcs3::utils::get_hdd0_dir());
+			const auto profile = disk.path(user);
+			const std::string archive = root + "/nexia-saves";
+			if (root.empty() || !disk.disk.plain_dir(root) || !disk.disk.plain_dir(fs::get_parent_dir(disk.home)) ||
+				!disk.disk.plain_dir(disk.home.substr(0, disk.home.size() - 1)) ||
+				!disk.disk.plain_dir(profile.substr(0, profile.size() - 1)) ||
+				!disk.disk.plain_dir(profile + "savedata") || !disk.disk.read(profile + "localusername", 64))
+				return {};
+			for (const auto& dir : {archive, archive + "/" + name})
+			{
+				if (disk.disk.absent(dir))
+				{
+					if (!create) break;
+					if (!disk.disk.mkdir(dir)) return {};
+				}
+				if (!disk.disk.plain_dir(dir)) return {};
+			}
+			return native_store{{}, profile + "savedata/", archive + "/" + name + "/"};
+		}
+
+		std::string save_stamp(s64 stamp, u64 bytes)
+		{
+			std::string text;
+			if (stamp > 0 && stamp < 253402300800ll)
+			{
+				using namespace std::chrono;
+				const sys_seconds instant{seconds{stamp}};
+				const auto day_start = floor<days>(instant);
+				const year_month_day date{day_start};
+				const hh_mm_ss clock{instant - day_start};
+				text = fmt::format("%04d-%02u-%02u   %02u:%02u UTC    ", int(date.year()), unsigned(date.month()),
+					unsigned(date.day()), u32(clock.hours().count()), u32(clock.minutes().count()));
+			}
+			return text + std::to_string(bytes / 1024 + !!(bytes % 1024)) + " KiB";
+		}
+
+		// The save owner stays fixed from here through Restart, Save state
+		// and the last background save. Only a fresh boot reads a new P1.
+		bool begin_profile()
+		{
+			const auto disk = profiles();
+			const auto slots = disk.load();
+			if (!slots || !Emu.IsStopped(true)) return false;
+			const auto user = slots->front();
+			const auto name = disk.disk.read(disk.path(user) + "localusername", 64);
+			if (!name) return false;
+			Emu.SetUsr(uwp_profiles::folder(user));
+			uwp_profiles::begin(*slots);
+			uwp_profiles::set_name(*name);
+			return true;
+		}
+
 		// ---- License (.rap) install: copied to dev_hdd0/home/<user>/exdata, like desktop RPCS3 ----
 		std::string install_license(const std::string& path)
 		{
 			const std::string name = path.substr(path.rfind('/') + 1);
-			const std::string exdata = rpcs3::utils::get_hdd0_dir() + "home/" + Emu.GetUsr() + "/exdata/";
+			const auto disk = profiles();
+			const auto selected = disk.load();
+			if (!selected) return "Choose an available Player 1 in Settings > Profiles before installing a license.";
+			const std::string exdata = disk.path(selected->front()) + "exdata/";
 			fs::file from(path);
 			if (!from || from.size() < 0x10)
 			{
@@ -1165,8 +1535,32 @@ namespace uwp_frontend
 			return {};
 		}
 
+		// Hold the downloaded file until validation, confirmation and extraction are all done.
+		struct staged_game
+		{
+			std::string path;
+			~staged_game()
+			{
+				if (!path.empty())
+					fs::remove_file(path);
+			}
+		};
+
 		// ---- Package (.pkg) install ----
-		void start_package_install(const std::string& path, const std::string& title)
+		std::string effective_app_version(const std::string& title_id, const std::string& version);
+
+		struct package_review
+		{
+			std::string hdd, id, version, content;
+			u64 bytes{};
+			s64 modified{};
+			uwp_update_guard::executable state{};
+			bool operator==(const package_review&) const = default;
+		};
+
+		void start_package_install(const std::string& path, const std::string& title, std::shared_ptr<staged_game> download = {},
+			std::shared_ptr<const uwp_addon::collection::assessment> approved = {},
+			std::shared_ptr<const package_review> reviewed = {})
 		{
 			if (!g_host.no_storage.empty())
 			{
@@ -1183,7 +1577,7 @@ namespace uwp_frontend
 			g_job_title = "Installing " + title;
 			set_status(g_job_title + "...", col_warn);
 
-			std::thread([path, title, prog = g_job.get()]()
+			std::thread([path, title, download, approved, reviewed, prog = g_job.get()]()
 			{
 				std::string error;
 				std::deque<package_reader> readers;
@@ -1195,15 +1589,97 @@ namespace uwp_frontend
 				fs::device_stat hdd{};
 				const bool known_free = fs::get_stat(path, pkg) && fs::statfs(rpcs3::utils::get_hdd0_dir(), hdd);
 				const u64 pkg_size = pkg.size;
+				auto& reader = readers.front();
+				const auto drive = rpcs3::utils::get_hdd0_dir();
+				uwp_addon::collection::assessment report;
+				package_review check{};
+				if (reader.is_valid())
+				{
+					const auto& meta = reader.get_metadata();
+					const auto& header = reader.get_header();
+					const std::string serial(header.title_id + 7, 9);
+					auto folder = meta.install_dir.empty() ? serial : meta.install_dir;
+					for (auto& c : folder) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+					const bool addon = meta.content_type == PKG_CONTENT_TYPE_GAME_DATA &&
+						!(meta.package_type & (PKG_FLAG_PATCH | PKG_FLAG_EBOOT)) &&
+						uwp_addon::collection::game(serial) && psf::get_string(reader.get_psf(), "TARGET_APP_VER").empty();
+					report = uwp_addon::collection::check(reader, drive, addon);
+					if (folder.find_first_of("/\\") != std::string::npos)
+						report.error = "Unexpected package installation directory. No files were installed.";
+					else if (uwp_title_updates::valid_id(folder) && meta.content_type != PKG_CONTENT_TYPE_LICENSE &&
+						meta.content_type != PKG_CONTENT_TYPE_THEME && report.error.empty())
+					{
+						check.hdd = drive;
+						check.id = folder;
+						check.content.assign(header.title_id, 48);
+						check.version = effective_app_version(folder, {});
+						check.bytes = pkg_size;
+						check.modified = pkg.mtime;
+						check.state = uwp_update_guard::check(drive, folder);
+					}
+				}
 
 				if (!readers[0].is_valid())
 				{
 					error = "The package is damaged or not a PS3 package.";
 				}
+				else if (!report.error.empty())
+				{
+					error = report.error;
+				}
+				else if (reviewed && *reviewed != check)
+				{
+					error = "The package, game or drive changed. Select the package again to review it.";
+				}
+				else if (check.state == uwp_update_guard::executable::unreadable)
+				{
+					error = "Could not check the installed game files. Reconnect the drive and try again.";
+				}
+				else if (approved && *approved != report)
+				{
+					error = "The package or drive changed. Reopen the collection to review it.";
+				}
+				else if (!known_free && (download || report.multiple() || !check.id.empty()))
+				{
+					error = "Cannot check the PS3 installation drive. Reconnect it and try again.";
+				}
 				else if (known_free && hdd.avail_free < pkg_size + (64u << 20))
 				{
-					error = fmt::format("The USB drive is full: the package needs about %u MB, but only %u MB are free. Free some space and try again.",
+					error = fmt::format("The PS3 drive is full. The package needs about %u MB, but only %u MB are free. Free some space and try again.",
 						(pkg_size >> 20) + 64, hdd.avail_free >> 20);
+				}
+				else if (!check.id.empty() && !reviewed)
+				{
+					// The UI owns RPCS3's loaded patch map. Keep the transfer
+					// alive and repeat the disk checks on the actual install.
+					auto proof = std::make_shared<const package_review>(std::move(check));
+					post_ui([path, title, download, proof]()
+					{
+						const uwp_update_guard::review decision{proof->state,
+							uwp_update_guard::has_patch(uwp_patches::list(proof->id, proof->version).rows)};
+						g_installing = false;
+						auto proceed = [path, title, download, proof] { start_package_install(path, title, download, {}, proof); };
+						if (!decision.held()) return proceed();
+						set_status("Review game changes", col_warn);
+						show_modal("Replace game files?", proof->id + "\n\n" + decision.warning(), "Install anyway", proceed);
+						g_ui->dialog->cancel_first = true;
+					});
+					return;
+				}
+				else if (report.multiple() && !approved)
+				{
+					// Keep any Game Share download alive only while the prompt is
+					// active. Reopen it and check its inventory again on confirmation.
+					auto proof = std::make_shared<const uwp_addon::collection::assessment>(report);
+					post_ui([path, title, download, proof]()
+					{
+						g_installing = false;
+						set_status("Review DLC collection", col_dim);
+						show_modal("Install this collection?", proof->summary() +
+							"\n\nUse only packages you trust. Existing DLC is protected. Some items may still need licenses.",
+							"Install", [path, title, download, proof] { start_package_install(path, title, download, proof); });
+					});
+					return;
 				}
 				else
 				{
@@ -1227,15 +1703,23 @@ namespace uwp_frontend
 						error = "The package couldn't be installed.";
 				}
 
-				// Licenses that sit next to the package (common for PSN packages on USB drives).
+				// Match the content ID even when the folder holds a whole library.
 				u32 licenses = 0;
-				if (error.empty())
+				if (!download && error.empty() && !report.multiple())
 				{
 					const std::string dir = path.substr(0, path.rfind('/') + 1);
-					for (const auto& e : fs::dir(dir))
+					const auto& header = readers.front().get_header();
+					const auto id = uwp_addon::content_id({reinterpret_cast<const char*>(&header), sizeof(header)});
+					if (!id.empty())
 					{
-						if (!e.is_directory && upper_ext(e.name) == ".RAP" && install_license(dir + e.name).empty())
-							licenses++;
+						for (const auto& e : fs::dir(dir))
+						{
+							if (!e.is_directory && e.size == 16 && uwp_addon::license_id(e.name) == id && install_license(dir + e.name).empty())
+							{
+								licenses++;
+								break;
+							}
+						}
 					}
 				}
 
@@ -1244,7 +1728,9 @@ namespace uwp_frontend
 				{
 					ui_log.success("UI: installed package %s", path);
 					set_status(fmt::format("Installed %s", title), col_ok);
-					post_modal("Package installed", licenses
+					post_modal("Package installed", report.multiple()
+						? report.summary() + "\n\nCheck DLC & Updates → Installed for individual items. In-game access can vary."
+						: licenses
 						? fmt::format("%s is installed, with %u license file(s) from the same folder. Installed games are on the Games tab.", title, licenses)
 						: fmt::format("%s is installed. Installed games are on the Games tab.", title));
 				}
@@ -1275,7 +1761,7 @@ namespace uwp_frontend
 
 		void ask_text(text_entry::kind type, std::string title, std::string prompt, std::string initial, std::function<void(std::string)> on_done, bool allow_empty = false)
 		{
-			const usz max_len = type == text_entry::kind::username || type == text_entry::kind::token ? 16 : type == text_entry::kind::host ? 128 : 64;
+			const usz max_len = type == text_entry::kind::game_url ? 2048 : type == text_entry::kind::username || type == text_entry::kind::token ? 16 : type == text_entry::kind::host ? 128 : 64;
 			auto osk = std::make_unique<text_entry>(text_entry{type, std::move(title), std::move(prompt), std::move(initial), max_len, allow_empty, std::move(on_done)});
 			osk->layer = type == text_entry::kind::token ? 1 : 0;
 			static u64 s_text_serial = 0;
@@ -1321,11 +1807,11 @@ namespace uwp_frontend
 		}
 
 		// Logs in with the saved account and reports the result; on success games use RPCN from now on.
-		void rpcn_check_login()
+		void run_login(std::function<uwp_rpcn::result()> attempt)
 		{
-			run_rpcn_job("Logging in to RPCN...", []() -> std::function<void()>
+			run_rpcn_job("Logging in to RPCN...", [attempt = std::move(attempt)]() -> std::function<void()>
 			{
-				const uwp_rpcn::result res = uwp_rpcn::check_login();
+				const auto res = attempt();
 				return [res]()
 				{
 					if (!res.ok)
@@ -1343,6 +1829,11 @@ namespace uwp_frontend
 			});
 		}
 
+		void rpcn_check_login()
+		{
+			run_login(uwp_rpcn::check_login);
+		}
+
 		void rpcn_enter_token(std::string prompt)
 		{
 			ask_text(text_entry::kind::token, "RPCN token", std::move(prompt), {}, [](std::string token)
@@ -1354,9 +1845,7 @@ namespace uwp_frontend
 					show_modal("Invalid token", "The token has 16 characters: digits and capital letters.");
 					return;
 				}
-				uwp_rpcn::save_token(token);
-				refresh_rpcn_account();
-				rpcn_check_login();
+				run_login([token]() { return uwp_rpcn::activate_and_save(token); });
 			}, true);
 		}
 
@@ -1406,7 +1895,7 @@ namespace uwp_frontend
 								{
 									if (!res.ok)
 									{
-										show_modal("Account not created", res.message);
+										show_modal("RPCN account", res.message);
 										return;
 									}
 									rpcn_enter_token(fmt::format("The account is created and saved on this console. RPCN emailed a token to %s: enter it here. "
@@ -1438,12 +1927,7 @@ namespace uwp_frontend
 							show_modal("Invalid token", "The token has 16 characters: digits and capital letters.");
 							return;
 						}
-						// Deriving the password takes a moment (200k PBKDF2 rounds): do it on the worker too.
-						run_rpcn_job("Logging in to RPCN...", [username, password, token]() -> std::function<void()>
-						{
-							uwp_rpcn::save_login(username, password, token);
-							return []() { rpcn_check_login(); };
-						});
+						run_login([username, password, token]() { return uwp_rpcn::login_and_save(username, password, token); });
 					}, true);
 				});
 			});
@@ -1484,7 +1968,7 @@ namespace uwp_frontend
 							if (res.ok)
 								rpcn_check_login();
 							else
-								show_modal("Password not changed", res.message);
+								show_modal("RPCN password", res.message);
 						};
 					});
 				});
@@ -1528,15 +2012,85 @@ namespace uwp_frontend
 			});
 		}
 
+		void account_job(std::string heading, std::function<uwp_rpcn::result()> job, bool forget = false)
+		{
+			if (g_in_game || g_installing) return;
+			run_rpcn_job(heading, [heading, job = std::move(job), forget]() -> std::function<void()>
+			{
+				const auto res = job();
+				return [res, heading, forget]()
+				{
+					if (forget && res.ok && rpcn_enabled()) set_rpcn_enabled(false);
+					if (!res.message.empty()) show_modal(heading, res.message);
+				};
+			});
+		}
+
+		void rpcn_backup(bool restore)
+		{
+			if (g_in_game || g_installing) return;
+			const auto path = uwp_rpcn_record::recovery_path(rpcs3::utils::get_hdd0_dir(), g_host.local_dir);
+			if (path.empty() || !g_host.no_storage.empty())
+			{
+				show_modal("RPCN recovery", "Connect the game drive with the RPCS3 folder and reopen Nexia.");
+				return;
+			}
+			const bool exists = fs::is_file(path);
+			if (restore)
+			{
+				if (!exists && !fs::is_file(path + ".previous"))
+				{
+					show_modal("No encrypted backup", "Nexia could not find " + path + ". Check the drive.");
+					return;
+				}
+				show_modal("Restore an RPCN login", "Replace this Xbox user's local login from the game drive? The server must match " +
+					g_ui->rpcn_account.host + ". Game saves and network settings stay unchanged.", "Restore", [path]()
+				{
+					ask_text(text_entry::kind::password, "Restore RPCN", "Enter the recovery phrase for this backup.", {}, [path](std::string phrase)
+					{
+						account_job("Restore RPCN", [path, phrase]() { return uwp_rpcn::import_backup(path, phrase); });
+					});
+				});
+				return;
+			}
+
+			show_modal("Back up RPCN", (exists ? "Replace the existing encrypted login at " : "Save an encrypted copy of this login at ") + path +
+				"?\n\nUse a separate phrase. Anyone with the file and phrase can use the login. Keep both safe. Removing an account here leaves this copy on the drive.",
+				exists ? "Replace backup" : "Back up", [path, exists]()
+			{
+				ask_text(text_entry::kind::password, "Back up RPCN", "Choose a unique recovery phrase of 12 to 64 bytes. Keep it off the game drive.", {}, [path, exists](std::string phrase)
+				{
+					if (phrase.size() < 12 || phrase.size() > 64 || phrase.find_first_not_of(' ') == std::string::npos)
+					{
+						show_modal("Choose a longer phrase", "Use 12 to 64 bytes and include characters other than spaces.");
+						return;
+					}
+					ask_text(text_entry::kind::password, "Confirm recovery phrase", "Enter the same phrase again.", {}, [path, phrase, exists](std::string again)
+					{
+						if (phrase != again)
+						{
+							show_modal("Phrases differ", "Nothing was saved.");
+							return;
+						}
+						account_job("Back up RPCN", [path, phrase, exists]() { return uwp_rpcn::export_backup(path, phrase, exists); });
+					});
+				});
+			});
+		}
+
 		void open_rpcn_menu()
 		{
+			if (g_in_game || g_installing) return;
 			refresh_rpcn_account();
 			auto menu = std::make_unique<list_menu>();
 			menu->title = "RPCN account";
 			menu->header = []()
 			{
 				const uwp_rpcn::account& acc = g_ui->rpcn_account;
-				std::string text = "RPCN is RPCS3's free replacement for the PlayStation Network: online play, rooms, scores and trophies sync between RPCS3 users.\n\n";
+				if (acc.locked) return std::string("Cannot unlock this file. Check the Xbox user and restart, or restore a backup. The original file is intact.");
+				std::string text = acc.legacy ? "Warning: existing RPCN file is still unencrypted. Retry protection.\n" :
+					acc.has_password ? "Encrypted for this Xbox user. Back up before uninstalling.\n" :
+					"Use an RPCN account for online play. Never enter a Sony password.\n";
 				if (acc.npid.empty())
 					text += "Account: none on this console";
 				else
@@ -1548,6 +2102,12 @@ namespace uwp_frontend
 			{
 				const uwp_rpcn::account& acc = g_ui->rpcn_account;
 				std::vector<menu_item> items;
+				if (acc.legacy)
+					items.push_back({"Retry local encryption", "Keep the existing login and retry Xbox protection.", [] { account_job("Protect RPCN", uwp_rpcn::protect_again); }});
+				if (acc.has_password)
+					items.push_back({"Back up RPCN login", "Save an encrypted recovery file on the game drive.", [] { rpcn_backup(false); }});
+				items.push_back({"Restore RPCN login", "Recover a login using the game drive and your recovery phrase.", [] { rpcn_backup(true); }});
+				if (acc.locked) return items;
 				if (!acc.npid.empty())
 				{
 					items.push_back({"Check the login", "Connects to the server and logs in with the saved account.", rpcn_check_login});
@@ -1574,20 +2134,16 @@ namespace uwp_frontend
 							show_modal("Invalid server", "Enter a host name or address, optionally followed by :port.");
 							return;
 						}
-						uwp_rpcn::save_host(host);
-						refresh_rpcn_account();
+						account_job("RPCN server", [host]() { return uwp_rpcn::save_host(host); });
 					}, true);
 				}});
 				if (!acc.npid.empty())
 				{
 					items.push_back({"Remove the account from this console", "Forgets the username, password and token here. The account itself stays.", []()
 					{
-						show_modal("Remove the RPCN account", fmt::format("Remove %s from this console? You can log in again later.", g_ui->rpcn_account.npid), "Remove", []()
+						show_modal("Remove the RPCN account", fmt::format("Remove %s from this console? Any encrypted game drive backup stays on the drive.", g_ui->rpcn_account.npid), "Remove", []()
 						{
-							uwp_rpcn::forget_account();
-							if (rpcn_enabled())
-								set_rpcn_enabled(false);
-							refresh_rpcn_account();
+							account_job("Remove RPCN login", uwp_rpcn::forget_account, true);
 						});
 					}});
 				}
@@ -1823,21 +2379,84 @@ namespace uwp_frontend
 		{
 			auto menu = std::make_unique<list_menu>();
 			menu->title = "Load a save state";
-			menu->header = []() { return std::string("The game starts again from where the state was saved. Progress since then is lost."); };
+			menu->header = [] { return std::string("Resume a snapshot for this game and profile. PS3 saves are managed separately."); };
+			auto items = std::make_shared<std::vector<menu_item>>();
+			for (u32 i = 1; i <= 4 && boot_current_game_savestate(true, i); ++i)
+			{
+				const auto path = get_savestate_file(Emu.GetTitleID(), Emu.GetBoot(), i);
+				fs::stat_t info{};
+				if (!fs::get_stat(path, info) || info.is_directory || info.is_symlink) continue;
+				const auto stamp = save_stamp(info.mtime, info.size);
+				items->push_back({i == 1 ? std::string("Newest save state") : fmt::format("Save state %u", i), stamp, [i, path, stamp, info]
+				{
+					show_modal("Load this save state?", stamp + "\n\nProgress made since this snapshot will be lost.", "Load", [i, path, info]
+					{
+						if (!g_in_game || !Emu.IsPaused()) return;
+						g_host.run_on_main([i, path, info]
+						{
+							fs::stat_t current{};
+							if (!g_in_game || !Emu.IsPaused() || !boot_current_game_savestate(true, i) ||
+								get_savestate_file(Emu.GetTitleID(), Emu.GetBoot(), i) != path ||
+								!fs::get_stat(path, current) || current.is_symlink || current.is_directory ||
+								current.size != info.size || current.mtime != info.mtime || !is_savestate_compatible(path))
+							{
+								post_modal("Cannot load state", "This snapshot changed or is incompatible with this build. The game is still paused.");
+								return;
+							}
+							post_ui([] { g_loading_snapshot = true; });
+							if (!boot_current_game_savestate(false, i))
+							{
+								post_modal("Load failed", "Nexia could not restart from the selected snapshot.");
+								if (Emu.IsPaused()) set_paused(false);
+							}
+						});
+					});
+					g_ui->dialog->cancel_first = true;
+				}});
+			}
+			items->push_back({"Back", {}, [] { screen_close(); }});
+			menu->build = [items] { return *items; };
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		// ---- Settings ----
+		void open_diagnostics()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Crash reports";
+			menu->header = []()
+			{
+				return uwp_diagnostics::status() + "\n\n"
+					"Pairing automatically sends crash, frame, audio, SPU startup and stall counters to the project owner’s private inbox. "
+					"Reports identify LittleBigPlanet 1, 2, 3 and inFamous. Tests add frame traces. "
+					"Tests and exits send log counters. No serials, game files, URLs, keys or raw logs.";
+			};
 			menu->build = []()
 			{
 				std::vector<menu_item> items;
-				for (u32 i = 1; i <= 4 && boot_current_game_savestate(true, i); i++)
+				if (!uwp_diagnostics::paired())
 				{
-					items.push_back({i == 1 ? std::string("Newest save state") : fmt::format("Save state %u (older)", i), "A to load it.", [i]()
+					items.push_back({"Pair Xbox", "Open the Nexia Diagnostics link in the release notes on your phone.", []()
 					{
-						if (g_ui)
-							g_ui->menu.reset();
-						g_paused_by_menu = false;
-						g_host.run_on_main([i]()
+						ask_text(text_entry::kind::token, "Pair Xbox", "Enter the 8 digits from Nexia Diagnostics to enable automatic reporting.", {}, [](std::string code)
 						{
-							ui_log.notice("UI: loading save state %u from the pause menu", i);
-							boot_current_game_savestate(false, i);
+							run_rpcn_job("Pairing Xbox...", [code = std::move(code)]() -> std::function<void()>
+							{
+								const auto result = uwp_diagnostics::pair(code);
+								return [result]() { show_modal("Crash reports", result); };
+							});
+						});
+					}});
+				}
+				else
+				{
+					items.push_back({"Retry delivery", "Check for queued reports now.", []() { uwp_diagnostics::retry(); }});
+					items.push_back({"Disconnect Xbox", "Stop sharing and keep future reports on this Xbox.", []()
+					{
+						show_modal("Disconnect Xbox?", "Pending traces and log counters will be removed. Saved crash reports stay local. An upload in progress may finish.", "Disconnect", []()
+						{
+							uwp_diagnostics::disconnect();
 						});
 					}});
 				}
@@ -1847,10 +2466,708 @@ namespace uwp_frontend
 			g_ui->dirty = true;
 		}
 
-		// ---- Settings ----
+		bool set_local_option(std::atomic<bool>& flag, const char* name, bool value)
+		{
+			const auto path = g_host.local_dir + name;
+			const bool saved = value ? fs::write_file(path, fs::rewrite, std::string{"1"}) : (!fs::is_file(path) || fs::remove_file(path));
+			if (saved)
+				flag = value;
+			else
+				show_modal("Settings", "Could not save this setting. Check the free space on this Xbox.");
+			g_ui->dirty = true;
+			return saved;
+		}
+
+		void open_controllers()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Controllers";
+			menu->header = []()
+			{
+				const auto pads = uwp_couch::read();
+				std::string line = "Hold RT to identify a controller. Each game sets its player limit.\n\n";
+				for (unsigned i = 0; i < pads.size(); ++i)
+					fmt::append(line, "%sP%u %s", i ? "   " : "", i + 1, !pads[i].connected ? "Off" : pads[i].identify ? "RT" : "Ready");
+				return line;
+			};
+			menu->build = []()
+			{
+				std::vector<menu_item> items;
+				const bool classic = uwp_couch::classic_sticks.load();
+				items.push_back({classic ? "Stick response   Classic" : "Stick response   Responsive",
+					classic ? "Press A for earlier movement with a quiet center. Custom deadzones stay unchanged." :
+						"Press A for the original response if the sticks feel too sensitive. Applies to all default pads.",
+					[classic]() { set_local_option(uwp_couch::classic_sticks, "classic_sticks", !classic); }});
+				const auto pads = uwp_couch::read();
+				for (unsigned i = 1; i < pads.size(); ++i)
+				{
+					items.push_back({fmt::format("Make P%u the first player", i + 1),
+						pads[i].connected ? "Swap with P1 for this session. Other controllers keep their slots." : "Connect this controller to swap.",
+						[i]()
+						{
+							if (!uwp_couch::swap_controllers(0, i))
+								show_modal("Controllers", "That controller is disconnected.");
+							g_ui->dirty = true;
+						}});
+				}
+				items.push_back({"Enable unused player slots", "Fill empty slots 2 to 6 in the default controller profile for the next launch.", []()
+				{
+					const auto added = uwp_couch::enable_missing();
+					show_modal("Controllers", added ? fmt::format("Enabled %u additional player slots.", added) :
+						"No changes made. Only unused slots in the default profile can be enabled here.");
+				}});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void show_profiles(unsigned edit = uwp_couch::ports, bool renaming = false);
+
+		std::string pad_status()
+		{
+			const auto pads = uwp_couch::read();
+			std::string line = "Hold RT to identify.   ";
+			for (unsigned i = 0; i < pads.size(); ++i)
+				fmt::append(line, "P%u %s   ", i + 1, !pads[i].connected ? "Off" : pads[i].identify ? "RT" : "Ready");
+			return line;
+		}
+
+		void switch_pads(unsigned from)
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = fmt::format("Swap P%u controller", from + 1);
+			menu->header = [] { return "Only the controllers move. Profiles and saves stay in place.\n" + pad_status(); };
+			menu->back = [from] { show_profiles(from); };
+			menu->build = [from]
+			{
+				std::vector<menu_item> items;
+				for (unsigned to = 0; to < uwp_couch::ports; ++to)
+				{
+					if (from == to) continue;
+					items.push_back({fmt::format("Swap P%u and P%u controllers", from + 1, to + 1),
+						"Applies immediately for this session.", [from, to]
+						{
+							if (!uwp_couch::swap_controllers(from, to))
+							{
+								show_modal("Controllers", "Connect both controllers and try again.");
+								return;
+							}
+							show_profiles();
+						}});
+				}
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void choose_user(unsigned port, u32 user)
+		{
+			auto disk = profiles();
+			const auto previous = disk.load();
+			auto next = previous.value_or(uwp_profiles::original);
+			if ((!previous && port) || !uwp_profiles::assign(next, port, user) || !disk.save(next))
+			{
+				show_modal("Profiles", "Could not save the assignment. Check your game drive and choose a valid Player 1 first.");
+				return;
+			}
+			uwp_profiles::refresh_guests(next);
+			show_profiles();
+		}
+
+		void name_user(unsigned port, u32 rename_id = 0, std::string initial = {})
+		{
+			ask_text(text_entry::kind::username, rename_id ? "Rename profile" : "Create profile",
+				"Choose a local PS3 name. Use 3 to 16 letters, numbers, - or _.", std::move(initial),
+				[port, rename_id](const std::string& name)
+				{
+					if (!uwp_profiles::valid_name(name))
+					{
+						show_modal("Profiles", "Use 3 to 16 letters, numbers, - or _.");
+						return;
+					}
+					auto disk = profiles();
+					const auto current = disk.scan();
+					if (current.name_taken(name, rename_id))
+					{
+						show_modal("Profiles", "That name is already in use.");
+						return;
+					}
+					if (rename_id)
+					{
+						if (!disk.rename(current, rename_id, name))
+						{
+							show_modal("Profiles", "Couldn't rename this profile. Check the game drive and try again.");
+							return;
+						}
+						if (rename_id == uwp_profiles::active) uwp_profiles::set_name(name);
+						show_profiles();
+						return;
+					}
+					if (const auto user = disk.create(current, name))
+					{
+						if (port < uwp_couch::ports)
+							choose_user(port, *user);
+						else
+						{
+							// An extra user has no controller until selected from a player slot.
+							// Never rewrite assignments or change the current save owner here.
+							show_profiles();
+							show_modal("Profile created", name + " is saved. Choose Player 1 to 6 and select Use " + name + " when they want to play.");
+						}
+						return;
+					}
+					show_modal("Profiles", "Couldn't create a profile. Check free space and available PS3 user slots. Existing profiles are unchanged.");
+				});
+		}
+
+		bool can_reset_profile()
+		{
+			return !g_in_game && !g_installing && g_host.no_storage.empty() && Emu.IsStopped(true);
+		}
+
+		void confirm_reset_profile(u32 user, std::string name)
+		{
+			if (!can_reset_profile())
+			{
+				show_modal("Reset profile saves", "Quit the game to Games and finish any installation before resetting a profile.");
+				return;
+			}
+			show_modal("Reset " + name + "?", "Start fresh in every game for this local profile. Existing native saves (including progress and costumes stored there) will be moved to a backup. Other profiles, trophies, licenses and compiled caches stay unchanged. Emulator save states are not reset. This cannot be done while a game is running.",
+				"Reset all game saves", [user, name]
+				{
+					if (!can_reset_profile())
+					{
+						show_modal("Reset profile saves", "The emulator or an installation is active. Nothing was changed.");
+						return;
+					}
+					const auto disk = profiles();
+					const auto known = disk.scan();
+					if (!known.users.contains(user) || known.name(user) != name)
+					{
+						show_modal("Reset profile saves", "The selected profile has changed. Reopen Profiles and select it again.");
+						return;
+					}
+					const auto result = disk.reset_savedata(known, user);
+					if (!result.success)
+					{
+						show_modal("Reset unavailable", result.backup.empty() ?
+							"Could not reset saves. Check the game drive and try again." :
+							"Your old saves are still in " + disk.path(user) + result.backup + ". The fresh save folder could not be created. Check the drive before launching.");
+						return;
+					}
+					show_profiles();
+					show_modal("Profile saves reset", name + " is ready for a fresh start. Previous native saves are backed up in " + disk.path(user) + result.backup + ".");
+				});
+		}
+
+		void confirm_delete_data(u32 user, const std::string& name, unsigned saves)
+		{
+			if (!can_reset_profile())
+			{
+				show_modal("Delete data", "Quit to Games and finish any installation before deleting saves.");
+				return;
+			}
+			const auto home = profiles().home;
+			show_modal("Delete data for " + name + "?",
+				fmt::format("User %s has %u recognized save folders. This permanently deletes ALL native game saves for this profile, including saved progress and costumes. It keeps the profile, trophies, licenses, emulator save states, earlier backups and other players' saves. This cannot be undone.", uwp_profiles::folder(user), saves),
+				"Delete data", [user, name, saves, home]
+				{
+					if (!can_reset_profile())
+					{
+						show_modal("Delete data", "A game or installation is running. Nothing was deleted.");
+						return;
+					}
+					const auto disk = profiles();
+					const auto known = disk.scan();
+					const auto it = known.users.find(user);
+					if (disk.home != home || !known.valid || it == known.users.end() ||
+						it->second.name != name || it->second.saves != saves)
+					{
+						show_modal("Delete data", "The profile, game drive or saves changed. Reopen Profiles and choose again.");
+						return;
+					}
+					const auto result = disk.delete_savedata(known, user);
+					show_profiles();
+					if (result.success)
+						show_modal("Data deleted", name + " can start fresh. The profile and player assignments are unchanged.");
+					else if (result.pending.empty())
+						show_modal("Delete data", "No saves were deleted. Check the game drive and try again.");
+					else
+						show_modal("Deletion incomplete", std::string(result.fresh ?
+							"The profile has a new save folder. Some old data may remain in " :
+							"Could not restore the save folder. Check the drive before playing. Previous saves are in ") +
+							disk.path(user) + result.pending + ".");
+				});
+		}
+
+		void show_save_profiles(bool deleting)
+		{
+			if (!can_reset_profile())
+			{
+				show_modal(deleting ? "Delete data" : "Reset profile saves", "Quit to Games first. A paused game can still hold or write profile data.");
+				return;
+			}
+			const auto data = std::make_shared<uwp_profiles::catalog>(profiles().scan());
+			auto menu = std::make_unique<list_menu>();
+			menu->title = deleting ? "Delete data" : "Reset profile saves";
+			menu->header = [deleting] { return std::string(deleting ?
+				"Choose a profile to permanently clear all its native game saves. You will be asked to confirm." :
+				"Choose a local profile. Reset keeps a backup of its native game saves."); };
+			menu->back = [] { show_profiles(); };
+			menu->build = [data, deleting]
+			{
+				std::vector<menu_item> items;
+				for (const auto& [user, info] : data->users)
+					items.push_back({info.name, fmt::format("User %s    %u save folders", uwp_profiles::folder(user), info.saves),
+						[user, name = info.name, saves = info.saves, deleting]
+						{
+							if (deleting) confirm_delete_data(user, name, saves);
+							else confirm_reset_profile(user, name);
+						}});
+				items.push_back({"Cancel", "Leave all saves unchanged.", [] { show_profiles(); }});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		bool g_native_busy = false; // UI thread
+		bool g_native_restore = false;
+		void show_native_saves(u32 user, bool backups, bool paused);
+
+		void select_save_profile()
+		{
+			if (!can_reset_profile()) return;
+			const auto data = std::make_shared<uwp_profiles::catalog>(profiles().scan());
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Saved Data Utility (PS3)";
+			menu->header = [] { return std::string("Choose a profile to see its game saves, autosaves and backups."); };
+			menu->back = [] { show_profiles(); };
+			menu->build = [data]
+			{
+				std::vector<menu_item> items;
+				for (const auto& [user, info] : data->users)
+				{
+					const u32 owner = user;
+					items.push_back({info.name, fmt::format("User %s    %u save folders", uwp_profiles::folder(owner), info.saves),
+						[owner] { show_native_saves(owner, false, false); }});
+				}
+				items.push_back({"Back to profiles", {}, [] { show_profiles(); }});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		bool native_ready(u32 user, bool paused)
+		{
+			return !g_native_busy && !g_rpcn_busy && !g_installing && g_host.no_storage.empty() &&
+				(paused ? g_in_game && Emu.IsPaused() && user == uwp_profiles::active.load() : can_reset_profile());
+		}
+
+		void copy_native_save(u32 user, bool paused, const uwp_savedata::entry& item)
+		{
+			if (!native_ready(user, paused) || (paused && item.slot) || (uwp_manual_save::generation.load() & 1u))
+			{
+				show_modal("Saved data busy", "Finish saving in the game, then open Saved Data Utility again.");
+				return;
+			}
+			if (g_installing.exchange(true)) return;
+			g_native_busy = true;
+			g_native_restore = item.slot != 0;
+			std::thread([user, paused, item]
+			{
+				uwp_savedata::result result{false, 0, "Check the profile, available storage and game drive."};
+				auto store = native_saves(user, true);
+				if (store && (!paused ? !g_in_game && Emu.IsStopped(true) :
+					g_in_game && Emu.IsPaused() && user == uwp_profiles::active.load()))
+				{
+					store->disk.snapshot = uwp_manual_save::generation.load();
+					if (!(store->disk.snapshot & 1u))
+						result = item.slot ? store->restore(item.folder, item.slot) : store->backup(item.folder);
+					if (item.slot && result.success) uwp_savedata::recent.commit(store->live, item.folder, false);
+				}
+				post_ui([user, paused, item, result]
+				{
+					g_native_busy = false;
+					g_installing = false;
+					if (!g_ui) return;
+					if (native_ready(user, paused) && g_ui->menu)
+						show_native_saves(user, !item.slot && !paused && result.success, paused);
+					if (!result.success)
+						show_modal("Saved Data Utility", result.error);
+					else if (item.slot)
+						show_modal("PS3 save restored", item.folder + " was restored from backup " + std::to_string(item.slot) + "." +
+							(result.slot ? " Your previous save is in backup " + std::to_string(result.slot) + "." : ""));
+					else
+						show_modal("Backup verified", item.folder + " was copied to backup " + std::to_string(result.slot) +
+							". Restore it after quitting the game under Settings > Profiles > Saved Data Utility.");
+				});
+			}).detach();
+		}
+
+		void show_native_saves(u32 user, bool backups, bool paused)
+		{
+			if (!native_ready(user, paused) || (uwp_manual_save::generation.load() & 1u))
+			{
+				show_modal("Saved data busy", "Wait until the game finishes saving or loading, then reopen this menu.");
+				return;
+			}
+			const auto store = native_saves(user, false);
+			if (!store)
+			{
+				show_modal("Saved data unavailable", "Check the selected profile and game drive.");
+				return;
+			}
+
+			// Never rescan the USB drive from the per-frame menu builder.
+			auto saves = backups ? store->list_backups() : store->list_saves();
+			const auto id = paused ? Emu.GetTitleID() : std::string{};
+			if (!id.empty())
+				std::stable_partition(saves.begin(), saves.end(), [&](const auto& e) { return e.folder.starts_with(id); });
+			auto items = std::make_shared<std::vector<menu_item>>();
+			if (!paused)
+				items->push_back({backups ? "View PS3 saves" : "Restore a backup",
+					backups ? "Return to this profile's live saves." : "Choose a local copy. Your current save will be kept in a new slot.",
+					[user, backups] { show_native_saves(user, !backups, false); }});
+			for (const auto& item : saves)
+			{
+				const auto path = item.slot ? store->archive + item.folder + "/" + std::to_string(item.slot) : store->live + item.folder;
+				const auto meta = psf::load_object(path + "/PARAM.SFO");
+				const auto info = uwp_savedata::describe(psf::get_string(meta, "TITLE"), psf::get_string(meta, "SUB_TITLE"),
+					item.folder, !item.slot && uwp_savedata::recent.known(store->live, item.folder));
+				if (!item.slot && info.automatic) uwp_manual_save::observe(uwp_manual_save::slot_event::autosaves_shown);
+				auto name = info.title;
+				if (item.slot) name += "    Backup " + std::to_string(item.slot);
+				const auto line = (info.subtitle.empty() ? std::string{} : info.subtitle + "    ") +
+					save_stamp(item.modified, item.bytes) + "    " + item.folder;
+				items->push_back({name, line, [user, item, name, line, paused]
+				{
+					if (item.slot && paused) return;
+					const std::string text = name + "\n" + line + "\n\n" + (item.slot ?
+						"Restore this backup for user " + uwp_profiles::folder(user) + "? The existing save will move to a new backup first." :
+						"Make a verified backup of this PS3 save? The game keeps using the original slot.");
+					show_modal(item.slot ? "Restore PS3 save?" : "Back up PS3 save?", text, item.slot ? "Restore" : "Back up",
+						[user, paused, item] { copy_native_save(user, paused, item); });
+					if (item.slot) g_ui->dialog->cancel_first = true;
+				}});
+			}
+			auto menu = std::make_unique<list_menu>();
+			if (store->disk.snapshot != uwp_manual_save::generation.load())
+			{
+				show_modal("Saved data changed", "Reopen Saved Data Utility to see the latest game saves.");
+				return;
+			}
+			menu->title = backups ? "Restore a PS3 save" : "Saved Data Utility (PS3)";
+			std::string header = "User " + uwp_profiles::folder(user) + "    ";
+			if (saves.empty()) header += backups ? "No backups found for this profile." : "No completed PS3 saves found for this profile.";
+			else header += backups ? "Choose a backup to restore. Dates show when the game saved." :
+				"Game saves and autosaves. Choose a slot to back it up. Use the game's Load menu to play.";
+			menu->header = [header] { return header; };
+			menu->back = [user, backups, paused]
+			{
+				if (paused) screen_close();
+				else if (backups) show_native_saves(user, false, false);
+				else select_save_profile();
+			};
+			items->push_back({"Back", {}, menu->back});
+			menu->build = [items] { return *items; };
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void show_profiles(unsigned edit, bool renaming)
+		{
+			if (!g_host.no_storage.empty() || g_installing || !fs::is_dir(profiles().home))
+			{
+				show_modal("Profiles", "Connect your game drive and finish any installation before editing profiles.");
+				return;
+			}
+
+			// XAML rebuilds the screen description every tick. Read directories
+			// once on open or after a change, never on a per-frame refresh.
+			const auto data = std::make_shared<uwp_profiles::catalog>(profiles().scan());
+			auto menu = std::make_unique<list_menu>();
+			const bool choosing = edit < uwp_couch::ports;
+			menu->title = renaming ? "Rename profile" : choosing ? fmt::format("Player %u    Switch profile", edit + 1) : "Profiles";
+			if (choosing || renaming) menu->back = [] { show_profiles(); };
+			menu->header = [data, choosing, edit, renaming]()
+			{
+				if (renaming) return std::string("Pick any local profile, including unassigned users. Its saves, trophies and player slot stay the same.");
+				if (choosing) return std::string(edit ?
+					"Press Start to join after switching. Confirm the matching name in the game's user picker. The game controls its saves." :
+					"Player 1 owns normal game saves and trophies. Changes apply the next time you launch from Games.");
+				if (!data->valid) return std::string("Saved assignments unavailable. Choose a valid Player 1 to continue.");
+				std::string line;
+				if (g_in_game)
+				{
+					const auto active = uwp_profiles::active.load();
+					line = "Playing as " + data->name(active);
+					if (const auto count = uwp_profiles::writes.load())
+						fmt::append(line, "    Saves this run  %u    Last  %s", count, data->name(uwp_profiles::last_write.load()));
+					else
+						line += "    Waiting for a game save";
+					if (const auto count = uwp_profiles::reads.load())
+						fmt::append(line, "\nLoads this run %u    Last %s", count, data->name(uwp_profiles::last_read.load()));
+					if (const auto count = uwp_profiles::selections.load())
+						fmt::append(line, "\nNative user selections %u    Last %s", count, data->name(uwp_profiles::last_selected.load()));
+					if (active != data->slots[0])
+						line += "\nQuit to Games and relaunch to change Player 1. Restart keeps this user.";
+				}
+				else
+					line = fmt::format("%u of %u profiles saved. Up to 6 players in supported games. Player 1 owns normal saves.", data->users.size(), uwp_profiles::limit);
+				return line + "\n" + pad_status();
+			};
+			menu->build = [data, edit, choosing, renaming]()
+			{
+				std::vector<menu_item> items;
+				if (renaming)
+				{
+					for (const auto& [user, info] : data->users)
+					{
+						const unsigned slot = data->valid ? uwp_profiles::assigned_to(data->slots, user) : uwp_couch::ports;
+						const auto owner = slot < uwp_couch::ports ? fmt::format("P%u", slot + 1) : std::string("Unassigned");
+						items.push_back({info.name, fmt::format("%s    User %s    %u save folders", owner, uwp_profiles::folder(user), info.saves),
+							[data, user] { name_user(0, user, data->name(user)); }});
+					}
+					items.push_back({"Back to profiles", "Keep current names.", [] { show_profiles(); }});
+					return items;
+				}
+				if (!choosing)
+				{
+					if (!g_in_game && !data->users.empty())
+						items.push_back({"Saved Data Utility (PS3)", "View PS3 saves and autosaves or restore a backup for any local profile.", select_save_profile});
+					for (unsigned i = 0; i < data->slots.size(); ++i)
+					{
+						const auto user = data->slots[i];
+						const auto it = data->users.find(user);
+						auto detail = it == data->users.end() ? std::string("Choose or create a profile") :
+							fmt::format("%s    %u save folders    A to switch or rename", uwp_profiles::folder(user), it->second.saves);
+						if (g_in_game && user)
+						{
+							const auto activity = uwp_profiles::activity_for(user);
+							fmt::append(detail, "\nThis run: %u selected / %u loaded / %u saved", activity.selections, activity.reads, activity.writes);
+						}
+						const bool pending = data->valid && g_in_game && (i ? user == uwp_profiles::active : user != uwp_profiles::active);
+						items.push_back({fmt::format("Player %u%s    %s", i + 1, pending ? " next launch" : "",
+							data->valid ? data->name(user) : "Choose profile"), detail, [i] { show_profiles(i); }});
+					}
+					if (data->users.size() < uwp_profiles::limit)
+						items.push_back({"Create profile", "Save a new profile without changing any player or replacing their saves.",
+							[] { name_user(uwp_couch::ports); }});
+					else
+						items.push_back({"Profile limit reached", "All 16 profiles are in use. Choose a player to switch between saved profiles.",
+							[] { show_modal("Profiles", "The PS3 supports 16 local profiles. You can switch players without deleting progress."); }});
+					if (!data->users.empty())
+						items.push_back({"Rename profile", "Choose any local PS3 user, including one without a controller.",
+							[] { show_profiles(uwp_couch::ports, true); }});
+					if (!data->users.empty())
+					{
+						items.push_back({"Reset profile saves", "Start fresh with one profile and keep a backup. Quit the game first.",
+							[] { show_save_profiles(false); }});
+						items.push_back({"Delete data", "Permanently clear one profile's game saves. Keep the profile. Quit the game first.",
+							[] { show_save_profiles(true); }});
+					}
+					items.push_back({"Controllers", "Identify pads, choose the first pad or enable unused slots.", open_controllers});
+					return items;
+				}
+				const auto current = data->valid ? data->slots[edit] : 0;
+				if (current)
+					items.push_back({"Rename " + data->name(current), "Keep the same PS3 user number, saves and trophies.",
+						[data, current, edit] { name_user(edit, current, data->name(current)); }});
+				if (current)
+					items.push_back({"Reset " + data->name(current) + " saves", "Reset native game progress for this profile only. A backup is kept.",
+						[data, current] { confirm_reset_profile(current, data->name(current)); }});
+				if (current && data->users.contains(current))
+					items.push_back({"Delete data", "Permanently clear all native game saves for " + data->name(current) + ". Quit the game first.",
+						[data, current] { confirm_delete_data(current, data->name(current), data->users.at(current).saves); }});
+				items.push_back({"Swap controllers", "Wrong characters? Exchange two controllers now. Keep all profiles in place.",
+					[edit] { switch_pads(edit); }});
+				if (!edit || data->valid)
+				{
+					if (data->users.size() < uwp_profiles::limit)
+						items.push_back({"Create and assign", "Create a new user for this player. The previous profile and its saves stay on the drive.", [edit] { name_user(edit); }});
+					if (edit && current)
+						items.push_back({"Guest", "Remove this assignment. Saved progress stays on the drive.", [edit] { choose_user(edit, 0); }});
+				}
+				for (const auto& [user, info] : data->users)
+				{
+					if (current == user || (edit && !data->valid)) continue;
+					const unsigned from = data->valid ? uwp_profiles::assigned_to(data->slots, user) : uwp_couch::ports;
+					if (!from && !current) continue;
+					std::string label = "Use " + info.name;
+					std::string detail = fmt::format("User %s    %u save folders", uwp_profiles::folder(user), info.saves);
+					if (from < uwp_couch::ports)
+					{
+						label = fmt::format("%s P%u    %s", current ? "Swap profiles with" : "Move from", from + 1, info.name);
+						detail = fmt::format("P%u gets %s. P%u gets %s.", edit + 1, info.name, from + 1, data->name(current));
+					}
+					if (g_in_game && (!edit || !from || user == uwp_profiles::active))
+						detail += " Applies next launch.";
+					items.push_back({std::move(label), std::move(detail), [edit, user] { choose_user(edit, user); }});
+				}
+				items.push_back({"Back to profiles", "Keep the current assignments.", [] { show_profiles(); }});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void open_recovery()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Audio recovery";
+			menu->header = [] {
+				return std::string("Applies on launch. All games is the default. Requires at least 75 ms of buffering. Recovery plays at 100% tempo, refills from ready blocks and adapts up to a 180 ms target. Manual time stretching in other games keeps the standard path.");
+			};
+			menu->build = []()
+			{
+				using uwp_recovery::mode;
+				std::vector<menu_item> items;
+				for (mode value : {mode::all, mode::lbp, mode::off})
+				{
+					std::string label = uwp_recovery::label(value);
+					if (value == uwp_recovery::selected.load()) label += "   (selected)";
+					items.push_back({label, value == mode::lbp ? "Legacy compatibility fallback for LittleBigPlanet 1, 2 and 3." :
+						value == mode::all ? "Use the full guarded recovery path in every eligible game." : "Keep the standard mixer and buffer settings.",
+						[value]()
+						{
+							if (write_config_file(g_host.local_dir + "audio_recovery", uwp_recovery::label(value)))
+								uwp_recovery::selected = value;
+							else
+								show_modal("Audio recovery", "Could not save this setting.");
+							g_ui->dirty = true;
+						}});
+				}
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void open_spu_cache()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Game SPU cache";
+			menu->header = []()
+			{
+				std::string detail = "Choose how to rebuild saved SPU code for the next game launch. All modes use the same cache.";
+				if (uwp_spu::measured.load())
+				{
+					const auto ms = uwp_spu::elapsed_ms.load();
+					fmt::append(detail, "\n\nLast game (%s)   %u.%03u s   |   %u saved   |   %u built   |   %u peak workers",
+						uwp_spu::name(uwp_spu::last_mode.load()), ms / 1000, ms % 1000,
+						uwp_spu::cached.load(), uwp_spu::built.load(), uwp_spu::peak.load());
+				}
+				return detail;
+			};
+			menu->build = []()
+			{
+				std::vector<menu_item> items;
+				using uwp_spu::mode;
+				const auto add = [&](mode choice, const char* detail)
+				{
+					std::string label = uwp_spu::name(choice);
+					if (choice == uwp_spu::selected.load()) label += "   (selected)";
+					items.push_back({label, detail, [choice]()
+					{
+						if (write_config_file(g_host.local_dir + "spu_mode", uwp_spu::name(choice)))
+							uwp_spu::selected = choice;
+						else
+							show_modal("Settings", "Could not save the SPU setting. Check the free space on this Xbox.");
+						g_ui->dirty = true;
+					}});
+				};
+				add(mode::gameplay, "Full optimization with shared compiler setup. May take longer to start than Quick.");
+				add(mode::quick, "Faster startup with lighter optimization. Some games may run slower.");
+				add(mode::standard, "Full optimization with the original startup path. Try this if a game has trouble starting.");
+				const bool limited = uwp_spu::use_llvm_limit.load();
+				items.push_back({limited ? "Enable adaptive workers" : "Use LLVM thread limit",
+					limited ? "Currently limited. Allow up to eight workers when useful. Gameplay uses the normal limit for LBP1 and LBP2 on eight-thread consoles." :
+						"Adaptive workers are on. Gameplay keeps the normal limit for LBP1 and LBP2 on eight-thread consoles.",
+					[limited]() { set_local_option(uwp_spu::use_llvm_limit, "spu_use_llvm_limit", !limited); }});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void open_home_cache()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "PS3 Home cache";
+			menu->header = []()
+			{
+				std::string detail = "Applies the next time you open PS3 Home (XMB). Keep the same cache drive connected.";
+				if (uwp_xmb::measured.load())
+					fmt::append(detail, "\n\nLast Home startup in this session took %u s for PPU setup. %u modules reused, %u needed compilation. Peak PPU workers %u.",
+						uwp_xmb::seconds.load(), uwp_xmb::hits.load(), uwp_xmb::misses.load(), uwp_xmb::peak_workers.load());
+				return detail;
+			};
+			menu->build = []()
+			{
+				std::vector<menu_item> items;
+				const bool standard = uwp_xmb::standard.load();
+				items.push_back({standard ? "Use quick startup" : "Use standard compilation",
+					standard ? "Standard is on. Quick shortens first-time compilation for Home." :
+						"Quick is on. Switch to standard if Home feels slower after loading. Games keep their normal settings.",
+					[standard]() { set_local_option(uwp_xmb::standard, "xmb_standard", !standard); }});
+				if (!uwp_xmb::disabled.load() && !g_cfg.core.llvm_precompilation)
+				{
+					const bool warm = uwp_xmb::background.load();
+					items.push_back({warm ? "Turn off background preparation" : "Prepare extra plugins in the background",
+						warm ? "Up to two workers prepare extra firmware code while Home is open." :
+							"Off by default. Can reduce pauses when first opening plugins. Uses extra CPU and storage.",
+						[warm]() { set_local_option(uwp_xmb::background, "background_compile", !warm); }});
+				}
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		// Use a native selector for local preferences. An action button only
+		// takes a snapshot of its caption when the Settings tab is built.
+		setting_item local_choice(std::string label, std::atomic<bool>& flag, const char* marker,
+			const char* absent, const char* present, std::string note)
+		{
+			setting_item item{std::move(label), nullptr, {absent, present}, std::move(note)};
+			item.local_flag = &flag;
+			item.marker = marker;
+			return item;
+		}
+
+		void select_local_choice(const setting_item& item, u32 index)
+		{
+			// Building or removing a ComboBox can also send SelectionChanged.
+			// A repeat selection must never invert the saved preference.
+			if (g_in_game || !item.local_flag || index >= item.values.size() || item.local_flag->load() == (index != 0))
+				return;
+			if (set_local_option(*item.local_flag, item.marker, index != 0))
+				ui_log.notice("UI: setting '%s' = %s", item.label, item.values[index]);
+			else if (g_ui->dialog)
+				g_ui->dialog->refresh_settings = true; // restore the saved choice after a failed write
+		}
+
+		void open_updates();
+
 		std::vector<setting_item> make_settings()
 		{
 			return {
+				{"Profiles", nullptr, {}, "Keep 16 profiles and assign up to six players. Each game sets its own limit.", [] { show_profiles(); }, [] { return std::string("16 profiles / 6 slots"); }},
+				{"Nexia updates", nullptr, {}, "Check Xbox releases or scan a QR code for the update.", open_updates,
+					[] { return "v" + uwp_update::app_version(); }},
+				local_choice("Game frame pacing", uwp_pacing::standard, "lbp_standard_pacing", "Low latency", "Standard",
+					"Low latency overlaps rendering and frame copies. The tested US discs of LittleBigPlanet and LittleBigPlanet 2 Special Edition always use Low latency. Relaunch to apply to other games."),
+				{"Audio recovery", nullptr, {}, "Adjust how the mixer handles short interruptions in speech and music.", open_recovery,
+					[] { return std::string(uwp_recovery::label(uwp_recovery::selected.load())); }},
+				{"Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "100 ms absorbs short delays in speech and music. Try 150 ms for persistent cuts or 34 ms for lower latency."},
+				local_choice("Xbox output", uwp_output::prefer_1080p, "output_1080p", "720p", "1080p",
+					"Restart Nexia to apply. 720p reduces frame transfers. Internal resolution is unchanged."),
+				local_choice("MK9 picture", uwp_output::original_720p, "original_720p", "Clarity", "Original",
+					"Clarity sharpens soft edges on direct 720p frames in Mortal Kombat (2011) while leaving tiny variations alone. Original keeps the unfiltered image."),
 				{"Resolution scale", &g_cfg.video.resolution_scale_percent, {"50", "75", "100", "150", "200", "300"}, "Internal rendering resolution in percent of 720p."},
 				{"Frame limit", &g_cfg.video.frame_limit, {}, "Auto follows the game's refresh rate."},
 				{"VSync", &g_cfg.video.vsync, {}, {}},
@@ -1862,28 +3179,47 @@ namespace uwp_frontend
 				{"Stats overlay", &g_cfg.video.perf_overlay.enabled, {"false", "true"}, "FPS, CPU and GPU load in the top right corner while a game runs."},
 				{"Stats detail", &g_cfg.video.perf_overlay.level, {"Minimal", "Low", "Medium", "High"}, "Minimal = FPS. Low adds CPU. Medium adds PPU/SPU/RSX. High adds GPU load."},
 #ifdef LLVM_AVAILABLE
-				{"LLVM compile threads", &g_cfg.core.llvm_threads, {"0", "1", "2", "3", "4", "6"}, "0 = automatic. Fewer threads use less memory while compiling."},
+				{"Game SPU cache", nullptr, {}, "Check the last SPU startup time and worker count, or change compilation mode.", open_spu_cache, []()
+				{
+					return std::string(uwp_spu::name(uwp_spu::selected.load()));
+				}},
+				{"PS3 Home cache", nullptr, {}, "Check startup time and saved PPU modules, or prepare extra Home plugins.", open_home_cache, []()
+				{
+					return std::string(uwp_xmb::standard.load() ? "Standard" : "Quick");
+				}},
+				{"LLVM compile threads", &g_cfg.core.llvm_threads, {"0", "1", "2", "3", "4", "6"},
+					"0 uses six by default and up to eight for saved game SPU code. Choosing a fixed limit disables adaptive startup.", {}, {}, []()
+					{
+						save_setting(&g_cfg.core.llvm_threads);
+						set_local_option(uwp_spu::use_llvm_limit, "spu_use_llvm_limit", g_cfg.core.llvm_threads != 0);
+					}},
 #endif
 				{"Preferred SPU threads", &g_cfg.core.preferred_spu_threads, {"0", "1", "2", "3", "4", "5", "6"}, "0 = automatic."},
 				{"Network", &g_cfg.net.net_active, {"Connected", "Disconnected"}, "Internet access for the XMB and games (browser, updates, online modes)."},
 				{"PSN", &g_cfg.net.psn_status, {}, "RPCN: online play through RPCS3's server (needs an account). Simulated: signed in, offline."},
 				{"RPCN account", nullptr, {}, "Create an account or log in for online play (A to open).", open_rpcn_menu, []()
 				{
+					if (g_ui->rpcn_account.locked) return std::string("Locked");
+					if (g_ui->rpcn_account.legacy) return std::string("Encryption needed");
 					return g_ui->rpcn_account.npid.empty() ? std::string("Not set up") : g_ui->rpcn_account.npid;
 				}},
-				{"System language", &g_cfg.sys.language, {}, {}},
-				{"Send logs to the developer", &uwp_telemetry::setting(), {"false", "true"},
-					fmt::format("Logs of game starts, exits and crashes and frame rate reports, without personal data, to help fix the emulator. Anonymous ID %s.", uwp_telemetry::install_id()),
-					{}, {}, []()
+				{"Crash reports", nullptr, {}, "Pair once to send performance, audio and crash counters to your private inbox. Disconnect here to stop.", open_diagnostics, []()
 				{
-					uwp_telemetry::set_consent(uwp_telemetry::setting().get());
-					g_data_serial++;
+					return std::string(uwp_diagnostics::paired() ? "Paired" : "Local only");
 				}},
+				{"Controllers", nullptr, {}, "Adjust stick response, identify controllers and choose Player 1 for local multiplayer.", open_controllers, []() { return std::string("Check pads"); }},
+				{"Only P1 can open pause", &g_cfg.io.lock_overlay_input_to_player_one, {"false", "true"}, "Restrict the pause shortcut to the first player during games."},
+				{"System language", &g_cfg.sys.language, {}, {}},
 			};
 		}
 
 		void change_setting(setting_item& item, int dir)
 		{
+			if (item.local_flag)
+			{
+				if (dir) select_local_choice(item, item.local_flag->load() ? 0u : 1u);
+				return;
+			}
 			if (!item.node)
 			{
 				if (dir > 0 && item.on_open)
@@ -1907,9 +3243,60 @@ namespace uwp_frontend
 			}
 		}
 
-		// Boots a Games-tab entry the way the menu does and remembers it as the last played game.
-		void start_game_entry(const game_entry& game)
+		void start_game_entry(const game_entry& game, bool checked = false);
+		bool offer_pending_update(const game_entry& game);
+		void offer_pause_for_play(const game_entry& game);
+
+		// Offer the same verified firmware sources as Install. A new deployment
+		// can lose LocalState/dev_flash while the game and its caches survive on USB.
+		void offer_firmware_repair(u64 requested, std::optional<game_entry> retry = {})
 		{
+			if (g_in_game || g_installing) return;
+			const auto backup = uwp_firmware::saved_copy();
+			const bool saved = !backup.empty();
+			const auto installed = firmware_installed() ? utils::get_firmware_version() : std::string{};
+			std::string message = retry ? "LittleBigPlanet needs PS3 certificates. None could be read." :
+				"The game closed after it couldn't load the requested PS3 certificates.";
+			message += saved ? "\n\nVerify your saved firmware and install PS3 " :
+				"\n\nDownload 197 MB from PlayStation, verify and install PS3 ";
+			message += uwp_firmware::official_version;
+			message += retry ? ", then start the game?" : "?";
+			if (!installed.empty()) message += "\nThis replaces firmware " + installed + ".";
+			message += "\nProfiles, saves and compiled caches stay in place.";
+			show_modal("PS3 certificates unavailable", message, retry ? "Repair and play" : "Repair firmware",
+				[backup, saved, requested, retry]
+				{
+					start_firmware_install(saved ? backup : uwp_firmware::official_url, saved, false, [requested, retry]
+					{
+						if (!firmware_installed() || !firmware_has_roots(requested))
+						{
+							set_status("PS3 firmware needs attention", col_err);
+							show_modal("Check PS3 firmware", "The required files are still unavailable. Check the drive and free space. You can also install PS3UPDAT.PUP from USB in Install.");
+							return;
+						}
+						if (retry)
+							start_game_entry(*retry);
+						else
+							show_modal("Firmware repaired", "PS3 certificates are available. Launch the game again from Games.");
+					});
+				});
+		}
+
+		// Boots a Games-tab entry the way the menu does and remembers it as the last played game.
+		void start_game_entry(const game_entry& game, bool checked)
+		{
+			if (g_installing)
+			{
+				if (g_addon_job && g_addon_job->background) offer_pause_for_play(game);
+				return;
+			}
+			if (!g_in_game && g_host.no_storage.empty() && uwp_lbp::supported(game.title_id, game.title) &&
+				!firmware_has_roots(0))
+			{
+				offer_firmware_repair(0, game);
+				return;
+			}
+			if (!checked && !g_in_game && offer_pending_update(game)) return;
 			// A second press while the first boot is still queued would boot again over the running game.
 			if (g_in_game.exchange(true))
 			{
@@ -1939,21 +3326,690 @@ namespace uwp_frontend
 			});
 		}
 
+		// The confirmation is bound to a scanned copy, never to a list index or a shared title ID.
+		void begin_uninstall(const game_entry& game)
+		{
+			if (!game.removal || g_in_game || g_rpcn_busy || !Emu.IsStopped(true))
+			{
+				show_modal("Uninstall unavailable", "Stop the game and finish any active operation first.");
+				return;
+			}
+			const auto target = *game.removal;
+			{
+				std::lock_guard lock(g_data_mutex);
+				if (g_scanning || g_installing || std::none_of(g_games.begin(), g_games.end(),
+					[&](const game_entry& item) { return item.removal == game.removal && item.title_id == game.title_id; }) ||
+					g_installing.exchange(true))
+				{
+					show_modal("Uninstall unavailable", "The list changed or the drive is busy. Select the game again after the scan finishes.");
+					return;
+				}
+				g_uninstalling = true;
+				g_data_serial++;
+			}
+
+			std::thread([target]()
+			{
+				using outcome = uwp_game_uninstall::result;
+				uwp_game_uninstall::windows_disk disk;
+				const auto result = uwp_game_uninstall::remove(target, disk);
+				post_ui([target, result]()
+				{
+					bool clear_last = false;
+					{
+						std::lock_guard lock(g_data_mutex);
+						if (result == outcome::removed)
+						{
+							std::erase_if(g_games, [&](const game_entry& item) { return item.path == target.path; });
+							if (g_select_path == target.path)
+							{
+								g_select_path.clear();
+								clear_last = true;
+							}
+						}
+						g_uninstalling = false;
+						g_installing = false;
+						g_data_serial++;
+					}
+					if (clear_last) fs::remove_file(last_game_file());
+					if (result == outcome::removed)
+						set_status("Game uninstalled. Saves and profiles kept.", col_ok);
+					else if (result == outcome::incomplete)
+						show_modal("Uninstall incomplete", "Some files were removed. Check the drive and the remaining files in\n" + target.path);
+					else
+						show_modal("Game kept", "Nexia could not verify or remove this copy. Check for a disconnected or read-only drive, links or mixed files, then refresh Games with Y.");
+					rescan();
+				});
+			}).detach();
+		}
+
+		std::unique_ptr<modal> make_uninstall_prompt(const game_entry& game)
+		{
+			auto dialog = std::make_unique<modal>();
+			dialog->title = "Uninstall unavailable";
+			if (g_scanning || g_in_game || g_installing || g_rpcn_busy || !Emu.IsStopped(true))
+				dialog->text = "Stop the game and wait for any scan or installation to finish.";
+			else if (!game.removal)
+				dialog->text = "Choose a game image or folder on a connected drive. System software, programs and unverified locations are protected.";
+			else
+			{
+				const auto& target = *game.removal;
+				const auto location = target.root == g_host.local_dir ?
+					"Xbox local  /  " + game.path.substr(target.root.size()) : uwp_game_location::drive_label(target.root.front()) + "  " + game.path;
+				dialog->title = "Uninstall this copy?";
+				dialog->text = game.title + "  ·  " + game.title_id + "\n" + location + "\n\n";
+				dialog->text += target.kind == uwp_game_uninstall::format::image ?
+					"This permanently deletes the ISO from this drive. Separate updates, DLC and keys stay in place." :
+					"This permanently deletes the entire game folder, including any updates or DLC inside it.";
+				dialog->text += "\nProfiles, saved games, trophies and other copies stay in place.";
+				dialog->accept_label = "Uninstall";
+				dialog->cancel_first = true;
+				dialog->on_accept = [game]() { begin_uninstall(game); };
+			}
+			return dialog;
+		}
+
+		// ---- Install directly from a personal library or file link ----
+		namespace games_net = uwp_game_download;
+
+		// Keep folder navigation in memory for this session. Never save or log direct links.
+		std::string g_library_address;
+		std::chrono::steady_clock::time_point g_transfer_started;
+		std::shared_ptr<const std::vector<games_net::entry>> g_library_items;
+
+		void enter_game_source(bool folder, std::string initial);
+		void start_transfer(std::string url, bool folder, std::string key_url = {}, std::string pending = {},
+			uwp_game_location::location destination = {});
+
+		// The listener exists only while this screen is open. Its worker returns a
+		// proposed source. Only an explicit controller confirmation starts a transfer.
+		struct link_prompt
+		{
+			std::string address;
+			std::shared_ptr<icon_data> code;
+			std::string guide_title;
+			std::string guide_detail;
+		};
+		std::shared_ptr<link_prompt> g_link_prompt;
+		std::atomic<bool> g_stop_link{false};
+
+		// A static guide uses the existing QR display without starting the
+		// local transfer server or putting account or game data in the URL.
+		void show_guide_qr(std::string title, const std::string& address, std::string detail)
+		{
+			if (g_in_game || g_installing.exchange(true)) return;
+			auto qr = uwp_link_inbox::guide_code(address);
+			g_link_prompt = std::make_shared<link_prompt>();
+			g_link_prompt->guide_title = std::move(title);
+			g_link_prompt->guide_detail = std::move(detail);
+			if (qr.side)
+			{
+				auto icon = std::make_shared<icon_data>();
+				icon->w = icon->h = qr.side;
+				icon->px.assign(qr.pixels.begin(), qr.pixels.end());
+				g_link_prompt->code = std::move(icon);
+			}
+			g_ui->dirty = true;
+		}
+
+		void show_online_guide(uwp_lbp::guide page)
+		{
+			std::string detail = std::string(page.detail) + "\n" + page.address;
+			if (std::string_view(page.address) == uwp_lbp::guides[uwp_lbp::beacon_register].address && !g_ui->rpcn_account.npid.empty())
+				detail += "\nYour RPCN name is " + g_ui->rpcn_account.npid + ". Choose a separate password.";
+			if (std::string_view(page.address) == uwp_lbp::guides[uwp_lbp::beacon_approval].address)
+				detail += "\nSign in, then rescan if needed. Only approve your own recent RPCS3 request.";
+			show_guide_qr(page.label, page.address, std::move(detail));
+		}
+
+		void check_updates(bool manual = false)
+		{
+			using uwp_update::request;
+			const auto result = uwp_update::start([] { g_data_serial++; }, manual);
+			if (result == request::started) g_data_serial++;
+			if (manual && result == request::too_soon)
+			{
+				const auto state = uwp_update::get_report().state;
+				show_modal("Nexia updates", state == uwp_update::status::limited ? "GitHub is limiting requests. Try again in five minutes." :
+					state == uwp_update::status::unavailable ? "Wait five seconds before retrying." :
+					"Checked within the last minute. You can check again in a minute.");
+			}
+		}
+
+		void open_updates()
+		{
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "Nexia updates";
+			menu->header = []()
+			{
+				const auto r = uwp_update::get_report();
+				std::string heading = "Installed v" + uwp_update::app_version() + "    " + r.badge() + "\n";
+				if (r.state == uwp_update::status::unavailable) return heading + "Could not verify the latest Xbox package. Check your connection and try again.";
+				if (r.state == uwp_update::status::limited) return heading + "GitHub declined the request. Try again in five minutes.";
+				if (r.state == uwp_update::status::ahead) return heading + "This version is newer than the public release (v" + r.latest + ").";
+				return heading + "Nexia checks GitHub at launch. Install updates through Xbox Device Portal.";
+			};
+			menu->build = []()
+			{
+				std::vector<menu_item> items;
+				items.push_back({"Check for updates", "Search published Xbox packages, including betas.", [] { check_updates(true); }});
+				items.push_back({"Show release QR code", "Open the GitHub release on another device.", []
+				{
+					const auto r = uwp_update::get_report();
+					show_guide_qr(r.state == uwp_update::status::outdated ? "Update to v" + r.latest : "Nexia Xbox releases",
+						r.release_page(), "Scan to open the Xbox release page.\ngithub.com/tjkeelan13-ctrl/nexia-rpcs3/releases\n"
+						"Choose NexiaRPCS3-Xbox-Beta.appx. Close Nexia and use Home > Add in Xbox Device Portal. Keep the existing app installed.");
+				}});
+				items.push_back({"How to update", "Keep your app data by updating in place.", []
+				{
+					show_modal("Update in place", "1. Back up important saves. Scan the release QR and download NexiaRPCS3-Xbox-Beta.appx on your phone or PC."
+						"\n2. Close Nexia. In Xbox Device Portal choose Home > Add and install the newer package over this one."
+						"\n3. Reopen Nexia to check the version. Removing Nexia erases local app data.");
+				}});
+				return items;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void start_link_prompt()
+		{
+			if (g_in_game || g_installing.exchange(true)) return;
+			g_job.reset();
+			g_stop_link = false;
+			g_link_prompt = std::make_shared<link_prompt>();
+			set_status("Waiting for a game link", col_dim);
+			std::thread([session = g_link_prompt]()
+			{
+				const auto source = uwp_link_inbox::receive(g_stop_link, [session](std::string address, uwp_link_inbox::qr_image image)
+				{
+					auto icon = std::make_shared<icon_data>();
+					icon->w = icon->h = image.side;
+					icon->px.assign(image.pixels.begin(), image.pixels.end());
+					post_ui([session, address, icon]()
+					{
+						if (g_link_prompt != session || g_stop_link.load()) return;
+						session->address = address;
+						if (icon->w) session->code = icon;
+						g_ui->dirty = true;
+					});
+				});
+				post_ui([session, source]()
+				{
+					if (g_link_prompt != session) return;
+					g_link_prompt.reset();
+					g_installing = false;
+					if (g_stop_link.load())
+					{
+						set_status("Link receiver closed", col_dim);
+						return;
+					}
+					if (!source.error.empty() || source.url.empty())
+					{
+						set_status("Link receiver closed", col_warn);
+						show_modal("Send from phone or PC", source.error, "Try again", []() { start_link_prompt(); });
+						return;
+					}
+					set_status("Link received", col_ok);
+					show_modal(source.folder ? "Browse this folder?" : "Choose a storage location?",
+						"Source  " + source.host + "\n\nContinue only if you sent this link and trust the source.",
+						source.folder ? "Browse" : "Choose storage", [source]() { start_transfer(source.url, source.folder); });
+				});
+			}).detach();
+		}
+
+
+		void open_library()
+		{
+			if (!g_library_items)
+			{
+				enter_game_source(true, g_library_address);
+				return;
+			}
+			auto menu = std::make_unique<list_menu>();
+			menu->title = "My game library";
+			menu->header = []() { return "Choose a file, then pick USB or Xbox storage. Only install copies you trust."; };
+			menu->build = []()
+			{
+				std::vector<menu_item> rows;
+				rows.push_back({"Change or refresh folder", "Enter a web folder address", []()
+				{
+					enter_game_source(true, g_library_address);
+				}});
+				for (const auto& game : *g_library_items)
+				{
+					if (game.url.empty()) continue; // License-only entries belong in DLC & Updates.
+					rows.push_back({game.name, "Choose storage", [game]()
+					{
+						show_modal("Download game?", game.name + (game.key_url.empty()
+							? "\n\nSelect USB or Xbox local storage next."
+							: "\n\nThis shared folder includes a disc key. If your ISO needs it, Nexia will retrieve and verify it before saving it."), "Choose storage",
+							[game]() { start_transfer(game.url, false, game.key_url); });
+					}});
+				}
+				return rows;
+			};
+			g_ui->menu = std::move(menu);
+			g_ui->dirty = true;
+		}
+
+		void enter_game_source(bool folder, std::string initial)
+		{
+			ask_text(text_entry::kind::game_url, folder ? "Browse a shared folder" : "Install from a link",
+				folder ? "Enter the address shown in Nexia Game Share on your PC, or an HTTP folder on your private network."
+					: "Enter a direct HTTPS link to your own ISO, single-disc ZIP or PKG. For long links use Send from phone or PC.",
+				std::move(initial), [folder](std::string url)
+				{
+					start_transfer(std::move(url), folder);
+				});
+		}
+
+		void transfer_error(std::string error, std::string url, bool folder)
+		{
+			set_status("Transfer stopped", col_warn);
+			show_modal("Transfer stopped", std::move(error), "Edit address", [url = std::move(url), folder]()
+			{
+				enter_game_source(folder, url);
+			});
+		}
+
+		// The drive's PS3ISO folder is already scanned. Never trust a server-supplied
+		// filename, overwrite an existing game, or publish a half-written file.
+		struct game_result
+		{
+			std::string title, id, path, error, version;
+			std::shared_ptr<staged_game> package;
+			bool waiting = false, key_installed = false;
+		};
+
+		// A decrypted ISO never needs a sidecar. Only check local key folders or
+		// the same-name file explicitly offered with this user's shared game.
+		std::string match_game_key(iso_archive& archive, const std::string& dir, const std::string& key_url, staged_game& temporary)
+		{
+			std::vector<std::string> candidates;
+			const auto collect = [&](const std::string& folder)
+			{
+				for (const auto& file : fs::dir(folder))
+				{
+					if (file.is_directory || (file.size != 16 && (file.size < 32 || file.size > 34))) continue;
+					const auto ext = upper_ext(file.name);
+					if (ext == ".KEY" || ext == ".DKEY") candidates.push_back(folder + file.name);
+					if (candidates.size() >= 4096) return;
+				}
+			};
+			if (dir.size() > 2 && dir[1] == ':') collect(dir.substr(0, 2) + "/PS3KEYS/");
+			const auto hdd = rpcs3::utils::get_hdd0_dir();
+			if (hdd.size() > 2 && hdd[1] == ':' && !dir.starts_with(hdd.substr(0, 2))) collect(hdd.substr(0, 2) + "/PS3KEYS/");
+			collect(dir);
+			collect(rpcs3::utils::get_redump_key_dir());
+			if (const auto key = archive.match_disc_key(candidates); !key.empty()) return key;
+			if (key_url.empty()) return {};
+			const auto bytes = games_net::read_sidecar(key_url);
+			if (bytes.empty()) return {};
+			const auto path = fs::generate_neighboring_path(dir + "sidecar", 0);
+			fs::file out(path, fs::write_new);
+			if (!out) return {};
+			temporary.path = path;
+			if (!uwp_storage::write_all(out, bytes.data(), bytes.size())) return {};
+			out.close();
+			return archive.match_disc_key(std::span<const std::string>(&temporary.path, 1));
+		}
+
+		void finish_disc(game_result& result, const std::string& path, const std::string& dir, const std::string& key_url, bool retry)
+		{
+			staged_game temporary;
+			std::string match;
+			bool missing = false;
+			{
+				iso_archive archive(path);
+				if (!archive.is_valid() || !archive.is_file("PS3_GAME/USRDIR/EBOOT.BIN"))
+				{
+					result.error = "RPCS3 could not read a complete PS3 game in this image. Check your disc backup.";
+					return;
+				}
+				if (archive.get_key_status() == iso_key_status::MISSING)
+					match = match_game_key(archive, dir, key_url, temporary);
+				missing = archive.get_key_status() != iso_key_status::OK;
+				if (!missing)
+				{
+					fs::file disc{archive.open("PS3_DISC.SFB")};
+					char marker[4]{};
+					if (!disc || disc.read(marker, 4) != 4 || std::string_view(marker, 4) != ".SFB")
+					{
+						result.error = "Disc metadata is missing or damaged. Your backup needs PS3_DISC.SFB next to PS3_GAME.";
+						return;
+					}
+					const auto sfo = archive.open_psf("PS3_GAME/PARAM.SFO");
+					result.id = std::string(psf::get_string(sfo, "TITLE_ID"));
+					result.version = std::string(psf::get_string(sfo, "APP_VER"));
+					result.title = std::string(psf::get_string(sfo, "TITLE"));
+				}
+			}
+
+			if (missing)
+			{
+				// A later retry never starts a second download. Keep incomplete installs
+				// out of Games and never include the URL or a remote filename on disk.
+				const auto pending = retry ? path : dir + "Nexia-" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + ".awaitkey";
+				if (!retry && !fs::rename(path, pending, false))
+				{
+					result.error = "A key is required and the game drive could not keep the pending disc.";
+					return;
+				}
+				result.waiting = true;
+				result.path = pending;
+				return;
+			}
+			if (result.id.size() != 9 || result.id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos)
+			{
+				result.error = "The disc has no valid PS3 title ID. Check your copy or use the USB scanner.";
+				return;
+			}
+			result.path = dir + result.id + ".iso";
+			if (fs::is_file(result.path))
+			{
+				result.error = "This disc is already on the game drive. Open it from Games. No files were replaced.";
+				return;
+			}
+			staged_game new_key;
+			if (!match.empty())
+			{
+				// RPCS3 reads the key beside the renamed disc on every subsequent boot.
+				const auto base = dir + result.id;
+				const auto dest = fs::is_file(base + ".dkey") ? base + ".dkey" : fs::is_file(base + ".key") ? base + ".key" : std::string{};
+				if (!dest.empty())
+				{
+					// Preserve a pre-existing sidecar even if the user keeps duplicates.
+					if (fs::file old{dest}, selected{match}; !old || !selected || old.size() > 34 || selected.size() > 34 || old.to_string() != selected.to_string())
+					{
+						result.error = "A different key already exists for this title ID. Check the files on your game drive. Nothing was replaced.";
+						return;
+					}
+				}
+				else
+				{
+					const std::string output = base + ".dkey";
+					if (!fs::copy_file(match, output, false))
+					{
+						result.error = "Could not save the verified key on the game drive.";
+						return;
+					}
+					new_key.path = output;
+				}
+				result.key_installed = true;
+			}
+			if (!fs::rename(path, result.path, false))
+			{
+				result.error = "Could not save the disc image. Check the game drive.";
+				return;
+			}
+			new_key.path.clear();
+		}
+
+		game_result receive_game(const std::string& url, games_net::progress& prog, const std::string& key_url, const std::string& pending,
+			const uwp_game_location::location& destination)
+		{
+			game_result result;
+			if (!pending.empty())
+			{
+				prog.state = games_net::phase::checking;
+				finish_disc(result, pending, pending.substr(0, pending.rfind('/') + 1), {}, true);
+				std::replace(result.title.begin(), result.title.end(), '\n', ' ');
+				if (result.title.empty()) result.title = result.id;
+				return result;
+			}
+			const auto hdd = rpcs3::utils::get_hdd0_dir();
+			const auto& dir = destination.folder;
+			fs::device_stat space{};
+			if (dir.empty() || destination != uwp_game_location::resolve(destination.kind, g_host.local_dir, hdd, g_host.no_storage.empty()) ||
+				!fs::is_dir(destination.root) || fs::is_symlink(dir) || (!fs::is_dir(dir) && !fs::create_path(dir)) ||
+				!fs::statfs(dir, space) || !uwp_game_location::usable(space.avail_free))
+			{
+				result.error = "The selected location is unavailable or full. Reconnect the drive or choose another location.";
+				return result;
+			}
+			std::optional<std::uint64_t> separate_install_free;
+			if (!g_host.no_storage.empty() || hdd.empty()) separate_install_free = 0;
+			else if (dir.front() != hdd.front())
+			{
+				fs::device_stat install_space{};
+				separate_install_free = fs::statfs(hdd, install_space) ? install_space.avail_free : 0;
+			}
+
+			auto stage = std::make_shared<staged_game>();
+			const auto path = fs::generate_neighboring_path(dir + "nexia", 0);
+			fs::file output(path, fs::write_new);
+			if (!output)
+			{
+				result.error = "Cannot create a download on this drive. Check write access and free space.";
+				return result;
+			}
+			stage->path = path;
+			games_net::format type{};
+			result.error = games_net::download(url, prog, space.avail_free, [&](const char* data, std::size_t size)
+			{
+				return uwp_storage::write_all(output, data, size);
+			}, type, separate_install_free);
+			output.close();
+			if (!result.error.empty())
+				return result;
+
+			if (type == games_net::format::pkg)
+			{
+				package_reader reader(path);
+				if (!reader.is_valid())
+				{
+					result.error = "RPCS3 could not read this PS3 package.";
+					return result;
+				}
+				result.title = std::string(psf::get_string(reader.get_psf(), "TITLE", "PS3 package"));
+				result.id = std::string(psf::get_string(reader.get_psf(), "TITLE_ID"));
+				result.package = std::move(stage);
+			}
+			else
+			{
+				finish_disc(result, path, dir, key_url, false);
+				if (!result.error.empty()) return result;
+				stage->path.clear();
+			}
+			std::replace(result.title.begin(), result.title.end(), '\n', ' ');
+			if (result.title.empty()) result.title = result.id;
+			return result;
+		}
+
+		void choose_storage(std::string url, std::string key_url)
+		{
+			using namespace uwp_game_location;
+			if (g_in_game || g_installing || g_rpcn_busy) return;
+			const auto hdd = rpcs3::utils::get_hdd0_dir();
+			const auto usb = resolve(target::usb, g_host.local_dir, hdd, g_host.no_storage.empty());
+			const auto local = resolve(target::local, g_host.local_dir, hdd, true);
+			// Drive queries can go through the USB broker. Take one snapshot on
+			// the menu worker, then recheck the chosen location before writing.
+			run_rpcn_job("Checking storage...", [usb, local, url = std::move(url), key_url = std::move(key_url)]() -> std::function<void()>
+			{
+				struct choice
+				{
+					location dest;
+					std::string label;
+					bool available = false;
+				};
+				std::vector<choice> choices;
+				for (const bool external : {true, false})
+				{
+					const auto& dest = external ? usb : local;
+					std::string label = external ? (dest.root.empty() ? "USB E:" : drive_label(dest.root.front())) : "Xbox local";
+					fs::device_stat space{};
+					const bool known = !dest.root.empty() && !fs::is_symlink(dest.folder) &&
+						fs::statfs(fs::is_dir(dest.folder) ? dest.folder : dest.root, space);
+					if (known)
+						label += fmt::format("   %.2f GiB free   /   %.2f GiB usable", space.avail_free / 1073741824.0, usable(space.avail_free) / 1073741824.0);
+					else
+						label += "   Unavailable";
+					choices.push_back({dest, std::move(label), known && usable(space.avail_free) > 0});
+				}
+				return [choices = std::move(choices), url, key_url]()
+				{
+					if (g_in_game || g_installing) return;
+					auto menu = std::make_unique<list_menu>();
+					menu->title = "Choose storage";
+					menu->header = []()
+					{
+						return "ISOs and ZIP discs stay where you choose. Downloads leave 128 MiB free.\n"
+							"PKGs install on the PS3 drive. This selects their temporary location.\n"
+							"Keep your existing drive for saves, updates and game data.";
+					};
+					menu->build = [choices, url, key_url]()
+					{
+						std::vector<menu_item> rows;
+						for (const auto& entry : choices)
+						{
+							const char* note = !entry.available ? "Connect a drive or free space, then refresh." :
+								entry.dest.kind == target::local ? "LocalState/games/  ·  Removed if you uninstall Nexia." : entry.dest.folder.c_str();
+							rows.push_back({entry.label, note, [entry, url, key_url]()
+							{
+								if (!entry.available)
+								{
+									show_modal("Storage unavailable", "Reconnect the drive or free space, then choose Refresh storage.");
+									return;
+								}
+								start_transfer(url, false, key_url, {}, entry.dest);
+							}});
+						}
+						rows.push_back({"Refresh storage", "Check both locations again.", [url, key_url]() { choose_storage(url, key_url); }});
+						return rows;
+					};
+					g_ui->menu = std::move(menu);
+					g_ui->dirty = true;
+				};
+			});
+		}
+
+		void start_transfer(std::string url, bool folder, std::string key_url, std::string pending, uwp_game_location::location destination)
+		{
+			if (!folder && pending.empty() && destination.kind == uwp_game_location::target::choose)
+			{
+				choose_storage(std::move(url), std::move(key_url));
+				return;
+			}
+			if (g_in_game || g_installing.exchange(true))
+				return;
+			g_ui->menu.reset();
+			g_job.reset();
+			g_transfer_started = std::chrono::steady_clock::now();
+			g_transfer = std::make_shared<games_net::progress>();
+			g_job_title = folder ? "Reading game library" : !pending.empty() ? "Checking disc keys" :
+				destination.kind == uwp_game_location::target::local ? "Downloading to Xbox local storage" : "Downloading to USB";
+			set_status(g_job_title, col_warn);
+			std::thread([url = std::move(url), folder, key_url = std::move(key_url), pending = std::move(pending), destination, prog = g_transfer]()
+			{
+				game_result result;
+				auto items = std::make_shared<std::vector<games_net::entry>>();
+				if (folder)
+					result.error = games_net::browse(url, *prog, *items);
+				else
+					result = receive_game(url, *prog, key_url, pending, destination);
+
+				post_ui([url, folder, items, result = std::move(result)]()
+				{
+					g_transfer.reset();
+					g_installing = false;
+					if (!result.error.empty())
+					{
+						if (result.error == "Download cancelled.")
+							set_status(result.error, col_dim);
+						else if (url.empty())
+							show_modal("Disc not installed", result.error);
+						else
+							transfer_error(result.error, url, folder);
+						return;
+					}
+					if (folder)
+					{
+						g_library_address = url;
+						g_library_items = items;
+						set_status("Game library ready", col_ok);
+						open_library();
+						return;
+					}
+					if (result.waiting)
+					{
+						rescan();
+						set_status("Disc saved, waiting for a key", col_warn);
+						show_modal("Encrypted disc saved", "No matching key was found. Place your own .dkey or .key in PS3KEYS on the game drive. Choose Retry disc under Install to finish without downloading again.");
+						return;
+					}
+					if (result.package)
+					{
+						set_status("Package ready", col_ok);
+						show_modal("Install this package?", result.title + "  " + result.id +
+							"\n\nInstall on the current PS3 drive? The downloaded PKG is temporary and will be removed. Updates may change installed files.", "Install",
+							[pkg = result.package, title = result.title]() { start_package_install(pkg->path, title, pkg); });
+						return;
+					}
+					{
+						std::lock_guard lock(g_data_mutex);
+						g_select_path = result.path;
+						g_select_pending = true;
+					}
+					rescan();
+					set_status("Added " + result.title, col_ok);
+					if (!g_host.no_storage.empty())
+					{
+						show_modal("Game added to Xbox", result.title + " is saved locally. Reconnect your PS3 game drive before playing.");
+						return;
+					}
+					show_modal("Game added", result.title + "  " + result.id + (result.key_installed ? "\n\nDisc key verified and saved. Start playing now?" : "\n\nReady in Games. Start playing now?"), "Play now", [result]()
+					{
+						start_game_entry({result.title, result.id + "  ·  ISO", result.path, nullptr, result.id, result.version, "Disc image (ISO)", "game drive"});
+					});
+				});
+			}).detach();
+		}
+
 		// The confirmation for an Install-tab entry. Licenses install at once and answer with a result.
 		std::unique_ptr<modal> make_install_prompt(const install_entry& item)
 		{
-			const std::string size = fmt::format("%.1f MB", item.size / 1048576.0);
-			if (item.type == install_entry::kind::firmware)
+			if (item.type == install_entry::kind::link_inbox || item.type == install_entry::kind::pending_disc ||
+				item.type == install_entry::kind::game_download || item.type == install_entry::kind::library)
 			{
-				const std::string installed = utils::get_firmware_version();
-				std::string text = fmt::format("Install the PS3 firmware from\n%s (%s)?", item.path, size);
-				if (!installed.empty())
+				if (item.type == install_entry::kind::pending_disc)
+					return std::make_unique<modal>(modal{"Retry saved disc?", "Check personal keys in PS3KEYS and PS3ISO on the game drive. Only a verified key will be saved.", "Retry",
+						[path = item.path]() { start_transfer({}, false, {}, path); }});
+				if (item.type == install_entry::kind::link_inbox)
+					start_link_prompt();
+				else if (item.type == install_entry::kind::library)
+					open_library();
+				else
+					enter_game_source(false, {});
+				return {};
+			}
+			const std::string size = fmt::format("%.1f MB", item.size / 1048576.0);
+			if (item.type == install_entry::kind::firmware || item.type == install_entry::kind::online_firmware ||
+				item.type == install_entry::kind::saved_firmware)
+			{
+				const auto installed = firmware_installed() ? utils::get_firmware_version() : std::string{};
+				const bool online = item.type == install_entry::kind::online_firmware;
+				const bool saved = item.type == install_entry::kind::saved_firmware;
+				const bool save_only = online && installed == uwp_firmware::official_version;
+				std::string text;
+				if (save_only)
+					text = fmt::format("Download %s from PlayStation for offline repair? Your installed firmware will stay in place.", size);
+				else if (online)
+					text = fmt::format("Download %s from PlayStation, keep an offline copy and install PS3 firmware %s?", size, uwp_firmware::official_version);
+				else if (saved)
+					text = fmt::format("Verify and install PS3 firmware %s from the saved copy? No internet connection is needed.", uwp_firmware::official_version);
+				else
+					text = fmt::format("Install the PS3 firmware from\n%s (%s)?", item.path, size);
+				if (!installed.empty() && !save_only)
 					text += fmt::format("\n\nFirmware %s is installed now and will be replaced.", installed);
-				return std::make_unique<modal>(modal{"Install firmware", text, "Install", [path = item.path]() { start_firmware_install(path); }});
+				return std::make_unique<modal>(modal{save_only ? "Save firmware" : "Install firmware", text,
+					save_only ? "Save offline" : online ? "Download and install" : "Install",
+					[path = item.path, saved, save_only]() { start_firmware_install(path, saved, save_only); }});
 			}
 			if (item.type == install_entry::kind::package)
 			{
-				return std::make_unique<modal>(modal{"Install package", fmt::format("Install %s\nfrom %s (%s)?\n\nLicense (.rap) files in the same folder are installed too.", item.title, item.path, size),
+				return std::make_unique<modal>(modal{"Install package", fmt::format("Install %s\nfrom %s (%s)?\n\nA matching .rap license in the same folder will also be imported.", item.title, item.path, size),
 					"Install", [path = item.path, title = item.title]() { start_package_install(path, title); }});
 			}
 
@@ -2041,6 +4097,7 @@ namespace uwp_frontend
 				if (down(13) || down(32)) held |= act_accept;
 				if (down(27) || down(8)) held |= act_back;
 				if (down(116)) held |= act_refresh;
+				if (down(46)) held |= act_x;
 				if (down('Q')) held |= act_prev_tab;
 				if (down('E') || down(9)) held |= act_next_tab;
 				if (down(33)) held |= act_page_up;
@@ -2090,8 +4147,8 @@ namespace uwp_frontend
 			case text_entry::kind::username: return utils::isalnum(c) || c == '-' || c == '_';
 			case text_entry::kind::token: return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z');
 			case text_entry::kind::email:
-			case text_entry::kind::host: return c != ' ';
-			case text_entry::kind::password: return true;
+			case text_entry::kind::game_url: case text_entry::kind::host: return c != ' ';
+			case text_entry::kind::search: case text_entry::kind::password: return true;
 			}
 			return true;
 		}
@@ -2115,11 +4172,11 @@ namespace uwp_frontend
 			uwp_textinput::scope sc = uwp_textinput::scope::username;
 			switch (e.type)
 			{
-			case text_entry::kind::username: sc = uwp_textinput::scope::username; break;
+			case text_entry::kind::search: case text_entry::kind::username: sc = uwp_textinput::scope::username; break;
 			case text_entry::kind::password: sc = uwp_textinput::scope::password; break;
 			case text_entry::kind::email: sc = uwp_textinput::scope::email; break;
-			case text_entry::kind::token: sc = uwp_textinput::scope::code; break;
-			case text_entry::kind::host: sc = uwp_textinput::scope::url; break;
+			case text_entry::kind::token: sc = uwp_textinput::scope::password; break;
+			case text_entry::kind::game_url: case text_entry::kind::host: sc = uwp_textinput::scope::url; break;
 			}
 			const text_entry::kind type = e.type;
 			// Passwords may use any character (desktop RPCS3 takes the UTF-8 bytes); the other fields are ASCII.
@@ -2242,7 +4299,7 @@ namespace uwp_frontend
 			const std::vector<menu_item> items = m.build();
 			if (pressed & act_back)
 			{
-				ui.menu.reset();
+				screen_back();
 				return;
 			}
 			if (pressed & act_up) move_selection(m.sel, ::size32(items), -1);
@@ -2277,7 +4334,11 @@ namespace uwp_frontend
 			}
 
 			if (g_installing || g_rpcn_busy)
+			{
+				if (pressed & act_back)
+					cancel_download();
 				return;
+			}
 
 			if (ui.osk)
 			{
@@ -2317,7 +4378,14 @@ namespace uwp_frontend
 				if (pressed & (act_right | act_accept)) change_setting(ui.settings[sel], 1);
 			}
 
-			if (!(pressed & act_accept) || !count)
+			if (ui.current == tab::games && (pressed & act_x) && sel >= 0 && sel < count)
+			{
+				const auto game = g_games[sel];
+				lock.unlock();
+				ui.dialog = make_uninstall_prompt(game);
+				return;
+			}
+			if (!(pressed & act_accept) || sel < 0 || sel >= count)
 				return;
 
 			if (ui.current == tab::games)
@@ -2511,7 +4579,7 @@ namespace uwp_frontend
 
 			// The text so far.
 			cv.fill(x + 50, cy, w - 100, 70, 0xff101116);
-			std::string shown = e.type == text_entry::kind::password && !e.reveal ? std::string(e.value.size(), '*') : e.value;
+			std::string shown = (e.type == text_entry::kind::token || (e.type == text_entry::kind::password && !e.reveal)) ? std::string(e.value.size(), '*') : e.value;
 			shown += '_';
 			// Keep the end in view.
 			while (shown.size() > 1 && cv.text_width(shown, 34) > w - 140)
@@ -2569,13 +4637,19 @@ namespace uwp_frontend
 
 			// Header: title, firmware state, tabs.
 			cv.fill(0, 0, canvas_width, margin_y + 120, col_header);
-			cv.text(margin_x, margin_y, "RPCS3", 48, col_text);
-			cv.text(margin_x + cv.text_width("RPCS3 ", 48), margin_y + 14, "for Xbox  (unofficial beta build)", 30, col_dim);
+			cv.text(margin_x, margin_y, "Nexia RPCS3", 48, col_text);
+			cv.text(margin_x + cv.text_width("Nexia RPCS3 ", 48), margin_y + 14, "Xbox beta", 30, col_dim);
 
 			std::unique_lock lock(g_data_mutex);
-			const std::string fw = g_fw_version.empty() ? "Firmware: not installed (built-in libraries)" : "Firmware " + g_fw_version;
+			const std::string fw = g_fw_version.empty() ? "Set up firmware on the Install tab" : "Firmware " + g_fw_version;
 			const int fw_w = cv.text_width(fw, 28);
 			cv.text(canvas_width - margin_x - fw_w, margin_y + 16, fw, 28, g_fw_version.empty() ? col_warn : col_ok);
+
+			const auto update = uwp_update::get_report();
+			const int vx = margin_x + cv.text_width("Nexia RPCS3 ", 48) + cv.text_width("Xbox beta   ", 30);
+			const int vw = static_cast<int>(canvas_width) - margin_x - fw_w - vx - 28;
+			cv.text(vx, margin_y + 16, "v" + uwp_update::app_version() + "   " + update.badge(), 27,
+				update.needs_attention() ? col_warn : update.state == uwp_update::status::current ? col_ok : col_dim, vw);
 
 			static constexpr std::string_view tab_names[] = {"Games", "Install", "Settings"};
 			int tx = margin_x;
@@ -2589,9 +4663,11 @@ namespace uwp_frontend
 				tx += tw + 60;
 			}
 			cv.text(tx, margin_y + 78, "LB / RB", 26, 0xff5c6270);
+			if (update.needs_attention())
+				cv.text(tx + cv.text_width("LB / RB    ", 26), margin_y + 78, "Settings > Nexia updates", 24, col_warn, 420);
 			if (g_scanning_usb)
 			{
-				constexpr std::string_view usb_hint = "Reading USB drives...";
+				constexpr std::string_view usb_hint = "Reading game drives...";
 				cv.text(canvas_width - margin_x - cv.text_width(usb_hint, 28), margin_y + 78, usb_hint, 28, col_warn);
 			}
 
@@ -2618,22 +4694,22 @@ namespace uwp_frontend
 				{
 					cv.paragraph(margin_x, top + 20, g_scanning ? "Looking for games..." :
 						"No games found.\n\n"
-						"Copy a game folder (with PS3_GAME inside, or PARAM.SFO + USRDIR) or an .iso into the app's LocalState\\games folder with the Device Portal's File explorer, "
-						"or put games in a GAMES folder on a USB drive. Press Y to look again.", 30, col_dim, canvas_width - margin_x * 2);
+						"Open Install to download your own ISO or PKG or browse a shared folder.\n\nOn USB, use PS3ISO for disc images or GAMES for folders. Press Y to refresh.", 30, col_dim, canvas_width - margin_x * 2);
 				}
 				else
 				{
 					draw_games(cv, top, bottom, sel, scroll);
 				}
-				draw_footer(cv, "A  Start      Y  Refresh      LB/RB  Tabs      In game: hold View + Menu to return here");
+				draw_footer(cv, !g_games.empty() && g_games[sel].removal ?
+					"A  Start      X  Uninstall      Y  Refresh      LB/RB  Tabs      Hold View + Menu in game to return" :
+					"A  Start      Y  Refresh      LB/RB  Tabs      Hold View + Menu in game to return");
 			}
 			else if (ui.current == tab::install)
 			{
 				keep_visible(::size32(g_installs));
 				int y = top + 10;
 				y += cv.paragraph(margin_x, y,
-					"Firmware (PS3UPDAT.PUP), packages (.pkg) and licenses (.rap) from the app's LocalState, LocalState\\firmware or LocalState\\packages folder, "
-					"or from a USB drive (root, PS3\\UPDATE, PKG, packages or exdata folder).",
+					"Install from a direct link or browse your PC with Nexia Game Share. You can also select firmware, packages and licenses from USB.",
 					28, col_dim, canvas_width - margin_x * 2);
 				y += 20;
 				if (g_installs.empty())
@@ -2644,8 +4720,7 @@ namespace uwp_frontend
 				for (int i = scroll; i < std::min<int>(::size32(g_installs), scroll + list_visible); i++)
 				{
 					const install_entry& it = g_installs[i];
-					const std::string_view kind = it.type == install_entry::kind::firmware ? "Firmware" : it.type == install_entry::kind::package ? "Package" : "License";
-					draw_list_row(cv, y + (i - scroll) * row_h, row_h - 8, i == sel, it.title, fmt::format("%s  ·  %.1f MB  ·  %s", kind, it.size / 1048576.0, it.path));
+					draw_list_row(cv, y + (i - scroll) * row_h, row_h - 8, i == sel, it.title, install_subtitle(it));
 				}
 				draw_footer(cv, "A  Install      Y  Refresh      LB/RB  Tabs");
 			}
@@ -2657,10 +4732,11 @@ namespace uwp_frontend
 					const setting_item& s = ui.settings[i];
 					const int y = top + (i - scroll) * row_h;
 					draw_list_row(cv, y, row_h - 8, i == sel, s.label, s.note);
-					std::string value = s.node ? s.node->to_string() : s.value ? s.value() : std::string();
+					std::string value = s.local_flag ? s.values[s.local_flag->load() ? 1 : 0] :
+						s.node ? s.node->to_string() : s.value ? s.value() : std::string();
 					if (value == "true" || value == "false")
 						value = value == "true" ? "On" : "Off";
-					value = s.node ? "<  " + value + "  >" : value + "  >";
+					value = (s.node || s.local_flag) ? "<  " + value + "  >" : value + "  >";
 					const int vw = cv.text_width(value, 34);
 					cv.text(canvas_width - margin_x - 30 - vw, y + 10, value, 34, i == sel ? col_text : col_accent);
 				}
@@ -2688,20 +4764,33 @@ namespace uwp_frontend
 				cv.text(x + 40, y + 120, "This takes a few seconds.", 28, col_dim, w - 80);
 			}
 
-			// Firmware install progress.
-			if (g_installing && g_job)
+			if (g_installing && g_link_prompt)
+			{
+				const auto job = get_job();
+				const int x = (canvas_width - 1100) / 2, y = (canvas_height - 480) / 2;
+				cv.fill(0, 0, canvas_width, canvas_height, col_shade);
+				cv.fill(x, y, 1100, 480, col_panel);
+				cv.fill(x, y, 1100, 4, col_accent);
+				if (job.code) cv.image(*job.code, x + 36, y + 60, 360, 360);
+				cv.text(x + 440, y + 56, job.title, 38, col_text, 620);
+				cv.paragraph(x + 440, y + 132, job.detail, 25, col_dim, 615);
+				cv.text(x + 440, y + 395, "B  Close", 27, col_accent);
+			}
+			else if (g_installing && (g_job || g_transfer || g_uninstalling || g_addon_job))
 			{
 				cv.fill(0, 0, canvas_width, canvas_height, col_shade);
 				const int w = 1000, h = 260, x = (canvas_width - w) / 2, y = (canvas_height - h) / 2;
 				cv.fill(x, y, w, h, col_panel);
 				cv.fill(x, y, w, 4, col_accent);
-				cv.text(x + 40, y + 36, g_job_title, 40, col_text, w - 80);
-				const u32 done = g_job->done, total = g_job->total;
+				const job_view job = get_job();
+				cv.text(x + 40, y + 36, job.title, 40, col_text, w - 80);
+				const u32 done = job.done, total = job.total;
 				const int bar_w = w - 80;
 				cv.fill(x + 40, y + 120, bar_w, 28, 0xff2c2f38);
 				if (total)
 					cv.fill(x + 40, y + 120, static_cast<int>(bar_w * u64{done} / total), 28, col_accent);
-				cv.text(x + 40, y + 170, total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(done, total)} * 100 / total)) : std::string("Checking the file (this takes a moment)..."), 28, col_dim);
+				const std::string detail = !job.detail.empty() ? job.detail : total ? fmt::format("%u%%", static_cast<u32>(u64{std::min(done, total)} * 100 / total)) : "Checking the file...";
+				cv.text(x + 40, y + 170, job.can_cancel ? detail + "     B  Cancel download" : detail, 28, col_dim);
 			}
 
 			// Modal dialog.
@@ -2758,12 +4847,15 @@ namespace uwp_frontend
 		if (!fs::is_file(g_host.local_dir + "autoboot"))
 			rescan();
 		// Is a newer release on GitHub? The header shows the answer.
-		uwp_update::start([]() { g_data_serial++; });
+		check_updates();
+		// Refresh community patch metadata only. No patch is enabled by this check.
+		if (g_host.no_storage.empty()) start_patch_download(false);
 		g_ready = true;
 	}
 
 	bool boot(const std::string& path)
 	{
+		if (g_rpcn_busy || g_installing) return false;
 		if (!g_host.no_storage.empty())
 		{
 			ui_log.error("UWP: not booting '%s': %s", path, g_host.no_storage);
@@ -2775,14 +4867,16 @@ namespace uwp_frontend
 		// The drive was there when the app started, but it can be unplugged (or go to sleep) later. Emu.Init
 		// then stops with "Cannot use 'E:/RPCS3/dev_hdd1/' for Virtual File System because it does not exist",
 		// which reached the player as a crash. Check the PS3 drives again before every boot.
-		for (const std::string dir : {g_cfg_vfs.get(g_cfg_vfs.dev_hdd0), g_cfg_vfs.get(g_cfg_vfs.dev_hdd1)})
+		const std::string hdd = g_cfg_vfs.get(g_cfg_vfs.dev_hdd0);
+		for (const std::string& dir : {hdd, g_cfg_vfs.get(g_cfg_vfs.dev_hdd1)})
 		{
-			if (dir.empty() || fs::is_dir(dir) || fs::create_path(dir))
+			// Only the scratch cache can be recreated after a disk swap.
+			if (dir.empty() || (dir == hdd ? fs::is_dir(dir + "home") : (fs::is_dir(dir) || fs::create_path(dir))))
 				continue;
 
 			ui_log.error("UWP: not booting '%s': %s is not reachable (%s)", path, dir, fs::g_tls_error);
-			set_status("Connect the USB drive to play", col_err);
-			post_modal("USB drive not found",
+			set_status("Connect the game drive to play", col_err);
+			post_modal("Game drive not found",
 				fmt::format("The app can't reach %s. Your games and saves are on that drive.\n\n"
 					"Connect the drive again and restart the app.", dir.substr(0, 2)));
 			return false;
@@ -2799,6 +4893,13 @@ namespace uwp_frontend
 				fmt::format("The Xbox gives this app only %.1f GB of memory, so games can't run. On the Xbox Home screen, "
 					"highlight RPCS3, press the Menu button, choose \"Manage game and add-ons\" or \"View details\", "
 					"and set App type to Game. Then start the app again.", limit / 1073741824.0));
+			return false;
+		}
+
+		if (!begin_profile())
+		{
+			set_status("Choose a Player 1 profile", col_err);
+			post_modal("Profile unavailable", "Check your game drive and open Settings > Profiles. Select the correct Player 1 before playing.");
 			return false;
 		}
 
@@ -2825,12 +4926,29 @@ namespace uwp_frontend
 
 		ui_log.notice("UWP: booting '%s'", path);
 		const bool is_dir = fs::is_dir(path);
+		// Label even a failure inside BootGame. Autoboot may have no
+		// library scan, so on_run also checks the loaded PS3 metadata.
+		unsigned diagnostic_game = 0;
+		{
+			std::lock_guard lock(g_data_mutex);
+			for (const auto& entry : g_games)
+			{
+				if (entry.path != path) continue;
+				diagnostic_game = uwp_diagnostics::identify_game(entry.title_id, entry.title);
+				break;
+			}
+		}
+		uwp_diagnostics::begin(diagnostic_game);
 		const game_boot_result result = Emu.BootGame(path, "", !is_dir);
 		if (result != game_boot_result::no_errors)
 		{
+			uwp_diagnostics::stop();
 			ui_log.error("UWP: boot failed: %s", result);
 			set_status(fmt::format("Couldn't start it: %s", result), col_err);
-			post_modal("Couldn't start the game", fmt::format("RPCS3 reported: %s\n\nDetails are in RPCS3.log (LocalState/rpcs3).", result));
+			if (result == game_boot_result::install_failed)
+				post_modal("Disc installation stopped", std::string(uwp_disc_install::failure_text()));
+			else
+				post_modal("Couldn't start the game", fmt::format("RPCS3 reported: %s\n\nDetails are in RPCS3.log (LocalState/rpcs3).", result));
 			return false;
 		}
 
@@ -2840,30 +4958,43 @@ namespace uwp_frontend
 
 	void on_emulation_started()
 	{
+		uwp_input_session(true, uwp_diagnostics::game_code.load(std::memory_order_relaxed));
+		uwp_input_menu_capture(false);
 		g_in_game = true;
 	}
 
 	void on_emulation_stopped()
 	{
+		uwp_input_session(false);
+		uwp_input_menu_capture(false);
 		g_paused_by_menu = false;
 		g_paused_by_suspend = false;
-		if (g_in_game.exchange(false))
-		{
-			ui_log.notice("UI: emulation stopped, back to the menu");
-			set_status("Returned from the game", col_dim);
-		}
+		// Keep launches gated until the previous game's config has been retired.
+		const bool was_playing = g_in_game.load();
+		g_user_asked_for_screenshot = false;
 		// g_cfg still holds the game's own settings (custom or built-in config) on top of config.yml. The menu and the
 		// next boot save all of g_cfg to config.yml, so they would become every game's settings: read the file again.
-		g_host.run_on_main([]()
+		const auto requested = was_playing && uwp_diagnostics::needs_certificate_repair(uwp_diagnostics::flags.load())
+			? uwp_diagnostics::missing_roots.load() : 0;
+		g_host.run_on_main([requested, was_playing]()
 		{
 			if (!Emu.IsStopped(true))
 				return; // a restart booted the game again
+			if (requested)
+				post_ui([requested] { offer_firmware_repair(requested); });
 			if (fs::file f{global_config_path()})
 			{
 				if (g_cfg.from_string(f.to_string()))
 					g_backup_cfg.from_string(g_cfg.to_string());
 				else
 					ui_log.error("UI: could not read config.yml again after the game");
+			}
+			if (was_playing)
+			{
+				ui_log.notice("UI: emulation stopped, back to the menu");
+				set_status("Returned from the game", col_dim);
+				g_in_game = false;
+				check_updates();
 			}
 		});
 	}
@@ -2912,24 +5043,9 @@ namespace uwp_frontend
 
 		if (g_in_game)
 		{
-			// Hold View + Menu for a second to stop the game.
-			const auto now = std::chrono::steady_clock::now();
-			if ((raw & (gp_view | gp_menu)) == (gp_view | gp_menu))
-			{
-				if (ui.combo_since == std::chrono::steady_clock::time_point{})
-					ui.combo_since = now;
-				else if (!ui.combo_fired && now - ui.combo_since > std::chrono::milliseconds(1000))
-				{
-					ui.combo_fired = true;
-					ui_log.notice("UI: View + Menu held, stopping the game");
-					g_host.run_on_main([]() { Emu.GracefulShutdown(false, true); });
-				}
-			}
-			else
-			{
-				ui.combo_since = {};
-				ui.combo_fired = false;
-			}
+			// Use the same single-controller chord as the XAML shell.
+			if (poll_pause_combo())
+				g_host.run_on_main([]() { Emu.GracefulShutdown(false, true); });
 
 			ui.dirty = true; // redraw when coming back
 			return false;
@@ -2947,11 +5063,9 @@ namespace uwp_frontend
 			std::lock_guard lock(g_data_mutex);
 			if (!ui.dialog)
 			{
-				if (auto consent = take_consent_prompt())
-					ui.dialog = std::move(consent);
-				else if (g_pending_modal)
+				if (g_pending_modal)
 					ui.dialog = std::move(g_pending_modal);
-				ui.dirty = ui.dirty || ui.dialog;
+				ui.dirty = ui.dirty || ui.dialog || (ui.menu && ui.menu->title == "Controllers");
 			}
 			pending_ui.swap(g_pending_ui);
 
@@ -2980,10 +5094,14 @@ namespace uwp_frontend
 
 		handle_input(pressed);
 
-		if (g_installing && g_job && g_job->done != ui.last_job_done)
+		if (g_installing && (g_job || g_transfer || g_uninstalling || g_addon_job))
 		{
-			ui.last_job_done = g_job->done;
-			ui.dirty = true;
+			const job_view job = get_job();
+			if (job.done != ui.last_job_done)
+			{
+				ui.last_job_done = job.done;
+				ui.dirty = true;
+			}
 		}
 
 		if (const u64 serial = g_data_serial; serial != ui.drawn_serial)
@@ -3013,7 +5131,7 @@ namespace uwp_frontend
 
 		dialog_view to_dialog_view(const modal& m)
 		{
-			return {m.title, m.text, m.accept_label, m.on_accept, m.cancel_label, m.on_cancel, m.refresh_settings};
+			return {m.title, m.text, m.accept_label, m.on_accept, m.cancel_label, m.on_cancel, m.refresh_settings, m.cancel_first};
 		}
 
 		// The settings list of the XAML pages; index-stable for the lifetime of the app.
@@ -3062,7 +5180,7 @@ namespace uwp_frontend
 			add("Audio", "Volume", &g_cfg.audio.volume, {"0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100", "125", "150", "175", "200"}, {}, "%");
 			add("Audio", "Audio buffering", &g_cfg.audio.enable_buffering, on_off, "Smooths out crackling when the game runs below full speed.");
 			add("Audio", "Audio buffer length", &g_cfg.audio.desired_buffer_duration, {"20", "34", "50", "75", "100", "150", "200", "250"}, "Longer is smoother, with more delay.", " ms");
-			add("Audio", "Time stretching", &g_cfg.audio.enable_time_stretching, on_off, "Slows the sound down with the game instead of breaking it up (needs buffering).");
+			add("Audio", "Time stretching", &g_cfg.audio.enable_time_stretching, on_off, "Requires buffering. Manual time stretching opts other games out of fixed-rate recovery. LittleBigPlanet 1–3 retain their 100% tempo behavior.");
 			add("Audio", "Time stretching threshold", &g_cfg.audio.time_stretching_threshold, range(0, 100, 5), "Buffer fill below which stretching starts.", "%");
 
 			add("Stats overlay", "Stats overlay", &g_cfg.video.perf_overlay.enabled, on_off, "FPS, CPU and GPU load while a game runs.");
@@ -3126,11 +5244,11 @@ namespace uwp_frontend
 			return items;
 		}
 
-		// Empty for an action row (no node).
+		// Empty for an action row.
 		std::vector<std::string> setting_values(const setting_item& item)
 		{
 			if (!item.node)
-				return {};
+				return item.values;
 			return item.values.empty() ? item.node->to_list() : item.values;
 		}
 	}
@@ -3151,11 +5269,15 @@ namespace uwp_frontend
 		out.games.clear();
 		out.games.reserve(g_games.size());
 		for (const game_entry& g : g_games)
-			out.games.push_back({g.title, g.title_id, g.kind, g.version, g.source, g.path, g.icon});
+		{
+			auto version = g.version;
+			const auto badge = update_badge_locked(g, version);
+			out.games.push_back({g.title, g.title_id, g.kind, version, g.source, g.path, g.icon, g.removal.has_value(), badge});
+		}
 		out.installs.clear();
 		for (const install_entry& i : g_installs)
 		{
-			out.installs.push_back({i.title, i.type == install_entry::kind::firmware ? "Firmware" : i.type == install_entry::kind::package ? "Package" : "License", i.path, i.size});
+			out.installs.push_back({i.title, install_subtitle(i), i.path});
 		}
 		out.firmware = g_fw_version;
 		out.status = g_status_text;
@@ -3164,13 +5286,8 @@ namespace uwp_frontend
 		out.select_pending = g_select_pending;
 		out.scanning = g_scanning;
 		out.scanning_usb = g_scanning_usb;
-		out.telemetry_id = uwp_telemetry::install_id();
-		out.telemetry_on = uwp_telemetry::get_consent() == uwp_telemetry::consent::yes;
 		out.app_version = uwp_update::app_version();
-		const uwp_update::status upd = uwp_update::get_status();
-		out.update_checked = upd != uwp_update::status::unknown;
-		out.update_outdated = upd == uwp_update::status::outdated;
-		out.update_latest = uwp_update::latest_version();
+		out.update = uwp_update::get_report();
 	}
 
 	void clear_select_pending()
@@ -3179,23 +5296,169 @@ namespace uwp_frontend
 		g_select_pending = false;
 	}
 
+	bool show_background_update()
+	{
+		if (!g_installing || !g_addon_job || !g_addon_job->background) return false;
+		g_addon_job->background = false;
+		return true;
+	}
+
+	void background_current_update()
+	{
+		if (g_installing && g_addon_job && g_addon_job->startup && !g_addon_job->stop.load() && g_xaml_ui)
+			g_addon_job->background = true;
+	}
+
+	std::string background_update_status()
+	{
+		if (!g_installing || !g_addon_job || !g_addon_job->background) return {};
+		std::lock_guard lock(g_addon_job->mutex);
+		std::string label = g_addon_job->title;
+		if (const auto& transfer = g_addon_job->transfer)
+		{
+			const u64 bytes = transfer->received.load(), total = transfer->total.load();
+			if (total) label += "  ·  " + std::to_string(std::min(bytes, total) * 100 / total) + "%";
+		}
+		return label + "    ·    Y  Update details";
+	}
+
 	job_view get_job()
 	{
 		job_view v;
-		if (g_rpcn_busy)
+		if (uwp_manual_save::state.load() == uwp_manual_save::status::pending)
+		{
+			v.active = true;
+			v.title = "Saving game state";
+			v.detail = "Keep the drive connected while Nexia creates the snapshot.";
+		}
+		else if (g_native_busy)
+		{
+			v.active = true;
+			v.title = g_native_restore ? "Restoring PS3 save" : "Copying PS3 save";
+			v.detail = "Verifying files. Keep the game drive connected.";
+		}
+		else if (g_rpcn_busy)
 		{
 			v.active = true;
 			v.server = true;
 			v.title = g_rpcn_busy_text;
 		}
+		else if (g_uninstalling)
+		{
+			v.active = true;
+			v.title = "Uninstalling game";
+			v.detail = "Keep the drive connected until this finishes.";
+		}
+		else if (g_installing && g_addon_job)
+		{
+			if (g_addon_job->background) return v;
+			v.active = true;
+			v.can_background = g_addon_job->startup && !g_addon_job->stop.load();
+			std::lock_guard lock(g_addon_job->mutex);
+			v.title = g_addon_job->title;
+			if (const auto& transfer = g_addon_job->transfer)
+			{
+				v.can_cancel = transfer->state.load() == games_net::phase::receiving;
+				const u64 bytes = transfer->received.load(), size = transfer->total.load();
+				v.total = size ? 1000 : 0;
+				v.done = size ? static_cast<u32>(std::min(bytes, size) * 1000 / size) : 0;
+				v.detail = std::to_string(bytes >> 20) + " MB downloaded";
+				if (size) v.detail += " of " + std::to_string((size + 1048575) >> 20) + " MB";
+			}
+			else v.detail = "Keep the drive connected.";
+			v.automatic = g_addon_job->automatic;
+			if (v.automatic)
+			{
+				v.can_cancel = !g_addon_job->stop.load();
+				if (!v.can_cancel) v.detail = g_addon_job->play_when_safe ?
+					"Starting your game when the current operation is safe to stop." : "Stopping safely after the current operation.";
+			}
+		}
+		else if (g_installing && g_link_prompt)
+		{
+			v.active = true;
+			v.receiving_link = true;
+			v.can_cancel = true;
+			v.code = g_link_prompt->code;
+			if (!g_link_prompt->guide_title.empty())
+			{
+				v.title = g_link_prompt->guide_title;
+				v.detail = g_link_prompt->guide_detail;
+				return v;
+			}
+			v.title = "Send from phone or PC";
+			v.detail = g_link_prompt->address.empty() ? "Opening a local page..." :
+				"Scan on the same Wi-Fi or open this address on your PC.\n" + g_link_prompt->address + "\nPaste your link, then confirm on Xbox. Valid for 3 minutes.";
+		}
+		else if (g_installing && g_transfer)
+		{
+			v.active = true;
+			const auto state = g_transfer->state.load();
+			v.can_cancel = state == games_net::phase::receiving;
+			v.title = state == games_net::phase::cancelled ? "Cancelling download" : state == games_net::phase::checking ? "Checking download" : g_job_title;
+			if (v.can_cancel && g_transfer->unpacking.load()) v.title = "Downloading and unpacking ISO";
+			const u64 bytes = g_transfer->received.load();
+			const u64 length = g_transfer->total.load();
+			if (length)
+			{
+				v.total = 1000;
+				v.done = static_cast<u32>(1000 * std::min(bytes, length) / length);
+				v.detail = fmt::format("%u%%   %.1f / %.1f MiB", v.done / 10, bytes / 1048576.0, length / 1048576.0);
+				const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_transfer_started).count();
+				if (elapsed >= 1.0 && bytes && bytes < length && v.can_cancel)
+					v.detail += fmt::format("   %.1f MiB/s", bytes / (1048576.0 * elapsed));
+			}
+			else
+				v.detail = v.can_cancel ? "Contacting server..." : "Checking the disc and personal keys...";
+		}
 		else if (g_installing && g_job)
 		{
 			v.active = true;
-			v.title = g_job_title;
-			v.done = g_job->done;
-			v.total = g_job->total;
+			const auto state = g_job->download.load();
+			if (state == uwp_firmware::download_state::idle)
+			{
+				v.title = g_job_title;
+				v.done = g_job->done;
+				v.total = g_job->total;
+			}
+			else
+			{
+				v.can_cancel = state == uwp_firmware::download_state::receiving || state == uwp_firmware::download_state::verifying;
+				v.title = state == uwp_firmware::download_state::verifying ? "Verifying saved firmware" :
+					v.can_cancel ? "Downloading firmware from PlayStation" : "Cancelling download";
+				v.done = g_job->received;
+				v.total = uwp_firmware::download_size;
+			}
 		}
 		return v;
+	}
+
+	void cancel_download()
+	{
+		if (g_native_busy || uwp_manual_save::state.load() == uwp_manual_save::status::pending) return;
+		if (g_installing && g_addon_job)
+		{
+			std::lock_guard lock(g_addon_job->mutex);
+			if (g_addon_job->automatic) g_addon_job->stop = true;
+			if (g_addon_job->transfer) g_addon_job->transfer->cancel();
+			return;
+		}
+		if (g_uninstalling) return;
+		if (g_installing && g_link_prompt && !g_link_prompt->guide_title.empty())
+		{
+			g_link_prompt.reset();
+			g_installing = false;
+			g_ui->dirty = true;
+		}
+		else if (g_installing && g_link_prompt)
+			g_stop_link = true;
+		else if (g_installing && g_transfer)
+			g_transfer->cancel();
+		else if (g_installing && g_job)
+		{
+			g_job->download.compare_and_swap_test(uwp_firmware::download_state::receiving, uwp_firmware::download_state::cancelled);
+			g_job->download.compare_and_swap_test(uwp_firmware::download_state::verifying, uwp_firmware::download_state::cancelled);
+		}
 	}
 
 	std::optional<dialog_view> take_pending_dialog()
@@ -3208,8 +5471,6 @@ namespace uwp_frontend
 			return out;
 		}
 		std::lock_guard lock(g_data_mutex);
-		if (const auto consent = take_consent_prompt())
-			return to_dialog_view(*consent);
 		if (!g_pending_modal)
 			return std::nullopt;
 		std::optional<dialog_view> out = to_dialog_view(*g_pending_modal);
@@ -3219,6 +5480,7 @@ namespace uwp_frontend
 
 	void request_rescan()
 	{
+		if (show_background_update() || g_installing) return;
 		rescan();
 	}
 
@@ -3235,8 +5497,22 @@ namespace uwp_frontend
 		start_game_entry(game);
 	}
 
+	std::optional<dialog_view> uninstall_prompt(const std::string& path)
+	{
+		if (show_background_update()) return std::nullopt;
+		game_entry game;
+		{
+			std::lock_guard lock(g_data_mutex);
+			const auto it = std::find_if(g_games.begin(), g_games.end(), [&](const game_entry& g) { return g.path == path; });
+			if (it == g_games.end()) return {};
+			game = *it;
+		}
+		return to_dialog_view(*make_uninstall_prompt(game));
+	}
+
 	std::optional<dialog_view> install_prompt(const std::string& path)
 	{
+		if (show_background_update()) return std::nullopt;
 		if (g_installing)
 			return std::nullopt;
 		install_entry item;
@@ -3248,6 +5524,7 @@ namespace uwp_frontend
 			item = *it;
 		}
 		const std::unique_ptr<modal> m = make_install_prompt(item);
+		if (!m) return std::nullopt;
 		return to_dialog_view(*m);
 	}
 
@@ -3258,7 +5535,7 @@ namespace uwp_frontend
 			setting_view v;
 			v.label = item.label;
 			v.note = item.note;
-			if (!item.node)
+			if (!item.node && !item.local_flag)
 			{
 				v.action = true;
 				v.value = item.value ? item.value() : std::string("Open");
@@ -3268,6 +5545,11 @@ namespace uwp_frontend
 			v.toggle = v.values.size() == 2 && v.values[0] == "false" && v.values[1] == "true";
 			for (usz j = 0; j < v.values.size(); j++)
 				v.shown.push_back(v.toggle ? (v.values[j] == "true" ? "On" : "Off") : j < item.shown.size() ? item.shown[j] : v.values[j]);
+			if (item.local_flag)
+			{
+				v.current = item.local_flag->load() ? 1 : 0;
+				return v;
+			}
 			if (!g_in_game || item.pending == item.node->to_string())
 				item.pending.clear();
 			const std::string cur = item.pending.empty() ? item.node->to_string() : item.pending;
@@ -3303,6 +5585,7 @@ namespace uwp_frontend
 			std::unique_ptr<cfg_root> cfg;
 			YAML::Node own;   // the game's own settings: its custom config, or the built-in ones until something is changed
 			bool own_file = false; // the custom config exists
+			bool online_editable = true; // protect an unreadable existing config from the shortcut
 			bool built_in = false; // `own` came from the built-in settings (get_database_config)
 			std::vector<setting_item> items;
 			// Community patches (patches/patch.yml, on or off in patch_config.yml) for the game's version.
@@ -3310,7 +5593,7 @@ namespace uwp_frontend
 			uwp_patches::game_patches patches;
 			bool patches_listed = false;
 			// What get_game_settings() returned last, in its order: an item, the download row or a patch.
-			enum class row_kind { item, download, patch };
+			enum class row_kind { item, download, patch, online, rpcn_switch };
 			std::vector<std::pair<row_kind, u32>> rows;
 		};
 
@@ -3356,13 +5639,16 @@ namespace uwp_frontend
 		{
 			game_settings_state& gs = *g_game_settings;
 			gs.own_file = false;
+			gs.online_editable = true;
 			gs.built_in = false;
 			gs.own.reset(YAML::Node(YAML::NodeType::Map));
 			fs::file f;
 			if (from_file && f.open(gs.path))
 			{
-				gs.own.reset(load_yaml_map(f.to_string()));
+				const auto text = f.to_string();
+				gs.own.reset(load_yaml_map(text));
 				gs.own_file = true;
+				gs.online_editable = gs.own.size() != 0 || text.empty() || text == "{}";
 			}
 			else if (const std::string db = g_emu_callbacks.get_database_config ? g_emu_callbacks.get_database_config(gs.title_id) : std::string(); !db.empty())
 			{
@@ -3372,8 +5658,16 @@ namespace uwp_frontend
 			}
 			gs.cfg = std::make_unique<cfg_root>();
 			gs.cfg->from_string(g_cfg.to_string());
+			if (uwp_rsx::scanout_stats::tiled_default(gs.title_id))
+				gs.cfg->video.handle_tiled_memory.set(true);
+			if (uwp_spu::safe_blocks(gs.title_id))
+				gs.cfg->core.spu_block_size.set(spu_block_size_type::safe);
+			if (from_file && !gs.own_file && fs::is_file(gs.path)) gs.online_editable = false;
 			if (gs.own.size() && !gs.cfg->from_string(yaml_text(gs.own)))
+			{
+				gs.online_editable = false;
 				ui_log.error("UI: could not apply the settings of %s", gs.title_id);
+			}
 			gs.items = make_game_settings();
 		}
 
@@ -3392,7 +5686,8 @@ namespace uwp_frontend
 					return;
 				}
 				fs::create_path(rpcs3::utils::get_custom_config_dir());
-				write_config_file(path, text);
+				if (!write_config_file(path, text))
+					post_ui([]() { show_modal("Game settings", "Could not save these changes. Check free space and reopen the game settings before trying again."); });
 			});
 		}
 	}
@@ -3406,7 +5701,8 @@ namespace uwp_frontend
 		std::string effective_app_version(const std::string& title_id, const std::string& version)
 		{
 			const psf::registry sfo = psf::load_object(rpcs3::utils::get_hdd0_dir() + "game/" + title_id + "/PARAM.SFO");
-			if (psf::get_string(sfo, "CATEGORY") == "GD")
+			const auto category = psf::get_string(sfo, "CATEGORY");
+			if ((category == "GD" || category == "HG") && psf::get_string(sfo, "TITLE_ID") == title_id)
 			{
 				if (const std::string_view update = psf::get_string(sfo, "APP_VER"); !update.empty())
 				{
@@ -3416,6 +5712,125 @@ namespace uwp_frontend
 			}
 			return version;
 		}
+
+#include "uwp_addon_manager.inc"
+#include "uwp_automatic_updates.inc"
+
+		bool game_uses_rpcn()
+		{
+			return g_game_settings && g_game_settings->cfg->net.net_active == np_internet_status::enabled &&
+				g_game_settings->cfg->net.psn_status == np_psn_status::psn_rpcn;
+		}
+
+		bool game_is_offline()
+		{
+			return g_game_settings && g_game_settings->cfg->net.net_active == np_internet_status::disabled &&
+				g_game_settings->cfg->net.psn_status == np_psn_status::disabled;
+		}
+
+		void set_game_online(const std::string& id, bool enable)
+		{
+			if (g_in_game || g_installing || !g_game_settings || g_game_settings->title_id != id ||
+				!uwp_lbp::supported(id, g_game_settings->title)) return;
+			auto& gs = *g_game_settings;
+			if (!gs.online_editable)
+			{
+				show_modal("LittleBigPlanet Online", "The existing game configuration could not be read. No settings were changed.");
+				return;
+			}
+			// Both keys travel together in one pending-file commit. Leave the
+			// global profile, server, DNS, port mapping and all other keys alone.
+			auto& net = gs.cfg->net;
+			net.net_active.set(enable ? np_internet_status::enabled : np_internet_status::disabled);
+			net.psn_status.set(enable ? np_psn_status::psn_rpcn : np_psn_status::disabled);
+			yaml_set(gs.own, node_path(&net.net_active), 0, net.net_active.to_string());
+			yaml_set(gs.own, node_path(&net.psn_status), 0, net.psn_status.to_string());
+			save_game_settings();
+			++g_game_settings_serial;
+			g_ui->dirty = true;
+		}
+
+		void open_lbp_online();
+
+		void change_patchwork(const std::string& hdd, std::function<std::string()> change)
+		{
+			if (!g_game_settings || g_in_game || g_installing || !g_host.no_storage.empty() ||
+				!Emu.IsStopped(true) || hdd != rpcs3::utils::get_hdd0_dir()) return;
+			run_rpcn_job("Updating Patchwork...", [change = std::move(change)]() -> std::function<void()>
+			{
+				const auto error = change();
+				return [error]()
+				{
+					open_lbp_online();
+					if (!error.empty()) show_modal("Patchwork", error);
+					else show_modal("Patchwork saved", "Game drive settings updated. Start the game to test community access.");
+				};
+			});
+		}
+
+		void add_patchwork_items(std::vector<menu_item>& items, const std::string& hdd, const uwp_lbp::patchwork::status& current)
+		{
+			using namespace uwp_lbp::patchwork;
+			if (current.needs_repair)
+			{
+				items.push_back({"Repair interrupted change", "Finish the move or recover the previous configuration before playing.", [hdd]()
+				{
+					show_modal("Repair Patchwork", "Recover the shared settings on this drive for all patched LittleBigPlanet games?", "Repair", [hdd]()
+					{
+						change_patchwork(hdd, [hdd]() { return uwp_lbp::patchwork::recover(hdd); });
+					});
+				}});
+			}
+			if (!current.editable) return;
+			for (const auto server : providers)
+			{
+				const std::string name = provider_name(server);
+				if (server == current.server)
+				{
+					const auto account = server == provider::beacon ? uwp_lbp::beacon_register :
+						server == provider::bonsai ? uwp_lbp::bonsai_register : uwp_lbp::infinite_account;
+					items.push_back({"[x] " + name, "Selected for the drive. Press A for the account QR code.",
+						[account] { show_online_guide(uwp_lbp::guides[account]); }});
+					continue;
+				}
+				items.push_back({"[ ] " + name, "Switch all patched games on the drive.", [server, hdd, name, shared = current.join_key_set]()
+				{
+					std::string message = "Use " + name + " for every Patchwork game on this drive? Community accounts and levels are separate. "
+						"The game uses HTTP. Your RPCN server and per-game network settings stay unchanged.";
+					if (shared)
+						message += "\n\nYour join code will also apply here. Remove it first to avoid reuse.";
+					if (server == provider::infinite)
+						message += "\n\nRefresher advises caution with Infinite. Use a separate account password.";
+					show_modal("Switch to " + name, std::move(message), "Switch", [server, hdd]()
+					{
+						change_patchwork(hdd, [hdd, server]() { return set_provider(hdd, server); });
+					});
+				}});
+			}
+			items.push_back({current.join_key_set ? "Change friends’ join code" : "Enter friends’ join code", "Patchwork Join Key for trusted friends. Applies to all patched games on this drive.", [hdd]()
+			{
+				show_modal("Friends’ join code", "Use the same Patchwork key as your friends. It is stored as plain text for all patched games on this drive and stays in use when you switch servers. Never enter a password or verification code.", "Continue", [hdd]()
+				{
+					ask_text(text_entry::kind::password, "Friends’ join code", "Use 1 to 15 letters, digits, - or _. Share only with trusted friends.", {}, [hdd](std::string key)
+					{
+						if (key.empty()) return;
+						change_patchwork(hdd, [hdd, key]() { return uwp_lbp::patchwork::set_join_key(hdd, key); });
+					});
+				});
+			}});
+			if (current.join_key_set)
+			{
+				items.push_back({"Remove join code", "Return to randomized join keys for all patched games.", [hdd]()
+				{
+					show_modal("Remove join code", "Clear the shared key on this drive? Friends using the old key will no longer match.", "Remove", [hdd]()
+					{
+						change_patchwork(hdd, [hdd]() { return uwp_lbp::patchwork::set_join_key(hdd, {}); });
+					});
+				}});
+			}
+		}
+
+#include "uwp_lbp_setup.inc"
 
 		void list_game_patches()
 		{
@@ -3446,6 +5861,8 @@ namespace uwp_frontend
 					note += ' ';
 				note += text;
 			};
+			if (!row.shared_hash.empty())
+				add("Shared switch for every game using this exact SPU program.");
 			if (!row.author.empty())
 				add("By " + row.author + ".");
 			if (row.app_version != patch_key::all && g_game_settings && g_game_settings->app_version.empty())
@@ -3494,6 +5911,8 @@ namespace uwp_frontend
 				v.section = "Patches";
 				v.in_game = v.pause_only = true;
 				v.label = row.description;
+				if (!row.shared_hash.empty())
+					v.label += " [SPU " + row.shared_hash.substr(4, 8) + "]";
 				v.note = patch_note(row);
 				v.values = {"false", "true"};
 				v.shown = {"Off", "On"};
@@ -3518,7 +5937,7 @@ namespace uwp_frontend
 							g_game_settings->patches_listed = false;
 					}
 					g_game_settings_serial++;
-					if (manual || (r == uwp_patches::result::updated && g_game_settings))
+					if (manual)
 						post_modal(r == uwp_patches::result::failed ? "Patches not downloaded" : "Patches", message);
 				});
 			});
@@ -3538,7 +5957,7 @@ namespace uwp_frontend
 
 	bool open_game_settings(const std::string& path)
 	{
-		if (g_in_game || !g_ready)
+		if (g_in_game || g_installing || !g_ready)
 			return false;
 		game_entry game;
 		{
@@ -3561,6 +5980,22 @@ namespace uwp_frontend
 			start_patch_download(false); // as the desktop Patch Manager: a newer list, if there is one
 		ui_log.notice("UI: settings of %s (%s)%s", game.title, game.title_id, g_game_settings->own_file ? ", from its custom config" : g_game_settings->built_in ? ", with built-in ones" : "");
 		return true;
+	}
+
+	bool has_lbp_online()
+	{
+		return g_game_settings && uwp_lbp::supported(g_game_settings->title_id, g_game_settings->title);
+	}
+
+	void open_game_online()
+	{
+		if (has_lbp_online()) open_lbp_online();
+	}
+
+	void open_game_addons()
+	{
+		if (g_game_settings && !g_in_game && !g_installing)
+			addons::load(g_game_settings->title_id, g_game_settings->app_version);
 	}
 
 	void close_game_settings()
@@ -3592,6 +6027,7 @@ namespace uwp_frontend
 		using kind = game_settings_state::row_kind;
 		gs.rows.clear();
 		bool patches_added = false;
+		bool online = uwp_lbp::supported(gs.title_id, gs.title);
 		for (u32 i = 0; i <= gs.items.size(); i++)
 		{
 			// The Patches section before Debug (or last).
@@ -3607,6 +6043,33 @@ namespace uwp_frontend
 			}
 			if (i == gs.items.size())
 				break;
+			if (online && gs.items[i].section == "Network")
+			{
+				online = false;
+				if (gs.online_editable)
+				{
+					setting_view rpcn;
+					rpcn.section = "Network";
+					rpcn.in_game = rpcn.pause_only = rpcn.toggle = true;
+					rpcn.label = "LBP online via RPCN";
+					rpcn.values = {"false", "true"};
+					rpcn.shown = {"Off", "On"};
+					rpcn.current = game_uses_rpcn() ? 1 : 0;
+					rpcn.note = !game_is_offline() && !game_uses_rpcn()
+						? "Custom network settings are active. Choose Fully offline in LittleBigPlanet Online to disconnect both Network and PSN."
+						: "On selects RPCN. Off disconnects Network and PSN. Community play also needs Refresher and an account.";
+					gs.rows.emplace_back(kind::rpcn_switch, 0);
+					out.push_back(std::move(rpcn));
+				}
+				setting_view v;
+				v.section = "Network";
+				v.in_game = v.pause_only = v.action = true;
+				v.label = "LittleBigPlanet Online";
+				v.value = "Setup";
+				v.note = "Set up Beacon, Bonsai (Refresh) or Infinite, enter a join code or try installed DLC offline.";
+				gs.rows.emplace_back(kind::online, 0);
+				out.push_back(std::move(v));
+			}
 			gs.rows.emplace_back(kind::item, i);
 			out.push_back(to_setting_view(gs.items[i]));
 		}
@@ -3615,9 +6078,10 @@ namespace uwp_frontend
 
 	void open_game_setting(u32 index)
 	{
-		if (!g_game_settings || index >= g_game_settings->rows.size() || g_game_settings->rows[index].first != game_settings_state::row_kind::download)
-			return;
-		start_patch_download(true);
+		if (!g_game_settings || index >= g_game_settings->rows.size()) return;
+		const auto kind = g_game_settings->rows[index].first;
+		if (kind == game_settings_state::row_kind::online) open_lbp_online();
+		else if (kind == game_settings_state::row_kind::download) start_patch_download(true);
 	}
 
 	u64 game_settings_serial()
@@ -3631,6 +6095,11 @@ namespace uwp_frontend
 			return;
 		game_settings_state& gs = *g_game_settings;
 		const auto [kind, at] = gs.rows[index];
+		if (kind == game_settings_state::row_kind::rpcn_switch)
+		{
+			if (value_index < 2) set_game_online(gs.title_id, value_index == 1);
+			return;
+		}
 		if (kind == game_settings_state::row_kind::patch)
 		{
 			list_game_patches();
@@ -3654,14 +6123,22 @@ namespace uwp_frontend
 
 		const std::vector<std::string> names = node_path(item.node);
 		const std::string value = item.node->to_string();
-		// Only what differs from config.yml (g_cfg out of a game) is the game's own.
+		// Compare against the effective default. An explicit Mega for
+		// MK9 must survive even when the global setting is also Mega.
 		const cfg::_base* global = find_node(&g_cfg, names);
-		if (global && global->to_string() == value)
+		bool inherit = global && global->to_string() == value;
+		if (item.node == &gs.cfg->video.handle_tiled_memory && uwp_rsx::scanout_stats::tiled_default(gs.title_id))
+			inherit = value == "true";
+		else if (item.node == &gs.cfg->core.spu_block_size && uwp_spu::safe_blocks(gs.title_id))
+			inherit = gs.cfg->core.spu_block_size.get() == spu_block_size_type::safe;
+		if (inherit)
 			yaml_remove(gs.own, names, 0);
 		else
 			yaml_set(gs.own, names, 0, value);
 		ui_log.notice("UI: %s setting '%s' = %s", gs.title_id, item.label, value);
 		save_game_settings();
+		// Manual Network / PSN choices can change the state of the combined switch.
+		if (item.section == "Network" && has_lbp_online()) ++g_game_settings_serial;
 	}
 
 	void reset_game_settings()
@@ -3680,6 +6157,11 @@ namespace uwp_frontend
 		if (index >= items.size())
 			return;
 		setting_item& item = items[index];
+		if (item.local_flag)
+		{
+			select_local_choice(item, value_index);
+			return;
+		}
 		const std::vector<std::string> values = setting_values(item);
 		if (!item.node || value_index >= values.size())
 			return;
@@ -3707,9 +6189,17 @@ namespace uwp_frontend
 
 	void open_setting(u32 index)
 	{
+		if (show_background_update() || g_installing) return;
 		auto& items = xaml_settings();
 		if (index < items.size() && !items[index].node && items[index].on_open && !g_in_game)
 			items[index].on_open();
+	}
+
+	void pump_game_updates()
+	{
+		if (g_ready && g_ui && !g_ui->dialog && !g_ui->menu && !g_ui->osk && !g_game_settings &&
+			!g_in_game && !g_installing && !g_scanning && !g_rpcn_busy)
+			addons::run_queued_update();
 	}
 
 	void pump()
@@ -3722,6 +6212,24 @@ namespace uwp_frontend
 		}
 		for (auto& fn : pending)
 			fn();
+		if (!g_ui || g_ui->dialog) return;
+		using status = uwp_manual_save::status;
+		const auto result = uwp_manual_save::take();
+		if (result == status::idle) return;
+		if (result == status::complete)
+		{
+			show_modal("Save state created", "Use Saved Data Utility > Load a save state to return to this point.");
+			return;
+		}
+		if (result != status::storage && g_in_game) set_paused(true);
+		const char* reason = result == status::video_busy ? "A video decoder is active. Try after the cutscene or tutorial ends." :
+			result == status::spu_busy ? "The SPU threads could not pause safely. Try again in a quiet scene." :
+			result == status::game_busy ? "The game is using PS3 save data. Wait until its save or load finishes." :
+			result == status::storage ? "Could not write the snapshot. Check the game drive and free space." :
+			"This game is not ready for a snapshot. Wait until gameplay has started.";
+		show_modal("Save state unavailable", reason);
+		if (result != status::storage && g_in_game)
+			g_ui->dialog->on_cancel = [] { set_paused(false); };
 	}
 
 	std::optional<screen_view> get_screen()
@@ -3740,11 +6248,19 @@ namespace uwp_frontend
 
 	void screen_select(u32 index)
 	{
-		if (!g_ui || !g_ui->menu || g_rpcn_busy)
+		if (!g_ui || !g_ui->menu || g_rpcn_busy || g_addon_job || g_native_busy)
 			return;
 		const std::vector<menu_item> items = g_ui->menu->build();
 		if (index < items.size() && items[index].on_select)
 			items[index].on_select();
+	}
+
+	void screen_back()
+	{
+		if (!g_ui || !g_ui->menu || g_rpcn_busy || g_addon_job || g_native_busy) return;
+		auto back = g_ui->menu->back;
+		if (back) back();
+		else screen_close();
 	}
 
 	void screen_close()
@@ -3763,15 +6279,15 @@ namespace uwp_frontend
 		v.title = e.title;
 		v.prompt = e.prompt;
 		v.value = e.value;
-		v.password = e.type == text_entry::kind::password;
+		v.password = e.type == text_entry::kind::password || e.type == text_entry::kind::token;
 		v.max_len = static_cast<u32>(e.max_len);
 		switch (e.type)
 		{
-		case text_entry::kind::username: v.input_scope = "Default"; break;
+		case text_entry::kind::search: case text_entry::kind::username: v.input_scope = "Default"; break;
 		case text_entry::kind::password: v.input_scope = "Password"; break;
 		case text_entry::kind::email: v.input_scope = "EmailSmtpAddress"; break;
-		case text_entry::kind::token: v.input_scope = "Default"; break;
-		case text_entry::kind::host: v.input_scope = "Url"; break;
+		case text_entry::kind::token: v.input_scope = "Password"; break;
+		case text_entry::kind::game_url: case text_entry::kind::host: v.input_scope = "Url"; break;
 		}
 		return v;
 	}
@@ -3826,70 +6342,21 @@ namespace uwp_frontend
 
 	bool poll_pause_combo()
 	{
-		static IGamepadStatics* statics = nullptr;
-		static bool tried = false;
-		static std::chrono::steady_clock::time_point since{};
-		static bool fired = false;
-
+		static uwp_couch::pause_hold hold;
 		if (!g_in_game)
 		{
-			since = {};
-			fired = false;
+			hold = {};
 			return false;
 		}
 
-		if (!tried)
-		{
-			tried = true;
-			HSTRING_HEADER header;
-			HSTRING name;
-			const wchar_t* cls = L"Windows.Gaming.Input.Gamepad";
-			HRESULT hr = WindowsCreateStringReference(cls, static_cast<UINT32>(wcslen(cls)), &header, &name);
-			if (SUCCEEDED(hr))
-				hr = RoGetActivationFactory(name, IID_IGamepadStatics, reinterpret_cast<void**>(&statics));
-			ui_log.notice("UI: Windows.Gaming.Input gamepad statics for the pause menu: 0x%08x", static_cast<u32>(hr));
-		}
-
-		u32 raw = 0;
-		IGamepadVectorView* list = nullptr;
-		if (statics && SUCCEEDED(statics->get_Gamepads(&list)) && list)
-		{
-			UINT32 n = 0;
-			list->get_Size(&n);
-			for (UINT32 i = 0; i < n; i++)
-			{
-				IGamepad* pad = nullptr;
-				if (SUCCEEDED(list->GetAt(i, &pad)) && pad)
-				{
-					gamepad_reading r{};
-					if (SUCCEEDED(pad->GetCurrentReading(&r)))
-						raw |= r.buttons;
-					pad->Release();
-				}
-			}
-			list->Release();
-		}
-
-		if ((raw & (gp_view | gp_menu)) != (gp_view | gp_menu))
-		{
-			since = {};
-			fired = false;
-			return false;
-		}
-		const auto now = std::chrono::steady_clock::now();
-		if (since == std::chrono::steady_clock::time_point{})
-			since = now;
-		if (!fired && now - since > std::chrono::milliseconds(1000))
-		{
-			fired = true;
-			ui_log.notice("UI: View + Menu held, opening the pause menu");
-			return true;
-		}
-		return false;
+		return hold.poll(uwp_couch::read(), g_cfg.io.lock_overlay_input_to_player_one.get(), GetTickCount64());
 	}
 
 	void set_paused(bool paused)
 	{
+		// Capture synchronously, before the asynchronous core pause. XAML
+		// still reads raw WGI; the guest receives connected neutral pads.
+		if (paused) uwp_input_menu_capture(true);
 		g_host.run_on_main([paused]()
 		{
 			if (paused)
@@ -3897,9 +6364,13 @@ namespace uwp_frontend
 				if (Emu.IsRunning() && Emu.Pause(false, false))
 					g_paused_by_menu = true;
 			}
-			else if (g_paused_by_menu.exchange(false))
+			else
 			{
-				Emu.Resume();
+				if (g_paused_by_menu.exchange(false))
+					Emu.Resume();
+				// Keep all menu presses masked until each physical pad
+				// has supplied a neutral sample, including the Resume A.
+				uwp_input_menu_capture(false);
 			}
 		});
 	}
@@ -3909,6 +6380,7 @@ namespace uwp_frontend
 	// suspend. Stop it first so no RSX work is in flight while the app is frozen.
 	void suspend_game()
 	{
+		g_stop_link = true;
 		std::shared_ptr<atomic_t<bool>> done = std::make_shared<atomic_t<bool>>(false);
 		g_host.run_on_main([done]()
 		{
@@ -3933,10 +6405,14 @@ namespace uwp_frontend
 
 	void stop_game()
 	{
+		uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::frontend, 39, __LINE__ + 1);
+		uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::queued;
 		g_host.run_on_main([]()
 		{
+			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::dispatched;
 			g_paused_by_menu = false;
 			ui_log.notice("UI: stopping the game from the pause menu");
+			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::frontend, 40, __LINE__ + 1);
 			Emu.GracefulShutdown(false, true);
 		});
 	}
@@ -3964,11 +6440,31 @@ namespace uwp_frontend
 		reload_friends();
 	}
 
+	void open_savedata()
+	{
+		if (g_ui && g_in_game) show_native_saves(uwp_profiles::active.load(), false, true);
+	}
+
+	bool take_snapshot_load()
+	{
+		return std::exchange(g_loading_snapshot, false);
+	}
+
 	void save_state()
 	{
+		if (!uwp_manual_save::begin()) return;
 		g_host.run_on_main([]()
 		{
-			g_paused_by_menu = false;
+			if (!g_in_game || !Emu.IsPaused() || Emu.IsStarting() || Emu.GetTitleID().empty())
+			{
+				uwp_manual_save::finish(uwp_manual_save::status::unavailable);
+				return;
+			}
+			if (uwp_manual_save::generation.load() & 1u)
+			{
+				uwp_manual_save::finish(uwp_manual_save::status::game_busy);
+				return;
+			}
 			const bool suspend = g_cfg.savestate.suspend_emu.get();
 			ui_log.notice("UI: save state from the pause menu (%s)", suspend ? "and quit" : "and go on");
 			// As RPCS3's home menu does it: save, then boot the state again and go on playing.
@@ -3977,8 +6473,15 @@ namespace uwp_frontend
 				Emu.after_kill_callback = []() { Emu.Restart(true, false); };
 				Emu.SetContinuousMode(true);
 			}
-			Emu.Kill(false, true);
+			// The core briefly resumes a paused game to bring SPU threads
+			// to a safe point. Keep game input gated until the attempt ends.
+			Emu.GracefulShutdown(false, true, true, !suspend);
 		});
+	}
+
+	void open_profiles()
+	{
+		if (g_ui) show_profiles();
 	}
 
 	bool has_save_states()
