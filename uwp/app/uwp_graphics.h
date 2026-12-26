@@ -460,7 +460,7 @@ namespace uwp_graphics
 		word remaining{}, pending{};
 		us previous_submit{}, previous_idle{};
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
-		word costly_frames{}, dense_pressure{}, geometry_pressure{}, compact_pressure{};
+		word costly_frames{}, dense_pressure{}, geometry_pressure{}, compact_pressure{}, arena_pressure{};
 		bool query_pressure{}, previous_prefix{}, infamous{}, mk9{};
 		word lead_frames{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
@@ -474,6 +474,14 @@ namespace uwp_graphics
 		void observe_submission(us now, us idle)
 		{
 			const us elapsed = now > previous_submit ? now - previous_submit : 0;
+			// A busy 60 Hz fight often has only ~300 draws. The generic
+			// 43 ms / 384 draw rule misses this case entirely. Require two
+			// late, active frames and exclude level changes and guest waits.
+			const bool arena = mk9 && previous_submit && elapsed >= 18'000 && elapsed <= 34'000 &&
+				idle >= previous_idle && idle - previous_idle <= elapsed / 5 &&
+				current.geometry_draws >= 192 && current.geometry_draws <= 512 &&
+				!current.skipped_draws && current.host_upload_bytes < stream_bytes;
+			arena_pressure = arena ? (arena_pressure ? 2u : 1u) : 0;
 			const bool busy = previous_submit && elapsed >= 43'000 && elapsed <= 125'000 &&
 				idle >= previous_idle && idle - previous_idle < elapsed / 3 && current.draws >= 384;
 			// A producer narrowly missing 30 Hz can leave thousands of draws
@@ -588,13 +596,19 @@ namespace uwp_graphics
 			else if (lead_frames) --lead_frames;
 			current = {};
 			submitted();
-			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = geometry_pressure = compact_pressure = 0;
+			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = geometry_pressure = compact_pressure = arena_pressure = 0;
 			else if (late) remaining = 8;
 			else if ((busy_frames >= 2 || stream_frames) && remaining < 3) remaining = 3;
 			else if (remaining) --remaining;
 		}
 
-		bool active() const { return remaining && current.batches < 2; }
+		bool arena_ready() const
+		{
+			return mk9 && arena_pressure >= 2 && !current.batches && !current.dense_splits &&
+				!current.skipped_draws && current.host_upload_bytes < stream_bytes;
+		}
+
+		bool active() const { return (remaining && current.batches < 2) || arena_ready(); }
 
 		// A delayed host visibility read can end a frame with a fast
 		// presentation fence. Send the completed query before the next
@@ -893,7 +907,10 @@ namespace uwp_graphics
 		// of pending draws, so already finely split command lists stay intact.
 		bool at_target_change(us now)
 		{
-			if (!active() || pending < 96 || now < first_draw || now - first_draw < 4'000) return false;
+			if (!active() || pending < 96 || now < first_draw) return false;
+			// Move just the first eligible batch to an existing framebuffer
+			// boundary. Leave the second slot to labels and ordinary work.
+			if (now - first_draw < (arena_ready() ? 2'500u : 4'000u)) return false;
 			// A burst can start after a light frame. Keep the last slot
 			// for later work even after the first upload cleared its byte
 			// count. Only defer generic hints, never labels or transfers.

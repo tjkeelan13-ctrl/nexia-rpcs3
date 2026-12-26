@@ -1792,6 +1792,7 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 	m_uwp_graphics.short_stream = false;
 	m_uwp_graphics.costly_frames = 0;
 	m_uwp_graphics.dense_pressure = 0;
+	m_uwp_graphics.arena_pressure = 0;
 	m_uwp_graphics.geometry_pressure = 0;
 	m_uwp_graphics.dense_frames = 0;
 	m_uwp_graphics.submitted();

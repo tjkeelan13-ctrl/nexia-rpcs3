@@ -92,6 +92,26 @@ namespace uwp_protected_park
 
 		std::atomic<word> funded_waits{}, funded_returns{}, tagged_ends{}, covered_ends{};
 
+		// Count changes at commit only. Repeated tag reads before the
+		// same deadline must not appear as multiple interventions.
+		std::atomic<word> paced32{}, gaps32{};
+		std::array<std::atomic<word>, 4> tracks32{}, causes32{};
+		std::array<word, 3> recovery32(bool consume)
+		{
+			const auto read = [consume](auto& value, word cap)
+			{
+				const auto n = consume ? value.exchange(0, std::memory_order_relaxed) : value.load(std::memory_order_relaxed);
+				return (std::min)(n, cap);
+			};
+			std::array<word, 3> result{read(paced32, 65535) | (read(gaps32, 65535) << 16)};
+			for (unsigned i = 0; i < 4; ++i)
+			{
+				result[1] |= read(tracks32[i], 255) << (8 * i);
+				result[2] |= read(causes32[i], 255) << (8 * i);
+			}
+			return result;
+		}
+
 		// Count decisions on committed slots, never on the mixer's
 		// repeated tag scans. Keep the two counters in one snapshot.
 		std::atomic<us> batch_totals{};
@@ -206,4 +226,44 @@ namespace uwp_protected_park
 		}
 	};
 	inline recovery_observations audio_detail;
+
+	// Source transitions on the mix thread. A port is not a named track.
+	// A quiet write can be intentional, even after an audible run.
+	struct source_transitions
+	{
+		word prior{}, quiet1{}, quiet2{}, quiet3{}, watch{};
+
+		void commit(word active, word starts, word missing, word sound, bool changed,
+			bool full, bool wrapping, bool ahead, us depth, recovery_observations& out)
+		{
+			sound &= active & ~missing;
+			const word before = prior & ~starts;
+			const word lost = before & active & missing;
+			const word quiet = active & ~starts & ~missing & ~sound;
+			const auto increment = [](auto& n) { n.fetch_add(1, std::memory_order_relaxed); };
+			if (lost && sound) increment(out.tracks32[0]);
+			if (quiet3 & quiet) increment(out.tracks32[sound ? 1 : 2]);
+			if (before & ~active) increment(out.tracks32[3]);
+			quiet3 = quiet2 & quiet;
+			quiet2 = quiet1 & quiet;
+			quiet1 = before & quiet;
+			prior = sound;
+
+			if (starts) watch = 0;
+			if (lost)
+			{
+				if (watch) increment(out.gaps32);
+				if (full) increment(out.causes32[0]);
+				if (wrapping) increment(out.causes32[1]);
+				if (ahead) increment(out.causes32[2]);
+				if (depth < 40'000) increment(out.causes32[3]);
+			}
+			if (changed && sound && !missing)
+			{
+				increment(out.paced32);
+				watch = 2;
+			}
+			else watch = watch && sound && !missing ? watch - 1 : 0;
+		}
+	};
 }

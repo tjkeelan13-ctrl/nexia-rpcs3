@@ -6,6 +6,9 @@
 #include "Emu/RSX/RSXThread.h"
 
 #include "Emu/RSX/Common/tiled_dma_copy.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_scanout.h"
+#endif
 
 #include "Emu/RSX/NV47/HW/context_accessors.define.h"
 
@@ -738,6 +741,11 @@ namespace vk
 			upload_flags |= source_is_userptr;
 #else
 			const auto [scratch_buf, linear_data_scratch_offset] = vk::detile_memory_block(cmd, tiled_region, range, subres.width_in_block, subres.height_in_block, get_bpp());
+#ifdef RPCS3_UWP
+			// This path bypasses the blit-engine decode counters.
+			if (auto& trace = uwp_rsx::scanout.tiles; trace.lbp3())
+				trace.tiled_targets.fetch_add(1, std::memory_order_relaxed);
+#endif
 
 			// FIXME: !!EVIL!!
 			subres.data = { scratch_buf, linear_data_scratch_offset };

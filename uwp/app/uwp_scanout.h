@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_spu_defaults.h"
+#include "uwp_rsx_progress.h"
 
 #include <array>
 #include <atomic>
@@ -137,6 +138,40 @@ namespace uwp_rsx
 			const auto [src, length] = layout.data.raw();
 			const auto& transfer = options.deferred_cmds.front();
 			return src && src == transfer.src && !transfer.dst && transfer.length == footprint && length >= footprint ? stride : 0;
+		}
+
+		// LBP3 can upload three full-size, single-plane images in one
+		// frame. Stream whole cache lines directly into fresh mapped
+		// storage. Do not touch guest or destination row padding.
+		template<unsigned Unit>
+		static bool stream_linear(std::uint8_t* dst, const std::uint8_t* src, word row, word height, word pitch, word stride)
+		{
+			static_assert(Unit == 2 || Unit == 4);
+#if defined(__AVX2__)
+			if (!dst || !src || (reinterpret_cast<std::uintptr_t>(dst) & 63u) || pitch < row || row != stride ||
+				size{pitch} * height > (8u << 20) ||
+				!row || (row & 63u) || size{row} * height < (1u << 20) || size{row} * height > (4u << 20))
+				return false;
+			const auto mask = _mm256_broadcastsi128_si256(Unit == 2 ?
+				_mm_setr_epi8(1,0,3,2,5,4,7,6,9,8,11,10,13,12,15,14) :
+				_mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12));
+			const word rows = pitch == row ? 1 : height;
+			const word bytes = pitch == row ? row * height : row;
+			for (word y = 0; y < rows; ++y)
+			for (word i = 0; i < bytes; i += 64)
+			{
+				__m256i a, b;
+				std::memcpy(&a, src + y * pitch + i, 32);
+				std::memcpy(&b, src + y * pitch + i + 32, 32);
+				_mm256_stream_si256(reinterpret_cast<__m256i*>(dst + y * stride + i), _mm256_shuffle_epi8(a, mask));
+				_mm256_stream_si256(reinterpret_cast<__m256i*>(dst + y * stride + i + 32), _mm256_shuffle_epi8(b, mask));
+			}
+			_mm_sfence();
+			return true;
+#else
+			(void)dst; (void)src; (void)row; (void)height; (void)pitch; (void)stride;
+			return false;
+#endif
 		}
 
 		// Copy raw guest words, preserving float payloads and channel order.
@@ -413,6 +448,36 @@ namespace uwp_rsx
 			levels && levels <= 12 && bytes >= 4096 && bytes <= (4u << 20);
 	}
 
+	// A send stalled on the guest event queue can outlive the driver's
+	// default one-second label timeout. A single pressured LBP3 wait
+	// may keep checking the real label while both senders are blocked.
+	// Preserve the regular command servicing, stop and pause paths.
+	struct label_drain
+	{
+		using us = std::uint64_t;
+		static constexpr us normal = 1'000'000, limit = 6'000'000, tail = 200'000;
+		bool checked{}, extended{};
+		us until{};
+
+		bool defer(us now, us elapsed, us timeout, bool paired, std::atomic<us>& eligible, bool recent = false)
+		{
+			if (timeout != normal || elapsed <= normal || elapsed >= limit) return false;
+			if (!checked)
+			{
+				checked = true;
+				if (!paired && !recent) return false;
+				auto permit = eligible.load(std::memory_order_relaxed);
+				if (now < permit || !eligible.compare_exchange_strong(permit, now + 15'000'000, std::memory_order_relaxed))
+					return false;
+				extended = true;
+				until = elapsed + tail;
+			}
+			if (!extended) return false;
+			if (paired) until = elapsed + tail;
+			return elapsed < until;
+		}
+	};
+
 	// Count commands recorded for registered main-memory tiles. The
 	// setting alone cannot tell whether any transfers used these paths.
 	struct tile_trace
@@ -435,6 +500,13 @@ namespace uwp_rsx
 		std::atomic<word> remapped{}, protected_masks{};
 		std::atomic<word> misses{}, backgrounds{}, compact_loads{};
 		std::atomic<std::uint64_t> compact_bytes{};
+		std::atomic<word> expired{}, paired{}, extended{}, released{}, peak_extra{};
+		std::atomic<std::uint64_t> eligible{};
+		std::atomic<word> streamed{}, tiled_targets{}, image_flags{};
+		enum image_flag : word
+		{
+			bad_pitch = 1u << 28, bad_layout = 1u << 29, volume_alias = 1u << 30, display_offset = 1u << 31
+		};
 
 		void begin(bool enabled)
 		{
@@ -455,12 +527,37 @@ namespace uwp_rsx
 			remapped = protected_masks = 0;
 			misses = backgrounds = compact_loads = 0;
 			compact_bytes = 0;
+			expired = paired = extended = released = peak_extra = 0;
+			eligible = 0;
+			streamed = tiled_targets = image_flags = 0;
 			if (enabled) flags = active;
 		}
 
 		bool lbp3() const
 		{
 			return (flags.load(std::memory_order_relaxed) & active) != 0;
+		}
+
+		void extra_time(std::uint64_t elapsed)
+		{
+			if (elapsed <= label_drain::normal) return;
+			const auto units = (elapsed - label_drain::normal - 1) / 25'000 + 1;
+			const auto value = units > 255 ? 255u : static_cast<word>(units);
+			auto old = peak_extra.load(std::memory_order_relaxed);
+			while (old < value && !peak_extra.compare_exchange_weak(old, value, std::memory_order_relaxed)) {}
+		}
+
+		std::array<word, 2> detail32() const
+		{
+			if (!lbp3()) return {};
+			const auto bounded = [](const std::atomic<word>& field, word limit)
+			{
+				const word value = field.load(std::memory_order_relaxed);
+				return value > limit ? limit : value;
+			};
+			return {0xc3000000u | bounded(expired, 15) | (bounded(paired, 15) << 4) |
+				(bounded(extended, 15) << 8) | (bounded(released, 15) << 12) | (bounded(peak_extra, 255) << 16),
+				bounded(streamed, 65535) | (bounded(tiled_targets, 4095) << 16) | image_flags.load(std::memory_order_relaxed)};
 		}
 
 		std::array<word, 2> detail15() const
@@ -601,6 +698,7 @@ namespace uwp_rsx
 
 		void begin(std::string_view title)
 		{
+			uwp_rsx_progress::reset_pressure();
 			tiles.begin(is_lbp3(title));
 			enabled = false;
 			render = cached = linear = pitch_rejected = offset_applied = invalid = 0;

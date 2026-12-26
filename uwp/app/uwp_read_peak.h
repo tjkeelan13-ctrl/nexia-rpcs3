@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <vector>
 
 namespace uwp_read_peak
@@ -61,7 +63,7 @@ namespace uwp_read_peak
 
 	struct flush_activity
 	{
-		std::atomic<word> active{}, shared{}, overlap{}, reacquired{};
+		std::atomic<word> active{}, shared{}, overlap{}, reacquired{}, drained{};
 		word snapshot(bool consume)
 		{
 			const auto read = [consume](std::atomic<word>& field)
@@ -160,12 +162,23 @@ namespace uwp_read_peak
 
 		// A failed atomic conversion can admit a writer. The caller
 		// must revalidate the open file and flush again in that case.
-		[[nodiscard]] bool before_close()
+		[[nodiscard]] bool before_close(bool slow_sync = false)
 		{
 			if (writer) return true;
-			finish();
 			auto& volume = *reader.mutex();
-			if (volume.try_lock_upgrade())
+			bool upgraded = volume.try_lock_upgrade();
+			// Only on a slow shared HDD1 close. Give overlapping reads a
+			// single chance to finish without opening a gap to a writer.
+			// Never wait for a second flusher, or assume the file is clean
+			// after dropping the shared lock.
+			if (!upgraded && slow_sync && flushes.active.load(std::memory_order_relaxed) == 1)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				upgraded = volume.try_lock_upgrade();
+				if (upgraded) flushes.drained.fetch_add(1, std::memory_order_relaxed);
+			}
+			finish();
+			if (upgraded)
 			{
 				reader.release();
 				writer = std::unique_lock(volume, std::adopt_lock);

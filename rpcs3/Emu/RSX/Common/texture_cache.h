@@ -2549,13 +2549,19 @@ namespace rsx
 
 					// The same LBP3 address can be assembled from different live
 					// surfaces in one frame. Never dereference a cached source.
+					// Mip chains and volumes can share the key even when the
+					// slice origins, mip contributors or backing pitch differ.
+					const bool volume_or_mips = desc.op == deferred_request_command::_3d_gather ||
+						desc.op == deferred_request_command::_3d_unwrap || desc.op == deferred_request_command::mipmap_gather;
 					if (uwp_rsx::scanout.tiles.lbp3() &&
-						(desc.op == deferred_request_command::atlas_gather ||
+						(volume_or_mips || desc.op == deferred_request_command::atlas_gather ||
 						 desc.op == deferred_request_command::blit_image_static ||
 						 desc.op == deferred_request_command::copy_image_static) &&
 						!uwp_cube_cache::same_faces(It->second.first, desc))
 					{
 						uwp_rsx::scanout.tiles.aliases.fetch_add(1, std::memory_order_relaxed);
+						if (volume_or_mips)
+							uwp_rsx::scanout.tiles.image_flags.fetch_or(uwp_rsx::tile_trace::volume_alias, std::memory_order_relaxed);
 						continue;
 					}
 #endif

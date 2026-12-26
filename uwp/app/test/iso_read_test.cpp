@@ -101,6 +101,28 @@ static void check_cache_flush()
 		assert(drive.held == 1 && fd.held == 2 && flushes.active == 1);
 	}
 	assert(!drive.held && !fd.held && !flushes.active && flushes.snapshot(true) == 0xbe000001u);
+	struct draining : model
+	{
+		unsigned attempts{};
+		bool try_lock_upgrade()
+		{
+			assert(held == 1);
+			return ++attempts == 2 && model::try_lock_upgrade();
+		}
+	} volume, descriptor;
+	for (bool slow : {false, true})
+	{
+		volume.attempts = 0;
+		{
+			flush_lock close(volume, descriptor, true);
+			assert(close.before_close(slow) == slow);
+			assert(volume.held == 2 && descriptor.held == 2 && !flushes.active);
+			assert(volume.attempts == 1u + slow);
+		}
+		assert(!volume.held && !descriptor.held);
+		assert(flushes.snapshot(true) == (slow ? 0xbe000001u : 0xbe010001u));
+		assert(flushes.drained.exchange(0) == unsigned(slow));
+	}
 }
 
 static void check_read_locks()

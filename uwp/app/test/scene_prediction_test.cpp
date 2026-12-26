@@ -154,6 +154,56 @@ static void test_large_preload()
 	check_all(files, true, true);
 }
 
+static void test_story_history()
+{
+	plan saved;
+	std::vector<plan::stamp> files;
+	for (unsigned i = 1; i <= 2856; ++i)
+	{
+		saved.observe(i);
+		files.emplace_back(2857 - i, i);
+	}
+	for (bool complete : {false, true})
+	for (bool story : {false, true})
+	{
+		plan p;
+		p.enabled = true;
+		assert(p.restore(saved.save()));
+		p.seed(files, complete, story);
+		for (unsigned i = 1; i <= 2856; ++i)
+		{
+			const bool unique = i == 2010 || i == 2250;
+			assert(p.postpone_preload(i, i == 2010 ? 8000 : i % 200, i == 2250 ? 9000 : i % 500)
+				== (complete && story && i > 1792 && !unique));
+		}
+		p.finish_preload();
+		assert(p.postponed == (complete && story ? 1062u : 0u));
+		if (p.postponed)
+		{
+			assert(p.retention(22, false, false) > p.retention(300, false, false));
+			assert(p.retention(800, false, false) > p.retention(2050, false, false));
+			assert(p.retention(2050, true, true) > p.retention(800, false, false));
+			p.observe(1791);
+			p.observe(1792);
+			assert(p.next([](auto){ return true; }) == 1793);
+		}
+	}
+	for (unsigned i = 2857; i <= plan::capacity; ++i) saved.observe(i);
+	plan full;
+	full.enabled = true;
+	assert(full.restore(saved.save()) && full.previous() == plan::capacity);
+	full.seed(files, true, true);
+	assert(!full.postpone_preload(1, 1, 2));
+	assert(full.postpone_preload(2050, 1, 2));
+	using uwp_shader::prediction_limit;
+	static_assert(prediction_limit(true, 1152, 2304, 1664, 1280, 512) == 2176);
+	static_assert(prediction_limit(true, 1152, 2304, 1663, 1280, 512) == 1152);
+	static_assert(prediction_limit(true, 1152, 2304, 1664, 1281, 512) == 1152);
+	static_assert(prediction_limit(true, 1152, 2304, 1664, 1280, 511) == 1152);
+	static_assert(prediction_limit(true, 512, 2304, 2048, 1280, 600) == 512);
+	static_assert(prediction_limit(false, 1152, 2304, 2048, 1280, 600) == 1152);
+}
+
 static void test_revisit()
 {
 	// A route can be replayed in one launch, with no timestamp hints.
@@ -337,6 +387,7 @@ static void test_pressure_trim()
 
 int main()
 {
+	test_story_history();
 	test_link_schedule();
 	{
 		uwp_shader::progress_gate gate;

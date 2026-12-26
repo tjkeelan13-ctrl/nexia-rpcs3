@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 
 namespace uwp_rsx_progress
@@ -27,6 +28,32 @@ namespace uwp_rsx_progress
 		static_assert(slot::is_always_lock_free && counter::is_always_lock_free);
 		inline std::array<slot, 64> waiting{};
 		inline counter overflow{}, retries{}, sent{};
+		inline slot retired_pair_ms{};
+	}
+
+	inline snapshot read(std::uint64_t now) noexcept;
+
+	constexpr bool paired(unsigned active, unsigned kinds, unsigned age_ms)
+	{
+		return active >= 2 && (kinds & 5u) == 5u && age_ms >= 250;
+	}
+
+	inline void reset_pressure() noexcept
+	{
+		detail::retired_pair_ms.store(0, std::memory_order_relaxed);
+	}
+
+	inline bool recently_paired(std::uint64_t now) noexcept
+	{
+		const auto end = detail::retired_pair_ms.load(std::memory_order_relaxed);
+		return end && now >= end && now - end <= 1500;
+	}
+
+	inline void remember_pair(std::uint64_t now) noexcept
+	{
+		const auto events = read(now);
+		if (paired(events.active, events.kinds, events.age_ms))
+			detail::retired_pair_ms.store(now, std::memory_order_relaxed);
 	}
 
 	inline void delivered() noexcept
@@ -41,6 +68,7 @@ namespace uwp_rsx_progress
 	{
 		detail::slot* owned{};
 		const std::uint64_t prefix;
+		mutable unsigned repeats{};
 
 	public:
 		retry_scope(std::uint64_t now, std::uint32_t kinds) noexcept
@@ -73,13 +101,24 @@ namespace uwp_rsx_progress
 		void again() const noexcept
 		{
 			detail::retries.fetch_add(1, std::memory_order_relaxed);
+			++repeats;
 			mark(stage::delay);
 		}
 
 		~retry_scope()
 		{
 			if (owned)
+			{
+				// The RSX thread may itself be one of the two blocked
+				// producers. Its next label wait can start after both
+				// sends retire. Only inspect sustained retry bursts.
+				if (repeats >= 8)
+				{
+					using namespace std::chrono;
+					remember_pair(static_cast<std::uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count()));
+				}
 				owned->store(0, std::memory_order_relaxed);
+			}
 			else
 				detail::overflow.fetch_sub(1, std::memory_order_relaxed);
 		}

@@ -198,6 +198,22 @@ namespace uwp_audio
 	struct polling_lookahead
 	{
 		bool enabled{}, last_pair{};
+		unsigned successors{};
+
+		// The tag reader already checked slot +1 under the port lock.
+		// Count a contiguous lead, never a mask population. A write to
+		// the far end of a ring can belong to a late producer.
+		template<class Written>
+		void scan(unsigned blocks, bool wrapping, Written written)
+		{
+			successors = 1;
+			for (unsigned i = 2; i < blocks && i <= 4; ++i)
+			{
+				if (!written(i)) break;
+				++successors;
+			}
+			last_pair = !wrapping && successors == 1;
+		}
 	};
 
 	// Inspect the last surround and front-right marks without advancing

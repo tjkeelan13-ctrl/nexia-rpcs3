@@ -1350,7 +1350,11 @@ namespace vk
 						plan.count = 1;
 						const u32 row_bytes = layout.width_in_texel * block_bytes;
 						plan.gaps[0] = {0, 0, row_bytes / 4, layout.height_in_texel, 0, stride};
-						if (opt.element_size == 2) plan.stage<2>(mapped, src, row_pitch);
+						const bool streamed = trace.lbp3() && (opt.element_size == 2
+							? staging::stream_linear<2>(mapped, src, row_bytes, layout.height_in_texel, row_pitch, stride)
+							: staging::stream_linear<4>(mapped, src, row_bytes, layout.height_in_texel, row_pitch, stride));
+						if (streamed) trace.streamed.fetch_add(1, std::memory_order_relaxed);
+						else if (opt.element_size == 2) plan.stage<2>(mapped, src, row_pitch);
 						else plan.stage<4>(mapped, src, row_pitch);
 						upload_heap.unmap();
 						// Row length is in texels, even when one texel has

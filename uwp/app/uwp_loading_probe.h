@@ -1,6 +1,8 @@
 #pragma once
 
 #include "uwp_guest_progress.h"
+#include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <cstdint>
 #include <array>
@@ -12,6 +14,53 @@ namespace uwp_loading_probe
 	using instant = std::uint64_t;
 	using sample = std::array<word, 3>;
 	using detail = std::array<word, 16>;
+
+	// Guest socket operation timings, including scheduler waits. A poll
+	// timeout can be normal idle time. Never inspect addresses or payloads.
+	enum class net_op { connect, receive, send, wait };
+	struct network_window
+	{
+		std::atomic<instant> received{}, sent{};
+		std::atomic<word> connecting{}, receiving{}, sending{}, waiting{}, expired{}, slow{}, empty{}, failed{};
+
+		void observe(net_op op, instant duration_ms, std::int32_t result, bool would_block = false)
+		{
+			const auto order = std::memory_order_relaxed;
+			auto& peak = op == net_op::wait ? waiting : op == net_op::receive ? receiving :
+				op == net_op::connect ? connecting : sending;
+			const word duration = static_cast<word>((std::min)(duration_ms, instant{65535}));
+			auto old = peak.load(order);
+			while (duration > old && !peak.compare_exchange_weak(old, duration, order)) {}
+			if (op == net_op::wait)
+			{
+				if (!result) expired.fetch_add(1, order);
+				return;
+			}
+			if (duration >= 100) slow.fetch_add(1, order);
+			if (would_block) empty.fetch_add(1, order);
+			else if (result < 0) failed.fetch_add(1, order);
+			else if (result > 0 && op != net_op::connect)
+				(op == net_op::receive ? received : sent).fetch_add(static_cast<word>(result), order);
+		}
+
+		std::array<word, 4> snapshot(bool consume)
+		{
+			const auto read = [consume](auto& field)
+			{
+				return consume ? field.exchange(0, std::memory_order_relaxed) : field.load(std::memory_order_relaxed);
+			};
+			const auto kib = [&](auto& field)
+			{
+				const auto bytes = read(field);
+				return static_cast<word>((std::min)(bytes / 1024 + (bytes % 1024 != 0), instant{65535}));
+			};
+			const auto count = [&](auto& field) { return (std::min)(255u, read(field)); };
+			return {kib(received) | (kib(sent) << 16), read(receiving) | (read(sending) << 16),
+				read(connecting) | (read(waiting) << 16),
+				count(expired) | (count(slow) << 8) | (count(empty) << 16) | (count(failed) << 24)};
+		}
+	};
+	inline network_window network;
 
 	// A one-second comparison misses a draw disappearing for one flip.
 	// Look for an A-B-A luma change at the same locations. Keep only

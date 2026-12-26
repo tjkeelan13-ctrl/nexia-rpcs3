@@ -504,7 +504,7 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 		// The render might have been done offscreen or in software and a blit used to display
 		image_to_flip = dynamic_cast<vk::viewable_image*>(surface->get_raw_texture());
 #ifdef RPCS3_UWP
-		if (track && image_to_flip)
+		if (image_to_flip && (track || stats.tiles.lbp3()))
 		{
 			// The surface store checks pitch, but this lookup matches only
 			// address and format. A previous view can have different rows.
@@ -516,6 +516,7 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 				surface->is_swizzled(), can_upload, info->address, rsx::constants::local_mem_base, RSX(m_ctx)->local_mem_size))
 			{
 				stats.pitch_rejected.fetch_add(1, std::memory_order_relaxed);
+				if (!track) stats.tiles.image_flags.fetch_or(uwp_rsx::tile_trace::bad_pitch, std::memory_order_relaxed);
 				image_to_flip = nullptr; // Use the normal synchronized upload below.
 			}
 			else
@@ -677,14 +678,16 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 		// Use spare capacity only after real demand has subsided. Never
 		// evict a working pipeline just to make room for a prediction.
+		const auto idle_limit = uwp_shader::prediction_limit(keep_lbp2, normal, retention,
+			budget.free_mib, gate::headroom_mb, video_free);
 		if (info.emu_flip && adjustable && !retired && !target && m_prog_buffer->predictions().pending() &&
 			uwp_shader::predict_when_idle(budget.free_mib, gate::headroom_mb, usage_frame.pipeline_requests,
 				pressure, uwp_pacing::audio_pending(now), usage_frame.skipped_draws ||
-				uwp_graphics::slow_readback.load(std::memory_order_relaxed), m_prog_buffer->pipeline_count(), normal))
+				uwp_graphics::slow_readback.load(std::memory_order_relaxed), m_prog_buffer->pipeline_count(), idle_limit))
 		{
 			uwp_rsx::pipeline_burst background{};
 			background.free_mib = budget.free_mib;
-			m_prog_buffer->warm_next(normal, &background, vk::can_predict_draw);
+			m_prog_buffer->warm_next(idle_limit, &background, vk::can_predict_draw);
 		}
 		if (target)
 			rsx_log.notice("UWP optimizer: %u waiting, no compiler running, target %u, retired %llu cold pipelines", waiting, target, static_cast<u64>(retired));

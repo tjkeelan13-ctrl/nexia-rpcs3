@@ -1,5 +1,9 @@
 #include "stdafx.h"
 #include "sys_net.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_loading_probe.h"
+#endif
 
 #include "Emu/IdManager.h"
 #include "Emu/Cell/PPUThread.h"
@@ -505,8 +509,32 @@ error_code sys_net_bnet_bind(ppu_thread& ppu, s32 s, vm::cptr<sys_net_sockaddr> 
 	return CELL_OK;
 }
 
+#ifdef RPCS3_UWP
+namespace
+{
+	struct lbp_net_clock
+	{
+		const u32 title = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
+		const bool enabled = title >= 1 && title <= 3;
+		const u64 start = enabled ? uwp_diagnostics::millis() : 0;
+
+		void finish(uwp_loading_probe::net_op op, s32 code) const
+		{
+			if (!enabled) return;
+			const auto now = uwp_diagnostics::millis();
+			if (now >= start)
+				uwp_loading_probe::network.observe(op, now - start, code,
+					code == -SYS_NET_EWOULDBLOCK || code == -SYS_NET_EINPROGRESS);
+		}
+	};
+}
+#endif
+
 error_code sys_net_bnet_connect(ppu_thread& ppu, s32 s, vm::ptr<sys_net_sockaddr> addr, u32 addrlen)
 {
+#ifdef RPCS3_UWP
+	const lbp_net_clock net_clock{};
+#endif
 	ppu.state += cpu_flag::wait;
 
 	sys_net.warning("sys_net_bnet_connect(s=%d, addr=*0x%x, addrlen=%u)", s, addr, addrlen);
@@ -567,6 +595,9 @@ error_code sys_net_bnet_connect(ppu_thread& ppu, s32 s, vm::ptr<sys_net_sockaddr
 
 	if (sock.ret)
 	{
+#ifdef RPCS3_UWP
+		net_clock.finish(uwp_loading_probe::net_op::connect, result);
+#endif
 		if (result < 0)
 		{
 			return sys_net_error{result};
@@ -595,6 +626,9 @@ error_code sys_net_bnet_connect(ppu_thread& ppu, s32 s, vm::ptr<sys_net_sockaddr
 		return -SYS_NET_EINTR;
 	}
 
+#ifdef RPCS3_UWP
+	net_clock.finish(uwp_loading_probe::net_op::connect, result);
+#endif
 	if (result)
 	{
 		if (result < 0)
@@ -775,6 +809,9 @@ error_code sys_net_bnet_listen(ppu_thread& ppu, s32 s, s32 backlog)
 
 error_code sys_net_bnet_recvfrom(ppu_thread& ppu, s32 s, vm::ptr<void> buf, u32 len, s32 flags, vm::ptr<sys_net_sockaddr> addr, vm::ptr<u32> paddrlen)
 {
+#ifdef RPCS3_UWP
+	const lbp_net_clock net_clock{};
+#endif
 	ppu.state += cpu_flag::wait;
 
 	sys_net.trace("sys_net_bnet_recvfrom(s=%d, buf=*0x%x, len=%u, flags=0x%x, addr=*0x%x, paddrlen=*0x%x)", s, buf, len, flags, addr, paddrlen);
@@ -881,6 +918,9 @@ error_code sys_net_bnet_recvfrom(ppu_thread& ppu, s32 s, vm::ptr<void> buf, u32 
 
 	static_cast<void>(ppu.test_stopped());
 
+#ifdef RPCS3_UWP
+	net_clock.finish(uwp_loading_probe::net_op::receive, result);
+#endif
 	if (result == -SYS_NET_EWOULDBLOCK)
 	{
 		return not_an_error(result);
@@ -999,6 +1039,9 @@ error_code sys_net_bnet_sendmsg(ppu_thread& ppu, s32 s, vm::cptr<sys_net_msghdr>
 
 error_code sys_net_bnet_sendto(ppu_thread& ppu, s32 s, vm::cptr<void> buf, u32 len, s32 flags, vm::cptr<sys_net_sockaddr> addr, u32 addrlen)
 {
+#ifdef RPCS3_UWP
+	const lbp_net_clock net_clock{};
+#endif
 	ppu.state += cpu_flag::wait;
 
 	sys_net.trace("sys_net_bnet_sendto(s=%d, buf=*0x%x, len=%u, flags=0x%x, addr=*0x%x, addrlen=%u)", s, buf, len, flags, addr, addrlen);
@@ -1091,6 +1134,9 @@ error_code sys_net_bnet_sendto(ppu_thread& ppu, s32 s, vm::cptr<void> buf, u32 l
 		}
 	}
 
+#ifdef RPCS3_UWP
+	net_clock.finish(uwp_loading_probe::net_op::send, result);
+#endif
 	if (result >= 0 || result == -SYS_NET_EWOULDBLOCK)
 	{
 		return not_an_error(result);
@@ -1272,6 +1318,9 @@ error_code sys_net_bnet_close(ppu_thread& ppu, s32 s)
 
 error_code sys_net_bnet_poll(ppu_thread& ppu, vm::ptr<sys_net_pollfd> fds, s32 nfds, s32 ms)
 {
+#ifdef RPCS3_UWP
+	const lbp_net_clock net_clock{};
+#endif
 	ppu.state += cpu_flag::wait;
 
 	sys_net.trace("sys_net_bnet_poll(fds=*0x%x, nfds=%d, ms=%d)", fds, nfds, ms);
@@ -1446,11 +1495,17 @@ error_code sys_net_bnet_poll(ppu_thread& ppu, vm::ptr<sys_net_pollfd> fds, s32 n
 
 	std::memcpy(fds.get_ptr(), fds_buf.data(), nfds * sizeof(fds[0]));
 
+#ifdef RPCS3_UWP
+	net_clock.finish(uwp_loading_probe::net_op::wait, has_timedout ? 0 : 1);
+#endif
 	return not_an_error(signaled);
 }
 
 error_code sys_net_bnet_select(ppu_thread& ppu, s32 nfds, vm::ptr<sys_net_fd_set> readfds, vm::ptr<sys_net_fd_set> writefds, vm::ptr<sys_net_fd_set> exceptfds, vm::ptr<sys_net_timeval> _timeout)
 {
+#ifdef RPCS3_UWP
+	const lbp_net_clock net_clock{};
+#endif
 	ppu.state += cpu_flag::wait;
 
 	sys_net.trace("sys_net_bnet_select(nfds=%d, readfds=*0x%x, writefds=*0x%x, exceptfds=*0x%x, timeout=*0x%x(%d:%d))", nfds, readfds, writefds, exceptfds, _timeout, _timeout ? _timeout->tv_sec.value() : 0, _timeout ? _timeout->tv_usec.value() : 0);
@@ -1688,6 +1743,9 @@ error_code sys_net_bnet_select(ppu_thread& ppu, s32 nfds, vm::ptr<sys_net_fd_set
 	if (exceptfds)
 		*exceptfds = rexcept;
 
+#ifdef RPCS3_UWP
+	net_clock.finish(uwp_loading_probe::net_op::wait, has_timedout ? 0 : 1);
+#endif
 	return not_an_error(signaled);
 }
 

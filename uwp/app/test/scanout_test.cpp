@@ -10,6 +10,114 @@ struct overlay
 	unsigned dst_x, dst_y, dst_w, dst_h;
 };
 
+static void test_label_drain()
+{
+	using namespace uwp_rsx;
+	static_assert(!uwp_rsx_progress::paired(1, 5, 2868));
+	static_assert(!uwp_rsx_progress::paired(2, 1, 2868));
+	static_assert(!uwp_rsx_progress::paired(2, 4, 2868));
+	static_assert(!uwp_rsx_progress::paired(2, 5, 249));
+	static_assert(uwp_rsx_progress::paired(2, 5, 250));
+	static_assert(uwp_rsx_progress::paired(2, 7, 2868));
+	{
+		using namespace uwp_rsx_progress;
+		retry_scope vblank(1'000, 1);
+		remember_pair(1'250);
+		assert(!recently_paired(1'250));
+		retry_scope other(1'100, 4);
+		remember_pair(1'249);
+		assert(!recently_paired(1'250));
+		remember_pair(1'250);
+		assert(!recently_paired(1'249) && recently_paired(1'250));
+		assert(recently_paired(2'750) && !recently_paired(2'751));
+		scanout_stats session;
+		session.begin("BCUS98372");
+		assert(!recently_paired(1'250));
+		std::atomic<std::uint64_t> permit{};
+		label_drain recent;
+		assert(recent.defer(10'000'005, 1'000'005, recent.normal, false, permit, true));
+		assert(recent.defer(10'200'004, 1'200'004, recent.normal, false, permit, true));
+		assert(!recent.defer(10'200'005, 1'200'005, recent.normal, false, permit, true));
+	}
+	std::atomic<std::uint64_t> eligible{};
+	for (auto timeout : {0u, 999'999u, 1'000'001u, 6'000'000u})
+	{
+		label_drain custom;
+		assert(!custom.defer(10'000'000, 1'100'000, timeout, true, eligible));
+		assert(!custom.extended && !eligible.load());
+	}
+	label_drain empty, first, competing;
+	assert(!empty.defer(10'000'000, 1'000'001, empty.normal, false, eligible));
+	assert(!empty.defer(10'100'000, 1'100'001, empty.normal, true, eligible));
+	assert(!first.defer(10'000'000, 1'000'000, first.normal, true, eligible));
+	assert(first.defer(10'000'005, 1'000'005, first.normal, true, eligible));
+	assert(first.extended);
+	assert(first.defer(11'868'000, 2'868'000, first.normal, true, eligible));
+	assert(!competing.defer(12'000'000, 1'001'003, first.normal, true, eligible));
+	assert(first.defer(12'067'999, 3'067'999, first.normal, false, eligible));
+	assert(!first.defer(12'068'000, 3'068'000, first.normal, false, eligible));
+	label_drain sustained;
+	assert(sustained.defer(25'000'005, 1'000'005, first.normal, true, eligible));
+	assert(sustained.defer(29'999'999, 5'999'999, first.normal, true, eligible));
+	assert(!sustained.defer(30'000'000, 6'000'000, first.normal, true, eligible));
+
+	tile_trace t;
+	t.begin(true);
+	t.expired = 55;
+	t.paired = 5;
+	t.extended = 3;
+	t.released = 2;
+	t.extra_time(1'025'001);
+	t.extra_time(1'025'000);
+	t.image_flags = tile_trace::bad_layout | tile_trace::volume_alias;
+	t.streamed = 70000;
+	t.tiled_targets = 4097;
+	assert(t.detail32()[0] == 0xc302235fu && t.detail32()[1] == 0x6fffffffu);
+	t.extra_time(UINT64_MAX);
+	assert(t.detail32()[0] == 0xc3ff235fu);
+	t.begin(false);
+	assert(t.detail32()[0] == 0 && t.detail32()[1] == 0);
+	t.begin(true);
+	assert(t.detail32()[0] == 0xc3000000u && t.detail32()[1] == 0);
+}
+
+static void test_stream_linear()
+{
+	using converter = uwp_rsx::atlas_background;
+	constexpr unsigned pitch = 5120, height = 720, bytes = pitch * height;
+	std::vector<std::uint8_t> source((pitch + 256) * height + 1), output(bytes + 256, 0xab), reference(bytes);
+	auto* const src = source.data() + 1;
+	auto* const dst = output.data() + 64 + (64 - (reinterpret_cast<std::uintptr_t>(output.data()) & 63u));
+	assert(!converter::stream_linear<2>(dst + 4, src, pitch, height, pitch, pitch));
+	assert(!converter::stream_linear<2>(dst, src, pitch, height, pitch - 4, pitch));
+	assert(!converter::stream_linear<2>(dst, src, pitch, height, UINT32_MAX, pitch));
+	assert(!converter::stream_linear<2>(dst, src, pitch, height, pitch, pitch + 256));
+	assert(!converter::stream_linear<4>(dst, src, pitch - 4, height, pitch - 4, pitch - 4));
+	assert(!converter::stream_linear<4>(dst, src, pitch, 80, pitch, pitch));
+	assert(!converter::stream_linear<4>(dst, src, pitch, UINT32_MAX, pitch, pitch));
+	converter c;
+	c.count = 1;
+	c.gaps[0] = {0, 0, pitch / 4, height, 0, pitch};
+	for (unsigned unit : {2u, 4u})
+	for (unsigned step : {pitch, pitch + 256})
+	for (unsigned frame = 0; frame < 2; ++frame)
+	{
+		for (unsigned i = 0; i < step * height; ++i) src[i] = static_cast<std::uint8_t>(i * 71 + (i >> 10) + frame * 53);
+		const bool streamed = unit == 2 ? converter::stream_linear<2>(dst, src, pitch, height, step, pitch)
+			: converter::stream_linear<4>(dst, src, pitch, height, step, pitch);
+#if defined(__AVX2__)
+		assert(streamed);
+#else
+		assert(!streamed);
+#endif
+		if (unit == 2) c.stage<2>(reference.data(), src, step);
+		else c.stage<4>(reference.data(), src, step);
+		if (!streamed) std::memcpy(dst, reference.data(), bytes);
+		assert(!std::memcmp(dst, reference.data(), bytes) && dst[-1] == 0xab && dst[bytes] == 0xab);
+		for (unsigned i = 0; i < bytes; ++i) assert(dst[i] == src[i / pitch * step + ((i % pitch) ^ (unit - 1))]);
+	}
+}
+
 static void check_atlas(unsigned w, unsigned h, unsigned pitch, const std::vector<overlay>& sections)
 {
 	using byte = std::uint8_t;
@@ -511,6 +619,8 @@ static void test_color_snapshot()
 
 int main()
 {
+	test_label_drain();
+	test_stream_linear();
 	test_single_conversion();
 	test_converted_regions();
 	test_color_snapshot();

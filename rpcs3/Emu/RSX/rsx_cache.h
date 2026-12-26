@@ -15,6 +15,7 @@
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_shader_cache.h"
 #include "uwp/app/uwp_scene_prediction.h"
+#include "uwp/app/uwp_spu_defaults.h"
 #include "uwp/app/uwp_pipeline_store.h"
 #include "uwp/app/uwp_spirv_cache.h"
 #include <thread>
@@ -146,7 +147,8 @@ namespace rsx
 			if constexpr (requires { m_storage.predictions(); })
 			{
 				const auto& plan = m_storage.predictions();
-				if (plan.enabled && plan.previous() < uwp_shader::scene_plan::capacity)
+				const bool full_story = Emu.GetTitleID() == "BCUS98372" && entry_count <= uwp_shader::scene_plan::capacity;
+				if (plan.enabled && (plan.previous() < uwp_shader::scene_plan::capacity || full_story))
 					hints.resize(std::min<u32>(entry_count, uwp_shader::scene_plan::capacity));
 			}
 #endif
@@ -243,7 +245,7 @@ namespace rsx
 			await_workers(nb_workers, 0, shader_load_worker, processed, entry_count, dlg);
 #ifdef RPCS3_UWP
 			if constexpr (requires { m_storage.predictions(); })
-				m_storage.predictions().seed(hints, hints.size() == entry_count);
+				m_storage.predictions().seed(hints, hints.size() == entry_count, Emu.GetTitleID() == "BCUS98372");
 #endif
 		}
 
@@ -486,7 +488,8 @@ namespace rsx
 
 #ifdef RPCS3_UWP
 			if constexpr (requires { m_storage.predictions(); })
-				link_order.begin(entry_count, nb_workers, m_storage.predictions().enabled && Emu.GetTitleID() == "BCUS98372");
+				link_order.begin(entry_count, nb_workers, m_storage.predictions().enabled &&
+					(Emu.GetTitleID() == "BCUS98372" || uwp_spu::mk9_edition(Emu.GetTitleID())));
 			const auto read_start = steady_clock::now();
 #endif
 			load_shaders(nb_workers, unpacked, directory_path, entries, entry_count, dlg);

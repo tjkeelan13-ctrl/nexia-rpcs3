@@ -294,6 +294,148 @@ namespace pad_checks
 	}
 }
 
+static void test_lbp_operators(const uwp_lbp_rows::menu& target, const uwp_lbp_rows::menu& other)
+{
+	using namespace uwp_lbp_rejoin;
+	for (unsigned owner = 1; owner < ports; ++owner)
+	for (unsigned actor = 0; actor < ports; ++actor)
+	{
+		auto state = std::make_unique<session>();
+		auto& s = *state;
+		ms now = 1000;
+		const auto show = [&](const menu& m){ return s.observe(m, now += 33); };
+		const auto pad = [&](unsigned p, key k = key::none)
+		{
+			return s.input(p, k == key::cross, false, k == key::up, k == key::down, false, now);
+		};
+		const auto first = actor ? owner : 0;
+		const auto peer = first ? 0 : owner;
+		const auto open = [&](const menu& m)
+		{
+			s.status(owner, false);
+			s.status(owner, true);
+			assert(show(m) && show(m));
+		};
+		const auto close = [&]
+		{
+			assert(show({}) && !show({}) && !s.players[owner].pending);
+		};
+		// Every already joined controller can help one new guest.
+		// Their own saved routes must remain untouched.
+		for (unsigned p = 1; p < ports; ++p)
+		{
+			if (p == owner) continue;
+			s.status(p, true);
+			assert(!show(other) && !show(other));
+			assert(pad(p, key::cross) == key::none && pad(p) == key::none);
+			assert(!show({}) && !show({}) && !s.players[p].pending);
+		}
+		routes.snapshot(true);
+		s.status(owner, true);
+		assert(!show(other) && !show(other) && pad(actor, key::down) == key::none);
+		assert(pad(actor) == key::none && !show(target) && !show(target));
+		assert(pad(actor, key::cross) == key::none && pad(actor) == key::none);
+		assert(!show({}) && !show({}));
+		const auto& saved = s.players[owner].learned;
+		assert(saved.count == 2 && saved.actor == first && matches(saved.rows[1], target.name));
+		for (unsigned p = 1; p < ports; ++p)
+			if (p != owner) assert(s.players[p].learned.count == 1 && matches(s.players[p].learned.rows[0], other.name));
+		const auto expected = 0xc0000000u | (1u << actor) | (1u << (owner + 5));
+		assert(routes.snapshot(false) == expected);
+		// After release an ignored confirmation can move to the other
+		// freshly polled pad once, never to an unrelated helper.
+		open(target);
+		for (unsigned p = 0; p < ports; ++p) if (p != first) assert(pad(p) == key::none);
+		assert(pad(first) == key::cross && pad(first) == key::release);
+		for (int frame = 0; frame < 8; ++frame)
+		{
+			assert(show(target));
+			for (unsigned p = 0; p < ports; ++p) assert(pad(p) == key::none);
+		}
+		assert(show(target));
+		for (unsigned p = 0; p < ports; ++p)
+			assert(pad(p) == (p == peer ? key::cross : key::none));
+		assert(pad(peer) == key::release);
+		for (int i = 0; i < 11; ++i) assert(show(target) && pad(first) == key::none && pad(peer) == key::none);
+		close();
+		const auto combined = expected | (1u << 11) | (1u << (owner + 11)) |
+			(1u << (owner + 16)) | (1u << (owner + 21));
+		assert(routes.snapshot(false) == combined && routes.snapshot(true) == combined && !routes.snapshot(false));
+
+		// A missing guest poll leaves the first action undelivered.
+		open(target);
+		for (int i = 0; i < 7; ++i) assert(show(target) && pad(peer) == key::none);
+		assert(show(target) && pad(first) == key::none);
+		assert(pad(peer) == key::cross && pad(peer) == key::release);
+		close();
+
+		// When navigation stalls, the other operator can finish only
+		// after the expected destination becomes visible.
+		open(other);
+		assert(pad(first) == key::down && pad(first) == key::release);
+		for (int i = 0; i < 6; ++i) assert(show(other) && pad(peer) == key::none);
+		assert(show(other) && pad(first) == key::none && pad(peer) == key::down && pad(peer) == key::release);
+		assert(show(target) && show(target) && pad(first) == key::none);
+		assert(pad(peer) == key::cross && pad(peer) == key::release);
+		close();
+
+		// A clamped end ignores both pads. Reverse on the original one.
+		open(other);
+		assert(pad(first) == key::down && pad(first) == key::release);
+		for (int i = 0; i < 6; ++i) assert(show(other) && pad(peer) == key::none);
+		assert(show(other) && pad(peer) == key::down && pad(peer) == key::release);
+		for (int i = 0; i < 6; ++i) assert(show(other) && pad(first) == key::none);
+		assert(show(other) && pad(peer) == key::none && pad(first) == key::up && pad(first) == key::release);
+		assert(show(target) && show(target) && pad(first) == key::cross && pad(first) == key::release);
+		close();
+
+		// A busy peer or an old neutral sample grants no authority.
+		for (bool busy : {false, true})
+		{
+			open(target);
+			assert(pad(first) == key::cross && pad(first) == key::release);
+			assert(show(target) && pad(peer) == key::none);
+			for (int i = 0; i < 8; ++i)
+			{
+				assert(show(target));
+				if (busy) assert(s.input(peer, false, false, false, false, true, now) == key::none);
+			}
+			assert(!s.screen.switched && pad(peer) == key::none);
+			assert(pad(first) == key::cross && pad(first) == key::release);
+			close();
+		}
+
+		// Delayed release, row changes and manual intervention block
+		// an otherwise authorized press before it leaves the emulator.
+		open(target);
+		assert(pad(first) == key::cross);
+		for (int i = 0; i < 11; ++i) assert(show(target) && pad(peer) == key::none);
+		assert(pad(first) == key::release);
+		assert(show(target) && s.screen.transferring);
+		assert(!show(other) && pad(peer) == key::none && pad(first) == key::none);
+		open(target);
+		for (int i = 0; i < 7; ++i) assert(show(target) && pad(peer) == key::none);
+		assert(show(target) && s.screen.transferring);
+		assert(pad(first, key::cross) == key::none && pad(peer) == key::none && !s.screen.automatic);
+		assert(pad(first) == key::none);
+
+		const auto third = owner == 1 ? 2u : 1u;
+		open(target);
+		assert(pad(third, key::cross) == key::none && !s.screen.automatic);
+		assert(pad(first) == key::none && pad(peer) == key::none);
+		// Two pending guests cannot claim each other's choice.
+		open(target);
+		s.status(third, false);
+		s.status(third, true);
+		assert(pad(first) == key::none && pad(peer) == key::none && !show(target));
+		assert(s.players[owner].pending && s.players[third].pending);
+	}
+	routes.snapshot(true);
+	routes.note(route_stage::learned, 0);
+	routes.note(route_stage::switched, ports);
+	assert(!routes.snapshot(false));
+}
+
 static void test_lbp_respawn()
 {
 	namespace rejoin = uwp_lbp_rejoin;
@@ -333,6 +475,7 @@ static void test_lbp_respawn()
 	box(921, 105, 9, 18, 0xffffff);
 	const menu different = read();
 	assert(a.ready && b.ready && c.ready && different.ready);
+	test_lbp_operators(b, a);
 	assert(!rejoin::matches(a.name, b.name) && !rejoin::matches(b.name, c.name));
 	assert(!rejoin::matches(c.heading, different.heading));
 	assert(!uwp_lbp_rows::detect(1280, 720, std::span(pixels).subspan(1)).found);

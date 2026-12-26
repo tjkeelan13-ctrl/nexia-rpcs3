@@ -2347,7 +2347,7 @@ namespace vk
 		VkDeviceSize map_length = layout.rowPitch * height;
 #ifdef RPCS3_UWP
 		auto& stats = uwp_rsx::scanout;
-		if (stats.enabled.load(std::memory_order_relaxed))
+		if (stats.enabled.load(std::memory_order_relaxed) || stats.tiles.lbp3())
 		{
 			// Vulkan's first texel may start after the allocation base.
 			// The guest pitch and the host row pitch are independent.
@@ -2357,9 +2357,14 @@ namespace vk
 			if (!map_length)
 			{
 				stats.invalid.fetch_add(1, std::memory_order_relaxed);
+				if (stats.tiles.lbp3()) stats.tiles.image_flags.fetch_or(uwp_rsx::tile_trace::bad_layout, std::memory_order_relaxed);
 				return nullptr;
 			}
-			if (map_offset) stats.offset_applied.fetch_add(1, std::memory_order_relaxed);
+			if (map_offset)
+			{
+				stats.offset_applied.fetch_add(1, std::memory_order_relaxed);
+				if (stats.tiles.lbp3()) stats.tiles.image_flags.fetch_or(uwp_rsx::tile_trace::display_offset, std::memory_order_relaxed);
+			}
 		}
 #endif
 		void* mem = image->memory->map(map_offset, map_length);

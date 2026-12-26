@@ -42,8 +42,13 @@ namespace uwp_window_detail
 		uwp_work::publication.read(true);
 		uwp_iso::stats.snapshot(true);
 		uwp_read_peak::flushes.snapshot(true);
+		uwp_read_peak::flushes.drained.exchange(0, std::memory_order_relaxed);
 		uwp_read_peak::mix_io.snapshot(true);
 		uwp_read_peak::mutations.snapshot(true);
+		uwp_loading_probe::network.snapshot(true);
+		uwp_work::dispatch32.snapshot(true);
+		uwp_pad_activity::routes.snapshot(true);
+		uwp_protected_park::audio_detail.recovery32(true);
 		uwp_work::mk9_claims.snapshot(true);
 		uwp_work::lbp3_claims.snapshot(true);
 		uwp_work::burst_snapshot(true);
@@ -78,6 +83,25 @@ namespace uwp_window_detail
 	struct totals
 	{
 		word extended_game{}; // Captured at frame time, even when serialized after the next boot.
+		// Independent of the port 3–7 overlay. Preserve every underlying
+		// value, including the two nonadjacent counters at 354 and 364.
+		static constexpr std::array<unsigned, 10> low32{350,352,358,360,362,397,399,410,418,354};
+		static constexpr std::array<unsigned, 10> high32{351,353,359,361,363,398,400,411,419,364};
+		template<class Row>
+		static void pack32(Row& row, word game, const std::array<word, 9>& fields)
+		{
+			if constexpr (std::tuple_size_v<Row> >= 524)
+			{
+				if (!game || game > 6 || !any(fields)) return;
+				for (unsigned i = 0; i < low32.size(); ++i)
+					if ((row[low32[i]] | row[high32[i]]) > 65535u) return;
+				for (unsigned i = 0; i < low32.size(); ++i)
+				{
+					row[low32[i]] |= row[high32[i]] << 16;
+					row[high32[i]] = i ? fields[i - 1] : 0x4e320000u | game;
+				}
+			}
+		}
 		// A tagged optional extension in a window with no activity on
 		// physical ports 3-7. Never remove a real port or manual bin.
 		static constexpr word tag = 0x415600;
@@ -446,6 +470,10 @@ namespace uwp_window_detail
 			const auto cache_flush = uwp_read_peak::flushes.snapshot(consume);
 			const auto mix_io = uwp_read_peak::mix_io.snapshot(consume);
 			const auto mutation = uwp_read_peak::mutations.snapshot(consume);
+			const auto transfers = uwp_loading_probe::network.snapshot(consume);
+			const auto actors = uwp_pad_activity::routes.snapshot(consume);
+			const auto audio32 = uwp_protected_park::audio_detail.recovery32(consume);
+			const auto dispatch = uwp_work::dispatch32.snapshot(consume);
 			const auto materials = uwp_cube_cache::streaming.read(consume);
 			const auto pipeline = uwp_work::publication.read(consume);
 			const auto claims = uwp_work::mk9_claims.snapshot(consume);
@@ -473,6 +501,15 @@ namespace uwp_window_detail
 			const word recovery = uwp_protected_park::audio_detail.recovery15(consume);
 			const word probes = uwp_protected_park::audio_detail.recovery16(consume);
 			const auto title = (reasons[0] >> 4) & 15;
+			auto& drained = uwp_read_peak::flushes.drained;
+			const auto wins = consume ? drained.exchange(0, std::memory_order_relaxed) : drained.load(std::memory_order_relaxed);
+			const word story = (dispatch[0] & 0xffffffu) | ((std::min)(255u, wins) << 24);
+			const bool fight = uwp_impact::tracked(title);
+			const auto path32 = title == 3 ? uwp_rsx::scanout.tiles.detail32() :
+				fight ? dispatch : std::array<word, 2>{title <= 2 ? actors : 0u, title == 2 ? story : 0u};
+			const auto game32 = fight ? uwp_shader::lbp2_preload.read() : title <= 3 ? transfers : quartet{};
+			pack32(row, title, {audio32[0], audio32[1], audio32[2], path32[0], path32[1],
+				game32[0], game32[1], game32[2], game32[3]});
 			const word sound17 = uwp_protected_park::audio_detail.recovery17(consume);
 			const word pacing = !sound17 && title == 3 ? picture_summary() : sound17;
 			const word saves = uwp_manual_save::activity(consume);
@@ -587,7 +624,8 @@ namespace uwp_window_detail
 				pack19(row, {extras, info, draw19[0], draw19[1],
 					path19[0], path19[1], path19[2], path19[3],
 					startup[0], startup[1], startup[2], startup[3], startup[4], startup[5]},
-					((title == 1 || title == 2) && (search || mutation[0])) || (title == 2 && (cache_flush || mix_io)) ||
+					((title == 1 || title == 2) && (search || actors || mutation[0])) ||
+					(title == 2 && (cache_flush || mix_io || dispatch[1])) ||
 					(title == 3 && (lbp3[0] || comparisons)) ||
 					(mk9 && title == extended_game && (disc[0] || disc[1])));
 				auto path20 = type == 2 ? trace.detail20() :
@@ -614,7 +652,9 @@ namespace uwp_window_detail
 					flashes = 0xa0000000u | (std::min)(4095u, comparisons) |
 						((std::min)(255u, reversals) << 12) | ((std::min)(255u, skipped_reversals) << 20);
 				pack20(row, {jobs, flashes, draw20[0], draw20[1],
-					path20[0], path20[1], path20[2], path20[3], materials[4], materials[5]});
+					path20[0], path20[1], path20[2], path20[3],
+					!materials[4] && (title == 1 || title == 2) ? actors : materials[4],
+					!materials[5] && title == 2 ? dispatch[1] : materials[5]});
 				if (type == 2) pack22(row, trace.detail22());
 				if (mk9)
 				{

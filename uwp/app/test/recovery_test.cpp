@@ -5,6 +5,84 @@ int main()
 {
 	{
 		using namespace uwp_recovery;
+		constexpr us tick = 5333;
+		// Refill for one second between successive LBP2/3 losses.
+		// Start at a measured 50 ms reserve with a prior 48 ms debt.
+		// Require complete, continuously supplied wraps on both ports.
+		unsigned before = 0, after = 0;
+		for (const bool accelerated : {false, true})
+		for (us phase = 100; phase <= 10'000; phase += 100)
+		{
+			steady_refill refill;
+			event_gap gap;
+			media_clock clock;
+			us t = 1'000'000, callback = t + phase, samples = 50 * 48, paid = 0;
+			const auto level = [&]{ return samples * 1000 / 48; };
+			for (unsigned i = 0; i < 196; ++i)
+			{
+				const bool complete = i < 188;
+				assert(clock.select(t, 2, 0, 0));
+				const auto proposed = clock.period(t, 256, 48'000, level(), 180'000, false, complete);
+				if (!i) clock.refill.defer(48'000);
+				const auto step = refill.period(proposed, t, clock.due, tick, 3, complete);
+				assert(step >= tick - tick / 24 && step <= tick + 1);
+				if (!complete || i < 16) assert(step >= tick);
+				t += step;
+				while (callback <= t)
+				{
+					assert(samples >= 480);
+					samples -= 480;
+					callback += 10'000;
+				}
+				gap.commit(3, complete ? 0 : 3, complete ? 1 : 0, complete ? 3 : 0, !complete,
+					complete, level(), tick, 0, 100'000, !complete, true, clock.refill.deferred != 0, !complete, accelerated);
+				if (gap.covered)
+				{
+					++(accelerated ? after : before);
+					clock.refill.defer(tick);
+				}
+				const auto delta = refill.commit(3, true, complete, level(), 100'000, tick,
+					clock.refill.deferred, complete, accelerated);
+				paid += delta;
+				assert(paid <= 48'000 && delta <= tick / 24);
+				clock.due -= delta;
+				if (!gap.covered) samples += 256;
+				clock.finish(complete ? 0 : 3, complete);
+			}
+		}
+		assert(before == 170 && after == 701);
+		uwp_protected_park::audio_detail.recovery14(true);
+		uwp_protected_park::audio_detail.recovery15(true);
+		// Never grant the faster step on a partial supply, across a
+		// restart, or using a balance larger than the original loss.
+		steady_refill r;
+		us owed = 4000;
+		for (unsigned i = 0; i < 16; ++i)
+			r.commit(3, true, true, 68'000, 100'000, tick, owed, true, true);
+		assert(r.wrapped_step == tick / 24);
+		assert(r.commit(3, true, true, 84'999, 100'000, tick, owed, true, true) == 1);
+		assert(!r.commit(3, true, false, 65'000, 100'000, tick, owed, true, true));
+		assert(!r.wrapped_step && !r.supplied_run);
+		for (unsigned i = 0; i < 16; ++i)
+			r.commit(3, true, true, 69'000, 100'000, tick, owed, false, true);
+		assert(!r.supplied_run && r.commit(3, true, true, 68'000, 100'000, tick, owed, true, true) == tick / 96);
+		assert(!r.commit(7, true, true, 65'000, 100'000, tick, owed, true, true) && r.supplied_run == 1);
+		uwp_protected_park::audio_detail.recovery15(true);
+		for (const bool repaying : {false, true})
+		for (const bool story : {false, true})
+		for (unsigned depth : {79'999u, 80'000u, 90'000u})
+		{
+			event_gap e;
+			e.ports = 3;
+			e.stable = 16;
+			e.restore = 90'000;
+			e.commit(3, 3, 0, 0, true, false, depth, tick, 0, 100'000, true, false, repaying, true, story);
+			assert(e.covered == (story && !repaying && depth >= 80'000));
+		}
+		uwp_protected_park::audio_detail.recovery14(true);
+	}
+	{
+		using namespace uwp_recovery;
 		// The .30 LBP2 run spent minutes near 39 ms, too shallow
 		// for any coverage. Model a writer that refills all the way
 		// round the ring, then misses an entire ring during loading.

@@ -156,12 +156,12 @@ namespace uwp_shader
 		}
 
 	public:
-		void begin(unsigned count, unsigned workers, bool automatic_lbp2)
+		void begin(unsigned count, unsigned workers, bool spread)
 		{
 			lbp2_preload.reset();
 			keys.clear();
 			order.clear();
-			if (!automatic_lbp2 || workers < 2 || workers > 32 || count < 128 || count > capacity) return;
+			if (!spread || workers < 2 || workers > 32 || count < 128 || count > capacity) return;
 			keys.resize(count);
 			lanes = workers;
 		}
@@ -244,7 +244,7 @@ namespace uwp_shader
 		unsigned deferred_count{};
 		unsigned restored{}, seeded{};
 		unsigned cursor{}, seek{}, alternate{}, gaps{};
-		bool matched = false, locked = false;
+		bool matched = false, locked = false, long_route = false;
 		void append(id token)
 		{
 			if (route.size() < capacity && index.try_emplace(token, static_cast<unsigned>(route.size())).second)
@@ -284,9 +284,10 @@ namespace uwp_shader
 		// Last writes of cached descriptors often follow the original level
 		// order. A copied cache can have identical or missing dates. Use
 		// distinct dates only, after loading finishes, never worker order.
-		void seed(std::span<stamp> files, bool complete = true)
+		void seed(std::span<stamp> files, bool complete = true, bool story = false)
 		{
-			if (files.empty() || files.size() > capacity || !used.empty() || seeded || restored == capacity) return;
+			if (files.empty() || files.size() > capacity || !used.empty() || seeded ||
+				(restored == capacity && !(story && complete))) return;
 			std::sort(files.begin(), files.end());
 			const auto valid = [](const stamp& file) { return file.first > 0 && file.second; };
 			const auto first = std::find_if(files.begin(), files.end(), valid);
@@ -313,17 +314,27 @@ namespace uwp_shader
 				++present;
 			}
 			if (present <= ceiling) return;
+			// A saved route appends old levels after the last session's
+			// actual uses. Linking its entire history can evict the opening
+			// scene before the first playable frame. Count only keys still
+			// present and always compile the first use of each shader stage.
+			long_route = story && present > 2048 && restored > 1792;
 
 			// Keep the opening scene, leaving some room for additional
 			// stage combinations and idle prediction. Prefer real draw order
 			// to file dates, even when the cache was copied in reverse.
 			// Never split a group with the same timestamp at the cutoff.
-			unsigned keep = 1024;
+			unsigned keep = 1024, history = 1792;
 			std::int64_t cutoff = 0;
 			cold.resize(route.size());
 			for (unsigned i = 0; i < dates.size(); ++i)
 			{
 				if (!dates[i]) continue;
+				if (i < restored)
+				{
+					if (history) --history;
+					else if (long_route) cold[i] = true;
+				}
 				if (keep)
 				{
 					--keep;
@@ -434,7 +445,16 @@ namespace uwp_shader
 			// A burst of unfamiliar states stops speculative work. Still
 			// use the last position to order never-visited preloads, above
 			// expired one-shot draws and below recurring materials.
-			return observed ? 0u : 1u + weight;
+			if (observed) return 0;
+			if (long_route && !weight)
+			{
+				// Prefer the next part of the last played route over its
+				// remote tail. Keep the 256-key immediate range stronger.
+				const auto it = index.find(token);
+				if (it != index.end() && it->second >= cursor && it->second - cursor < 1792)
+					return 2 + (1791 - (it->second - cursor)) / 8;
+			}
+			return 1u + weight;
 		}
 
 		void retired(id token, bool unseen)
@@ -461,6 +481,17 @@ namespace uwp_shader
 			return 0;
 		}
 	};
+
+	// Idle LBP2 prediction used a 1,152-object ceiling even with over
+	// 2,000 resident links. Spend only a portion of *already granted*
+	// retention, leaving room for real draws. Pressure still wins.
+	inline constexpr unsigned prediction_limit(bool story, unsigned normal, unsigned retained,
+		unsigned free_mib, unsigned reserve, unsigned video_free)
+	{
+		if (!story || normal <= 512 || retained < 2048 || video_free < 512 ||
+			free_mib < 1664 || free_mib - 384 < reserve) return normal;
+		return (std::max)(normal, retained - 128);
+	}
 
 	inline bool predict_when_idle(unsigned free_mib, unsigned reserve, unsigned queued,
 		bool pressure, bool audio, bool late, unsigned active, unsigned limit)

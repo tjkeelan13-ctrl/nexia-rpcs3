@@ -1751,3 +1751,39 @@ With the .20 extension, these optional fields occupy unused slots only. A missin
 ## Automatic measurements in 1.4.0.31
 
 For LBP1 and LBP2 automatic reports with the .20 extension and no tile data, column 280 can have high byte 0xBF. Column 282 then gives the duration in microseconds of the longest completed write, sync or close lasting at least 20 ms. It saturates at UINT32_MAX. The low three bits of 280 give the mount class (other, disc, HDD0, HDD1, USB). Bits 3–5 identify write, offset write, fsync, fdatasync, close or close with sync, numbered 1–6. Bit 6 marks a shared flush and bit 7 marks a non-atomic upgrade. Bits 8–23 give the initial lock wait in whole milliseconds, capped at 65,535. A second lock acquisition during close is part of the remaining time. A long operation in the same reporting window cannot establish causation. No file paths or contents are included.
+
+## Xbox beta 1.4.0.32
+
+- **LittleBigPlanet guest profiles** can be chosen with any of six connected controllers when a single guest is joining. The game still sees a real disconnect. Once the returning guest’s list has been recognized, an ignored input can use the remaining attempt on the other idle controller, either the host or the returning guest. The two controllers never confirm together. Manual intervention or an ambiguous choice stops automation.
+- **LittleBigPlanet 2 Special Edition (BCUS98372)** keeps the beginning of the saved graphics sequence and the first use of each shader stage ready. Large caches can now defer combinations from older levels. During play the renderer can prepare one upcoming combination at a time within its existing memory allowance. Overdue background objects get an extra scheduling opportunity on a busy queue. A slow HDD1 close gives active readers a brief chance to finish before it would have to release the lock and sync again. Save data and explicit syncs retain their protections.
+- **LittleBigPlanet 3** checks the display pitch, image offset, volume textures and mip levels before reuse. It uses faster copies for eligible large linear textures. Under a specific pair of stalled graphics events, the emulator can give a late semaphore more time to complete. A recently cleared pair gets a short allowance. Only an ongoing blockage can extend the wait to six seconds total. Stop Game and custom timeouts remain available.
+- **inFamous audio** checks how many consecutive sound blocks the game has prepared before speeding up playback to refill the buffer. This helps avoid spending the last available blocks too early. **LBP2 and LBP3** can rebuild a shallow buffer more quickly when every active port has supplied the next block. Repeated sounds are preserved because matching patterns can be intentional.
+- **Mortal Kombat (2011)** spreads related shaders across the startup queue, lets a rested worker prioritize the first effect in a new fight and can submit work earlier at an existing framebuffer change after consecutive late frames. Resolution, worker counts and pipeline error handling stay the same.
+- **Xbox testing** is still needed. Update in place and keep caches. Try a guest profile using P2 or another joined controller, return to the same multiplayer level, revisit Stitchem Manor, and compare an inFamous street encounter and an MK9 fight on a second visit.
+
+## Automatic measurements in 1.4.0.32
+
+These are optional numeric summaries. No player names, controller IDs, addresses, payloads, images or audio samples are added. Per-window observations can coincide without sharing a cause. A port can carry multiple tracks.
+
+### Decoding the automatic report
+
+Decode this extension first. The tag in column 351 is 0x4E320000 OR the title code 1–6. The tag only appears when all ten source pairs fit without loss and at least one new field is present. This works with active upper controller ports. Save the new fields below, then restore each original pair from the low and high 16-bit halves of its first column, in order.
+
+| Original pair | New value in the second column |
+| --- | --- |
+| 350, 351 | Extension tag and title |
+| 352, 353 | Low and high half counts of supply-aware pacing or accelerated ring recovery, then losses within two commits |
+| 358, 359 | Low-to-high bytes count one audible port missing while another sounds, four quiet writes with another audible port, four quiet writes with no other audible port, and a previously audible port stopping |
+| 360, 361 | Byte counts at loss onset when MIX is under pressure, near wrap, with a successor ready or with less than 40 ms of output. Categories overlap. |
+| 362, 363 | LBP1/2 controller routing, LBP3 synchronization, or MK9 graphics dispatch |
+| 397, 398 | LBP2 graphics dispatch, LBP3 texture evidence, or MK9 worker times |
+| 399, 400 | LBP received and sent KiB, rounded up separately, or MK9 preload read and link time in 10 ms units |
+| 410, 411 | LBP peak receive and send ms, or MK9 candidates and distinct stage pairs |
+| 418, 419 | LBP peak connect and blocking poll/select ms, or MK9 nearby pair overlaps before and after scheduling |
+| 354, 364 | LBP network outcomes or MK9 nearby shared stages before and after scheduling |
+
+Network timings include guest scheduling delays. They measure completed connect, recvfrom and sendto paths and blocking poll/select completions. The four outcome bytes count expired waits, operations other than waits lasting at least 100 ms, would-block or in-progress results and other negative results. Idle timeouts are common. These counters alone cannot measure server response time.
+
+Controller routing has high nibble 0xC. Bits 0–5 flag manual operators P1–6, 6–10 learned guest owners P2–6, 11–16 automatic confirm operators, 17–21 dismissed guest lists, 22–26 operator switches and 27 a timeout. A closed list does not prove respawn. The .20 extension can mirror this in column 311. LBP2 column 313 can hold the normal and background worker peak ms in halves. MK9 carries the equivalent in 398. Worker times include compilation and callback work. Dispatch bytes count completed jobs, normal priority jobs, jobs claimed under guest pressure and jobs claimed during optimizer pressure. For LBP2 the fourth byte instead counts successful lock upgrades after a slow shared close allowed readers to drain.
+
+LBP3 column 363 has high byte 0xC3. The low four nibbles count non-flip semaphore deadlines, paired event pressure at the deadline or within the previous 1.5 seconds, extra waits granted and labels actually observed matching after an extension. Bits 16–23 give the longest extension in rounded-up 25 ms units. Column 398 counts streamed linear uploads in bits 0–15 and tiled render target loads in bits 16–27. The high four bits flag rejected display pitch, invalid display layout, rejected volume or mip reuse and a nonzero display offset. These LBP3 counters are cumulative for one launch. Narrow counters saturate.

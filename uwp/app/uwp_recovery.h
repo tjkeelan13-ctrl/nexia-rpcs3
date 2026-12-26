@@ -354,7 +354,7 @@ namespace uwp_recovery
 	// shallow and disable protection for the next load indefinitely.
 	struct steady_refill
 	{
-		unsigned consecutive{}, mask{};
+		unsigned consecutive{}, mask{}, supplied_run{};
 		bool event{};
 		us wrapped_step{};
 
@@ -375,22 +375,24 @@ namespace uwp_recovery
 		{
 			if (!wrapped_step || !supplied || active != mask || proposed != tick || due <= last)
 				return proposed;
-			return (std::min)(proposed, (std::max)(due - last, tick - (std::min)(tick / 96, wrapped_step)));
+			return (std::min)(proposed, (std::max)(due - last, tick - (std::min)(tick / 24, wrapped_step)));
 		}
 
 		us commit(unsigned active, bool driven, bool ready, us queued, us ceiling, us tick, us& owed,
-			bool supplied = false)
+			bool supplied = false, bool accelerate = false)
 		{
 			wrapped_step = 0;
 			if (event != driven || mask != active)
 			{
 				mask = active;
 				event = driven;
+				supplied_run = 0;
 				consecutive = 0;
 			}
 			if (!active || !(active & (active - 1)) || !ready || !owed || !tick || ceiling <= tick)
 			{
 				consecutive = 0;
+				supplied_run = 0;
 				return 0;
 			}
 			// Match the MIX refill's pre-commit limit. Polling's
@@ -401,13 +403,20 @@ namespace uwp_recovery
 			{
 				owed = 0;
 				consecutive = 0;
+				supplied_run = 0;
 				return 0;
 			}
-			// Train on two complete rings. Restore only time already
-			// borrowed, at most 1/96 of a period per actual commit.
+			// A full eight-slot ring can keep the normal 1/24 recovery
+			// permanently disabled. After two rings with every successor
+			// present and no pressure, use its rate below 85 ms. Limit
+			// the step at the threshold and repay actual borrowed time.
+			supplied_run = driven && supplied && accelerate ?
+				(std::min)(16u, supplied_run + 1) : 0;
 			consecutive = (std::min)(consecutive + 1, 16u);
 			if (consecutive < 16) return 0;
-			const us step = (std::min)({owed, tick / 96, target - queued});
+			const us limit = supplied_run == 16 && queued < 85'000 ?
+				(std::min)(tick / 24, 85'000 - queued) : tick / 96;
+			const us step = (std::min)({owed, limit, target - queued});
 			owed -= step;
 			if (driven && supplied) wrapped_step = step;
 			uwp_protected_park::audio_detail.steady_us.fetch_add(static_cast<std::uint32_t>(step), std::memory_order_relaxed);
@@ -566,7 +575,7 @@ namespace uwp_recovery
 
 		void commit(unsigned active, unsigned missing, unsigned sound, unsigned ahead,
 			bool blocked, bool wrapping, us depth, us tick, us hazard, us base = 0, bool loading = false,
-			bool learn = false, bool repaying = false, bool mix_full = false)
+			bool learn = false, bool repaying = false, bool mix_full = false, bool story = false)
 		{
 			if (active != ports) { *this = {}; ports = active; }
 			covered = false;
@@ -606,6 +615,12 @@ namespace uwp_recovery
 			// unrelated long wake. A fully paid debt and two healthy rings
 			// can rearm a trained group. Still check the live floor below.
 			if (lease && stable >= 16 && !repaying) restore = 0;
+			// The callback drains 10 ms at once. An exact pre-callback
+			// crest can be unreachable after a prior bridge, even after
+			// the clock has repaid it. Only rearm after two complete
+			// rings, with no outstanding debt and a live reserve.
+			if (story && restore && stable >= 16 && !repaying && depth >= 65'000 &&
+				depth >= restore - (std::min)(restore, us{10'000})) restore = 0;
 			if (!span) learned_span = lease && !repaying && !blocked && !loading;
 			// An expired LBP group hold also confirms a stall without a
 			// pending graphics signal. Use at most one full ring on LBP,
@@ -631,7 +646,7 @@ namespace uwp_recovery
 				return;
 			}
 			span = 0;
-			stable = !missing && (sound & active) && !blocked ? std::min(stable + 1, learn ? 16u : 8u) : 0;
+			stable = !missing && (sound & active) && !blocked ? std::min(stable + 1, learn || story ? 16u : 8u) : 0;
 			if (stable >= 8 && depth >= restore) restore = 0;
 		}
 	};
@@ -832,6 +847,19 @@ namespace uwp_recovery
 			debt -= std::min(debt, interval - scheduled);
 			due -= interval - scheduled;
 			recovery_step += interval - scheduled;
+			interval = scheduled;
+		}
+
+		// A longer producer-aware interval is intentional. Do not add
+		// that time to the next slot's scheduler debt. Restore only
+		// recovery time this slot did not actually get to use.
+		void paced(us scheduled)
+		{
+			if (scheduled <= interval) return;
+			const auto returned = (std::min)(scheduled - interval, recovery_step);
+			debt += returned;
+			recovery_step -= returned;
+			due += scheduled - interval;
 			interval = scheduled;
 		}
 	};

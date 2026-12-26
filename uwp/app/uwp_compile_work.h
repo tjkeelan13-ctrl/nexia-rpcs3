@@ -3,6 +3,7 @@
 #include "uwp_pipeline_activity.h"
 #include "uwp_spu_defaults.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -193,6 +194,35 @@ namespace uwp_work
 		}
 	};
 	inline persistent_claims mk9_claims, lbp3_claims;
+	// Completed gameplay jobs, including jobs that entered the driver
+	// before a second frame could request the draw.
+	struct dispatch_stats
+	{
+		std::atomic<std::uint32_t> completed{}, boosted{}, pressure{}, optimizing{}, normal_ms{}, low_ms{};
+		void finish(std::uint64_t us, bool promoted, bool blocked, bool competing)
+		{
+			const auto relaxed = std::memory_order_relaxed;
+			completed.fetch_add(1, relaxed);
+			if (promoted) boosted.fetch_add(1, relaxed);
+			if (blocked) pressure.fetch_add(1, relaxed);
+			if (competing) optimizing.fetch_add(1, relaxed);
+			auto& peak = promoted ? normal_ms : low_ms;
+			const auto ms = static_cast<std::uint32_t>((std::min)(us / 1000, std::uint64_t{65535}));
+			auto old = peak.load(relaxed);
+			while (old < ms && !peak.compare_exchange_weak(old, ms, relaxed)) {}
+		}
+		std::array<std::uint32_t, 2> snapshot(bool consume)
+		{
+			const auto read = [consume](auto& n)
+			{
+				return consume ? n.exchange(0, std::memory_order_relaxed) : n.load(std::memory_order_relaxed);
+			};
+			const auto byte = [&](auto& n) { return (std::min)(255u, read(n)); };
+			return {byte(completed) | (byte(boosted) << 8) | (byte(pressure) << 16) | (byte(optimizing) << 24),
+				read(normal_ms) | (read(low_ms) << 16)};
+		}
+	};
+	inline dispatch_stats dispatch32;
 	// Saturating counts of large queue claims, recurring draws older
 	// than one second and those on the additional deadline turns.
 	inline std::atomic<std::uint32_t> mk9_bursts{};
@@ -416,7 +446,11 @@ namespace uwp_work
 			// request only. The queue must still award a free slot.
 			renewed = congested && fight && persistent && age >= 500'000 &&
 				normal && !renewed && eligible && !pressure && !optimizing;
-			normal = renewed || (!pressure && !normal && cooled && (primary || fight || material));
+			// Alternation protects the game during a sustained burst. It
+			// should not demote a separate arena's first effect because
+			// the same worker happened to run the last one seconds ago.
+			const bool rested = fight && opening && eligible && now >= eligible && now - eligible >= 650'000;
+			normal = renewed || (!pressure && (!normal || rested) && cooled && (primary || fight || material));
 		}
 
 		void finished(std::uint64_t now) { eligible = now + 350'000; }
@@ -711,7 +745,7 @@ namespace uwp_work
 			bool independent = true;
 			if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
 			{
-				if (scene && mk9 && priority && (priority->normal || promotion.load(std::memory_order_relaxed)))
+				if (scene && (mk9 || story) && priority && (priority->normal || promotion.load(std::memory_order_relaxed)))
 					independent = !best->job->uwp_inflight_shader();
 			}
 			if constexpr (requires(const Job& job) { job.uwp_claim_shader(lane); })
@@ -753,16 +787,18 @@ namespace uwp_work
 					if (scene && (mk9 || lbp3 || lbp2) && priority->normal)
 					{
 						// A slow driver call may occupy the first slot for seconds.
-						// Lend a second slot to an existing worker for an independent,
-						// recurring MK9 effect only while frames keep advancing.
+						// An independent LBP2 material can use the same second
+						// slot as MK9 under sustained demand. Keep the slot
+						// closed for shallow story queues and fresh jobs.
+						const bool overdue_story = story && waiting_count >= 8 && running() >= 3 && age >= 1'000'000;
 						if (!promotion.exchange(true, std::memory_order_acq_rel))
 							flight->promotion = &promotion;
-						else if (mk9 && priority->advancing && !priority->optimizing && independent &&
+						else if ((mk9 || overdue_story) && priority->advancing && !priority->optimizing && independent &&
 							visible && age >= 500'000 && waiting_count + running() >= 4 &&
 							!fight_promotion.exchange(true, std::memory_order_acq_rel))
 						{
 							flight->promotion = &fight_promotion;
-							++totals.fight_extra;
+							if (mk9) ++totals.fight_extra;
 						}
 						else priority->normal = false;
 					}

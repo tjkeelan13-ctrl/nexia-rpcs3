@@ -63,6 +63,36 @@ namespace uwp_pad_activity
 		const auto bits = consume ? progress.exchange(0, std::memory_order_relaxed) : progress.load(std::memory_order_relaxed);
 		return bits ? 0xbd000000u | bits : 0u;
 	}
+
+	// The controller operating a list may be different from the guest
+	// joining it. Record only window-wide PS3 port masks, never IDs,
+	// controller serials, profiles, individual presses or labels.
+	enum class route_stage : unsigned { manual, learned, automatic, dismissed, switched, timeout };
+	struct route_events
+	{
+		std::atomic<std::uint32_t> flags{};
+		void note(route_stage stage, unsigned port)
+		{
+			if (port >= 6) return;
+			unsigned bit = 0;
+			switch (stage)
+			{
+			case route_stage::manual: bit = port; break;
+			case route_stage::automatic: bit = 11 + port; break;
+			case route_stage::learned: if (!port) return; bit = 5 + port; break;
+			case route_stage::dismissed: if (!port) return; bit = 16 + port; break;
+			case route_stage::switched: if (!port) return; bit = 21 + port; break;
+			case route_stage::timeout: bit = 27; break;
+			}
+			flags.fetch_or(1u << bit, std::memory_order_relaxed);
+		}
+		std::uint32_t snapshot(bool consume)
+		{
+			const auto bits = consume ? flags.exchange(0, std::memory_order_relaxed) : flags.load(std::memory_order_relaxed);
+			return bits ? 0xc0000000u | bits : 0u;
+		}
+	};
+	inline route_events routes;
 	// LBP picker outcomes only. Each counter occupies a saturating nibble
 	// and each flag describes an event somewhere in this report window.
 	enum class picker : unsigned { numbered, manual, matched, fallback };

@@ -39,6 +39,19 @@ namespace uwp_polling_audio
 		bool repaid{}, burst_limited{}, lead_limited{}, infamous{}, batch_paced{};
 	};
 
+	// One readable successor used to grant a 2x refill until a gap
+	// had already occurred. With a single independent inFamous writer,
+	// reserve the final pair for playback at normal cadence. Restore
+	// progressively faster refill as actual contiguous supply grows.
+	// This never postpones a normal deadline or a low-buffer refill.
+	inline us supplied_period(us proposed, us tick, us depth, us hazard, unsigned successors)
+	{
+		if (!tick || proposed >= tick || successors >= 4 || depth < 40'000 ||
+			hazard > depth - 26'000 || tick > depth - 26'000 - hazard) return proposed;
+		const us step = successors < 2 ? 0 : successors == 2 ? tick / 12 : tick / 6;
+		return (std::max)(proposed, tick - step);
+	}
+
 	// A late write to a slot just cleared by the mixer can cost a whole
 	// ring. Learn from a return on the held index or after exactly eight
 	// empty slots. Only a single independent polling writer qualifies.

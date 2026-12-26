@@ -100,6 +100,64 @@ static void test_picture_probe()
 	assert(report(3) == report(169));
 }
 
+static void test_session_detail()
+{
+	using totals = uwp_window_detail::totals;
+	using uwp_gameplay::row;
+	using uwp_loading_probe::net_op;
+	uwp_window_detail::discard_pending();
+	auto& net = uwp_loading_probe::network;
+	net.observe(net_op::connect, 30, 0);
+	net.observe(net_op::receive, 230, 1025);
+	net.observe(net_op::receive, 1, -1, true);
+	net.observe(net_op::send, 1, 1024);
+	net.observe(net_op::send, 4, -1);
+	for (unsigned i = 0; i < 300; ++i) net.observe(net_op::wait, 70'000, 0);
+	auto& a = uwp_protected_park::audio_detail;
+	a.paced32 = 0x1234;
+	a.gaps32 = 0x5678;
+	a.tracks32[0] = 0x9a;
+	a.tracks32[2] = 0xbc;
+	a.causes32[0] = 0xde;
+	a.causes32[3] = 0xf0;
+	uwp_pad_activity::routes.note(uwp_pad_activity::route_stage::manual, 0);
+	uwp_work::dispatch32.finish(2'000'000, true, false, false);
+	uwp_work::dispatch32.finish(400'000, false, true, true);
+	uwp_read_peak::flushes.drained = 5;
+	totals t{};
+	row r{};
+	r[523] = 2;
+	for (unsigned i = 0; i < totals::low32.size(); ++i)
+	{
+		r[totals::low32[i]] = 10 + i;
+		r[totals::high32[i]] = 50 + i;
+	}
+	row upper = r;
+	upper[191] = 0x12345678u; // physical ports must survive
+	t.write(upper, {}, {});
+	assert(upper[191] == 0x12345678u && upper[363] == 0xc0000001u);
+	row snap = r;
+	t.write(snap, {}, {});
+	row sent = r;
+	t.write(sent, {}, {}, true);
+	assert(snap == sent && sent[311] == 0xc0000001u && sent[313] == (2000u | (400u << 16)));
+	constexpr std::array<uwp_window_detail::word, 10> fields{0x4e320002u, 0x56781234u,
+		0x00bc009au, 0xf00000deu, 0xc0000001u, 0x05010102u, 0x10002u, 0x400e6u, 0xffff001eu, 0x010101ffu};
+	for (unsigned i = 0; i < fields.size(); ++i)
+	{
+		assert(sent[totals::high32[i]] == fields[i] && upper[totals::high32[i]] == fields[i]);
+		assert(sent[totals::low32[i]] == (10 + i + ((50 + i) << 16)));
+		row overflow = r;
+		overflow[totals::high32[i]] = 65536;
+		const auto original = overflow;
+		totals::pack32(overflow, 2, {1});
+		assert(overflow == original);
+	}
+	assert(!totals::any(net.snapshot(false)) && !totals::any(a.recovery32(false)));
+	assert(!uwp_read_peak::flushes.drained && !uwp_pad_activity::routes.snapshot(false));
+	assert(!totals::any(uwp_work::dispatch32.snapshot(false)));
+}
+
 static void test_title_reports()
 {
 	using totals = uwp_window_detail::totals;
@@ -237,6 +295,7 @@ int main()
 	test_flash_probe();
 	test_picture_probe();
 	test_title_reports();
+	test_session_detail();
 	{
 		using totals = uwp_window_detail::totals;
 		using uwp_gameplay::row;

@@ -1,5 +1,6 @@
 #include "uwp_audio.h"
 #include "uwp_polling_audio.h"
+#include "uwp_recovery.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -59,6 +60,106 @@ namespace
 
 int main()
 {
+	{
+		using namespace uwp_polling_audio;
+		constexpr us tick = 5333;
+		// A newly returning batch can have a late write at the back
+		// of the ring. Count no slot beyond the first missing one.
+		for (unsigned slots : {4u, 8u, 16u, 32u})
+		for (unsigned mask = 1; mask < 16; mask += 2)
+		for (bool wrap : {false, true})
+		{
+			uwp_audio::polling_lookahead scan{true};
+			unsigned checked = 1;
+			scan.scan(slots, wrap, [&](unsigned offset)
+			{
+				assert(offset == ++checked && offset < slots && offset <= 4);
+				return mask & (1u << (offset - 1));
+			});
+			unsigned ready = 1;
+			while (ready + 1 < slots && (mask & (1u << ready))) ++ready;
+			assert(scan.successors == ready && scan.last_pair == (!wrap && ready == 1));
+		}
+		for (unsigned n = 0; n <= 4; ++n)
+		{
+			assert(supplied_period(2700, tick, 39'999, 0, n) == 2700);
+			assert(supplied_period(2700, tick, 40'000, 8668, n) == 2700);
+			assert(supplied_period(tick + 3, tick, 60'000, 0, n) == tick + 3);
+			const auto duration = supplied_period(2700, tick, 40'000, 8667, n);
+			assert(duration == (n < 2 ? tick : n == 2 ? tick - tick / 12 : n == 3 ? tick - tick / 6 : 2700));
+		}
+		// A lone polling writer returns three ready blocks. Sweep the
+		// device callback phase and ask whether the next batch arrived
+		// before slot four was due, independently of late writer holds.
+		unsigned before = 0, after = 0;
+		for (bool revised : {false, true})
+		for (us phase = 100; phase <= 10'000; phase += 100)
+		{
+			stream s;
+			uwp_recovery::block_clock c;
+			us now = 1'000'000, callback = now + phase, samples = 45 * 48;
+			s.commit(1, false, true, true, false, false, true, 0, {now, tick, false, false, false, true});
+			for (unsigned left = 3; left; --left)
+			{
+				const auto depth = samples * 1000 / 48;
+				const bool ahead = left > 1, pair = left == 2;
+				c.period(now, tick, depth, 180'000);
+				auto step = c.ready_period(tick, depth, 180'000, ahead);
+				step = uwp_recovery::polling_period(step, tick, depth, ahead);
+				step = s.period(1, step, tick, depth, false, ahead, 0);
+				step = s.burst_period(1, step, tick, depth, false, ahead, 0);
+				step = s.tail_period(1, step, tick, depth, false, ahead, pair, 0);
+				step = s.lead_period(1, step, tick, depth, false, ahead, 0);
+				step = s.batch_period(1, step, tick, depth, false, ahead, pair, 0);
+				if (revised)
+				{
+					const auto next = supplied_period(step, tick, depth, 0, left - 1);
+					if (next > step) c.paced(next);
+					step = next;
+				}
+				c.accept(step);
+				now += step;
+				assert(c.due <= now);
+				s.commit(1, false, true, ahead, false, false, step < tick, 0, {now, tick, false, false, false, true});
+				while (callback <= now)
+				{
+					assert(samples >= 480);
+					samples -= 480;
+					callback += 10'000;
+				}
+				samples += 256;
+			}
+			const auto due = now - 1'000'000 + tick;
+			for (unsigned arrival = 14'500; arrival <= 21'500; arrival += 100)
+				(revised ? after : before) += arrival <= due;
+		}
+		assert(before == 3300 && after == 6384);
+	}
+	{
+		using namespace uwp_protected_park;
+		recovery_observations stats;
+		source_transitions log;
+		const auto commit = [&](word active, word missing, word sound, bool changed = false, word starts = 0)
+		{
+			log.commit(active, starts, missing, sound, changed, true, true, false, 39'000, stats);
+		};
+		commit(3, 0, 3, true);
+		commit(3, 0, 3);
+		commit(3, 1, 2);
+		commit(3, 1, 2);
+		commit(3, 0, 3);
+		for (unsigned i = 0; i < 5; ++i) commit(3, 0, 1);
+		for (unsigned i = 0; i < 5; ++i) commit(3, 0, 0);
+		commit(3, 0, 3);
+		commit(1, 0, 1);
+		commit(1, 1, 0, false, 1);
+		const std::array<word, 3> expected{0x10001u, 0x01010101u, 0x01000101u};
+		assert(stats.recovery32(false) == expected);
+		assert(stats.recovery32(true) == expected);
+		assert((stats.recovery32(false) == std::array<word, 3>{}));
+		stats.paced32 = stats.gaps32 = stats.tracks32[3] = stats.causes32[2] = UINT32_MAX;
+		assert((stats.recovery32(true) == std::array<word, 3>{UINT32_MAX, 0xff000000u, 0x00ff0000u}));
+	}
 	{
 		using namespace uwp_polling_audio;
 		constexpr us tick = 5333;

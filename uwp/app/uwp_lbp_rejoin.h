@@ -21,6 +21,8 @@ namespace uwp_lbp_rejoin
 	using uwp_pad_activity::checkpoint;
 	using uwp_pad_activity::seek;
 	using uwp_pad_activity::record;
+	using uwp_pad_activity::route_stage;
+	using uwp_pad_activity::routes;
 	enum class key : unsigned { none, release, up, down, cross };
 
 	// LBP draws the list itself. A route is a series of recognized rows,
@@ -73,15 +75,33 @@ namespace uwp_lbp_rejoin
 		key moving{}, next{}, travel{};
 		bool automatic{}, sent{}, manual{}, stopped{}, awaiting_scroll{};
 		bool gap{}, card{}, interrupted{}, repeated{}, searching{}, reversed{}, retried{};
-		ms since{}, frame_at{}, issued{}, motion_at{}, heading_at{};
+		ms since{}, frame_at{}, issued{}, motion_at{}, heading_at{}, queued{};
 		unsigned actor = ports;
+		std::array<ms, ports> neutral{};
+		std::array<bool, ports> busy{};
+		bool switched{}, transferring{}, trial_move{};
+		// The joining pad can be read by LBP without operating the
+		// returned menu. Use the existing second opportunity on the
+		// other eligible pad, never two simultaneous confirmations.
+		// Require a recent, neutral game poll after the first attempt.
+		bool switch_actor(ms now, const std::array<bool, ports>& release)
+		{
+			if (!automatic || switched || interrupted || !owner || (actor && actor != owner)) return false;
+			const unsigned peer = actor ? 0 : owner;
+			if (release[actor] || release[peer] || busy[peer] || neutral[peer] <= (issued ? issued : queued) ||
+				now < neutral[peer] || now - neutral[peer] > 100) return false;
+			actor = peer;
+			switched = transferring = true;
+			return true;
+		}
 		void stop(bool timeout = false)
 		{
-			if (automatic && timeout) record(seek::expired);
+			if (automatic && timeout) { record(seek::expired); routes.note(route_stage::timeout, owner); }
 			if (!stopped) note_link(timeout ? event::timeout : event::fallback);
 			stopped = true;
 			automatic = false;
 			manual = sent = false;
+			transferring = false;
 			next = key::none;
 		}
 	};
@@ -131,8 +151,8 @@ namespace uwp_lbp_rejoin
 			}
 		}
 		// If a controller has already left and come back, choose only
-		// its own previously confirmed list. P1 can have operated that
-		// list, but only a single pending guest may claim a P1 choice.
+		// its own previously confirmed list. Only a single pending
+		// guest may claim a choice made by another player.
 		unsigned pending(unsigned actor, bool returning) const
 		{
 			unsigned found = 0;
@@ -157,13 +177,21 @@ namespace uwp_lbp_rejoin
 			if (!d.stopped && d.owner && (d.sent || d.manual))
 			{
 				auto& g = players[d.owner];
-				if (d.sent) { checkpoint(stage::response); record(seek::dismissed); }
+				if (d.sent)
+				{
+					checkpoint(stage::response);
+					record(seek::dismissed);
+					routes.note(route_stage::dismissed, d.owner);
+				}
 				if (d.manual && d.trail.count)
 				{
-					d.trail.actor = d.actor;
+					// An already joined player may help choose a guest. That
+					// never authorizes replay on an unrelated player's pad.
+					d.trail.actor = d.actor ? d.owner : 0;
 					d.trail.card = d.card;
 					if (d.trail.alternate.ready) record(seek::alternate_saved);
 					g.learned = d.trail;
+					routes.note(route_stage::learned, d.owner);
 					note_link(event::learned);
 				}
 				g.pending = g.returning = false;
@@ -177,6 +205,11 @@ namespace uwp_lbp_rejoin
 		{
 			if (!wanted()) return false;
 			auto& d = screen;
+			if (d.transferring && (!view.ready || d.card != card || !matches(view.heading, d.last.heading) ||
+				!matches(view.name, d.last.name)))
+			{
+				d.stop();
+			}
 			if (!view.found)
 			{
 				if (!d.since)
@@ -260,6 +293,7 @@ namespace uwp_lbp_rejoin
 				if (!d.automatic || d.interrupted || d.repeated || d.stable < 7 || now < d.issued + 280 ||
 					d.actor >= ports || release[d.actor] || d.owner != pending(0, false))
 					return d.automatic;
+				d.switch_actor(now, release);
 				d.sent = false;
 				d.repeated = true;
 				d.issued = 0;
@@ -296,7 +330,8 @@ namespace uwp_lbp_rejoin
 				d.stop();
 				return false;
 			}
-			d.actor = saved.actor;
+			if (d.actor == ports) d.actor = saved.actor;
+			if (d.actor && d.actor != d.owner) { d.stop(); return false; }
 			// A glyph can be close to the last frame without being close
 			// to the saved row. Require both reads to agree on the target
 			// before keeping a queued movement or confirming the choice.
@@ -308,7 +343,15 @@ namespace uwp_lbp_rejoin
 				d.next = key::none;
 				return true;
 			}
-			if (d.next != key::none) return true;
+			if (d.next != key::none)
+			{
+				// Some menus don't request data from the original pad at
+				// all. An undelivered action may move only after repeated
+				// reads of the same row and no input from that pad.
+				if (d.stable >= 7 && now >= d.queued + 250 && !d.busy[d.actor] && d.neutral[d.actor] < d.queued)
+					d.switch_actor(now, release);
+				return true;
+			}
 			// An initial highlight can be entirely absent from the learned
 			// route. The route gives direction hints, never permission to
 			// confirm. Only the actual saved destination can receive Cross.
@@ -317,6 +360,7 @@ namespace uwp_lbp_rejoin
 				if (d.issued && !d.searching && d.stable < 3 && saved.find(d.from) + 1 != cursor) return true;
 				d.issued = 0;
 				d.next = key::cross;
+				d.queued = now;
 				record(seek::target);
 				note_link(event::candidate);
 				return true;
@@ -331,11 +375,19 @@ namespace uwp_lbp_rejoin
 				if (!d.retried)
 				{
 					d.retried = true;
+					d.switch_actor(now, release);
 					record(seek::retried);
 				}
 				else
 				{
 					if (d.reversed) { record(seek::exhausted); d.stop(); return false; }
+					// At a clamped end neither port can advance the list.
+					// Start the opposite direction on the original pad.
+					if (d.trial_move)
+					{
+						d.switched = d.trial_move = false;
+						d.actor = saved.actor;
+					}
 					d.searching = d.reversed = true;
 					d.travel = d.travel == key::down ? key::up : key::down;
 					d.origin = view.name;
@@ -347,6 +399,7 @@ namespace uwp_lbp_rejoin
 				if (d.issued)
 				{
 					record(seek::advanced);
+					d.trial_move = false;
 					d.retried = false;
 					if (matches(view.name, d.origin)) { record(seek::wrapped); d.stop(); return false; }
 				}
@@ -364,6 +417,7 @@ namespace uwp_lbp_rejoin
 			}
 			d.issued = 0;
 			d.next = d.travel;
+			d.queued = now;
 			note_link(event::candidate);
 			return true;
 		}
@@ -379,11 +433,40 @@ namespace uwp_lbp_rejoin
 			const key idle = lifting ? key::release : key::none;
 			auto& d = screen;
 			if (paused || !d.since || d.absent || now < d.frame_at || now > d.frame_at + 100) return idle;
-			if (p && !players[p].pending) return idle;
-			// The host may still be moving tools while the guest arrives.
-			// Leave their physical input alone. Only the controller that
-			// made the original choice can interrupt its own return.
-			if (d.automatic && d.owner && p != players[d.owner].learned.actor) return idle;
+			if (p && !players[p].online) return idle;
+			const bool physical = circle || other || up || down || cross;
+			if (d.automatic && d.owner)
+			{
+				if (p && p != d.owner)
+				{
+					if (cross || circle)
+					{
+						record(seek::interrupted);
+						d.stop();
+					}
+					return idle;
+				}
+				if (physical) d.busy[p] = true;
+				else if (!lifting) d.neutral[p] = now;
+				const auto actor = d.actor == ports ? players[d.owner].learned.actor : d.actor;
+				if (p != actor)
+				{
+					// A moving host can keep playing but cannot be borrowed.
+					// A real confirmation or cancellation takes precedence.
+					if (circle || cross || (p && (up || down)) || (d.transferring && physical))
+					{
+						record(seek::interrupted);
+						d.stop();
+					}
+					return idle;
+				}
+				if (d.transferring && physical)
+				{
+					record(seek::interrupted);
+					d.stop();
+					return idle;
+				}
+			}
 			if (d.sent)
 			{
 				if (circle || other || up || down || cross) d.interrupted = true;
@@ -412,12 +495,13 @@ namespace uwp_lbp_rejoin
 				// stick. Never learn a direction edge or a pending scroll.
 				const bool settled = (!up && !down) || (up != down && !motion && d.stable >= 3);
 				if (pressed && !other && settled && !d.awaiting_scroll && d.stable >= 2 && d.trail.count &&
-					!d.sent && !d.manual && (d.owner = pending(p, false)))
+					!d.sent && !d.manual && (d.owner = pending(p && players[p].pending ? p : 0, false)))
 				{
 					d.actor = p;
 					d.manual = true;
 					d.stopped = false;
 					d.issued = now;
+					routes.note(route_stage::manual, p);
 					note_link(event::selected);
 				}
 				else if (pressed) checkpoint(stage::unsettled);
@@ -426,9 +510,15 @@ namespace uwp_lbp_rejoin
 			if (lifting || !d.automatic || d.stopped || p != d.actor || d.next == key::none ||
 				!d.owner || d.owner != pending(0, false) || !players[d.owner].returning) return idle;
 			const auto action = std::exchange(d.next, key::none);
+			if (std::exchange(d.transferring, false))
+			{
+				d.trial_move = action != key::cross;
+				routes.note(route_stage::switched, d.owner);
+			}
 			if (action == key::cross)
 			{
 				d.sent = true;
+				routes.note(route_stage::automatic, p);
 				record(seek::confirmed);
 				note_link(event::accept);
 			}

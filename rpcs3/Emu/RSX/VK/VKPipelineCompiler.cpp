@@ -661,7 +661,11 @@ namespace vk
 					// work and check shutdown and memory before each next draw.
 					m_load.reserve();
 					uwp_work::pipeline_load::running account(m_load);
+					const auto start = mk9 || lbp2 ? get_system_time() : 0;
 					run(*job, candidate && priority.normal, (mk9 || lbp2) ? &flight : nullptr);
+					if (start)
+						uwp_work::dispatch32.finish(get_system_time() - start, candidate && priority.normal,
+							candidate && priority.pressure, candidate && priority.optimizing);
 					claim.complete();
 					if (candidate && priority.normal) priority.finished(get_system_time());
 					continue;

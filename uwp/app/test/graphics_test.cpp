@@ -1861,8 +1861,49 @@ static void test_cube_directions()
 	assert(s.width == 1.f && s.height == 1.f && s.depth == 1.f);
 }
 
+static void test_arena_target()
+{
+	using uwp_graphics::scheduler;
+	for (bool mk9 : {false, true})
+	for (unsigned elapsed : {17'999u, 18'000u, 34'000u, 34'001u})
+	for (unsigned idle : {0u, elapsed / 5, elapsed / 5 + 1})
+	for (unsigned draws : {191u, 192u, 325u, 512u, 513u})
+	for (unsigned skip : {0u, 1u})
+	{
+		scheduler s;
+		s.mk9 = mk9;
+		s.observe_submission(1, 0);
+		for (unsigned i = 1; i <= 2; ++i)
+		{
+			s.current.draws = s.current.geometry_draws = draws;
+			s.current.skipped_draws = skip;
+			s.observe_submission(1 + i * elapsed, i * idle);
+			s.next_frame(true, false);
+			if (i == 1) assert(!s.active());
+		}
+		const bool ready = mk9 && elapsed >= 18'000 && elapsed <= 34'000 &&
+			idle <= elapsed / 5 && draws >= 192 && draws <= 512 && !skip;
+		assert(s.active() == ready);
+		for (unsigned i = 0; i < 95; ++i) s.drew([]{ return 100u; });
+		assert(!s.at_target_change(2600));
+		s.drew([]{ return 101u; });
+		assert(!s.at_target_change(2599));
+		auto stream = s;
+		stream.current.host_upload_bytes = scheduler::stream_bytes;
+		assert(!stream.at_target_change(2600));
+		auto blocked = s;
+		blocked.current.skipped_draws = 1;
+		assert(!blocked.at_target_change(2600));
+		assert(s.at_target_change(2600) == ready);
+		assert(s.current.target_splits == unsigned(ready) && !s.active());
+		s.next_frame(false, true);
+		assert(!s.active() && !s.arena_pressure);
+	}
+}
+
 int main()
 {
+	test_arena_target();
 	test_cube_cache();
 	test_cube_directions();
 	test_viewport_depth();

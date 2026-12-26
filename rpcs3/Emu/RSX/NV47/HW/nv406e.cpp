@@ -9,6 +9,9 @@
 
 #ifdef RPCS3_UWP
 #include "Emu/RSX/uwp_rsx_wake.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_rsx_progress.h"
+#include "uwp/app/uwp_scanout.h"
 namespace rsx
 {
 	extern u32 g_uwp_rsx_idle_sleep_us; // RSXFIFO.cpp
@@ -77,6 +80,8 @@ namespace rsx
 			const bool paced = uwp_pacing::active.load(std::memory_order_relaxed);
 			const bool flip = addr == ctx->fw.label_addr + 0x10;
 			const bool hardware = utils::has_um_wait();
+			uwp_rsx::label_drain drain;
+			auto& trace = uwp_rsx::scanout.tiles;
 			uwp_pacing::label_watch watch;
 			auto& timer = uwp_pacing::clock;
 			auto& stats = uwp_pacing::work;
@@ -117,9 +122,32 @@ namespace rsx
 
 					if ((current - start) > tdr)
 					{
-						// If longer than driver timeout force exit
-						rsx_log.error("nv406e::semaphore_acquire has timed out. semaphore_address=0x%X", addr);
-						break;
+#ifdef RPCS3_UWP
+						bool hold = false;
+						if (!flip && trace.lbp3() && tdr == uwp_rsx::label_drain::normal)
+						{
+							// A full queue can leave both VBlank and a second
+							// RSX send waiting for the guest to run. Breaking
+							// the wait here can expose unfinished frame data.
+							const auto stamp = uwp_diagnostics::millis();
+							const auto events = uwp_rsx_progress::read(stamp);
+							const bool busy = uwp_rsx_progress::paired(events.active, events.kinds, events.age_ms);
+							const bool recent = uwp_rsx_progress::recently_paired(stamp);
+							const bool first = !drain.checked;
+							hold = drain.defer(current, current - start, tdr, busy, trace.eligible, recent);
+							if (first)
+							{
+								trace.expired.fetch_add(1, std::memory_order_relaxed);
+								if (busy || recent) trace.paired.fetch_add(1, std::memory_order_relaxed);
+								if (hold) trace.extended.fetch_add(1, std::memory_order_relaxed);
+							}
+						}
+						if (!hold)
+#endif
+						{
+							rsx_log.error("nv406e::semaphore_acquire has timed out. semaphore_address=0x%X", addr);
+							break;
+						}
 					}
 				}
 
@@ -192,6 +220,12 @@ namespace rsx
 			const auto elapsed = end - start;
 			RSX(ctx)->performance_counters.idle_time += elapsed;
 #ifdef RPCS3_UWP
+			if (drain.extended)
+			{
+				trace.extra_time(elapsed);
+				if (!ctx->fw.free_requested && atomic_sema.load() == arg)
+					trace.released.fetch_add(1, std::memory_order_relaxed);
+			}
 			timer.leave(stats, end);
 #endif
 		}

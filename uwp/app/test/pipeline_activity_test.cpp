@@ -1034,6 +1034,54 @@ static void test_fight_priority()
 	assert((saturated.snapshot(true) == std::array<std::uint32_t, 2>{UINT32_MAX, UINT32_MAX}));
 }
 
+static void test_scene_resume()
+{
+	using namespace uwp_work;
+	for (bool pressure : {false, true})
+	for (bool advancing : {false, true})
+	for (bool opening : {false, true})
+	for (unsigned elapsed : {999'999u, 1'000'000u})
+	{
+		draw_priority p;
+		p.normal = true;
+		p.pressure = pressure;
+		p.advancing = advancing;
+		p.finished(15'520'000);
+		p.select(2, 1, 1, 30, 15'520'000 + elapsed, false, opening, true);
+		assert(p.normal == (opening && advancing && !pressure && elapsed == 1'000'000u));
+	}
+	for (bool pressure : {false, true})
+	for (bool optimizing : {false, true})
+	for (unsigned count : {10u, 11u, 104u})
+	for (unsigned age : {999'999u, 1'000'000u})
+	{
+		draw_queue<unsigned> q;
+		scene_frame = 42;
+		std::vector<demand> requests;
+		for (unsigned i = 0; i < count; ++i)
+		{
+			requests.emplace_back(std::make_shared<draw_demand>());
+			q.submit(0, 20, requests.back(), i);
+		}
+		++scene_frame;
+		for (auto& req : requests) req->observe(false);
+		{
+			std::array<draw_flight, 5> busy;
+			for (unsigned i = 0; i < busy.size(); ++i)
+			{
+				draw_priority p;
+				p.lbp2 = p.advancing = true;
+				p.pressure = pressure;
+				p.optimizing = optimizing;
+				assert(q.take(i, 20 + age, &p, &busy[i], true));
+				const bool concurrent = i == 3 && age == 1'000'000 && count >= 11;
+				assert(p.normal == (!pressure && !optimizing && (i == 0 || concurrent)));
+			}
+		}
+		assert(!q.running() && q.clear().fight_extra == 0);
+	}
+}
+
 static void test_isolated_fight_start()
 {
 	using namespace uwp_work;
@@ -1545,6 +1593,7 @@ int main()
 	test_lbp3_priority();
 	test_fight_priority();
 	test_isolated_fight_start();
+	test_scene_resume();
 	test_fight_backlog();
 	test_fight_boost_limits();
 	test_fight_callback();

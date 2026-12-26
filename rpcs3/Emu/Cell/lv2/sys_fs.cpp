@@ -1844,7 +1844,8 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 		}
 
 #ifdef RPCS3_UWP
-		const bool reacquired = !lock.before_close();
+		const bool slow_sync = shared && must_sync && interval.enabled && get_system_time() >= interval.acquired + 100'000;
+		const bool reacquired = !lock.before_close(slow_sync);
 		if (reacquired)
 		{
 			// A non-atomic upgrade can admit a mutation during the gap.
