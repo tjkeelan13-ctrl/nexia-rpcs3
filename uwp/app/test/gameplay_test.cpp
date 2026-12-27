@@ -537,6 +537,21 @@ static void test_measurements_37()
 	const auto copy = pixels;
 	assert(p.inspect(2, 610, 1280, 720, pixels).tiles == 130);
 	assert(pixels == copy);
+	// Separate bands of color with no individually multicolored tile.
+	// Two hues are insufficient, as are three hues on different rows.
+	std::fill(pixels.begin(), pixels.end(), 90);
+	const auto band = [&](unsigned row, unsigned col, unsigned color)
+	{
+		for (unsigned i = 0; i < 6; ++i)
+			pixels[4 * ((360 + row * 48) * 1280 + 16 + 48 * col + 6 * i) + color] = 176;
+	};
+	band(1, 3, 0);
+	band(1, 6, 1);
+	band(1, 10, 0);
+	band(2, 14, 2);
+	assert(!p.inspect(3, 700, 1280, 720, pixels).tiles);
+	band(1, 16, 2);
+	assert(p.inspect(3, 1200, 1280, 720, pixels).tiles == 4);
 	pixels.assign(1920 * 1080 * 4, 0);
 	assert(p.inspect(2, 1200, 1920, 1080, pixels).tested);
 
