@@ -421,7 +421,7 @@ namespace uwp_work
 
 		void select(unsigned lane, unsigned depth, unsigned recent, std::uint64_t age, std::uint64_t now,
 			bool persistent = false, bool opening = false, bool mk9 = false, bool lbp3 = false,
-			bool congested = false, bool isolated = false, bool drain = false)
+			bool congested = false, bool isolated = false, bool drain = false, bool repeated = false)
 		{
 			// Even the last item can still be missing on screen. Require
 			// consecutive frame demand for the small-queue exception.
@@ -443,8 +443,12 @@ namespace uwp_work
 			const bool fight = mk9 && (advancing || drain) && lane < cold_lane && depth &&
 				((opening && (!optimizing || (isolated && depth == 1))) ||
 					(persistent && age >= (optimizing ? 250'000u : 100'000u)));
-			const bool material = ((lbp3 && assist_lbp3(lane, depth)) || story) &&
-				(opening || (persistent && age >= 100'000));
+			// An isolated story draw can enter the driver before the SPU
+			// optimizer quiets down. It still needs a real idle gap and
+			// can only use the existing first priority slot.
+			const bool story_start = lbp2 && advancing && lane < cold_lane && opening && isolated && depth == 1;
+			const bool material = story_start || (((lbp3 && assist_lbp3(lane, depth)) || story) &&
+				(opening || (persistent && age >= 100'000)));
 			const bool primary = !optimizing && !lane &&
 				(opening || (age >= 33'333 && ((depth >= 3 && recent >= 2) || persistent)));
 			// When other workers remain inside the driver for seconds,
@@ -456,8 +460,8 @@ namespace uwp_work
 			// Alternation protects the game during a sustained burst. It
 			// should not demote a separate arena's first effect because
 			// the same worker happened to run the last one seconds ago.
-			const bool rested = fight && opening && eligible && now >= eligible && now - eligible >= 650'000;
-			normal = renewed || (!pressure && (!normal || rested) && cooled && (primary || fight || material));
+			const bool rested = (fight || story) && opening && eligible && now >= eligible && now - eligible >= 650'000;
+			normal = renewed || (!pressure && (!normal || rested) && cooled && (primary || fight || material || repeated));
 		}
 
 		void finished(std::uint64_t now) { eligible = now + 350'000; }
@@ -503,6 +507,7 @@ namespace uwp_work
 			unsigned persistent{}, persistent_promoted{}, fight_extra{}, fight_peak{}, fight_redirects{};
 			unsigned fight_followups{}, fight_drains{};
 			unsigned lbp2_recurring{}, lbp2_promoted{}, lbp2_helpers{}, lbp2_redirects{}, fight_isolated{};
+			unsigned early_repeats{}, story_isolated{};
 			std::uint64_t persistent_wait_us{};
 		};
 
@@ -761,13 +766,21 @@ namespace uwp_work
 				if (top.first > 2 && by_hits != best && best->misses->persistent(frame) && !by_hits->misses->persistent(frame))
 					scene_promotions.fetch_add(1, std::memory_order_relaxed);
 			}
+			// The .34 MK9 peak spent 16 ms waiting and 2.85 s in Vulkan.
+			// Count repeats on a single-item or FIFO claim too. These skip
+			// the score scan, and a boost after dispatch would be too late.
+			// Only use a free primary slot for a current, independent pass.
+			const bool repeat_candidate = scene && (mk9 || story) && priority && priority->advancing &&
+				!priority->pressure && !priority->optimizing && !priority->normal &&
+				waiting_count <= 3 && !promotion.load(std::memory_order_relaxed) &&
+				best->misses->hits.load(std::memory_order_acquire) >= 2;
 			// Check before registering the new pair so a draw cannot
 			// collide with itself on a single-item or FIFO turn.
 			bool independent = true;
 			if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
 			{
 				if (scene && (mk9 || story) && priority &&
-					((mk9 && (followup || priority->loading)) || priority->normal || promotion.load(std::memory_order_relaxed)))
+					(repeat_candidate || (mk9 && (followup || priority->loading)) || priority->normal || promotion.load(std::memory_order_relaxed)))
 					independent = !best->job->uwp_inflight_shader();
 			}
 			if constexpr (requires(const Job& job) { job.uwp_claim_shader(lane); })
@@ -802,7 +815,7 @@ namespace uwp_work
 				{
 					const bool first = scene && opening && now >= opening && now - opening < 33'333 &&
 						best->misses->visibility(frame);
-					const bool isolated = first && mk9 && priority->optimizing && waiting_count == 1 && !running();
+					const bool isolated = first && (mk9 || lbp2) && priority->optimizing && waiting_count == 1 && !running();
 					const auto active = running();
 					const bool congested = scene && mk9 && priority->normal && independent && active >= 3;
 					// The renderer may enqueue the next pass of a fight a few
@@ -816,8 +829,10 @@ namespace uwp_work
 					// enough other work that the normal slots might sit idle.
 					const bool drain = scene && mk9 && priority->loading && !priority->optimizing &&
 						independent && visible && age >= 500'000 && active >= 3 && waiting_count >= 4;
+					const bool repeated = repeat_candidate && !first && !fresh && independent && now >= best->queued &&
+						age < 33'333 && static_cast<std::uint32_t>(best->misses->seen.load(std::memory_order_relaxed)) == frame;
 					priority->select(lane, waiting_count, active_hits, age, now, visible, first || fresh, scene && mk9, scene && lbp3,
-						congested, isolated, drain);
+						congested, isolated, drain, repeated);
 					if (scene && (mk9 || lbp3 || lbp2) && priority->normal)
 					{
 						// A slow driver call may occupy the first slot for seconds.
@@ -838,7 +853,9 @@ namespace uwp_work
 					}
 					totals.promoted += priority->normal;
 					totals.openings += first && priority->normal;
-					totals.fight_isolated += isolated && priority->normal;
+					totals.fight_isolated += mk9 && isolated && priority->normal;
+					totals.story_isolated += lbp2 && isolated && priority->normal;
+					totals.early_repeats += repeated && priority->normal;
 					if (mk9 && priority->normal)
 					{
 						totals.fight_drains += drain;

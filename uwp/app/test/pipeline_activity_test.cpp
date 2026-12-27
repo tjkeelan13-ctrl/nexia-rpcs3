@@ -1130,6 +1130,90 @@ static void test_isolated_fight_start()
 	}
 }
 
+static void test_early_repeat()
+{
+	using namespace uwp_work;
+	struct pass
+	{
+		unsigned id;
+		bool busy;
+		bool uwp_inflight_shader() const { return busy; }
+		void uwp_claim_shader(unsigned) { busy = true; }
+	};
+	// A claim 16.24 ms after submission, without a quiet opening or
+	// a second frame. Neither a solo draw nor a FIFO turn does a scan.
+	for (unsigned title : {1u, 2u, 3u, 4u, 5u, 6u})
+	for (unsigned turn : {2u, 4u})
+	for (unsigned depth : {1u, 3u, 4u})
+	for (unsigned age : {16'240u, 33'332u, 33'333u})
+	for (unsigned block = 0; block <= 9; ++block)
+	{
+		const bool mk9 = uwp_impact::tracked(title);
+		draw_queue<pass> q;
+		scene_frame = 1;
+		draw_flight active;
+		for (unsigned i = 1; i < turn; ++i)
+		{
+			q.submit(0, 1, std::make_shared<draw_demand>(), pass{0, false});
+			draw_priority p;
+			p.advancing = true;
+			p.lbp2 = title == 2;
+			draw_flight local;
+			const bool hold = block == 9 && i == 1;
+			assert(q.take(0, 2, hold ? &p : nullptr, hold ? &active : &local, true, mk9));
+			if (hold) assert(p.normal);
+		}
+		auto demand = std::make_shared<draw_demand>();
+		q.submit(0, 100'000, demand, pass{1, block == 1});
+		demand->observe(false);
+		if (block != 2) demand->observe(false);
+		if (block == 3) ++scene_frame;
+		for (unsigned i = 1; i < depth; ++i)
+			q.submit(0, 100'000, std::make_shared<draw_demand>(), pass{i+1, false});
+		draw_priority p;
+		p.lbp2 = title == 2;
+		p.pressure = block == 4;
+		p.optimizing = block == 5;
+		p.advancing = block != 6;
+		p.normal = block == 7;
+		if (block == 8) p.finished(100'000);
+		draw_flight flight;
+		const auto got = q.take(1, 100'000 + age, &p, &flight, true, mk9, title == 3);
+		const bool allowed = !block && (mk9 || title == 2) && depth <= 3 && age < 33'333;
+		assert(got && p.normal == allowed && (!allowed || got->id == 1));
+		assert(q.pending() == depth - 1 && q.clear().early_repeats == unsigned(allowed));
+	}
+}
+
+static void test_isolated_story()
+{
+	using namespace uwp_work;
+	for (bool optimizing : {false, true})
+	for (bool advancing : {false, true})
+	for (bool pressure : {false, true})
+	for (bool previous : {false, true})
+	for (unsigned elapsed : {999'999u, 1'000'000u})
+	for (unsigned depth : {1u, 2u})
+	{
+		draw_queue<unsigned> q;
+		draw_priority p;
+		p.lbp2 = true;
+		p.advancing = advancing;
+		p.optimizing = optimizing;
+		p.pressure = pressure;
+		p.normal = previous;
+		if (previous) p.finished(10);
+		for (unsigned i = 0; i < depth; ++i) q.submit(0, elapsed, std::make_shared<draw_demand>(), i);
+		draw_flight flight;
+		assert(q.take(1, elapsed + 10, &p, &flight, true));
+		const bool rested = !optimizing && elapsed >= 1'000'000;
+		const bool allowed = advancing && !pressure && (!previous || rested) && (!optimizing || depth == 1);
+		assert(p.normal == allowed);
+		const auto stats = q.clear();
+		assert(stats.story_isolated == unsigned(allowed && optimizing) && !stats.fight_isolated);
+	}
+}
+
 static void test_fight_followup()
 {
 	using namespace uwp_work;
@@ -1704,6 +1788,8 @@ int main()
 	test_lbp3_priority();
 	test_fight_priority();
 	test_isolated_fight_start();
+	test_isolated_story();
+	test_early_repeat();
 	test_scene_resume();
 	test_fight_followup();
 	test_fight_loading();

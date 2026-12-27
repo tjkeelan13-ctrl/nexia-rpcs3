@@ -1828,3 +1828,21 @@ Column numbers are zero-based. Read the following only with bit 8 of the .32 mar
 - **inFamous** uses 412 for delivery intervals up to 34 ms, 438 for longer intervals and 374 for the overlapping subset with at least 99% estimated RSX thread activity. Each low half counts intervals and each high half counts whole-mix losses during them. Exclude invalid clocks and intervals over 500 ms from the activity subset. The .33 overlay counters remain separate. Neither measures physical GPU utilization.
 - **LBP2** uses 374 for checks after a successful MIX in the low half and returns with audible data in the high half. The two deferred shader counters remain at 566 and 567. Column 438 retains its .33 meaning.
 - **LBP3** uses 374 to count shortened command ranges. The low half counts partial final lines. The next byte counts branches at a line boundary and the top byte counts forced-copy tails. Column 438 retains its .33 meaning.
+
+## Xbox beta 1.4.0.35
+
+Update in place and keep your saves and caches. Resolution, game speed, audio settings and controller settings stay the same. Xbox gameplay validation is still needed.
+
+- **LittleBigPlanet 3 graphics** refreshes transparency when a reused color surface changes alpha format. Short dynamic vertex batches can now refresh even when the first bytes look unchanged. The Xbox renderer keeps vertex streams from different memory banks separate and looks up the range actually uploaded for repeated attributes. These changes target missing score text, the end-of-level board and stretched triangles.
+- **LittleBigPlanet 3 loading** lets a worker notify another waiting worker after a successful SPURS workload change or a small DMA write during a sustained silent transition. These checks share the existing three brief windows and require a matching registered waiter. The game still controls the cutscene and level change. The cause of the hang remains unconfirmed.
+- **LittleBigPlanet 2 Special Edition** can cover a shorter interruption while the mixer is still recovering from earlier queue pressure. It checks the available reserve on each block, keeps the 48 ms recovery limit and continues sending MIX events. Supplied audio stays intact.
+- **Mortal Kombat (2011) and LittleBigPlanet 2** can prioritize a repeatedly requested effect on a short queue before its first frame ends. LBP2 can also start an isolated effect during background SPU optimization. The number of workers and the single attempt per pipeline stay the same.
+- **inFamous** can expand the material lookup table during a busy command list once enough entries have been displaced. It retains the existing memory cap and checks all bindings before reusing a set.
+
+First check the score counter and scoreboard, then play through the Newton crash into the next level. For a comparison, replay a crowded LBP2 story scene, an MK9 fight and rematch, and a busy street in inFamous.
+
+## Automatic measurements in 1.4.0.35
+
+LBP3 keeps the .34 format. With column 351 equal to 0x4e320303, column 412 carries a transition summary in place of an empty slow-connection field. A recorded slow connection takes precedence and retains the .34 marker. Bits 16–23 and 24–31 count successful worker and small DMA notifications through the extra checks, capped at 255 each. Column 438 counts matched decisions across all three producer paths, including attempts that lost the VM claim. A notification alone cannot establish level progress.
+
+Bits 12–15 count eligible observations in a stable silent transition, capped at 15. Bits 0–11 mark new PPU sleeps that persisted through at least three adjacent observations. In order these categories are file or game data, network or NP, event queue, event flag, mutex, condition, semaphore, SPU, PPU thread, RSX, media and other (including timers). Previously sleeping threads and repeated calls with changing sleep timestamps are excluded. No thread IDs, memory locations, function names or guest data are added to the report.

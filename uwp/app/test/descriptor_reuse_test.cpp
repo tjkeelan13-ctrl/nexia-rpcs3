@@ -243,14 +243,14 @@ static void test_material_pressure()
 	// Repeatedly walk 48 distinct materials, changing one texture and
 	// sampler at a time. Exercise the real incremental key and compare
 	// with the ordinary table. A new recording always starts cold.
-	const auto replay = [](bool dense)
+	const auto replay = [](bool dense, unsigned recordings)
 	{
 		recent_sets<unsigned> cache;
 		if (dense) cache.track_material_pressure();
 		std::array<binding, 8> slots{};
 		draw_key key;
 		unsigned allocations = 0;
-		for (unsigned recording = 1; recording <= 4; ++recording)
+		for (unsigned recording = 1; recording <= recordings; ++recording)
 		for (unsigned pass = 0; pass < 16; ++pass)
 		for (unsigned i = 0; i < 48; ++i)
 		{
@@ -272,9 +272,13 @@ static void test_material_pressure()
 		}
 		return allocations;
 	};
-	const auto standard = replay(false);
-	const auto expanded = replay(true);
-	assert(expanded * 2 < standard);
+	// A long initial command buffer must benefit before any reset.
+	for (unsigned recordings : {1u, 4u})
+	{
+		const auto standard = replay(false, recordings);
+		const auto expanded = replay(true, recordings);
+		assert(expanded * 2 < standard);
+	}
 
 	// A change of shape, recording or pool invalidates every old set,
 	// including entries outside the first four buckets. Visit both

@@ -1289,7 +1289,7 @@ void cell_audio_thread::operator()()
 				cfg.audio_block_period, wake.recent_hazard(commit_time), lbp ? cfg.desired_buffer_duration : 0,
 				lbp && (capped || events.span || pending || m_uwp_queue_pressure),
 				lbp2_reserve, media.refill.deferred != 0, m_uwp_queue_pressure == 8, story_mix,
-				media.refill.ring_fits(cfg.audio_block_period), blank);
+				media.refill.fits(cfg.audio_block_period), blank);
 			if (events.covered) media.refill.defer(cfg.audio_block_period);
 		}
 		const bool ordinary = media.refill.deferred != 0;

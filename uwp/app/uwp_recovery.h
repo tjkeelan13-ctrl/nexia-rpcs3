@@ -325,9 +325,9 @@ namespace uwp_recovery
 		unsigned stable{};
 
 		static constexpr us limit = 48'000;
-		bool ring_fits(us tick) const
+		bool fits(us tick, unsigned blocks = 1) const
 		{
-			return tick && deferred < limit && tick <= (limit - deferred) / 8;
+			return tick && blocks && deferred < limit && tick <= (limit - deferred) / blocks;
 		}
 
 		void defer(us lost)
@@ -644,7 +644,7 @@ namespace uwp_recovery
 
 		void commit(unsigned active, unsigned missing, unsigned sound, unsigned ahead,
 			bool blocked, bool wrapping, us depth, us tick, us hazard, us base = 0, bool loading = false,
-			bool learn = false, bool repaying = false, bool mix_full = false, bool story = false, bool room_for_ring = false,
+			bool learn = false, bool repaying = false, bool mix_full = false, bool story = false, bool room_for_block = false,
 			bool blank = false)
 		{
 			if (active != ports) { *this = {}; ports = active; }
@@ -654,18 +654,25 @@ namespace uwp_recovery
 			// ring of *already written* audio. That rejection resets the
 			// healthy counter below even when every port still has data.
 			// Keep an independent history of complete audible groups.
-			// Permit one normal bridge only after a real rejected send,
-			// with room for a ring even after existing clock corrections.
+			// Charge each confirmed hole separately. A second rejection
+			// can arrive when the clock can repay a few blocks but not
+			// another entire ring. Recheck the balance on every commit.
 			const bool silent_peer = blank && missing && missing != active && !(missing & ahead);
 			const bool pressured_hole = !wrapping && !sound && (silent_peer || (missing == active && !ahead));
-			const bool pressure_open = learn && story && !span && supplied == 8 && pressured_hole &&
+			const bool funded = !repaying || room_for_block;
+			const bool pressure_open = learn && story && !span && supplied >= 8 && pressured_hole &&
 				((early_pressure && stable < 8) || (silent_peer && mix_full)) &&
-				(!repaying || room_for_ring) && !restore && depth >= 65'000;
+				funded && !restore && depth >= 65'000;
 			if (learn && story && !missing && (sound & active))
 			{
-				supplied = (std::min)(supplied + 1, 8u);
+				supplied = (std::min)(supplied + 1, 16u);
 				if (mix_full) early_pressure = 8;
 				else if (early_pressure) --early_pressure;
+				// A busy queue resets stable even across fully supplied
+				// audio. Require two such rings and the actual pre-gap
+				// depth before rearming under continued MIX pressure.
+				if (supplied == 16 && early_pressure && funded && depth >= 65'000 && depth >= restore)
+					restore = 0;
 			}
 			else supplied = early_pressure = 0;
 			// LBP2 can miss a whole ring without a pending graphics signal.
@@ -715,7 +722,13 @@ namespace uwp_recovery
 			// rechecking the callback floor and late-wake margin each time.
 			const bool open = stable >= 8 && !restore && (blocked || loading || learned_span) && !wrapping && !ahead;
 			if (!span) pressure_span = pressure_open;
-			const bool absent = pressure_span ? learn && story && pressured_hole : missing == active && !sound;
+			// A late write behind the read index can set wrapping after
+			// the first loss. Keep publishing MIX without holding or
+			// replaying anything. Only continue over wholly empty slots
+			// with no successor, never start or skip a peer on that hint.
+			const bool behind = span && wrapping && missing == active && !sound && !ahead;
+			const bool absent = pressure_span ? learn && story && funded && (pressured_hole || behind) :
+				missing == active && !sound;
 			if (absent && (span || open || pressure_open) &&
 				(!learned_span || (learn && !wrapping && !ahead)) &&
 				span < (loading || learned_span || pressure_span ? 8u : 4u) &&

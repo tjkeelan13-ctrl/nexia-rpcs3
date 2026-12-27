@@ -58,6 +58,24 @@ namespace uwp_draw
 		return bytes;
 	}
 
+	// The upload range has already been calculated for this draw. A
+	// divisor or modulo can move its start before the first drawn index.
+	// Constant attributes always read element zero and leave the range unset.
+	template<typename Block>
+	constexpr std::uint32_t stream_address(const Block& block)
+	{
+		const auto first = block.single_vertex ? 0u : block.vertex_range.first;
+		return block.real_offset_address + first * block.attribute_stride;
+	}
+
+	// The weak vertex cache checks only the first eight bytes. Small
+	// main-memory batches and blended overlays can replace later positions
+	// or UVs in the same frame. Keep large meshes on the cached path.
+	constexpr bool refresh_lbp3_stream(unsigned bytes, bool main_memory, bool blended, bool writes_depth)
+	{
+		return (main_memory && bytes <= 4096) || (blended && !writes_depth && bytes <= 16384);
+	}
+
 	// Only after prepare_ranges returned a nonzero byte size. The validated
 	// persistent blocks already contain their exact ranges for this draw.
 	// Keep DMA, stream order, and the original address + byte displacement.

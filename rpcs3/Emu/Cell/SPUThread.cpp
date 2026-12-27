@@ -2332,7 +2332,8 @@ static inline void uwp_spu_dma_finished(u32 addr, u32 size)
 	});
 	if (!size || size > 0x4000 || addr >= 0xc000'0000) return;
 	const bool graphics = uwp_pacing::watched_label.load(std::memory_order_relaxed) != 0;
-	if (!graphics && !uwp_pacing::audio_deadline.load(std::memory_order_relaxed)) return;
+	const bool transition = size <= 128 && uwp_pacing::transition33.pending();
+	if (!graphics && !transition && !uwp_pacing::audio_deadline.load(std::memory_order_relaxed)) return;
 
 	// A plain DMA PUT can change data underneath a sleeping SPU without
 	// touching its reservation stamp. Prompt the existing waiter to check
@@ -2341,13 +2342,13 @@ static inline void uwp_spu_dma_finished(u32 addr, u32 size)
 	{
 		return vm::reservation_notifier_count(line, 0) || vm::reservation_notifier_count(line, 128);
 	};
-	const auto registered = [graphics](u32 line)
+	const auto registered = [](u32 line)
 	{
-		return uwp_pacing::has_spu_waiter(line, spu_thread::g_spu_waiters_by_value) &&
-			(graphics || uwp_pacing::audio_pending(get_system_time()));
+		return uwp_pacing::has_spu_waiter(line, spu_thread::g_spu_waiters_by_value);
 	};
-	const auto wake = [](u32 line)
+	const auto notify = [](u32 line)
 	{
+		bool sent = false;
 		// The notifier indexes one bit of the timestamp. Cover both
 		// generations. The recipient still validates its reservation.
 		for (u64 stamp : {0ull, 128ull})
@@ -2355,9 +2356,19 @@ static inline void uwp_spu_dma_finished(u32 addr, u32 size)
 			if (auto flag = vm::reservation_notifier_notify(line, stamp, true))
 			{
 				flag->notify_all();
+				sent = true;
 				uwp_pacing::reservation_wakes.fetch_add(1, std::memory_order_relaxed);
 			}
 		}
+		return sent;
+	};
+	const auto wake = [&](u32 line)
+	{
+		if (graphics || uwp_pacing::audio_pending(get_system_time()))
+			notify(line);
+		else if (transition)
+			uwp_pacing::transition_wake(uwp_pacing::transition33, line, get_system_time(),
+				spu_thread::g_spu_waiters_by_value, true, [&] { return notify(line); });
 	};
 
 	if (size <= 128)
@@ -3950,6 +3961,22 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 						flag->notify_all();
 						uwp_pacing::spurs_prompts.fetch_add(1, std::memory_order_relaxed);
 					}
+				}
+				else if (uwp_pacing::transition33.pending() && vm::reservation_notifier_count(addr, rtime) &&
+					uwp_pacing::workload_changed(rdata, _ref<spu_rdata_t>(args.lsa & 0x3ff80)))
+				{
+					// An SPU can publish work while the loading animation still
+					// flips normally. Only after a successful non-idle PUTLLC.
+					uwp_pacing::transition_wake(uwp_pacing::transition33, addr, get_system_time(),
+						g_spu_waiters_by_value, false, [&]
+						{
+							if (auto flag = vm::reservation_notifier_notify(addr, rtime, true))
+							{
+								flag->notify_all();
+								return true;
+							}
+							return false;
+						});
 				}
 #endif
 			}

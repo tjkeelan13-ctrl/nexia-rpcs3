@@ -71,9 +71,9 @@ int main()
 		detail.recovery33(true);
 		event_refill debt;
 		debt.defer(5336);
-		assert(debt.ring_fits(tick));
+		assert(debt.fits(tick, 8));
 		debt.defer(1);
-		assert(!debt.ring_fits(tick));
+		assert(!debt.fits(tick, 8) && debt.fits(tick));
 		const auto train = [&](unsigned offset, bool lbp2 = true)
 		{
 			event_gap g;
@@ -145,6 +145,52 @@ int main()
 		assert(commit(true, 2, 0) && hole(g));
 		assert(detail.recovery33(true)[1] == (2 | 3u << 16));
 		detail.recovery14(true);
+	}
+	{
+		// Repeated MIX rejections while repaying an earlier interruption.
+		// The producer writes behind the read index on the second hole.
+		using namespace uwp_recovery;
+		constexpr us tick = 5333;
+		const auto prime = [&](unsigned run, us depth)
+		{
+			event_gap gap;
+			gap.ports = 3;
+			gap.restore = 85'000;
+			for (unsigned i = 0; i < run; ++i)
+				gap.commit(3, 0, 1, 3, true, true, depth, tick, 0, 100'000,
+					true, true, true, true, true, true);
+			return gap;
+		};
+		assert(prime(15, 85'000).restore && prime(16, 84'999).restore);
+		const auto primed = prime(16, 85'000);
+		assert(!primed.restore);
+		for (unsigned room = 0; room <= 8; ++room)
+		{
+			event_refill debt;
+			debt.defer(debt.limit - room * tick);
+			auto gap = primed;
+			for (unsigned i = 0; i < 9; ++i)
+			{
+				gap.commit(3, 3, 0, 0, true, i != 0, 85'000, tick, 0, 100'000,
+					true, true, true, true, true, debt.fits(tick));
+				assert(gap.covered == (i < room));
+				if (gap.covered) debt.defer(tick);
+			}
+			assert(debt.deferred == debt.limit && !debt.fits(tick));
+		}
+		for (unsigned reason = 0; reason < 5; ++reason)
+		{
+			auto gap = primed;
+			gap.commit(3, 3, 0, 0, true, false, 85'000, tick, 0, 100'000,
+				true, true, true, true, true, true);
+			assert(gap.covered);
+			gap.commit(3, reason == 0 ? 1 : 3, reason == 1 ? 1 : 0, reason == 2 ? 1 : 0,
+				true, true, reason == 3 ? 50'665 : 85'000, tick, reason == 4 ? 60'000 : 0,
+				100'000, true, true, true, true, true, true, true);
+			assert(!gap.covered && !gap.span);
+		}
+		uwp_protected_park::audio_detail.recovery33(true);
+		uwp_protected_park::audio_detail.recovery14(true);
 	}
 	{
 		using namespace uwp_recovery;

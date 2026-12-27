@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <bit>
 #include <mutex>
@@ -129,6 +130,36 @@ namespace uwp_stall_calls
 				(six(restarted) << 18) | (first_call << 24)};
 		}
 	};
+
+	// New, persistent sleeps while frames still arrive. A stamp has
+	// to change from a preceding scan and then survive three scans.
+	// Publish only categories, never stamps, IDs or function names.
+	struct transition_sleeps
+	{
+		std::atomic<word> mask{}, samples{};
+
+		void record(wait_detail d)
+		{
+			if (!(d.counts >> 31)) return;
+			const word c = d.recent_calls;
+			const word bits = word{(c & 0x7ffu) != 0} | (word{(c & 0x3800u) != 0} << 1) |
+				(((c >> 14) & 0x7fu) << 2) | (word{(c & (1u << 22)) != 0} << 9) |
+				(word{(c & (3u << 23)) != 0} << 10) | (word{(c & 0x0e200000u) != 0} << 11);
+			mask.fetch_or(bits, std::memory_order_relaxed);
+			samples.fetch_add(1, std::memory_order_relaxed);
+		}
+
+		word snapshot(bool consume, std::atomic<word>& workers, std::atomic<word>& transfers)
+		{
+			const auto read = [consume](auto& n)
+			{
+				return consume ? n.exchange(0, std::memory_order_relaxed) : n.load(std::memory_order_relaxed);
+			};
+			return read(mask) | ((std::min)(15u, read(samples)) << 12) |
+				((std::min)(255u, read(workers)) << 16) | ((std::min)(255u, read(transfers)) << 24);
+		}
+	};
+	inline transition_sleeps quiet35;
 
 	struct sample
 	{

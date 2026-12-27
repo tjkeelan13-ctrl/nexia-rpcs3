@@ -1120,7 +1120,7 @@ static void check_quiet_transition()
 	half(false);
 	assert(!h.pending());
 	half(false);
-	assert(h.pending() && h.snapshot(false) == 0x102);
+	assert(h.pending() && h.tracking && h.snapshot(false) == 0x102);
 	std::atomic<us> slots[6]{};
 	slots[5] = (us{0xabcd} << 32) | 0x120081;
 	assert(!transition_prompt(h, 0x210080, now, slots)); // same VM bucket
@@ -1128,14 +1128,26 @@ static void check_quiet_transition()
 	assert(!transition_prompt(h, 0x120080, now + 500'000, slots));
 	assert(!transition_prompt(h, 0, now, slots));
 	assert(!transition_prompt(h, 0x120100, now, slots));
-	for (unsigned i = 0; i < 64; ++i)
+	// Both worker paths share the same 64 decisions with the PPU.
+	unsigned calls = 0;
+	const auto wake = [&] { ++calls; return true; };
+	assert(!transition_wake(h, 0x210080, now, slots, false, wake));
+	assert(!transition_wake(h, 0x120080, now + 500'000, slots, true, wake));
+	assert(!calls);
+	assert(!transition_wake(h, 0x120080, now, slots, true, [] { return false; }));
+	assert(!h.transfers);
+	assert(transition_wake(h, 0x120080, now, slots, true, wake));
+	assert(transition_wake(h, 0x120080, now, slots, false, wake));
+	assert(calls == 2 && h.transfers == 1 && h.workers == 1);
+	for (unsigned i = 3; i < 64; ++i)
 		assert(transition_prompt(h, 0x1200fc, now, slots));
 	assert(!transition_prompt(h, 0x1200fc, now, slots));
+	assert(!transition_wake(h, 0x120080, now, slots, true, wake) && calls == 2);
 	assert(h.snapshot(true) == 0x400102 && !h.snapshot(false));
 	for (unsigned i = 0; i < 320; ++i) half(false);
 	assert(!h.pending() && h.snapshot(false) == 0x2ff);
 	half(true);
-	assert(h.snapshot(true) == 0x10002ff);
+	assert(!h.tracking && h.snapshot(true) == 0x10002ff);
 	half(false); half(false); half(false);
 	assert(h.pending());
 	now += 300'000;
@@ -1150,7 +1162,7 @@ static void check_quiet_transition()
 	end_session();
 	assert(!h.enabled && !h.pending());
 	begin("BCUS98119", "");
-	assert(!h.snapshot(false) && !h.enabled);
+	assert(!h.snapshot(false) && !h.enabled && !h.tracking && !h.transfers && !h.workers);
 	end_session();
 }
 

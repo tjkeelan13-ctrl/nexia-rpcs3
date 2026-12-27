@@ -3445,12 +3445,15 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 			// A matching pitch and Vulkan format preserve this allocation across
 			// an RSX format change. Refresh the alpha swizzle before sampling it.
 			if (auto& glass = res()->texture_cache.uwp_reflections;
-				glass.enabled && uwp_rsx::rebind_color_alias(*surface, layout.color_format, vk::get_compatible_surface_format))
+				(glass.enabled || m_uwp_arrays.lbp3) &&
+				uwp_rsx::rebind_color_alias(*surface, layout.color_format, vk::get_compatible_surface_format))
 			{
 				m_ctx->textures.fragment_textures_dirty |= uwp_rsx::color_alias_units(m_fs_sampler_descriptors, surface->base_addr);
 				m_ctx->textures.vertex_textures_dirty |= uwp_rsx::color_alias_units(m_vs_sampler_descriptors, surface->base_addr);
+				if (m_uwp_arrays.lbp3)
+					uwp_rsx::scanout.tiles.remapped.fetch_add(1, std::memory_order_relaxed);
 				if (++glass.color_aliases == 1)
-					rsx_log.notice("UWP glass: first alpha rebind %ux%u, RSX format=0x%x",
+					rsx_log.notice("UWP surface: first alpha rebind %ux%u, RSX format=0x%x",
 						layout.width, layout.height, static_cast<u32>(layout.color_format));
 			}
 #endif

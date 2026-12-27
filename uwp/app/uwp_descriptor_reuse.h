@@ -285,12 +285,15 @@ namespace uwp_descriptors
 		{
 			if (!recording || key.empty() || key.size() > max_bindings || !set) return;
 			auto table = rows();
-			if (!compatible(recording, pool, share) || snapshots.size() != table.size() * ways * key.size())
+			// An inFamous recording can contain thousands of draws. Once a
+			// full cache of materials has been evicted, let the same list
+			// benefit from expansion. Only discard lookup hints. Previous
+			// immutable sets remain allocated in the same pool.
+			const bool grow = evictions >= groups * ways;
+			if (grow || !compatible(recording, pool, share) || snapshots.size() != table.size() * ways * key.size())
 			{
-				// Grow only after one recording churns through a full
-				// cache of victims. Wait for a natural reset, keep four
-				// probes and cap snapshots at 32 KiB per fixed layout.
-				if (evictions >= groups * ways || (!expanded.empty() && snapshots.size() != table.size() * ways * key.size()))
+				// Keep four probes and the 32 KiB snapshot cap per layout.
+				if (grow || (!expanded.empty() && snapshots.size() != table.size() * ways * key.size()))
 				{
 					expanded.resize(key.size() <= 8 ? 32 : key.size() <= 16 ? 16 : 8);
 					table = rows();

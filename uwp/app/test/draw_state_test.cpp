@@ -475,6 +475,37 @@ static void test_indexed_span()
 	assert(!indexed_span_valid(domain - 1, 65536, blocks));
 }
 
+static void test_stream_reuse()
+{
+	using namespace uwp_draw;
+	struct stream
+	{
+		unsigned real_offset_address = 0x10000;
+		unsigned attribute_stride = 32;
+		bool single_vertex{};
+		std::pair<unsigned, unsigned> vertex_range{};
+	};
+	stream data;
+	for (unsigned first = 0; first < 1024; ++first)
+	{
+		data.vertex_range = {first, 8};
+		assert(stream_address(data) == 0x10000 + 32 * first);
+		data.vertex_range = {first / 4, 2};
+		assert(stream_address(data) == 0x10000 + 32 * (first / 4));
+		data.vertex_range = {0, 32};
+		assert(stream_address(data) == 0x10000);
+	}
+	data.single_vertex = true;
+	data.vertex_range = {12345, 0}; // Stale start from the previous array.
+	assert(stream_address(data) == 0x10000);
+	static_assert(refresh_lbp3_stream(4096, true, false, true));
+	static_assert(!refresh_lbp3_stream(4097, true, false, true));
+	static_assert(!refresh_lbp3_stream(128, false, false, false));
+	static_assert(refresh_lbp3_stream(16384, false, true, false));
+	static_assert(!refresh_lbp3_stream(16385, false, true, false));
+	static_assert(!refresh_lbp3_stream(128, false, true, true));
+}
+
 static void test_fast_indices()
 {
 	using namespace uwp_draw;
@@ -1553,6 +1584,7 @@ int main()
 	test_index_binding();
 	test_index_ranges();
 	test_indexed_span();
+	test_stream_reuse();
 	test_fast_indices();
 	test_restart_strips<std::uint16_t>();
 	test_restart_strips<std::uint32_t>();

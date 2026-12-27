@@ -249,6 +249,38 @@ static void test_load_audio_and_connect()
 	uwp_pacing::transition33.matched = 2;
 	t.write(r, {}, {}, true);
 	assert(r[351] == 0x4e320103u && r[438] == 0x20003 && r[374] == 0x02040051);
+	// A pre-existing queue wait and a fresh wait with a changing
+	// stamp are excluded. The new, stationary semaphore is retained.
+	uwp_stall_calls::sleep_observer sleepers;
+	sleepers.baseline(4, 1000);
+	for (unsigned id = 1; id <= 3; ++id) sleepers.running(id, 100);
+	auto& q = uwp_stall_calls::quiet35;
+	for (unsigned scan = 1; scan <= 3; ++scan)
+	{
+		sleepers.begin(4, 1000 + 2000 * scan, scan);
+		sleepers.observe(1, 100, uwp_stall_calls::classify("sys_event_queue_receive"), true, false);
+		sleepers.observe(2, 200, uwp_stall_calls::classify("sys_semaphore_wait"), true, false);
+		sleepers.observe(3, 200 + scan, uwp_stall_calls::classify("sys_mutex_lock"), true, false);
+		q.record(sleepers.read());
+	}
+	uwp_pacing::transition33.workers = 2;
+	uwp_pacing::transition33.transfers = 500;
+	r = {};
+	r[523] = 3;
+	r[407] = 63; r[412] = 7;
+	copy = r;
+	t.write(copy, {}, {});
+	t.write(r, {}, {}, true);
+	assert(r == copy && r[351] == 0x4e320303u && r[412] == 0xff021040u);
+	assert(r[407] == (63u | (7u << 16)));
+	assert(!q.mask && !q.samples && !uwp_pacing::transition33.workers && !uwp_pacing::transition33.transfers);
+	net.connected(500, 0, true);
+	q.samples = 20;
+	r = {};
+	r[523] = 3;
+	t.write(r, {}, {}, true);
+	assert(r[351] == 0x4e320103u && r[412] == ((500u << 16) | 0x8000u));
+	assert(!q.samples);
 	for (unsigned pos : {407u, 412u, 432u, 438u, 383u, 374u})
 	{
 		row over{};

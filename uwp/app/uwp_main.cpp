@@ -2016,6 +2016,8 @@ namespace
 	void sample_loading_waits(u64 now, u32 epoch, uwp_stall_calls::sleep_observer& sleepers)
 	{
 		static uwp_loading_probe::instant next{}, previous{};
+		static uwp_stall_calls::sleep_observer transition;
+		static u32 quiet_scans{};
 		static uwp_guest_progress::observer guest;
 		static u32 last_epoch{}, scans{};
 		if (!uwp_diagnostics::paired()) return;
@@ -2035,7 +2037,16 @@ namespace
 		// only adjacent scans and publish the movement bits, never the values.
 		if (now < previous || now - previous > 4'000) scans = 0;
 		previous = now;
+		if (!scans) quiet_scans = 0;
 		guest.begin(++scans);
+		const bool watch = uwp_pacing::transition33.enabled.load(std::memory_order_relaxed);
+		const bool quiet = watch && uwp_pacing::transition33.tracking.load(std::memory_order_relaxed);
+		if (quiet) transition.begin(epoch, now, ++quiet_scans);
+		else
+		{
+			quiet_scans = 0;
+			if (watch) transition.baseline(epoch, now);
+		}
 		{
 			std::shared_lock lock(id_manager::g_mutex, std::try_to_lock);
 			if (!lock)
@@ -2049,7 +2060,18 @@ namespace
 			{
 				const auto flags = +ppu.state;
 				if (is_stopped(flags)) return;
-				sleepers.running(id, ppu.uwp_sleep_stamp.load());
+				const auto stamp = ppu.uwp_sleep_stamp.load();
+				sleepers.running(id, stamp);
+				// LV2 sets suspend for a normal blocked syscall. Inspect
+				// these sleepers separately from the runnable PC sample.
+				if (quiet)
+				{
+					const bool parked = (flags & cpu_flag::wait) && (flags & cpu_flag::suspend) &&
+						!(flags & (cpu_flag::pause + cpu_flag::signal));
+					const char* call = parked ? atomic_storage<const char*>::load(ppu.current_function) : nullptr;
+					transition.observe(id, stamp, parked ? uwp_stall_calls::classify(call ? call : "") : 0, parked, false);
+				}
+				else if (watch) transition.running(id, stamp);
 				if (flags & (cpu_flag::pause + cpu_flag::suspend)) return;
 				const bool waiting = !!(flags & cpu_flag::wait);
 				const char* f = waiting ? atomic_storage<const char*>::load(ppu.current_function) : nullptr;
@@ -2062,7 +2084,11 @@ namespace
 				guest.spu(id, atomic_storage<u32>::load(spu.pc), !!(flags & cpu_flag::wait));
 			}, std::false_type{});
 		}
-		if (live()) uwp_loading_probe::publish(guest.result());
+		if (live())
+		{
+			if (quiet) uwp_stall_calls::quiet35.record(transition.read());
+			uwp_loading_probe::publish(guest.result());
+		}
 	}
 
 	// Keep the first 20 detailed samples local. Continue the numeric observations

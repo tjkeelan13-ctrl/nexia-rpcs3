@@ -413,6 +413,9 @@ namespace vk
 			rsx_log.notice("UWP: LBP2 overdue effects served ahead of off-screen work on %u shallow FIFO turns", stats.lbp2_redirects);
 		if (stats.fight_isolated)
 			rsx_log.notice("UWP: MK9 isolated priority starts during SPU optimization: %u", stats.fight_isolated);
+		if (stats.early_repeats || stats.story_isolated)
+			rsx_log.notice("UWP: %u early repeated graphics priority starts, %u isolated LBP2 starts during SPU optimization",
+				stats.early_repeats, stats.story_isolated);
 		if (stats.persistent)
 			rsx_log.notice("UWP: MK9 persistent pipeline claims %u, normal priority %u, longest queue wait %.1f ms",
 				stats.persistent, stats.persistent_promoted, stats.persistent_wait_us / 1000.);

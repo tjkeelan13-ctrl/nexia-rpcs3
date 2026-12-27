@@ -132,6 +132,14 @@ namespace rsx
 						continue;
 					}
 
+#ifdef RPCS3_UWP
+					// The low 31 bits can be identical in local and main memory.
+					// A block has one translated address, so it cannot span both.
+					if (block->memory_location != (info.offset() >> 31))
+					{
+						continue;
+					}
+#endif
 					if (block->attribute_stride != info.stride())
 					{
 						// Stride does not match, continue

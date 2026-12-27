@@ -54,6 +54,7 @@ namespace uwp_window_detail
 		uwp_protected_park::overlay33.sample.store(0, std::memory_order_relaxed);
 		uwp_protected_park::overlay33.snapshot(true);
 		uwp_pacing::transition33.snapshot(true);
+		uwp_stall_calls::quiet35.snapshot(true, uwp_pacing::transition33.workers, uwp_pacing::transition33.transfers);
 		uwp_pacing::flow34.snapshot(true);
 		uwp_recovery::pressure34.snapshot(true);
 		uwp_work::dispatch32.snapshot(true);
@@ -549,6 +550,8 @@ namespace uwp_window_detail
 			const auto audio33 = uwp_protected_park::audio_detail.recovery33(consume);
 			const auto transition = uwp_pacing::transition33.snapshot(consume);
 			const auto connection = uwp_loading_probe::network.connection(consume);
+			const auto waits35 = uwp_stall_calls::quiet35.snapshot(consume, uwp_pacing::transition33.workers,
+				uwp_pacing::transition33.transfers);
 			const auto game32 = fight ? uwp_shader::lbp2_preload.read() : title <= 3 ? transfers :
 				title == 4 ? quartet{overlay[0], overlay[1], overlay[2], audio33[0]} : quartet{};
 			const auto flow = uwp_pacing::flow34.snapshot(consume);
@@ -564,9 +567,15 @@ namespace uwp_window_detail
 				auto& stats = uwp_shell_recovery::backend;
 				extra34 = {stats.discovery.load(), stats.first_result.load(), stats.last_result.load()};
 			}
+			// Give an actual slow connection precedence over the optional
+			// transition summary. Tag only a successful extended packing.
+			const bool detail35 = title == 3 && !connection && waits35;
+			if (detail35) extra34[0] = waits35;
 			pack32(row, title, {audio32[0], audio32[1], audio32[2], path32[0], path32[1],
 				game32[0], game32[1], game32[2], game32[3]},
 				extra34);
+			if constexpr (std::tuple_size_v<Row> >= 524)
+				if (detail35 && row[351] == 0x4e320103u) row[351] |= 0x200u;
 			const word sound17 = uwp_protected_park::audio_detail.recovery17(consume);
 			const word pacing = !sound17 && title == 3 ? picture_summary() : sound17;
 			const word saves = uwp_manual_save::activity(consume);

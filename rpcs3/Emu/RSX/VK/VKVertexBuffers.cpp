@@ -439,22 +439,24 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 		if (m_vertex_layout.interleaved_blocks.size() == 1 &&
 			REGS(m_ctx)->current_draw_clause.command != rsx::draw_command::inlined_array)
 		{
+#ifdef RPCS3_UWP
+			const auto& stream = *m_vertex_layout.interleaved_blocks[0];
+			storage_address = uwp_draw::stream_address(stream);
+#else
 			const auto data_offset = (vertex_base * m_vertex_layout.interleaved_blocks[0]->attribute_stride);
 			storage_address = m_vertex_layout.interleaved_blocks[0]->real_offset_address + data_offset;
+#endif
 
 			if (auto cached = res()->vertex_cache->find_vertex_range(storage_address, required.first))
 			{
 				ensure(cached->local_address == storage_address);
 
 #ifdef RPCS3_UWP
-				// Like LBP1, a small blended HUD run may rewrite later UVs
-				// at the same address without changing the first eight bytes
-				// checked by the weak cache. Allocate fresh storage on a hit.
-				if (m_uwp_arrays.lbp3 && required.first <= uwp_rsx::hud_streams::max_bytes &&
-					uwp_rsx::hud_streams::matches(m_draw_buffers.size() == 1,
-						m_ctx->program.fp_metadata.referenced_textures_mask,
-						(m_ctx->draw_state.blend.enable_mask & 1u) != 0,
-						m_ctx->draw_state.depth_stencil.depth_test_enabled && m_ctx->draw_state.depth_stencil.depth_write_enabled, true))
+				// Allocate a fresh ring slice on a weak hit. Masked overlays
+				// can consume several textures or write multiple attachments.
+				if (m_uwp_arrays.lbp3 && uwp_draw::refresh_lbp3_stream(required.first,
+					stream.memory_location == CELL_GCM_LOCATION_MAIN, (m_ctx->draw_state.blend.enable_mask & 1u) != 0,
+					m_ctx->draw_state.depth_stencil.depth_test_enabled && m_ctx->draw_state.depth_stencil.depth_write_enabled))
 				{
 					to_store = true;
 					++m_uwp_graphics.current.glyphs20;

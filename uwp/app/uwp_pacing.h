@@ -932,12 +932,16 @@ namespace uwp_pacing
 		std::atomic<bool> enabled{};
 		std::atomic<us> until{};
 		std::atomic<word> budget{}, quiet{}, opened{}, matched{}, resumed{};
+		std::atomic<bool> tracking{};
+		std::atomic<word> workers{}, transfers{};
 
 		void begin(bool use)
 		{
 			until = 0;
 			budget = 0;
 			quiet = opened = matched = resumed = 0;
+			tracking = false;
+			workers = transfers = 0;
 			enabled = use;
 		}
 
@@ -1028,6 +1032,7 @@ namespace uwp_pacing
 			{
 				*this = {};
 				h.until = 0;
+				h.tracking = false;
 			}
 			last = now;
 			const auto& g = c.rsx.graphics;
@@ -1053,6 +1058,7 @@ namespace uwp_pacing
 			const bool audible = blocks > quiet && blocks - quiet >= 8;
 			const auto deadline = h.until.load(std::memory_order_relaxed);
 			if (deadline && (blocked || audible || now >= deadline)) h.until = 0;
+			if (blocked || audible) h.tracking.store(false, std::memory_order_relaxed);
 			if (now - start < 500'000) return;
 			if (audible)
 			{
@@ -1077,6 +1083,7 @@ namespace uwp_pacing
 				prior = peak;
 			}
 			else prior = stable = 0;
+			h.tracking.store(stable >= 2, std::memory_order_relaxed);
 			advance();
 		}
 	};
@@ -1106,6 +1113,16 @@ namespace uwp_pacing
 		if (!credits || !has_spu_waiter(address & ~127u, slots) || h.until.load(std::memory_order_relaxed) != deadline ||
 			!h.budget.compare_exchange_strong(credits, credits - 1, std::memory_order_relaxed)) return false;
 		h.matched.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+
+	// Share the same short window and line budget with PPU producers.
+	// Count a worker wake only if the VM actually claimed a live flag.
+	template<class Slots, class Wake>
+	inline bool transition_wake(transition_handoff& h, word line, us now, const Slots& slots, bool dma, Wake wake)
+	{
+		if (!transition_prompt(h, line, now, slots) || !wake()) return false;
+		(dma ? h.transfers : h.workers).fetch_add(1, std::memory_order_relaxed);
 		return true;
 	}
 
@@ -1364,6 +1381,7 @@ namespace uwp_pacing
 		label_pressure.reset(false, false);
 		writers.reset();
 		transition33.enabled = false;
+		transition33.tracking = false;
 		transition33.until = 0;
 		active = false;
 		assist_lbp2 = false;
