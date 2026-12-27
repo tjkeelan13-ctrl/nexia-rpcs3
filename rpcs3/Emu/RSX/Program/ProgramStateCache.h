@@ -535,11 +535,25 @@ public:
 					}
 					it->second.deferred = false;
 					// Only the exact recipe above may supersede a prediction.
-					// The demand always gets its own normal publication path.
+					// A running MK9 preload already owns the exact stages and
+					// persisted descriptor. Let it publish for an asynchronous
+					// draw. Synchronous builds never wait for a prediction.
 					if (allow_notification && hint == m_prediction_hint)
 					{
 						if (auto prediction = m_prediction.lock())
+						{
+							if (compile_async && m_plan.fight && it->second.preloaded && prediction->adopt_or_cancel())
+							{
+								++m_plan.adopted;
+								m_plan.observe(hint, true);
+								prediction->requested = get_system_time();
+								prediction->observe(hud_candidate);
+								m_pending_draws.emplace(&m_storage[key], prediction);
+								set_miss(true);
+								return { nullptr, &vertex_program, &fragment_program };
+							}
 							prediction->superseded.store(true, std::memory_order_release);
+						}
 					}
 				}
 				if (allow_notification) m_plan.observe(hint, true);
@@ -602,6 +616,7 @@ public:
 					{
 						const auto& job = *pending->second;
 						uwp_work::record_ready(job.requested, published);
+						if (m_plan.fight) uwp_work::mk36.publish(job.queue_us, ready->uwp_driver_us);
 						uwp_work::publication.observe(job.requested, job.claimed, job.queue_us, ready->uwp_driver_us, published);
 						m_pending_draws.erase(pending);
 					}
@@ -732,8 +747,32 @@ public:
 		{
 			if (!job->speculative) return nullptr;
 			std::lock_guard lock(m_pipeline_mutex);
-			// A cancelled prediction has no callback. If demand superseded
-			// one already running, only that demand owns publication.
+			if (job->finish_prediction())
+			{
+				// Only this callback may fill an adopted null slot. Never
+				// drop it because the speculative budget changed mid-call.
+				auto slot = m_storage.find(key);
+				if (slot == m_storage.end() || slot->second) return nullptr;
+				const auto pending = m_pending_draws.find(&slot->second);
+				if (pending == m_pending_draws.end() || pending->second != job) return nullptr;
+				m_pending_draws.erase(pending);
+				if (!result)
+				{
+					m_rejected_draws.insert(key);
+					m_storage.erase(slot);
+					return nullptr;
+				}
+				const auto published = get_system_time();
+				result->uwp_hint = token;
+				result->uwp_observed = true;
+				result->uwp_last_use.store(published, std::memory_order_relaxed);
+				slot->second = std::move(result);
+				uwp_work::record_ready(job->requested, published);
+				uwp_work::ready_draw::published.fetch_add(1, std::memory_order_release);
+				return slot->second.get();
+			}
+			// A cancelled prediction has no callback. A superseding
+			// synchronous build has its own publication path.
 			if (job->superseded.load(std::memory_order_acquire) || m_storage.contains(key) ||
 				m_rejected_draws.contains(key)) return nullptr;
 			if (!result)

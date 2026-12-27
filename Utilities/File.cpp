@@ -611,7 +611,18 @@ namespace fs
 #ifdef RPCS3_UWP
 		void enable_iso_reads(u64 size)
 		{
-			m_iso = std::make_unique<uwp_iso::read_ahead>(size);
+			// All reads on this writer-excluding synchronous file specify
+			// their own absolute offset. The worker never uses m_pos, a
+			// guest pointer, a filename or a caller-owned OVERLAPPED.
+			m_iso = std::make_unique<uwp_iso::read_ahead>(size, m_handle,
+				[](void* handle, std::uint64_t offset, void* dst, unsigned amount)
+				{
+					OVERLAPPED request{};
+					request.Offset = DWORD(offset);
+					request.OffsetHigh = DWORD(offset >> 32);
+					DWORD actual = 0;
+					return ReadFile(handle, dst, amount, &actual, &request) && actual == amount;
+				});
 		}
 #endif
 		windows_file(HANDLE handle, u64 raw_device_size = 0)
@@ -621,6 +632,9 @@ namespace fs
 
 		~windows_file() override
 		{
+#ifdef RPCS3_UWP
+			m_iso.reset(); // Join any pending read before closing its handle.
+#endif
 			if (m_handle != nullptr)
 			{
 				CloseHandle(m_handle);
@@ -851,6 +865,9 @@ namespace fs
 
 		void release() override
 		{
+#ifdef RPCS3_UWP
+			m_iso.reset(); // Ownership may pass to another file or caller.
+#endif
 			m_handle = nullptr;
 		}
 	};

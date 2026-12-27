@@ -460,9 +460,158 @@ static void fight_reads()
 	assert(stream_scope::enabled);
 }
 
+static void fight_prefetch()
+{
+	using namespace uwp_iso;
+	constexpr unsigned unit = 128u << 10;
+	constexpr std::uint64_t base = (1ull << 34) + 441;
+	constexpr unsigned size = 32 * unit + 127;
+
+	// The disk can hold the worker inside a read. It has no access to
+	// the guest, a filename or the foreground callback's stack.
+	struct disk
+	{
+		std::vector<unsigned char> data;
+		std::atomic<unsigned> background{}, bytes{};
+		std::atomic<bool> block{}, entered{}, finished{};
+		bool partial{};
+
+		explicit disk(unsigned seed) : data(size)
+		{
+			for (unsigned i = 0; i < size; ++i)
+				data[i] = static_cast<unsigned char>((i / 251 + i + seed) % 251);
+		}
+
+		static bool read(void* context, std::uint64_t offset, void* dst, unsigned n)
+		{
+			auto& image = *static_cast<disk*>(context);
+			assert(!stream_scope::enabled && offset >= base && offset - base <= size - n);
+			assert(n && n % unit == 0 && n <= unit * 4);
+			++image.background;
+			image.bytes += n;
+			image.entered = true;
+			while (image.block) std::this_thread::yield();
+			std::memcpy(dst, image.data.data() + (offset - base), n - unsigned(image.partial));
+			image.finished = true;
+			return !image.partial;
+		}
+	};
+
+	// Do not let a preempted test runner simulate 50 ms foreground
+	// backoff while the synchronization checks are arming the worker.
+	struct instant
+	{
+		unsigned cost;
+		unsigned elapsed{};
+		auto now() { return std::chrono::microseconds(elapsed += cost); }
+	};
+	std::vector<unsigned char> dst(unit + 2);
+	const auto demand = [&](read_ahead& image, disk& source, unsigned index, bool must_miss = false, unsigned latency = 200)
+	{
+		const unsigned pos = index * unit;
+		std::fill(dst.begin(), dst.end(), 0xf6);
+		const bool served = image.serve(base + pos, dst.data() + 1, unit, [&](void* target, unsigned n)
+		{
+			assert(pos + n <= size && n <= 8 * unit);
+			source.bytes += n;
+			std::memcpy(target, source.data.data() + pos, n);
+			return true;
+		}, instant{latency});
+		if (must_miss) assert(!served);
+		if (!served)
+		{
+			assert(std::all_of(dst.begin(), dst.end(), [](auto v){ return v == 0xf6; }));
+			source.bytes += unit;
+			std::memcpy(dst.data() + 1, source.data.data() + pos, unit);
+		}
+		assert(dst.front() == 0xf6 && dst.back() == 0xf6);
+		assert(!std::memcmp(dst.data() + 1, source.data.data() + pos, unit));
+	};
+
+	stats.detail36(true);
+	stats.snapshot(true);
+	stream_scope scope(true);
+	{
+		// Preserve the original hot-cache behavior below the crossover.
+		disk source(8);
+		read_ahead image(base + size, &source, disk::read);
+		for (unsigned i = 0; i < 32; ++i) demand(image, source, i, false, 199);
+		assert(!source.background && !stats.queued);
+	}
+	{
+		// Two independent images at identical offsets, no work outside
+		// the opt-in scope. Never fetch the trailing fractional block.
+		disk a(1), b(99);
+		read_ahead first(base + size, &a, disk::read);
+		read_ahead second(base + size, &b, disk::read);
+		{
+			stream_scope off(false);
+			for (unsigned i = 0; i < 6; ++i) demand(first, a, i, true);
+			assert(!a.background);
+			a.bytes = 0;
+		}
+		for (unsigned i = 0; i < 32; ++i)
+		{
+			demand(first, a, i);
+			demand(second, b, i);
+		}
+		assert(a.bytes == 32 * unit && b.bytes == 32 * unit);
+		assert(a.background && b.background);
+	}
+	const auto completed = stats.detail36(false);
+	assert((completed[0] & 65535) == completed[0] >> 16 && (completed[0] >> 16));
+	assert(completed[1] <= completed[0] >> 16);
+	assert(stats.detail36(true) == completed && (stats.detail36(false) == std::array<std::uint32_t, 4>{}));
+	{
+		disk source(3);
+		source.partial = true;
+		read_ahead image(base + size, &source, disk::read);
+		for (unsigned i = 0; i < 3; ++i) demand(image, source, i);
+		// A short fill must leave the destination completely untouched
+		// and suppress further speculative reads during recovery.
+		for (unsigned i = 3; i < 6; ++i) demand(image, source, i, true);
+		assert(source.background == 1 && source.finished);
+	}
+	const auto failed = stats.detail36(true);
+	assert(failed[0] == 1 && failed[1] == 0x01000000);
+	{
+		disk source(4);
+		source.block = true;
+		{
+			read_ahead image(base + size, &source, disk::read);
+			for (unsigned i = 0; i < 3; ++i) demand(image, source, i);
+			while (!source.entered) std::this_thread::yield();
+			// Seek while the other bank is being written. The foreground
+			// must not wait, adopt the wrong offset or overwrite the bank.
+			demand(image, source, 20, true);
+			demand(image, source, 21, true);
+			source.block = false;
+		}
+		assert(source.finished && source.background == 1);
+	}
+	const auto discarded = stats.detail36(true);
+	assert(discarded[0] == 1 && discarded[1] == 0x00010000);
+	{
+		stream_stats local;
+		local.queued = 65536;
+		local.adopted = 6;
+		local.ready = 4;
+		local.discarded = 256;
+		local.failed = 300;
+		local.wait_us = 12345;
+		local.peak_wait = 11111;
+		local.peak_background = 70000000;
+		local.peak_foreground = 5999;
+		assert((local.detail36(true) == std::array<std::uint32_t, 4>{0x0006ffff, 0xffff0004, 0x000b000c, 0x0005ffff}));
+		assert((local.detail36(false) == std::array<std::uint32_t, 4>{}));
+	}
+	stats.snapshot(true);
+}
+
 int main()
 {
 	fight_reads();
+	fight_prefetch();
 	check_read_detail();
 	check_peaks();
 	check_read_locks();

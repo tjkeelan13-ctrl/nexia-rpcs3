@@ -514,6 +514,7 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	on_bind_context(m_ctx);
 
 #ifdef RPCS3_UWP
+	m_uwp_mk_draw.publish();
 	// Per game: the VkPipelineCache file (VKPipelineCompiler.cpp) and Dozen's D3D12 PSO library,
 	// which Dozen opens when the device is created (DZN_PSO_LIBRARY) and saves along with the
 	// pipeline cache. Opt-in with LocalState/pso_library (uwp_main.cpp).
@@ -802,6 +803,7 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 				plan.restore(words);
 		}
 	}
+	m_prog_buffer->predictions().fight = m_prog_buffer->predictions().enabled && uwp_spu::mk9_edition(Emu.GetTitleID());
 	m_uwp_graphics.pipelines.keep_lbp1 = m_prog_buffer->predictions().enabled && Emu.GetTitleID() == "BCUS98148";
 	m_uwp_graphics.pipelines.keep_lbp2 = m_prog_buffer->predictions().enabled && Emu.GetTitleID() == "BCUS98372";
 	m_uwp_graphics.pipelines.keep_lbp3 = m_prog_buffer->predictions().enabled && uwp_rsx::is_lbp3(Emu.GetTitleID());
@@ -1828,6 +1830,7 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 	m_uwp_graphics.mk9 = ctx && uwp_spu::mk9_edition(Emu.GetTitleID());
 	m_uwp_arrays.enabled = m_uwp_arrays.lbp3 || m_uwp_graphics.infamous || m_uwp_graphics.mk9;
 	m_uwp_sampler_checks = {};
+	m_uwp_sampler_recipes = {};
 	m_uwp_geometry = {};
 	m_uwp_graphics.previous_stream = false;
 	m_uwp_graphics.short_stream = false;

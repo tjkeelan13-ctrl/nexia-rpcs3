@@ -424,8 +424,98 @@ static void test_title_reports()
 	assert(!audio.recovery27(false) && !totals::any(uwp_work::lbp3_claims.snapshot(false)));
 }
 
+static void test_fight_report()
+{
+	using namespace uwp_fight_report;
+	using uwp_gameplay::row;
+	uwp_gameplay::counters prev{}, now{};
+	timings t;
+	t.add(1'000'000, 150, 0, 0, prev, now);
+	auto& g = now.rsx.graphics;
+	g.geometry_draws = 320;
+	t.add(16'667, 90, 0, 0, prev, now);
+	t.add(18'000, 600, 0, 0, prev, now);
+	g.skipped_draws = 33;
+	g.feedback_sent = g.feedback_armed = true;
+	now.missing = 1;
+	g.setup_us = 4800;
+	g.vertex_us = 4000;
+	now.rsx.detail.longest_read = 4200;
+	now.loading.spu_active = 1;
+	t.add(25'001, 3500, 4000, 999, prev, now);
+	auto extra = t.collect({1}, {2}, {3});
+	assert(extra[0] == pair(3, 2) && extra[1] == pair(1, 1) && extra[2] == pair(1, 0));
+	assert(extra[3] == pair(0, 33) && extra[4] == 59'668 && extra[5] == 9667);
+	assert(extra[6] == pair(1, 1) && extra[7] == pair(1, 1) && extra[8] == 1 && extra[9] == pair(0, 1));
+	assert(extra[10] == 1 && extra[11] == pair(1, 1) && extra[12] == 4190 && extra[13] == 3500);
+	assert(extra[14] == 25'001 && extra[15] == pair(1, 320) && extra[16] == 25'001);
+	assert(extra[17] == 4800 && extra[18] == 0 && extra[19] == 4);
+	assert(extra[20] == 1 && extra[28] == 2 && extra[36] == 3);
+	assert(pair(UINT64_MAX, UINT32_MAX) == UINT32_MAX);
+
+	for (unsigned game = 1; game <= 6; ++game)
+	{
+		row r{};
+		r[351] = 0x4e320100 | game;
+		for (unsigned i = 0; i < 128; ++i)
+			if (i % 3) r[column(i)] = UINT32_MAX;
+		r[220] = 123;
+		const auto before = r;
+		assert(attach(r, extra) == (game >= 5));
+		if (game >= 5)
+		{
+			assert(r[351] == (before[351] | marker));
+			assert(!attach(r, extra));
+			unsigned n = 0;
+			for (unsigned i = 0; i < 128; ++i)
+			{
+				if (!(r[216 + i / 32] & (1u << (i % 32)))) continue;
+				assert(n < extra.size() && r[column(i)] == extra[n++]);
+				r[column(i)] = 0;
+			}
+			assert(n == extra.size());
+			std::fill_n(r.begin() + 216, 4, 0);
+			r[351] &= ~marker;
+		}
+		assert(r == before);
+		for (unsigned block = 0; block < 6; ++block)
+		{
+			auto occupied = before;
+			if (block < 4) occupied[216 + block] = 1;
+			if (block == 4) std::fill_n(occupied.begin() + 108, 108, 1);
+			if (block == 5)
+			{
+				std::fill_n(occupied.begin(), 108, UINT32_MAX);
+				std::fill(occupied.begin() + 352, occupied.end(), UINT32_MAX);
+			}
+			const auto copy = occupied;
+			assert(!attach(occupied, extra) && occupied == copy);
+		}
+	}
+
+	const auto original = uwp_diagnostics::game_code.exchange(6);
+	uwp_window_detail::discard_pending();
+	uwp_gameplay::window w{};
+	w.data[26] = 720;
+	uwp_gameplay::counters clean{};
+	clean.rsx.graphics.geometry_draws = 320;
+	for (unsigned i = 0; i < 300; ++i) w.add(20'000, 3500, 30, clean, clean);
+	uwp_work::mk36.publish(400'000, 1'500'000);
+	uwp_iso::stats.queued.store(4);
+	auto a = w.summarize(4), b = a;
+	w.automatic(a);
+	assert(a[351] == 0x4e320406 && uwp_iso::stats.queued.load() == 4);
+	assert(uwp_work::mk36_snapshot(false)[5] == 1500);
+	w.automatic(b, true);
+	assert(a == b && !uwp_iso::stats.queued.load() && !uwp_work::mk36_snapshot(false)[5]);
+	const auto body = uwp_diagnostics::encode_gameplay(std::string(32, 'c'), "1.4.0.36", b);
+	assert(uwp_diagnostics::valid(body) && std::count(body.begin(), body.end(), ',') == 567);
+	uwp_diagnostics::game_code.store(original);
+}
+
 int main()
 {
+	test_fight_report();
 	trophy_test();
 	test_flash_probe();
 	test_picture_probe();

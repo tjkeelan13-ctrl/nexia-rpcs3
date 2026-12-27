@@ -6,6 +6,7 @@
 #include "Emu/Memory/vm.h"
 #include "uwp/app/uwp_scanout.h"
 #include "uwp/app/uwp_cube_cache.h"
+#include "uwp/app/uwp_impact.h"
 #include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_pacing.h"
 #include "uwp/app/uwp_rsx_transfer.h"
@@ -1196,7 +1197,10 @@ namespace vk
 		// retaining one copy region per mip and the normal image barriers.
 		bool staged_chain = false;
 		if (blocks && !heap_align && subresource_layout.size() > 1 &&
-			uwp_diagnostics::game_code.load(std::memory_order_relaxed) == 4 &&
+			[] {
+				const auto title = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
+				return title == 4 || uwp_impact::tracked(title);
+			}() &&
 			(image_setup_flags & initialize_image_layout) && !(image_setup_flags & upload_contents_async) &&
 			!requires_depth_processing && dst_image->type() == VK_IMAGE_TYPE_2D && dst_image->samples() == 1 &&
 			dst_image->current_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&

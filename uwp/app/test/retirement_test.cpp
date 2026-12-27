@@ -396,8 +396,45 @@ static void test_lbp2_retention()
 	assert(replay(first, 1664) == 648 && replay(first, low) == 264);
 }
 
+static void test_fight_retention()
+{
+	uwp_graphics::pipeline_budget b{};
+	const auto cap = [&](unsigned free, unsigned video, unsigned normal = 1152, unsigned links = 1200)
+	{
+		b.free_mib = free;
+		return b.retention(true, normal, 1280, video, links, true);
+	};
+	assert(cap(3000, 0) == 1152 && cap(0, 900) == 1152);
+	assert(cap(2047, 800) == 1152 && cap(2048, 639) == 1152);
+	assert(cap(2048, 640) == 1536 && cap(1536, 384, 768) == 1536);
+	assert(cap(1535, 384, 768) == 768 && !b.retained);
+	assert(cap(3000, 900, 1152, 1500) == 1792);
+	assert(cap(3000, 900, 1152, 2048) == 2048);
+	assert(cap(3000, 383, 1152, 2048) == 1152 && !b.retained);
+	assert(cap(3000, 900, 512) == 512 && !b.retained);
+	assert(b.retention(false, 777, 1280, 900, 1900, true) == 777 && !b.retained);
+	assert(b.retention(true, 1152, 1280, 900, 1900) == 1152);
+	using uwp_shader::prediction_limit;
+	static_assert(prediction_limit(false, 1152, 1536, 2048, 1280, 640, true) == 1408);
+	static_assert(prediction_limit(false, 1152, 1536, 2048, 1281, 640, true) == 1152);
+	static_assert(prediction_limit(false, 1152, 1536, 2048, 1280, 639, true) == 1152);
+	static_assert(prediction_limit(false, 512, 1536, 2048, 1280, 640, true) == 512);
+	// A loaded arena followed by fresh combat effects. Under ample
+	// headroom keep all of them. Under pressure retire idle entries.
+	struct program { std::atomic<std::uint64_t> uwp_last_use{}; };
+	std::unordered_map<unsigned, std::unique_ptr<program>> live;
+	for (unsigned i = 0; i < 1280; ++i) live[i] = std::make_unique<program>();
+	uwp_shader::pipeline_expiry expiry;
+	const auto* current = live.at(0).get();
+	const auto* previous = live.at(1).get();
+	assert(expiry.collect(live, cap(2500, 900), 10'000'000, 60'000'000, current, previous, 24).empty());
+	assert(expiry.collect(live, cap(2500, 900, 512), 10'000'000, 60'020'000, current, previous).size() == 1280 - 448);
+	assert(live.at(0).get() == current && live.at(1).get() == previous);
+}
+
 int main()
 {
+	test_fight_retention();
 	test_shutdown();
 	test_primary_window();
 	test_first_retention();

@@ -13,6 +13,7 @@
 #include "Emu/Memory/vm.h"
 #include "Emu/Cell/timers.hpp"
 #include "uwp/app/uwp_cube_cache.h"
+#include "uwp/app/uwp_mk_draw.h"
 #include "uwp/app/uwp_scanout.h"
 #include "uwp/app/uwp_input_writes.h"
 #include "uwp/app/uwp_rsx_inputs.h"
@@ -1986,8 +1987,8 @@ namespace rsx
 					// invalidation preserves locked read-only sections. Never
 					// hand one to create_new_texture for overwriting.
 					// A compressed material at the same base can likewise be
-					// locked for a different pitch or mip chain in inFamous.
-					if ((attr.depth == 6 || (uwp_reflections.sky_enabled && attr.depth == 1 &&
+					// locked for a different pitch or mip chain.
+					if ((attr.depth == 6 || (uwp_reflections.materials_enabled() && attr.depth == 1 &&
 						helpers::is_compressed_gcm_format(attr.gcm_format))) &&
 						create_if_not_found && confirm_dimensions && allow_dirty &&
 						(tex.is_locked() || tex.get_mipmaps() != attr.mipmaps))
@@ -2747,7 +2748,7 @@ namespace rsx
 						}
 						return nullptr;
 					}
-					if (uwp_reflections.sky_enabled && extended_dimension == texture_dimension_extended::texture_dimension_2d)
+					if (uwp_reflections.materials_enabled() && extended_dimension == texture_dimension_extended::texture_dimension_2d)
 					{
 						bool hit = false;
 						auto* found = m_storage.materials.lookup(m_storage.block_for(attr.address), attr.address,
@@ -2758,7 +2759,10 @@ namespace rsx
 									uwp_cube_cache::material_compatible(tex, attr, tex.get_image_type() == extended_dimension) &&
 									tex.sync_protection();
 							}, hit);
-						uwp_cube_cache::streaming.probes.fetch_add(hit ? 0x100000001ull : 1ull, std::memory_order_relaxed);
+						if (uwp_reflections.mk9)
+							uwp_mk_draw::probe(hit);
+						else
+							uwp_cube_cache::streaming.probes.fetch_add(hit ? 0x100000001ull : 1ull, std::memory_order_relaxed);
 						return found;
 					}
 #endif
@@ -3680,7 +3684,7 @@ namespace rsx
 			// Do direct upload from CPU as the last resort
 			m_texture_upload_misses_this_frame++;
 #ifdef RPCS3_UWP
-			const auto miss_start = uwp_reflections.sky_enabled || uwp_rsx::scanout.tiles.lbp3() ? get_system_time() : 0;
+			const auto miss_start = uwp_reflections.materials_enabled() || uwp_rsx::scanout.tiles.lbp3() ? get_system_time() : 0;
 #endif
 
 			const auto subresources_layout = get_subresources_layout(m_ctx, tex);
@@ -3698,7 +3702,7 @@ namespace rsx
 					[](u32 addr, u32 length){ return vm::check_addr(addr, vm::page_readable, length); });
 				if (!tex_size) return {};
 			}
-			else if (uwp_reflections.sky_enabled && options.is_compressed_format &&
+			else if (uwp_reflections.materials_enabled() && options.is_compressed_format &&
 				extended_dimension == rsx::texture_dimension_extended::texture_dimension_2d && attributes.mipmaps > 1)
 			{
 				tex_size = uwp_cube_cache::material_span(subresources_layout, attributes.mipmaps, attributes.address, tex_size,

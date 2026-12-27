@@ -1846,3 +1846,32 @@ First check the score counter and scoreboard, then play through the Newton crash
 LBP3 keeps the .34 format. With column 351 equal to 0x4e320303, column 412 carries a transition summary in place of an empty slow-connection field. A recorded slow connection takes precedence and retains the .34 marker. Bits 16–23 and 24–31 count successful worker and small DMA notifications through the extra checks, capped at 255 each. Column 438 counts matched decisions across all three producer paths, including attempts that lost the VM claim. A notification alone cannot establish level progress.
 
 Bits 12–15 count eligible observations in a stable silent transition, capped at 15. Bits 0–11 mark new PPU sleeps that persisted through at least three adjacent observations. In order these categories are file or game data, network or NP, event queue, event flag, mutex, condition, semaphore, SPU, PPU thread, RSX, media and other (including timers). Previously sleeping threads and repeated calls with changing sleep timestamps are excluded. No thread IDs, memory locations, function names or guest data are added to the report.
+
+## Xbox beta 1.4.0.36
+
+This build focuses on **Mortal Kombat (2011)** and **Komplete Edition**.
+
+- **Fight FPS**. When consecutive late frames spend at least 3 ms waiting for the picture, the renderer can start a batch of completed draws at an earlier render pass boundary. It keeps the normal synchronization checks, resolution and effects.
+- **Missing or late effects**. Automatic settings can retain 1,536 linked pipelines, or up to 2,048 after larger launches with more memory available. Memory pressure and explicit user limits still take priority. A draw can use an exact matching preload already in progress without compiling it twice.
+- **Fighter and arena textures**. Repeated compressed materials get a faster lookup. Eligible texture mip levels are staged together, with protection for the full chain. Recycled images refresh stale channel mappings. Unchanged sampler settings can be reused on direct color textures.
+- **Loading**. With enough matching fight history, up to 192 unobserved variants can move from launch to spare time. First launches retain the full preload. Sequential 128 KiB disc reads can overlap guest processing using the existing 1 MiB buffer.
+- **Automatic diagnostics**. Paired reports can now separate frame timing near 60 FPS, skipped draws, shader queue delays, texture binding, audio gaps and disc waits. No new pairing step is needed.
+
+Update in place and keep your caches. For the most useful comparison, play a fight with effects-heavy moves, rematch with the same fighters and arena, then change arenas. Console FPS, visual quality and loading gains still need testing.
+
+## Automatic measurements in 1.4.0.36
+
+Run `python3 uwp/bench/mk9_report.py export.json` on a local Gameplay export. It also accepts a numeric CSV row or queued report on stdin. It emits one JSON object per recognized MK9 row. A null detail means the extension was absent. Use `--base` before passing these rows to an older column decoder.
+
+The marker in column 351 gains bit 10 on MK9 only. Columns 216–219 then contain four 32-bit masks, low bit first. Bits 0–107 identify columns 108–215 and bits 108–127 identify columns 221–240. In increasing bit order exactly 40 marked cells hold the new words. They were all zero before packing. Clear the marked cells, masks and bit 10 to recover the prior layout. Never apply the masks to an untagged record. A busy row, occupied shutdown fields or the 4 KiB size limit can prevent packing. An explicit manual test keeps the existing layout. A checkpoint only reads pending measurements.
+
+The decoder names all 63 fields. Pairs are low and high unsigned halves, capped independently at 65,535. All timings are in microseconds unless marked ms.
+
+| Words | Interpretation |
+| --- | --- |
+| 0–5 | Frames with geometry or skipped draws, counts exceeding 16,667, 18,000, 20,000, 25,000, 33,333 and 50,000 µs, peak skips in one frame, total duration and excess above 16,667 µs. Thresholds are cumulative. A draw frame may be a menu or transition. |
+| 6–10 | For draw frames over 18 ms, overlapping counts for skips, missing or interrupted audio, a fence of at least 3 ms, setup, FIFO plus jump or semaphore time of at least 4 ms, new or queued pipeline work, queued or active SPU jobs, a read of at least 4 ms and at least 256 KiB uploaded. Coincidence alone cannot identify the bottleneck. |
+| 11–19 | Early batch hints and sends, all draw-frame fence time, fence and frame time on sends, sends over 18 ms, geometry draws on the slowest frame, its duration, total setup and texture time, total vertex and draw ms. Sent frames are selected by prior load. Compare similar scenes. |
+| 20–27 | Latest retention and idle limits, scheduled and postponed links, late requests and adopted jobs, restored and observed history sizes. Window counts of completed demand jobs and driver calls at least 1 s, total driver ms, queue waits at least 250 ms and at least 1 s, total queue ms. Adopted jobs are separate. Work can run concurrently. |
+| 28–35 | Cumulative per renderer. Fragment references, checks skipped, upload calls, invalid resolutions, direct color resolutions, sampler reuses, deferred bindings and null bindings. Compare deltas within a session. A null binding can be intentional. |
+| 36–39 | Prefetches queued and used, ready count plus 8-bit discarded and failed counts, total and peak demand wait ms, peak background and synchronous fill ms. A read issued near a window boundary can complete in the next window. |

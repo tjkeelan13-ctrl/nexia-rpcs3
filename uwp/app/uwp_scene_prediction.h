@@ -272,6 +272,11 @@ namespace uwp_shader
 		std::vector<bool> cold;
 		std::unordered_set<unsigned> vertices, fragments;
 		unsigned deferred_count{};
+		// Fight variants must have an earlier link of this exact pair.
+		// Keep only renderer-local IDs, never handles, across the link pass.
+		std::unordered_set<id> opening_pairs;
+		std::vector<id> refill;
+		unsigned refill_cursor{}, defer_limit{};
 		unsigned restored{}, seeded{};
 		unsigned cursor{}, seek{}, alternate{}, gaps{};
 		bool matched = false, locked = false, long_route = false;
@@ -293,8 +298,8 @@ namespace uwp_shader
 			return value;
 		}
 	public:
-		bool enabled{};
-		unsigned scheduled{}, ready_hits{}, reclaims{};
+		bool enabled{}, fight{};
+		unsigned scheduled{}, ready_hits{}, reclaims{}, adopted{};
 		unsigned from_preload{}, new_states{}, new_stages{}, unseen_retired{};
 		unsigned postponed{}, late_links{};
 		bool restore(std::span<const id> data)
@@ -331,7 +336,11 @@ namespace uwp_shader
 			// Extra LBP2 retention should never add startup work.
 			// Count only distinct keys present on this launch. An old route
 			// can contain stale keys, and a partial listing has no safe tail.
-			constexpr unsigned ceiling = 1152;
+			// With no prior fight, load every state. A restored MK9
+			// route protects the entire observed history, including old
+			// stages and arenas appended by earlier sessions.
+			if (fight && restored < 256) return;
+			const unsigned ceiling = fight ? 768 : 1152;
 			if (!enabled || !complete || files.size() <= ceiling || route.size() <= ceiling) return;
 			std::vector<std::int64_t> dates(route.size());
 			unsigned present = 0;
@@ -344,6 +353,24 @@ namespace uwp_shader
 				++present;
 			}
 			if (present <= ceiling) return;
+			if (fight)
+			{
+				// Require a substantial matching history and complete
+				// metadata. A copied or stale cache should load normally.
+				if (present != files.size() ||
+					std::count_if(dates.begin(), dates.begin() + restored, [](auto t) { return t != 0; }) < 256) return;
+				// Preserve an opening margin of new materials and avoid
+				// splitting a timestamp group. Limit the later work to a
+				// fraction of startup even on a cache rich in variants.
+				constexpr unsigned margin = 64;
+				if (seeded <= margin) return;
+				const auto cutoff = dates[restored + margin - 1];
+				defer_limit = (std::min)(192u, present / 6);
+				cold.resize(route.size());
+				for (unsigned i = restored + margin; i < dates.size(); ++i)
+					cold[i] = dates[i] > cutoff;
+				return;
+			}
 			// A saved route appends old levels after the last session's
 			// actual uses. Linking its entire history can evict the opening
 			// scene before the first playable frame. Count only keys still
@@ -376,7 +403,7 @@ namespace uwp_shader
 
 		bool later_variant(id token) const
 		{
-			if (!long_route || cold.empty() || !token) return false;
+			if ((!long_route && !fight) || cold.empty() || !token) return false;
 			const auto it = index.find(token);
 			return it != index.end() && it->second < cold.size() && cold[it->second];
 		}
@@ -389,6 +416,14 @@ namespace uwp_shader
 			if (cold.empty()) return false;
 			const auto it = index.find(token);
 			if (it == index.end() || it->second >= cold.size()) return false;
+			if (fight)
+			{
+				const id pair = (id{vertex} << 32) | fragment;
+				if (opening_pairs.insert(pair).second || !cold[it->second] || deferred_count >= defer_limit) return false;
+				refill.push_back(token);
+				++deferred_count;
+				return true;
+			}
 			const bool new_vertex = vertices.insert(vertex).second;
 			const bool new_fragment = fragments.insert(fragment).second;
 			if (new_vertex || new_fragment || !cold[it->second]) return false;
@@ -400,6 +435,10 @@ namespace uwp_shader
 		{
 			// Publish on the renderer only after all preload workers joined.
 			postponed = deferred_count;
+			decltype(opening_pairs){}.swap(opening_pairs);
+			// Claims can finish out of order. Refill the oldest missing
+			// material first, after the regular near-scene scan.
+			std::sort(refill.begin(), refill.end(), [this](id a, id b) { return index.at(a) < index.at(b); });
 			decltype(cold){}.swap(cold);
 			decltype(vertices){}.swap(vertices);
 			decltype(fragments){}.swap(fragments);
@@ -504,7 +543,8 @@ namespace uwp_shader
 				seek = it->second;
 		}
 
-		bool pending() const { return locked && !alternate && seek < route.size() && seek < cursor + ahead; }
+		bool nearby_pending() const { return seek < route.size() && seek < cursor + ahead; }
+		bool pending() const { return locked && !alternate && (nearby_pending() || (fight && refill_cursor < postponed)); }
 		template<typename Missing>
 		id next(Missing missing)
 		{
@@ -512,7 +552,7 @@ namespace uwp_shader
 			// per eligible flip. The caller serializes with the live cache.
 			for (unsigned i = 0; i < 8 && pending(); ++i)
 			{
-				const auto token = route[seek++];
+				const auto token = nearby_pending() ? route[seek++] : refill[refill_cursor++];
 				if (missing(token)) return token;
 			}
 			return 0;
@@ -523,8 +563,13 @@ namespace uwp_shader
 	// 2,000 resident links. Spend only a portion of *already granted*
 	// retention, leaving room for real draws. Pressure still wins.
 	inline constexpr unsigned prediction_limit(bool story, unsigned normal, unsigned retained,
-		unsigned free_mib, unsigned reserve, unsigned video_free)
+		unsigned free_mib, unsigned reserve, unsigned video_free, bool fight = false)
 	{
+		// Keep space for demand and never start new background work
+		// at the lower retention threshold.
+		if (fight && normal > 512 && retained >= 1536 && video_free >= 640 &&
+			free_mib >= 2048 && free_mib - 768 >= reserve)
+			return (std::max)(normal, retained - 128);
 		if (!story || normal <= 512 || retained < 2048 || video_free < 512 ||
 			free_mib < 1664 || free_mib - 384 < reserve) return normal;
 		return (std::max)(normal, retained - 128);

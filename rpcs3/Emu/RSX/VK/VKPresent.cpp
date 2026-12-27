@@ -627,7 +627,9 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		u32 video_budget = usage_frame.budget_mib;
 		u32 video_used = usage_frame.used_mib;
 		const bool keep_lbp1 = adjustable && budget.keep_lbp1;
-		if ((keep_lbp2 || keep_lbp1 || (adjustable && budget.keep_lbp3)) && !video_budget)
+		const auto& plan = m_prog_buffer->predictions();
+		const bool fight = adjustable && plan.fight;
+		if ((fight || keep_lbp2 || keep_lbp1 || (adjustable && budget.keep_lbp3)) && !video_budget)
 		{
 			// Loading-dialog flips can precede the first texture-trim sample.
 			const auto& memory = m_device->get_memory_mapping();
@@ -651,7 +653,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		m_uwp_graphics.current.free_mib = adjustable ? budget.free_mib : 0;
 		const u32 video_free = video_used < video_budget ? video_budget - video_used : 0u;
 		const auto retention = budget.retention(adjustable, normal, gate::headroom_mb, video_free,
-			(keep_lbp2 || keep_lbp1) ? uwp_shader::launch19.calls.load(std::memory_order_relaxed) : 0u);
+			(fight || keep_lbp2 || keep_lbp1) ? uwp_shader::launch19.calls.load(std::memory_order_relaxed) : 0u, fight);
 		const u32 target = m_uwp_graphics.relief.target(waiting && gate::idle(), normal,
 			adaptive ? uwp_diagnostics::spu_optimized.load(std::memory_order_relaxed) : 0, now);
 		// Preserve active, previous and pending pipelines. Limit the two extra
@@ -680,7 +682,10 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		// Use spare capacity only after real demand has subsided. Never
 		// evict a working pipeline just to make room for a prediction.
 		const auto idle_limit = uwp_shader::prediction_limit(keep_lbp2, normal, retention,
-			budget.free_mib, gate::headroom_mb, video_free);
+			budget.free_mib, gate::headroom_mb, video_free, fight);
+		if (fight)
+			uwp_work::mk36.scene(effective_limit, idle_limit, plan.scheduled, plan.postponed,
+				plan.late_links, plan.adopted, plan.previous(), plan.recorded());
 		if (info.emu_flip && adjustable && !retired && !target && m_prog_buffer->predictions().pending() &&
 			uwp_shader::predict_when_idle(budget.free_mib, gate::headroom_mb, usage_frame.pipeline_requests,
 				pressure, uwp_pacing::audio_pending(now), usage_frame.skipped_draws ||
@@ -1338,6 +1343,11 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	// info belongs to the flip being submitted, unlike the live stats
 	// that may already have been reset for the next RSX frame.
 	auto& times = m_uwp_graphics.current;
+	if (m_uwp_graphics.mk9)
+	{
+		m_uwp_mk_draw.publish();
+		uwp_mk_draw::flush(uwp_cube_cache::streaming.probes);
+	}
 	times.setup_us = info.stats.setup_time;
 	times.vertex_us = info.stats.vertex_upload_time;
 	times.texture_us = info.stats.textures_upload_time;

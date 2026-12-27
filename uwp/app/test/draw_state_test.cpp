@@ -1,5 +1,7 @@
 #include "uwp_draw_state.h"
 #include "uwp_graphics.h"
+#include "uwp_mk_draw.h"
+#include "uwp_rsx_transfer.h"
 #include <array>
 #include <bit>
 #include <cassert>
@@ -1557,8 +1559,71 @@ static void test_sampler_resolution()
 	}
 }
 
+static void test_mk_materials()
+{
+	using namespace uwp_mk_draw;
+	uwp_rsx::reflection_sampling settings;
+	for (auto title : {"BLUS30522", "BLES01132", "NPUB30668", "NPEB00847", "BLUS30902", "BLES01508"})
+	{
+		settings.begin(title, false, 150);
+		assert(settings.mk9 && settings.materials_enabled() && !settings.sky_enabled && !settings.enabled);
+	}
+	settings.begin("BCUS98148", true, 100);
+	assert(!settings.mk9 && !settings.materials_enabled() && !settings.sky_enabled && settings.enabled);
+	settings.begin("BLUS30523", true, 100);
+	assert(!settings.mk9 && !settings.materials_enabled() && !settings.sky_enabled && !settings.enabled);
+
+	std::array<word, 8> regs{0x800000, 2, 3, 4, 5, 6, 7, 8};
+	const auto capture = [&] { return sampler_recipe::capture(regs.data(), 9, 10, 11, 12, 13, -0.5f); };
+	sampler_recipe slot{};
+	const auto initial = capture();
+	assert(!slot.matches(0, initial) && !slot.matches(1, initial));
+	slot = {initial, 1};
+	// A new image with the same sampler state still goes through live
+	// image lookup. A missing or replaced sampler always forces setup.
+	regs[0] += 0x4000;
+	assert(slot.matches(1, capture()));
+	assert(!slot.matches(0, capture()) && !slot.matches(2, capture()));
+	for (unsigned i = 1; i < regs.size(); ++i)
+	{
+		++regs[i];
+		assert(!slot.matches(1, capture()));
+		--regs[i];
+	}
+	for (unsigned i = 7; i < initial.size(); ++i)
+	{
+		auto dirty = initial;
+		dirty[i] ^= 1;
+		assert(!slot.matches(1, dirty));
+	}
+	slot.sampler = 0;
+	assert(!slot.matches(1, capture()));
+
+	std::atomic<std::uint64_t> aggregate{};
+	for (unsigned i = 0; i < 10000; ++i) probe(i < 9800);
+	assert(aggregate.load() == 0);
+	flush(aggregate);
+	flush(aggregate);
+	assert(aggregate.load() == ((std::uint64_t{9800} << 32) | 10000));
+	activity counters{};
+	counters.publish();
+	counters.resolved(0x803f, 0x8030);
+	counters.resolved(0x7, 0);
+	assert(snapshot() == sample{});
+	counters.uploads = 5;
+	counters.invalid = 1;
+	counters.direct = 3;
+	counters.reused = 2;
+	counters.deferred = 1;
+	counters.missing = 1;
+	counters.publish();
+	assert((snapshot() == sample{10, 7, 5, 1, 3, 2, 1, 1}));
+	activity{}.publish();
+}
+
 int main()
 {
+	test_mk_materials();
 	test_sampler_resolution();
 	{
 		uwp_graphics::frame frame{};

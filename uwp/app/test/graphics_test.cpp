@@ -2016,8 +2016,84 @@ static void test_arena_tail()
 	assert(!s.arena_lead && !s.arena_setup && !s.active());
 }
 
+static void test_fight_feedback()
+{
+	using namespace uwp_graphics;
+	frame g{};
+	g.geometry_draws = g.draws = 320;
+	g.skipped_draws = 12;
+	for (unsigned gate = 0; gate < 11; ++gate)
+	{
+		auto trial = g;
+		us dt = 20'000, fence = 3'000;
+		switch (gate)
+		{
+		case 0: dt = 17'999; break;
+		case 1: dt = 34'001; break;
+		case 2: fence = 2'999; break;
+		case 3: fence = dt + 1; break;
+		case 4: trial.geometry_draws = 191; break;
+		case 5: trial.geometry_draws = 769; break;
+		case 6: trial.host_upload_bytes = 1; break;
+		case 7: trial.pipeline_requests = 1; break;
+		case 8: trial.queries[0] = 1; break;
+		case 9: trial.skipped_draws = 41; break;
+		}
+		fight_feedback hint;
+		hint.delivered(dt, fence, 1, trial);
+		assert(!hint.take(20'000));
+		hint.delivered(dt, fence, 20'001, trial);
+		assert(hint.take(40'000) == (gate == 10));
+		assert(!hint.take(40'001));
+		hint.delivered(dt, fence, 40'001, trial);
+		assert(!hint.take(106'670));
+	}
+
+	scheduler s;
+	s.mk9 = true;
+	s.observe_submission(1, 0);
+	arena_feedback.delivered(20'000, 4'000, 1, g);
+	arena_feedback.delivered(20'000, 4'000, 20'001, g);
+	s.current = g;
+	s.observe_submission(20'001, 7'000);
+	s.next_frame(true, false);
+	assert(s.fence_ready() && s.current.feedback_armed);
+	for (int i = 0; i < 80; ++i)
+	{
+		s.drew([]{ return 100u; });
+		++s.current.geometry_draws;
+	}
+	assert(!s.at_target_change(1'899));
+	for (unsigned i = 0; i < 12; ++i)
+	{
+		auto b = s;
+		switch (i)
+		{
+		case 0: b.mk9 = false; break;
+		case 1: b.pending = 79; break;
+		case 2: b.current.skipped_draws = 41; break;
+		case 3: b.current.pipeline_requests = 1; break;
+		case 4: b.current.queries[0] = 1; break;
+		case 5: b.current.host_upload_bytes = 1; break;
+		case 6: b.query_pressure = true; break;
+		case 7: b.current.dense_splits = 1; break;
+		case 8: b.lead_frames = 1; break;
+		case 9: b.current.geometry_draws = 241; break;
+		case 10: b.previous_stream = true; break;
+		case 11: b.upload_bytes = 1; break;
+		}
+		assert(!b.at_target_change(5'000));
+	}
+	assert(s.at_target_change(1'900));
+	assert(s.current.feedback_sent && !s.active() && s.current.batches == 1);
+	s.next_frame(false, false);
+	assert(!s.current.feedback_armed && !s.current.feedback_sent && !s.active());
+	arena_feedback.delivered(0, 0, 0, {});
+}
+
 int main()
 {
+	test_fight_feedback();
 	test_arena_target();
 	test_arena_overlap();
 	test_arena_tail();

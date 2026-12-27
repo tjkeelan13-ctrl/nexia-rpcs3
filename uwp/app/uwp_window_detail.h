@@ -44,6 +44,8 @@ namespace uwp_window_detail
 	{
 		uwp_work::publication.read(true);
 		uwp_iso::stats.snapshot(true);
+		uwp_iso::stats.detail36(true);
+		uwp_work::mk36_snapshot(true);
 		uwp_read_peak::flushes.snapshot(true);
 		uwp_read_peak::flushes.drained.exchange(0, std::memory_order_relaxed);
 		uwp_read_peak::mix_io.snapshot(true);
@@ -122,7 +124,7 @@ namespace uwp_window_detail
 				bool extend33 = any(extra);
 				for (unsigned i = 0; i < lows.size(); ++i)
 					if ((row[lows[i]] | row[highs[i]]) > 65535u) extend33 = false;
-				if (!extend33 && !any(fields)) return;
+				if (!extend33 && !any(fields) && !uwp_impact::tracked(game)) return;
 				for (unsigned i = 0; i < low32.size(); ++i)
 					if ((row[low32[i]] | row[high32[i]]) > 65535u) return;
 				for (unsigned i = 0; i < low32.size(); ++i)

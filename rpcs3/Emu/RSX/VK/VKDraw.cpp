@@ -387,6 +387,8 @@ rsx::flags32_t VKGSRender::load_texture_env()
 	{
 		checks.trim_prefix(fragment_refs, vertex_refs);
 	}
+	const bool mk9 = m_uwp_graphics.mk9;
+	if (mk9) m_uwp_mk_draw.resolved(m_ctx->program.fp_metadata.referenced_textures_mask, fragment_refs);
 #endif
 	for (u32 textures_ref = fragment_refs; textures_ref; textures_ref &= textures_ref - 1)
 	{
@@ -418,21 +420,43 @@ rsx::flags32_t VKGSRender::load_texture_env()
 
 		if (!tex.enabled())
 		{
+#ifdef RPCS3_UWP
+			if (mk9) m_uwp_sampler_recipes[i].sampler = 0;
+#endif
 			*sampler_state = {};
 			continue;
 		}
 
 #ifdef RPCS3_UWP
+		if (mk9) ++m_uwp_mk_draw.uploads;
 		const float previous_grid_x = sampler_state->image_handle ? sampler_state->texcoord_xform.scale[2] : 0.f;
 		const float previous_grid_y = sampler_state->image_handle ? sampler_state->texcoord_xform.bias[2] : 0.f;
 #endif
 		*sampler_state = res()->texture_cache.upload_texture(*m_current_command_buffer, tex, res()->surface_cache);
 		if (!sampler_state->validate())
 		{
+#ifdef RPCS3_UWP
+			if (mk9)
+			{
+				m_uwp_sampler_recipes[i].sampler = 0;
+				++m_uwp_mk_draw.invalid;
+			}
+#endif
 			continue;
 		}
 
 #ifdef RPCS3_UWP
+		if (mk9)
+		{
+			// A direct shader-read texture cannot expire through a surface
+			// transition. Make it eligible immediately. The next draw still
+			// checks command, surface generation, dirty masks and invalidation.
+			checks.checked(checks.fragment, i, *sampler_state, sampler_state->format_class == RSX_FORMAT_CLASS_COLOR);
+			if (checks.fragment & (1u << i))
+				++m_uwp_mk_draw.direct;
+			else
+				m_uwp_sampler_recipes[i].sampler = 0;
+		}
 		// Binding a former source as a target can swap a direct view for
 		// a snapshot without changing the guest format or sampler registers.
 		const auto& transform = sampler_state->texcoord_xform;
@@ -498,6 +522,26 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			}
 		}
 
+#ifdef RPCS3_UWP
+		const bool simple_material = mk9 && (checks.fragment & (1u << i));
+		if (simple_material)
+		{
+			const auto* regs = REGS(m_ctx)->registers.data();
+			const auto key = uwp_mk_draw::sampler_recipe::capture(regs + NV4097_SET_TEXTURE_OFFSET + 8 * i,
+				regs[NV4097_SET_TEXTURE_CONTROL2 + i], regs[NV4097_SET_TEXTURE_CONTROL3 + i],
+				static_cast<u32>(sampler_state->format_ex.texel_remap_control),
+				static_cast<u32>(sampler_state->format_ex.host_features),
+				static_cast<u32>(tex.max_aniso()), static_cast<float>(g_cfg.video.texture_lod_bias.get()));
+			auto& recipe = m_uwp_sampler_recipes[i];
+			if (recipe.matches(reinterpret_cast<uptr>(fs_sampler_handles[i]), key))
+			{
+				++m_uwp_mk_draw.reused;
+				continue;
+			}
+			recipe.state = key;
+			recipe.sampler = 0;
+		}
+#endif
 		VkFilter mag_filter;
 		vk::minification_filter min_filter;
 		f32 min_lod = 0.f, max_lod = 0.f;
@@ -625,6 +669,9 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			fs_sampler_handles[i]->matches(wrap_s, wrap_t, wrap_r, false, lod_bias, af_level, min_lod, max_lod,
 				min_filter.filter, mag_filter, min_filter.mipmap_mode, border_color, compare_enabled, depth_compare_mode))
 		{
+#ifdef RPCS3_UWP
+			if (simple_material) m_uwp_sampler_recipes[i].sampler = reinterpret_cast<uptr>(fs_sampler_handles[i]);
+#endif
 			continue;
 		}
 
@@ -636,6 +683,9 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			lod_bias, af_level, min_lod, max_lod,
 			min_filter.filter, mag_filter, min_filter.mipmap_mode,
 			border_color, compare_enabled, depth_compare_mode);
+#ifdef RPCS3_UWP
+		if (simple_material) m_uwp_sampler_recipes[i].sampler = reinterpret_cast<uptr>(fs_sampler_handles[i]);
+#endif
 	}
 
 	for (u32 textures_ref = vertex_refs; textures_ref; textures_ref &= textures_ref - 1)
@@ -798,6 +848,9 @@ bool VKGSRender::bind_texture_env()
 			if (view = sampler_state->image_handle; !view)
 			{
 				//Requires update, copy subresource
+#ifdef RPCS3_UWP
+				if (m_uwp_graphics.mk9) ++m_uwp_mk_draw.deferred;
+#endif
 				if (!(view = res()->texture_cache.create_temporary_subresource(*m_current_command_buffer, sampler_state->external_subresource_desc)))
 				{
 					out_of_memory = true;
@@ -873,6 +926,7 @@ bool VKGSRender::bind_texture_env()
 		{
 			const VkImageViewType view_type = vk::get_view_type(m_ctx->program.fragment_program.get_texture_dimension(i));
 #ifdef RPCS3_UWP
+			if (m_uwp_graphics.mk9) ++m_uwp_mk_draw.missing;
 			if (view_type == VK_IMAGE_VIEW_TYPE_CUBE)
 				res()->texture_cache.uwp_reflections.cube_binding(false);
 #endif
@@ -1751,6 +1805,7 @@ bool VKGSRender::resolve_sampler_state(rsx::flags32_t& invalidated_programs)
 			m_ctx->program.vp_metadata.referenced_textures_mask, m_ctx->textures.vertex_textures_dirty) &&
 		!m_samplers_dirty)
 	{
+		if (m_uwp_graphics.mk9) m_uwp_mk_draw.resolved(m_ctx->program.fp_metadata.referenced_textures_mask, 0);
 		++sampler_frame.fast18;
 		m_uwp_geometry.feedback = false;
 		invalidated_programs = 0;

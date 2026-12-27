@@ -49,6 +49,53 @@ namespace uwp_work
 		while (old < value && !scene_ready_us.compare_exchange_weak(old, value, std::memory_order_relaxed)) {}
 	}
 
+	// Last MK9 scene sample, plus work completed by demand jobs in the
+	// reporting window. Keep individual counters wide until serialization.
+	// Count completions rather than claims so long calls contribute both
+	// durations to the same population, even across a window boundary.
+	struct fight_diagnostics
+	{
+		using word = std::uint32_t;
+		using wide = std::uint64_t;
+		static constexpr auto relaxed = std::memory_order_relaxed;
+		std::array<std::atomic<word>, 4> latest{};
+		std::atomic<word> draws{}, long_driver{}, waiting{}, long_wait{};
+		std::atomic<wide> driver_us{}, queue_us{};
+
+		static constexpr word pair(word low, word high)
+		{
+			return (std::min)(low, 65535u) | ((std::min)(high, 65535u) << 16);
+		}
+
+		void scene(word live, word idle, word planned, word deferred, word late, word adopted, word previous, word observed)
+		{
+			latest[0].store(pair(live, idle), relaxed);
+			latest[1].store(pair(planned, deferred), relaxed);
+			latest[2].store(pair(late, adopted), relaxed);
+			latest[3].store(pair(previous, observed), relaxed);
+		}
+
+		void publish(wide queue, wide driver)
+		{
+			draws.fetch_add(1, relaxed);
+			if (driver >= 1'000'000) long_driver.fetch_add(1, relaxed);
+			if (queue >= 250'000) waiting.fetch_add(1, relaxed);
+			if (queue >= 1'000'000) long_wait.fetch_add(1, relaxed);
+			driver_us.fetch_add(driver, relaxed);
+			queue_us.fetch_add(queue, relaxed);
+		}
+
+		std::array<word, 8> snapshot(bool consume)
+		{
+			const auto read = [consume](auto& n) { return consume ? n.exchange(0, relaxed) : n.load(relaxed); };
+			const auto ms = [&](auto& us) { return static_cast<word>((std::min<wide>)(UINT32_MAX, read(us) / 1000)); };
+			return {read(latest[0]), read(latest[1]), read(latest[2]), read(latest[3]),
+				pair(read(draws), read(long_driver)), ms(driver_us), pair(read(waiting), read(long_wait)), ms(queue_us)};
+		}
+	};
+	inline fight_diagnostics mk36;
+	inline std::array<std::uint32_t, 8> mk36_snapshot(bool consume) { return mk36.snapshot(consume); }
+
 	// One RSX producer updates this shared record. No renderer or guest
 	// pointers need to survive a cache lookup. The first frame is remembered
 	// even for unweighted placeholders so an adjacent repeat can be detected.
@@ -64,6 +111,35 @@ namespace uwp_work
 		std::atomic<bool> superseded{}; // Exact key now requested by a real draw.
 
 		explicit draw_demand(unsigned initial = 0) : hits(initial) {}
+
+		// An idle job starts without a placeholder. Only after the
+		// worker owns its callback can an async draw adopt the result.
+		// A draw arriving first atomically cancels the unstarted job.
+		enum class phase : std::uint8_t { queued, running, adopted, closed };
+		std::atomic<phase> prediction_phase{phase::queued};
+
+		bool begin_prediction()
+		{
+			auto state = phase::queued;
+			return !superseded.load(std::memory_order_acquire) &&
+				prediction_phase.compare_exchange_strong(state, phase::running, std::memory_order_acq_rel);
+		}
+
+		// Only called under the pipeline mutex for an exact-key match.
+		bool adopt_or_cancel()
+		{
+			auto state = phase::queued;
+			if (prediction_phase.compare_exchange_strong(state, phase::closed, std::memory_order_acq_rel)) return false;
+			return state == phase::running &&
+				prediction_phase.compare_exchange_strong(state, phase::adopted, std::memory_order_acq_rel);
+		}
+
+		bool finish_prediction()
+		{
+			// Close under the same mutex even if the budget is now full.
+			// A weak owner may remain alive briefly after this callback.
+			return prediction_phase.exchange(phase::closed, std::memory_order_acq_rel) == phase::adopted;
+		}
 
 		void observe(bool hud)
 		{
@@ -545,7 +621,7 @@ namespace uwp_work
 			}
 			// A real draw may have rebuilt the same pipeline while this
 			// job waited. Release its callback outside the queue lock.
-			if (owner->superseded.load(std::memory_order_acquire)) return {};
+			if (!owner->begin_prediction()) return {};
 			return job;
 		}
 

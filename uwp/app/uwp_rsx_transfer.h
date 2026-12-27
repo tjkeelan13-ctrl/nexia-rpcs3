@@ -241,7 +241,12 @@ namespace uwp_rsx
 		std::uint32_t color_aliases{};
 		bool enabled{};
 		std::uint32_t feedback{}, expanded{}, cubes{}, unnormalized{}, direct{}, stale{};
-		bool sky_enabled{};
+		bool sky_enabled{}, mk9{};
+
+		// Share only compressed material lookup, mip protection and
+		// view retirement. Cube direction and glass remain title-specific.
+		bool materials_enabled() const { return sky_enabled || mk9; }
+
 		// RSX producer only. Hand the counters to the presentation worker
 		// in the same immutable snapshot as the rest of the frame.
 		std::array<std::uint32_t, 4> sky{};
@@ -251,6 +256,7 @@ namespace uwp_rsx
 			*this = {};
 			enabled = title == "BCUS98148" && single_sample && scale == 100;
 			sky_enabled = uwp_spu::is_infamous(title);
+			mk9 = uwp_spu::mk9_edition(title) != 0;
 			hud.enabled = hud_streams::supports(title);
 			hud.queue_only = title == "BCUS98372";
 		}

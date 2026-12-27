@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Decode local Gameplay exports. Accept a CSV row, queued report or JSON list."""
+import argparse
+import json
+from pathlib import Path
+import sys
+
+
+# Paired fields list the low 16 bits first. The other fields are full words.
+LAYOUT = (
+    "draw_frames over_16667", "over_18000 over_20000", "over_25000 over_33333",
+    "over_50000 peak_skipped_draws", "draw_frame_us", "excess_16667_us",
+    "slow_incomplete slow_audio", "slow_fence slow_setup", "slow_fifo_jump slow_semaphore",
+    "slow_pipeline slow_spu", "slow_read slow_upload", "feedback_armed feedback_sent",
+    "fence_us", "sent_fence_us", "sent_frame_us", "sent_slow worst_frame_geometry",
+    "worst_frame_us", "setup_us", "texture_us", "vertex_ms draw_ms",
+    "retention_cap prediction_cap", "scheduled postponed", "late_links adopted",
+    "prior_route observed", "demand_completed driver_over_1s", "driver_ms",
+    "queue_over_250ms queue_over_1s", "queue_ms",
+    "fragment_refs",
+    "checks_skipped", "uploads", "invalid", "direct", "sampler_reuse", "deferred", "null_binds",
+    "prefetch_queued prefetch_used", "prefetch_ready prefetch_discarded prefetch_failed",
+    "demand_wait_ms peak_wait_ms", "peak_background_ms peak_sync_ms",
+)
+
+
+def unpack(row):
+    """Return the original .35 fields plus .36 measurements, leaving input intact."""
+    base = list(row)
+    if len(base) < 352 or (base[351] & ~0x100) not in (0x4e320405, 0x4e320406):
+        return base, None
+    if any(type(v) is not int or v < 0 or v > 0xffffffff for v in base):
+        raise ValueError("Invalid numeric Gameplay row")
+    slots = [108 + i if i < 108 else 221 + i - 108 for i in range(128)
+             if base[216 + i // 32] & (1 << (i % 32))]
+    if len(slots) != len(LAYOUT):
+        raise ValueError("Invalid MK9 extension mask")
+    detail = {}
+    for col, names in zip(slots, LAYOUT):
+        n = base[col]
+        base[col] = 0
+        keys = names.split()
+        widths = {1: (32,), 2: (16, 16), 3: (16, 8, 8)}[len(keys)]
+        for name, bits in zip(keys, widths):
+            detail[name] = n & ((1 << bits) - 1)
+            n >>= bits
+    base[216:220] = [0] * 4
+    base[351] &= ~0x400
+    return base, detail
+
+
+def rows(data):
+    if isinstance(data, dict):
+        for name in ("last_sample", "rows", "reports"):
+            if name in data:
+                yield from rows(data[name])
+                break
+    elif isinstance(data, list):
+        if data and all(type(x) is int for x in data):
+            yield data
+        else:
+            for item in data:
+                yield from rows(item)
+    elif isinstance(data, str):
+        for line in data.splitlines():
+            if "|" in line and not line.startswith("7|"):
+                continue
+            fields = line.rsplit("|", 1)[-1].strip().split(",")
+            # A truncated database projection may end midway through the last number.
+            if len(fields) < 352 or not all(s.isdecimal() for s in fields[:352]):
+                continue
+            if not fields[-1].isdecimal():
+                fields.pop()
+            if all(s.isdecimal() for s in fields):
+                yield [int(s) for s in fields]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("files", nargs="*", type=Path, help="Reads stdin if omitted")
+    parser.add_argument("--base", action="store_true", help="Write restored legacy CSV only")
+    args = parser.parse_args()
+    for path in args.files or [None]:
+        raw = path.read_text(encoding="utf-8-sig") if path else sys.stdin.read()
+        for row in rows(json.loads(raw) if raw.lstrip().startswith(("[", "{")) else raw):
+            base, decoded = unpack(row)
+            if args.base:
+                print(",".join(map(str, base)))
+                continue
+            if len(base) < 352 or (base[351] & ~0x100) not in (0x4e320005, 0x4e320006):
+                continue
+            result = dict(session=base[256], elapsed_ms=base[257], reason=base[29],
+                          duration_ms=base[0], frames=base[1], skipped_draws=base[258],
+                          incomplete_frames=base[259], peak_ready_us=base[264], detail=decoded)
+            if base[0] and base[29] in (1, 2):
+                result["window_fps"] = round(base[1] * 1000 / base[0], 2)
+            if decoded and decoded["draw_frame_us"]:
+                result["draw_fps"] = round(decoded["draw_frames"] * 1e6 / decoded["draw_frame_us"], 2)
+            print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

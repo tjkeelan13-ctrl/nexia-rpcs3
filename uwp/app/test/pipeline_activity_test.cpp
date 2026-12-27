@@ -1782,8 +1782,61 @@ static void test_fight_queue()
 	assert(fresh->claimed == 100 && !fresh->queue_us);
 }
 
+static void test_fight_handoff()
+{
+	using namespace uwp_work;
+	draw_queue<unsigned> queue;
+	for (unsigned step = 0; step < 3; ++step)
+	{
+		auto job = std::make_shared<draw_demand>();
+		job->speculative = true;
+		assert(!queue.submit(1, 0, job, 42u));
+		if (!step)
+		{
+			assert(!job->adopt_or_cancel() && !queue.take_prediction());
+			continue;
+		}
+		auto running = queue.take_prediction();
+		assert(running && *running == 42 && !queue.has_prediction());
+		if (step == 1) assert(job->adopt_or_cancel());
+		assert(job->finish_prediction() == (step == 1));
+		assert(!job->adopt_or_cancel() && !job->finish_prediction());
+	}
+	// Race the worker claim versus the renderer lookup. Both cannot
+	// take ownership. A running job always has a publication callback.
+	std::array<draw_demand, 512> requests;
+	std::array<bool, 512> claimed{};
+	std::barrier start(2);
+	std::thread worker([&]
+	{
+		for (unsigned i = 0; i < requests.size(); ++i)
+		{
+			start.arrive_and_wait();
+			claimed[i] = requests[i].begin_prediction();
+		}
+	});
+	for (auto& job : requests)
+	{
+		start.arrive_and_wait();
+		job.adopt_or_cancel();
+	}
+	worker.join();
+	for (unsigned i = 0; i < requests.size(); ++i)
+		assert(requests[i].finish_prediction() == claimed[i]);
+	mk36_snapshot(true);
+	mk36.scene(1536, 1408, 64, 128, 9, 2, 800, 70000);
+	mk36.publish(249'999, 25'000);
+	mk36.publish(250'000, 1'000'000);
+	mk36.publish(1'000'000, 2'000'000);
+	const std::array<std::uint32_t, 8> expected{1536u | 1408u << 16, 64u | 128u << 16,
+		9u | 2u << 16, 800u | 65535u << 16, 3u | 2u << 16, 3025, 2u | 1u << 16, 1499};
+	assert(mk36_snapshot(false) == expected && mk36_snapshot(true) == expected);
+	for (auto value : mk36_snapshot(false)) assert(!value);
+}
+
 int main()
 {
+	test_fight_handoff();
 	test_lbp2_story();
 	test_lbp3_priority();
 	test_fight_priority();

@@ -18,6 +18,7 @@
 #include "VKFramebuffer.h"
 #ifdef RPCS3_UWP
 #include "uwp/app/uwp_draw_state.h"
+#include "uwp/app/uwp_mk_draw.h"
 #include "uwp/app/uwp_graphics.h"
 #include "uwp/app/uwp_rsx_transfer.h"
 #endif
@@ -115,6 +116,8 @@ private:
 	uwp_draw::pass_hint<VkRenderPass, VkFramebuffer> m_uwp_last_pass;
 	uwp_draw::geometry_batch m_uwp_geometry;
 	uwp_graphics::sampler_checks m_uwp_sampler_checks;
+	uwp_mk_draw::activity m_uwp_mk_draw;
+	std::array<uwp_mk_draw::sampler_recipe, rsx::limits::fragment_textures_count> m_uwp_sampler_recipes{};
 	uwp_graphics::scheduler m_uwp_graphics;
 	using upload_point = uwp_graphics::scheduler::upload_point;
 	bool uwp_try_submit_uploads(upload_point point = upload_point::blit_or_wait);

@@ -3295,6 +3295,9 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 					uwp_shader::spirv_duplicate.load(order), uwp_shader::spirv_bytes.load(order)};
 			}
 			const auto last = g_frame_timing.previous;
+			if (uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed)))
+				uwp_graphics::arena_feedback.delivered(last && now > last ? now - last : 0,
+					fence_us, source.time, source.graphics);
 			const bool tracing = g_guest_trace.capturing;
 			if (tracing && last && now > last)
 			{

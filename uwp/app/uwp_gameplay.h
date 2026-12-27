@@ -4,6 +4,8 @@
 #include "uwp_audio_observations.h"
 #include "uwp_diagnostics.h"
 #include "uwp_graphics.h"
+#include "uwp_fight_report.h"
+#include "uwp_mk_draw.h"
 #include "uwp_graphics_report.h"
 #include "uwp_guest_trace.h"
 #include "uwp_pacing.h"
@@ -164,12 +166,19 @@ namespace uwp_gameplay
 		bool supplied_quiet{};
 		uwp_audio_observations::timeline audio{};
 		uwp_window_detail::totals diagnostics{};
+		uwp_fight_report::timings fight{};
 
 		void automatic(row& out, bool consume = false) const
 		{
 			audio.automatic(out);
 			const auto quit = uwp_teardown::read();
 			diagnostics.write(out, quit, quit.phase ? uwp_quit_progress::read() : uwp_quit_progress::progress{}, consume);
+			if (uwp_impact::tracked(diagnostics.extended_game))
+			{
+				const auto extra = fight.collect(uwp_work::mk36_snapshot(consume),
+					uwp_mk_draw::snapshot(), uwp_iso::stats.detail36(consume));
+				uwp_fight_report::attach(out, extra);
+			}
 		}
 		uwp_queue_trace::sample events{};
 		uwp_loading_probe::sample loading_waits{};
@@ -572,6 +581,7 @@ namespace uwp_gameplay
 			const auto jump = delta(detail.jump, old.jump);
 			const auto semaphore = delta(detail.semaphore, old.semaphore);
 			const auto& waits = detail.waits;
+			if (diagnostics.extended_game) fight.add(us, fence, fifo + jump, semaphore, prev, now);
 			// A game spending 35–50 ms per frame misses 30 Hz even when
 			// none of the original >50 ms hitch counters fire.
 			if (us > 34'000 && us <= 50'000)

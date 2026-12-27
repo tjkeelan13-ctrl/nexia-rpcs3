@@ -218,7 +218,7 @@ namespace uwp_graphics
 	{
 		word scale = 100, used_mib{}, budget_mib{}, draws{}, batches{};
 		us trim_us{};
-		bool direct{}, trimmed{}, spaced_geometry{};
+		bool direct{}, trimmed{}, spaced_geometry{}, feedback_armed{}, feedback_sent{};
 		bool overlapped{}, padded{};
 		word fallback{};
 		word source_extent{};
@@ -386,10 +386,24 @@ namespace uwp_graphics
 		// linked objects only. Idle predictions still use the normal limit.
 		// Require 1,280 MiB above the app reserve to admit the larger set.
 		// Subsequent samples already include its cost in the measured use.
-		word retention(bool automatic, word normal_limit, word reserve_mib, word video_free_mib, word linked = 0)
+		word retention(bool automatic, word normal_limit, word reserve_mib, word video_free_mib, word linked = 0, bool fight = false)
 		{
 			const word reserve = (std::max)(reserve_mib, 1280u);
 			const word extra = free_mib > reserve ? free_mib - reserve : 0;
+			// A dialog flip can retire already-linked fighters and arena
+			// effects before the first frame. Keep a bounded working set
+			// on roomy devices. Never increase a user cap, override a
+			// pressure trim or spend the optimizer's memory reserve.
+			if (fight)
+			{
+				const bool admit = automatic && normal_limit > 512 && (retained ?
+					extra >= 256 && video_free_mib >= 384 : extra >= 768 && video_free_mib >= 640);
+				if (!admit) retained = 0;
+				else if (linked > 1344 && video_free_mib >= 896 && extra >= (retained > 1536 ? 512u : 1024u))
+					retained = linked > 1664 ? 2048 : 1792;
+				else retained = 1536;
+				return retained ? retained : normal_limit;
+			}
 			// A long LBP3 session recorded 1,030 live objects and 384
 			// retirements. Give that working set room only after linking.
 			// Leave the prediction ceiling and emergency trim unchanged.
@@ -477,6 +491,32 @@ namespace uwp_graphics
 		}
 	};
 
+	// Presentation and command recording may overlap. Send a single-use
+	// hint back to the producer. Never read its live command state here.
+	// The submit timestamp also prevents an old hint surviving a pause.
+	struct fight_feedback
+	{
+		std::atomic<us> ticket{};
+		word streak{}; // protected by the frame mutex in uwp_present_frame
+
+		void delivered(us interval, us fence, us submitted, const frame& g)
+		{
+			const bool useful = submitted && interval >= 18'000 && interval <= 34'000 &&
+				fence >= 3'000 && fence <= interval && g.geometry_draws >= 192 &&
+				g.geometry_draws <= 768 && !g.host_upload_bytes && !g.pipeline_requests &&
+				!g.queries[0] && g.skipped_draws <= g.geometry_draws / 8;
+			streak = useful ? (streak ? 2u : 1u) : 0;
+			ticket.store(streak == 2 ? submitted : 0, std::memory_order_relaxed);
+		}
+
+		bool take(us now)
+		{
+			const us t = ticket.exchange(0, std::memory_order_relaxed);
+			return t && now >= t && now - t <= 66'668;
+		}
+	};
+	inline fight_feedback arena_feedback;
+
 	struct scheduler
 	{
 		frame current{};
@@ -488,7 +528,7 @@ namespace uwp_graphics
 		word costly_frames{}, dense_pressure{}, geometry_pressure{}, compact_pressure{}, arena_pressure{};
 		bool query_pressure{}, previous_prefix{}, infamous{}, mk9{};
 		word arena_setup{}, arena_overlap{};
-		bool arena_lead{};
+		bool arena_lead{}, fence_lead{};
 		word lead_frames{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
 		// with otherwise fast frames. Only arm on a late, busy stream. A
@@ -516,6 +556,15 @@ namespace uwp_graphics
 			const bool overlap = late_fight && idle - previous_idle <= elapsed / 3 &&
 				current.geometry_draws >= 256 && current.setup_us >= 8'333 &&
 				current.skipped_draws <= 6 && !current.pipeline_requests && !current.host_upload_bytes;
+			// A repeated 3+ ms presentation fence is independent of CPU
+			// setup cost. In .35 a busy 60 s window spent 15.3 s on
+			// readback fences. Use only fresh, comparable producer work.
+			fence_lead = mk9 && arena_feedback.take(now) && previous_submit &&
+				elapsed >= 16'667 && elapsed <= 34'000 && idle >= previous_idle &&
+				idle - previous_idle <= elapsed / 2 && current.geometry_draws >= 192 &&
+				current.geometry_draws <= 768 && !current.host_upload_bytes &&
+				!current.pipeline_requests && !current.queries[0] &&
+				current.skipped_draws <= current.geometry_draws / 8;
 			arena_overlap = overlap ? (arena_overlap ? 2u : 1u) : 0;
 			arena_pressure = arena ? (arena_pressure ? 2u : 1u) : 0;
 			// The long arena pass is often still being recorded when the
@@ -638,10 +687,20 @@ namespace uwp_graphics
 			current = {};
 			submitted();
 			arena_lead = false;
+			if (!enabled) fence_lead = false;
+			current.feedback_armed = fence_lead;
 			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = geometry_pressure = compact_pressure = arena_pressure = arena_setup = arena_overlap = 0;
 			else if (late) remaining = 8;
 			else if ((busy_frames >= 2 || stream_frames) && remaining < 3) remaining = 3;
 			else if (remaining) --remaining;
+		}
+
+		bool fence_ready() const
+		{
+			return mk9 && fence_lead && !remaining && !current.batches && !current.dense_splits &&
+				!previous_stream && !stream_frames && !current.queries[0] && !lead_frames && !query_pressure &&
+				!current.pipeline_requests && !current.host_upload_bytes && !upload_bytes &&
+				current.skipped_draws <= previous_draws / 8;
 		}
 
 		bool arena_ready() const
@@ -663,7 +722,7 @@ namespace uwp_graphics
 				!lead_frames && !previous_stream && !stream_frames;
 		}
 
-		bool active() const { return (remaining && current.batches < 2) || arena_ready() || arena_tail(); }
+		bool active() const { return (remaining && current.batches < 2) || arena_ready() || arena_tail() || fence_ready(); }
 
 		// A delayed host visibility read can end a frame with a fast
 		// presentation fence. Send the completed query before the next
@@ -962,10 +1021,17 @@ namespace uwp_graphics
 		// of pending draws, so already finely split command lists stay intact.
 		bool at_target_change(us now)
 		{
-			if (!active() || pending < 96 || now < first_draw) return false;
+			if (!active() || now < first_draw) return false;
+			// A single completed batch at a natural render pass boundary.
+			// Start near one quarter of the previous fight frame, keeping
+			// a minimum payload. No second slot is enabled by this path.
+			const bool feedback = first_draw && fence_ready() && current.geometry_draws >= 64 &&
+				current.geometry_draws <= previous_draws * 3 / 4;
+			const word floor = feedback ? (std::clamp)(previous_draws / 4, 64u, 96u) : 96u;
+			if (pending < floor || (!feedback && !remaining && !arena_ready() && !arena_tail())) return false;
 			// Move just the first eligible batch to an existing framebuffer
 			// boundary. Leave the second slot to labels and ordinary work.
-			if (now - first_draw < (arena_ready() ? 2'500u : 4'000u)) return false;
+			if (now - first_draw < (feedback ? 1'800u : arena_ready() ? 2'500u : 4'000u)) return false;
 			// The recorded fight averaged 418 draws. Start the second
 			// substantial group near the last third, leaving a useful
 			// CPU tail. A normal late-readback hint still takes priority.
@@ -1012,7 +1078,8 @@ namespace uwp_graphics
 				if (after_dense || street) ++current.dense_deferrals;
 				return false;
 			}
-			arena_lead = arena_ready() && arena_setup >= 2 && !current.host_upload_bytes &&
+			if (feedback) current.feedback_sent = true;
+			arena_lead = !feedback && arena_ready() && arena_setup >= 2 && !current.host_upload_bytes &&
 				current.geometry_draws >= 96 && current.geometry_draws <= previous_draws / 2;
 			++current.target_splits;
 			++current.batches;

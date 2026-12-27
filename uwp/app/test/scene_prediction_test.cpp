@@ -421,8 +421,63 @@ static void test_pressure_trim()
 	assert(trial(false) == 0 && trial(true) == 200);
 }
 
+static void test_fight_preload()
+{
+	plan history;
+	for (unsigned i = 1; i <= 400; ++i) history.observe(i);
+	const auto saved = history.save();
+	std::vector<plan::stamp> files;
+	for (unsigned i = 1; i <= 1200; ++i) files.emplace_back(i, i);
+	// Neither a cold launch nor a short or stale history is evidence
+	// that a material is dispensable. Partial listings are ineligible.
+	for (unsigned trial = 0; trial < 5; ++trial)
+	{
+		plan p;
+		p.enabled = p.fight = true;
+		if (trial)
+		{
+			plan old;
+			for (unsigned i = 1; i <= (trial == 1 ? 255u : 400u); ++i) old.observe(i + (trial == 2 ? 2000 : 0));
+			assert(p.restore(old.save()));
+		}
+		auto list = files;
+		if (trial == 4) list[42].first = 0;
+		p.seed(list, trial != 3);
+		for (unsigned i = 1; i <= 1200; ++i)
+			assert(!p.later_variant(i) && !p.postpone_preload(i, 7, 9));
+		p.finish_preload();
+		assert(!p.postponed);
+	}
+	plan p;
+	p.enabled = p.fight = true;
+	assert(p.restore(saved));
+	p.seed(files);
+	for (unsigned i = 1; i <= 464; ++i)
+		assert(!p.later_variant(i) && !p.postpone_preload(i, 7, 9));
+	assert(p.later_variant(465));
+	assert(!p.postpone_preload(465, 7, 10));
+	assert(!p.postpone_preload(466, 8, 9));
+	assert(!p.postpone_preload(467, 8, 10)); // distinct pair of existing stages
+	for (unsigned i = 1200; i >= 468; --i)
+		assert(p.postpone_preload(i, 7, 9) == (i > 1200 - 192));
+	p.finish_preload();
+	assert(p.postponed == 192 && !p.pending());
+	p.observe(1);
+	p.observe(2);
+	unsigned next = 1200 - p.postponed + 1, scans = 0;
+	while (p.pending())
+	{
+		unsigned calls = 0;
+		const auto token = p.next([&](auto key) { ++calls; return key >= next; });
+		assert(calls <= 8 && ++scans < 300);
+		if (token) { assert(token == next); ++next; }
+	}
+	assert(next == 1201);
+}
+
 int main()
 {
+	test_fight_preload();
 	test_story_history();
 	test_opening_first();
 	test_link_schedule();
