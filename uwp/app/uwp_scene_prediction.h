@@ -197,10 +197,10 @@ namespace uwp_shader
 				[&](unsigned i) { return !cold(hints[i]); }) - order.begin());
 			const auto original = order;
 			const auto before = measure();
-			if (before.stages)
+			const auto spread_nearby = [&]
 			{
 				// Pull a nearby independent job forward and preserve the
-				// relative order of the others, including same-pair variants.
+				// relative order of the remaining jobs.
 				for (unsigned pos = 1; pos < count; ++pos)
 				{
 					const unsigned end = std::min(pos < opening ? opening : count, pos + 4 * lanes);
@@ -213,13 +213,38 @@ namespace uwp_shader
 					}
 					if (best != pos) std::rotate(order.begin() + pos, order.begin() + best, order.begin() + best + 1);
 				}
-			}
+			};
+			if (before.stages) spread_nearby();
 			auto after = measure();
 			if (after.pairs > before.pairs || after.stages > before.stages ||
 				(after.pairs == before.pairs && after.stages == before.stages))
 			{
 				after = before;
 				order = original;
+			}
+			// A long run of the same stage can exhaust all independent
+			// work in the local scan. MK9 still had 711 nearby overlaps
+			// in 1,381 links. Interleave distant runs within each partition,
+			// then retain the result only if neither overlap score worsens.
+			if (after.stages > count / 8 && count >= 8 * lanes)
+			{
+				auto first = order;
+				const auto interleave = [&](unsigned begin, unsigned end)
+				{
+					const unsigned rows = (end - begin + 2 * lanes - 1) / (2 * lanes);
+					unsigned out = begin;
+					for (unsigned row = 0; row < rows; ++row)
+					for (unsigned i = begin + row; i < end; i += rows)
+						order[out++] = original[i];
+				};
+				interleave(0, opening);
+				interleave(opening, count);
+				spread_nearby();
+				const auto spread = measure();
+				if (spread.pairs <= after.pairs && spread.stages <= after.stages &&
+					(spread.pairs < after.pairs || spread.stages < after.stages))
+					after = spread;
+				else order = std::move(first);
 			}
 			std::sort(keys.begin(), keys.end());
 			const auto unique = std::unique(keys.begin(), keys.end()) - keys.begin();

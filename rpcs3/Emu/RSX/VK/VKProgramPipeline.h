@@ -194,7 +194,8 @@ namespace vk
 			VkDescriptorSet allocate_descriptor_set();
 			VkDescriptorSet commit();
 #ifdef RPCS3_UWP
-			bool m_uwp_fixed_buffers = false;
+			bool m_uwp_tracked = false;
+			u32 m_uwp_untracked_images = 0;
 			uwp_descriptors::draw_key m_uwp_key;
 			uwp_descriptors::recent_sets<VkDescriptorSet> m_uwp_recent;
 			uwp_descriptors::immediate_writes<VkWriteDescriptorSet> m_uwp_immediate_writes;

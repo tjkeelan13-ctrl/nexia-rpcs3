@@ -19,13 +19,17 @@ namespace uwp_descriptors
 	inline void bind_image(Table& table, unsigned slot, const View& view, const Sampler& sampler)
 	{
 		const auto* bound = std::get_if<Descriptor>(&table.m_descriptor_slots[slot]);
-		if (bound && bound->imageView == view.value && bound->sampler == sampler.value)
+		if (bound && bound->imageView == view.value && bound->sampler == sampler.value &&
+			bound->uwp_view == view.uwp_id && bound->uwp_sampler == sampler.uwp_id)
 		{
 			const auto* image = view.image();
 			if (bound->resourceId == image->uid() && bound->imageLayout == image->current_layout)
 				return;
 		}
-		table.notify_descriptor_slot_updated(slot, Descriptor{view, sampler});
+		Descriptor next{view, sampler};
+		next.uwp_view = view.uwp_id;
+		next.uwp_sampler = sampler.uwp_id;
+		table.notify_descriptor_slot_updated(slot, next);
 	}
 
 	template<typename Descriptor, typename Table, typename View>
@@ -200,13 +204,29 @@ namespace uwp_descriptors
 		std::uint64_t tag() const { return signature; }
 	};
 
-	// A buffer or buffer view has its own persistent UID. An image
-	// descriptor also refers to a view and sampler, so never extend
-	// its lifetime based on the parent image UID. Staged writes stay
-	// scoped to one command recording.
-	inline bool reusable_buffers(bool fixed_buffers, bool immediate, std::span<const binding> key)
+	// Raw image handles can be recycled independently of the parent image.
+	// A direct draw supplies IDs for all three non-movable wrappers. Keep
+	// generic bindings (including nulls, attachments and stencil mirrors)
+	// scoped to their command. Tag the two namespaces independently.
+	inline bool material_key(binding& key, std::uint64_t parent, std::uint64_t view,
+		std::uint64_t sampler, std::uint32_t layout, std::uint64_t view_id, std::uint64_t sampler_id)
 	{
-		if (!fixed_buffers || !immediate || key.empty()) return false;
+		if (parent && view && sampler && view_id && sampler_id)
+		{
+			key = {parent, view_id, sampler_id, layout | (1ull << 63)};
+			return true;
+		}
+		key = {parent, view, sampler, layout};
+		return false;
+	}
+
+	inline constexpr bool track_draws(unsigned title) { return title >= 1 && title <= 6; }
+
+	// A fixed table can cross command boundaries only for immediate
+	// writes with stable identities for every resource in the set.
+	inline bool reusable_resources(bool tracked, bool immediate, std::span<const binding> key)
+	{
+		if (!tracked || !immediate || key.empty()) return false;
 		for (const auto& b : key)
 			if (!b[0] || !b[1]) return false;
 		return true;
@@ -237,7 +257,7 @@ namespace uwp_descriptors
 		bool dense_materials{};
 		std::vector<binding> snapshots;
 		std::uint64_t command{}, generation{};
-		bool buffers{};
+		bool persistent{};
 
 		// The owning layout and pool are fixed for the table lifetime.
 		// A pool rollover advances generation before the old subpool
@@ -245,7 +265,7 @@ namespace uwp_descriptors
 		// only when both lookups permit it and the entire key matches.
 		bool compatible(std::uint64_t recording, std::uint64_t pool, bool share) const
 		{
-			return recording && pool == generation && buffers == share &&
+			return recording && pool == generation && persistent == share &&
 				(recording == command || (share && pool));
 		}
 
@@ -285,7 +305,7 @@ namespace uwp_descriptors
 		{
 			if (!recording || key.empty() || key.size() > max_bindings || !set) return;
 			auto table = rows();
-			// An inFamous recording can contain thousands of draws. Once a
+			// Dense recordings can contain thousands of draws. Once a
 			// full cache of materials has been evicted, let the same list
 			// benefit from expansion. Only discard lookup hints. Previous
 			// immutable sets remain allocated in the same pool.
@@ -300,7 +320,7 @@ namespace uwp_descriptors
 				}
 				evictions = 0;
 				command = recording;
-				buffers = share;
+				persistent = share;
 				generation = pool;
 				for (auto& row : table) row.count = 0;
 				snapshots.resize(table.size() * ways * key.size());

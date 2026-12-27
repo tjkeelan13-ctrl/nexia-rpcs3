@@ -817,7 +817,15 @@ namespace rsx
 			payload.wpos_bias[1] -= 0.5f;
 		}
 
+#ifdef RPCS3_UWP
+		// The UWP renderer may compare this tiny result in ordinary
+		// CPU memory before allocating a uniform. Avoid streaming
+		// stores followed by an immediate read of the same cache line.
+		static_assert(sizeof(payload) == 32);
+		std::memcpy(buffer, &payload, sizeof(payload));
+#else
 		utils::stream_vector_from_memory<2>(buffer, &payload);
+#endif
 	}
 
 	void draw_command_processor::fill_constants_instancing_buffer(rsx::io_buffer& indirection_table_buf, rsx::io_buffer& constants_data_array_buffer, const VertexProgramBase* prog) const

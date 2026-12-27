@@ -21,6 +21,7 @@
 #include "uwp/app/uwp_mk_draw.h"
 #include "uwp/app/uwp_graphics.h"
 #include "uwp/app/uwp_rsx_transfer.h"
+#include "uwp/app/uwp_uniform_reuse.h"
 #endif
 #include "VKShaderInterpreter.h"
 #include "VKQueryPool.h"
@@ -117,6 +118,7 @@ private:
 	uwp_draw::geometry_batch m_uwp_geometry;
 	uwp_graphics::sampler_checks m_uwp_sampler_checks;
 	uwp_mk_draw::activity m_uwp_mk_draw;
+	bool m_uwp_fast_setup{};
 	std::array<uwp_mk_draw::sampler_recipe, rsx::limits::fragment_textures_count> m_uwp_sampler_recipes{};
 	uwp_graphics::scheduler m_uwp_graphics;
 	using upload_point = uwp_graphics::scheduler::upload_point;
@@ -156,6 +158,9 @@ private:
 	vk::data_heap m_attrib_ring_info;                         // Vertex data
 	vk::data_heap m_fragment_constants_ring_info;             // Fragment program constants
 	vk::data_heap m_transform_constants_ring_info;            // Transform program constants
+#ifdef RPCS3_UWP
+	uwp_uniform::inputs m_uwp_uniforms;
+#endif
 	vk::data_heap m_fragment_env_ring_info;                   // Fragment environment params
 	vk::data_heap m_vertex_env_ring_info;                     // Vertex environment params
 	vk::data_heap m_fragment_texture_params_ring_info;        // Fragment texture params

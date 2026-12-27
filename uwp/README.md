@@ -1875,3 +1875,25 @@ The decoder names all 63 fields. Pairs are low and high unsigned halves, capped 
 | 20–27 | Latest retention and idle limits, scheduled and postponed links, late requests and adopted jobs, restored and observed history sizes. Window counts of completed demand jobs and driver calls at least 1 s, total driver ms, queue waits at least 250 ms and at least 1 s, total queue ms. Adopted jobs are separate. Work can run concurrently. |
 | 28–35 | Cumulative per renderer. Fragment references, checks skipped, upload calls, invalid resolutions, direct color resolutions, sampler reuses, deferred bindings and null bindings. Compare deltas within a session. A null binding can be intentional. |
 | 36–39 | Prefetches queued and used, ready count plus 8-bit discarded and failed counts, total and peak demand wait ms, peak background and synchronous fill ms. A read issued near a window boundary can complete in the next window. |
+
+## Xbox beta 1.4.0.37
+
+This beta targets repeated rendering work and loading stalls across games, with additional changes for **Mortal Kombat (2011)** and **Komplete Edition**.
+
+- **Frame time**. The Xbox renderer can reuse identical shader settings and texture parameters within a command buffer. It also reuses more texture bindings in LittleBigPlanet 1–3, inFamous and MK9. Changing the resource or its layout invalidates the match. LBP1 and LBP2 also use the faster transform upload path.
+- **Loading and new effects**. Startup workers can build independent shaders together sooner. Requests for effects already needed on screen take priority. The pipeline cache ignores blend settings only where they cannot affect the output.
+- **MK9 fights**. Repeated demand for independent graphics work can engage another compiler sooner. During sustained slow frames the renderer can send a second batch of completed draws early when synchronization permits. Resolution, effects and frame limits are unchanged.
+- **Audio**. After repeated late mixer wakeups, the app briefly adjusts sleep timing while enough audio remains buffered. This keeps the existing audio speed and buffer size.
+- **Diagnostics**. Paired reports measure how often shader settings were reused. MK9 also counts early batches and samples with clusters of vivid colors near the arena floor. These counters can help investigate the colored patches, but ordinary effects can also trigger them. No screenshots are stored or sent by this check.
+
+Update in place and keep your caches and defaults. Compare a first fight and a rematch on the same stage, then switch stages. Other useful comparisons include a busy LBP2 story scene, the LBP3 level transition and entering a new area in inFamous. Console performance and the appearance of the arena floor still need verification.
+
+## Automatic measurements in 1.4.0.37
+
+Run `python3 uwp/bench/mk9_report.py export.json` for MK9 or other titles with the new counters. Use `--base` to restore legacy CSV fields. Bit 11 (0x800) of column 351 marks the extra data on an existing title tag. Without this bit the previous layouts apply.
+
+For title codes 1–4, columns 216–219 record fragment context requests, context reuses, texture parameter requests and parameter reuses. The extension is omitted when those columns are occupied or the report would exceed the size limit. Clear the four columns and bit 11 to restore the prior row.
+
+For MK9 the .36 masks instead select 47 previously empty cells. Words 40–43 hold the same four metrics in the same order. Words 44–46 each hold two unsigned 16-bit counts, low half first. They cover second batches and those on frames over 18 ms, sampled pictures and pictures with at least three qualifying tiles, then qualifying pictures with skipped draws and the peak qualifying tile count. If space is tight the writer tries the 40-word .36 layout before omitting the optional extension.
+
+The picture check runs at most twice per second on an existing 720p or 1080p BGRA display copy before filtering. A tile needs six or more bright saturated samples spanning at least three hue categories. Only aggregate counts leave the check. No coordinates or pixels are included.

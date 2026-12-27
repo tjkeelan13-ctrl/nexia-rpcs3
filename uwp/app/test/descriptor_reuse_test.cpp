@@ -1,6 +1,7 @@
 #include "uwp_descriptor_reuse.h"
 
 #include <cassert>
+#include <cstdio>
 #include <cstdint>
 #include <limits>
 #include <variant>
@@ -9,18 +10,19 @@ namespace draw_inputs
 {
 	struct resource
 	{
-		unsigned value{}, id{}, current_layout{};
+		unsigned value{}, id{}, current_layout{}, uwp_id{};
 		unsigned uid() const { return id; }
 	};
 	struct view
 	{
 		unsigned value;
 		resource* target;
+		unsigned uwp_id{};
 		resource* image() const { return target; }
 	};
 	struct texture
 	{
-		unsigned imageView{}, sampler{}, resourceId{}, imageLayout{};
+		unsigned imageView{}, sampler{}, resourceId{}, imageLayout{}, uwp_view{}, uwp_sampler{};
 		static inline unsigned builds{};
 		texture() = default;
 		texture(const view& v, const resource& s)
@@ -179,15 +181,15 @@ static void test_cross_recording_buffer_sets()
 {
 	using namespace uwp_descriptors;
 	std::array<binding, 3> key{{{41,101,0,4096}, {42,102,256,8192}, {43,103,0,0}}};
-	assert(!reusable_buffers(false, true, key));
-	assert(!reusable_buffers(true, false, key));
-	assert(!reusable_buffers(true, true, {}));
-	assert(reusable_buffers(true, true, key));
+	assert(!reusable_resources(false, true, key));
+	assert(!reusable_resources(true, false, key));
+	assert(!reusable_resources(true, true, {}));
+	assert(reusable_resources(true, true, key));
 	for (unsigned i : {0u, 1u})
 	{
 		auto missing = key;
 		missing.back()[i] = 0;
-		assert(!reusable_buffers(true, true, missing));
+		assert(!reusable_resources(true, true, missing));
 	}
 	recent_sets<unsigned> cache;
 	cache.remember(6, 1, key, 100, 1, true);
@@ -311,12 +313,96 @@ static void test_material_pressure()
 	}
 }
 
+static void test_material_lifetime()
+{
+	using namespace uwp_descriptors;
+	using namespace draw_inputs;
+	for (unsigned game = 0; game < 8; ++game)
+		assert(track_draws(game) == (game >= 1 && game <= 6));
+
+	// Correctness also matters when the current table is otherwise clean.
+	// Keep the handles and the parent fixed and recycle the two wrappers.
+	table state;
+	resource image{4, 5, 6}, sampler{20, 0, 0, 21};
+	view tex{42, &image, 43};
+	const auto bind = [&] { bind_image<texture>(state, 0, tex, sampler); };
+	bind();
+	bind();
+	assert(state.writes == 1);
+	++tex.uwp_id;
+	bind();
+	bind();
+	assert(state.writes == 2);
+	++sampler.uwp_id;
+	bind();
+	assert(state.writes == 3);
+	state.notify_descriptor_slot_updated(0, texture(tex, sampler));
+	bind();
+	assert(state.writes == 5);
+
+	std::array<binding, 2> slots{{{1, 10, 0, 65536}, {}}};
+	const auto encode = [&](unsigned parent, unsigned layout, unsigned v, unsigned s)
+	{
+		return material_key(slots[1], parent, 42, 20, layout, v, s);
+	};
+	assert(encode(5, 6, 42, 20));
+	recent_sets<unsigned> cache;
+	cache.remember(1, 2, slots, 99, 7, true);
+	assert(cache.find(3, 2, slots, 7, true) == 99);
+	assert(!cache.find(3, 3, slots, 7, true));
+	assert(!cache.find(3, 2, slots, 7, false));
+	for (unsigned i = 0; i < 4; ++i)
+	{
+		assert(encode(5u + (i == 0), 6u + (i == 1), 42u + (i == 2), 20u + (i == 3)));
+		assert(!cache.find(3, 2, slots, 7, true));
+	}
+	// An untracked descriptor must never collide with an identified one
+	// even if all raw handles have the same numeric values as those IDs.
+	for (unsigned i = 0; i < 3; ++i)
+	{
+		assert(!encode(i ? 5u : 0u, 6, i == 1 ? 0u : 42u, i == 2 ? 0u : 20u));
+		assert(!cache.find(3, 2, slots, 7, true));
+	}
+
+	// Twenty-four recurring materials, eight short command lists per pool.
+	// Walk four pools and change each view ID after a partial pass.
+	const auto replay = [&](bool share)
+	{
+		recent_sets<unsigned> sets;
+		sets.track_material_pressure();
+		draw_key key;
+		unsigned allocated = 0;
+		for (unsigned rec = 1; rec <= 32; ++rec)
+		for (unsigned n = 0; n < 24; ++n)
+		{
+			const auto gen = 1 + (rec - 1) / 8;
+			const auto view_id = 100u + n + (rec > 5 ? 100u : 0u);
+			const auto handle = gen * 1000 + view_id;
+			assert(encode(n + 1, 5, view_id, 10 + n % 3));
+			key.changed(1);
+			assert(key.refresh(2, [&](unsigned i, binding& b) { b = slots[i]; return true; }));
+			if (const auto hit = sets.find(rec, gen, key.data(), key.tag(), share)) assert(hit == handle);
+			else
+			{
+				sets.remember(rec, gen, key.data(), handle, key.tag(), share);
+				++allocated;
+			}
+		}
+		return allocated;
+	};
+	const auto previous = replay(false);
+	const auto shared = replay(true);
+	assert(previous == 32 * 24 && shared < previous / 2 && shared >= 24 * 5);
+	std::printf("Material replay: %u allocations -> %u, equal identities through four pools\n", previous, shared);
+}
+
 int main()
 {
 	test_material_pressure();
 	test_cross_recording_buffer_sets();
 	test_clean_draw();
 	draw_inputs::test();
+	test_material_lifetime();
 	test_immediate_writes();
 	using namespace uwp_descriptors;
 	static_assert(!immediate(0, 0));

@@ -421,7 +421,7 @@ rsx::flags32_t VKGSRender::load_texture_env()
 		if (!tex.enabled())
 		{
 #ifdef RPCS3_UWP
-			if (mk9) m_uwp_sampler_recipes[i].sampler = 0;
+			if (m_uwp_fast_setup) m_uwp_sampler_recipes[i].sampler = 0;
 #endif
 			*sampler_state = {};
 			continue;
@@ -436,26 +436,23 @@ rsx::flags32_t VKGSRender::load_texture_env()
 		if (!sampler_state->validate())
 		{
 #ifdef RPCS3_UWP
-			if (mk9)
-			{
-				m_uwp_sampler_recipes[i].sampler = 0;
-				++m_uwp_mk_draw.invalid;
-			}
+			if (m_uwp_fast_setup) m_uwp_sampler_recipes[i].sampler = 0;
+			if (mk9) ++m_uwp_mk_draw.invalid;
 #endif
 			continue;
 		}
 
 #ifdef RPCS3_UWP
-		if (mk9)
+		if (m_uwp_fast_setup)
 		{
 			// A direct shader-read texture cannot expire through a surface
 			// transition. Make it eligible immediately. The next draw still
 			// checks command, surface generation, dirty masks and invalidation.
 			checks.checked(checks.fragment, i, *sampler_state, sampler_state->format_class == RSX_FORMAT_CLASS_COLOR);
-			if (checks.fragment & (1u << i))
-				++m_uwp_mk_draw.direct;
-			else
+			if (!(checks.fragment & (1u << i)))
 				m_uwp_sampler_recipes[i].sampler = 0;
+			else if (mk9)
+				++m_uwp_mk_draw.direct;
 		}
 		// Binding a former source as a target can swap a direct view for
 		// a snapshot without changing the guest format or sampler registers.
@@ -523,7 +520,8 @@ rsx::flags32_t VKGSRender::load_texture_env()
 		}
 
 #ifdef RPCS3_UWP
-		const bool simple_material = mk9 && (checks.fragment & (1u << i));
+		const bool simple_material = m_uwp_fast_setup && (checks.fragment & (1u << i)) &&
+			(mk9 || sampler_state->image_type == rsx::texture_dimension_extended::texture_dimension_2d);
 		if (simple_material)
 		{
 			const auto* regs = REGS(m_ctx)->registers.data();
@@ -533,9 +531,9 @@ rsx::flags32_t VKGSRender::load_texture_env()
 				static_cast<u32>(sampler_state->format_ex.host_features),
 				static_cast<u32>(tex.max_aniso()), static_cast<float>(g_cfg.video.texture_lod_bias.get()));
 			auto& recipe = m_uwp_sampler_recipes[i];
-			if (recipe.matches(reinterpret_cast<uptr>(fs_sampler_handles[i]), key))
+			if (recipe.matches(fs_sampler_handles[i] ? fs_sampler_handles[i]->uwp_id : 0, key))
 			{
-				++m_uwp_mk_draw.reused;
+				if (mk9) ++m_uwp_mk_draw.reused;
 				continue;
 			}
 			recipe.state = key;
@@ -670,7 +668,7 @@ rsx::flags32_t VKGSRender::load_texture_env()
 				min_filter.filter, mag_filter, min_filter.mipmap_mode, border_color, compare_enabled, depth_compare_mode))
 		{
 #ifdef RPCS3_UWP
-			if (simple_material) m_uwp_sampler_recipes[i].sampler = reinterpret_cast<uptr>(fs_sampler_handles[i]);
+			if (simple_material) m_uwp_sampler_recipes[i].sampler = fs_sampler_handles[i] ? fs_sampler_handles[i]->uwp_id : 0;
 #endif
 			continue;
 		}
@@ -684,7 +682,7 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			min_filter.filter, mag_filter, min_filter.mipmap_mode,
 			border_color, compare_enabled, depth_compare_mode);
 #ifdef RPCS3_UWP
-		if (simple_material) m_uwp_sampler_recipes[i].sampler = reinterpret_cast<uptr>(fs_sampler_handles[i]);
+		if (simple_material) m_uwp_sampler_recipes[i].sampler = fs_sampler_handles[i] ? fs_sampler_handles[i]->uwp_id : 0;
 #endif
 	}
 
@@ -1798,7 +1796,7 @@ bool VKGSRender::resolve_sampler_state(rsx::flags32_t& invalidated_programs)
 	// No resource is touched and the atomic invalidation flag is never
 	// cleared here. The normal resolver still owns all dirty work, depth
 	// feedback and async synchronization. Binding rechecks live layouts.
-	if (m_uwp_arrays.enabled && !m_config.supports_asynchronous_compute &&
+	if (m_uwp_fast_setup && !m_config.supports_asynchronous_compute &&
 		!(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE) &&
 		m_uwp_sampler_checks.unchanged(m_current_command_buffer->uwp_recording_id, res()->surface_cache.cache_tag,
 			m_ctx->program.fp_metadata.referenced_textures_mask, m_ctx->textures.fragment_textures_dirty,

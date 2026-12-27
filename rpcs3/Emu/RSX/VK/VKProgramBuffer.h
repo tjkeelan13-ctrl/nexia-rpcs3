@@ -47,6 +47,9 @@ namespace vk
 			void validate_pipeline_properties(const VKVertexProgram&, const VKFragmentProgram& fp, vk::pipeline_props& properties)
 		{
 #ifdef RPCS3_UWP
+			static_assert(VK_BLEND_OP_ADD == 0 && VK_BLEND_OP_MAX == 4 && VK_BLEND_FACTOR_ZERO == 0 &&
+				(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT) == 7 &&
+				VK_COLOR_COMPONENT_A_BIT == 8);
 			static_assert(VK_IMAGE_LAYOUT_GENERAL == 1 && VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL == 2 &&
 				VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL == 3);
 			properties.renderpass_key = uwp_shader::compatible_pass(properties.renderpass_key, properties.state.cs.attachmentCount);

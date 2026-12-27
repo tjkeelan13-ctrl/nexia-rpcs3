@@ -491,8 +491,9 @@ namespace rsx
 
 #ifdef RPCS3_UWP
 			if constexpr (requires { m_storage.predictions(); })
-				link_order.begin(entry_count, nb_workers, m_storage.predictions().enabled &&
-					(Emu.GetTitleID() == "BCUS98372" || uwp_spu::mk9_edition(Emu.GetTitleID())));
+				// Stage sharing occurs in every game. Restrict this permutation
+				// to automatic Vulkan caches with enough parallel link work.
+				link_order.begin(entry_count, nb_workers, m_storage.predictions().enabled);
 			const auto read_start = steady_clock::now();
 #endif
 			load_shaders(nb_workers, unpacked, directory_path, entries, entry_count, dlg);

@@ -1,8 +1,87 @@
 #include "uwp_recovery.h"
 #include "uwp_continuity.h"
 #include <cassert>
+
+static void test_regular_wakes()
+{
+	using namespace uwp_recovery;
+	using path = uwp_protected_park::path;
+	for (unsigned active : {1u, 3u, 0x80u, 0xffu})
+	{
+		mixer_wake::regular_guard g;
+		const auto test = [&](us now, us depth = 160'000){ return g.use(now, depth, active); };
+		constexpr us start = 2'000'000;
+		g.observe(start, 12'000, active, path::ordinary);
+		assert(!test(start + 1));
+		// Probe and protected lateness are not new evidence.
+		for (auto kind : {path::reactive, path::preventive, path::probe})
+			g.observe(start + 1, 12'000, active, kind);
+		g.observe(start + 2, 1'999, active, path::ordinary);
+		g.observe(start + 3, 6'000, 0, path::ordinary);
+		assert(!test(start + 4));
+		g.observe(start + 1'000'000, 6'000, active, path::ordinary);
+		assert(!test(start + 1'000'001));
+		g.observe(start + 1'000'002, 6'000, active ^ 0x40u, path::ordinary);
+		constexpr us again = start + 1'400'000;
+		g.observe(again, 2'000, active, path::ordinary);
+		assert(!test(again + 1));
+		constexpr us armed = again + 999'999;
+		g.observe(armed, 2'000, active, path::ordinary);
+		assert(!test(armed - 1) && !test(armed, 64'999));
+		assert(!g.use(armed, 160'000, 0) && !g.use(armed, 160'000, active ^ 0x40u));
+		assert(test(armed, 65'000));
+		for (auto kind : {path::reactive, path::preventive, path::probe, path::ordinary})
+			g.observe(armed + 500'000, 88'888, active, kind);
+		assert(test(armed + g.duration - 1) && !test(armed + g.duration));
+		g.observe(armed + g.duration + 1, 5'000, active, path::ordinary);
+		assert(!test(armed + g.duration + 2));
+	}
+
+	// Every unprotected OS sleep is late in this contention model.
+	// Compare the same number of guest blocks with and without a history.
+	// The priority boost must end before the monitor and the mixer.
+	for (bool hardware : {false, true})
+	{
+		const auto simulate = [&](bool learn)
+		{
+			mixer_wake wake;
+			us now = 5'000'000, delays{}, monitor_time{};
+			bool raised = false;
+			for (unsigned n = 0; n < 900; ++n)
+			{
+				const us deadline = now + 5'333;
+				const bool regular = learn && wake.regular.use(deadline, 150'000, 1);
+				const auto slip = wake.scheduled_wait(deadline, 250, hardware, wake.urgent(now, 150'000),
+					[&](bool value){ assert(value != raised); raised = value; return true; },
+					[&]{ return now; },
+					[&](us duration){ now += duration + (raised ? 0 : 8'000); },
+					[&](us duration)
+					{
+						if (wake.last_wait == path::preventive) assert(!raised);
+						monitor_time += duration;
+						now += duration;
+					}, regular);
+				assert(!raised && now >= deadline - 250);
+				if (slip)
+				{
+					++delays;
+					wake.regular.observe(now, slip, 1, wake.last_wait);
+					wake.observe(now, slip);
+				}
+			}
+			take_mixer_detail();
+			return std::pair{delays, monitor_time};
+		};
+		const auto base = simulate(false);
+		const auto next = simulate(true);
+		assert(next.first && next.first * 2 < base.first);
+		if (hardware) assert(next.second * 2 < base.second);
+	}
+}
+
 int main()
 {
+	test_regular_wakes();
 	{
 		using namespace uwp_recovery;
 		// A rejection followed by a delivered MIX can leave the group

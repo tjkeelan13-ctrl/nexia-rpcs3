@@ -1358,8 +1358,11 @@ void cell_audio_thread::operator()()
 		const auto depth = ringbuffer->get_enqueued_playtime();
 		const auto port = polling_port();
 		const bool recovering = lbp && group.protect(m_uwp_started_mask, depth);
+		const bool audible = margin && cfg.uwp_lbp_media && (writers.last_sound() & m_uwp_started_mask);
+		const auto active = audible && depth >= 65'000 && !restarted && !writers.held && !grace.waiting &&
+			!m_uwp_queue_pressure && m_uwp_open_mask == m_uwp_started_mask ? m_uwp_started_mask : 0u;
 		const bool preventive = margin && cfg.uwp_lbp_media && m_uwp_started_mask &&
-			uwp_protected_park::eligible(depth, recovering || (writers.last_sound() & m_uwp_started_mask) != 0,
+			uwp_protected_park::eligible(depth, recovering || audible,
 				(m_uwp_started_mask & (m_uwp_started_mask - 1)) != 0,
 				port && (single.protect(port) || wake.recent_hazard(deadline)),
 				m_uwp_queue_pressure && !recovering);
@@ -1381,7 +1384,8 @@ void cell_audio_thread::operator()()
 				return false;
 			},
 			[] { return get_system_time(); }, [](u64 delay) { thread_ctrl::wait_for(delay); },
-			[&](u64 delay) { utils::spin_on_cacheline_once(idle_line, 0u, delay); }, preventive || regular);
+			[&](u64 delay) { utils::spin_on_cacheline_once(idle_line, 0u, delay); },
+			preventive || regular || wake.regular.use(deadline, depth, active));
 		if (regular && wake.last_wait == uwp_protected_park::path::preventive)
 			uwp_protected_park::audio_detail.regular(slip);
 		uwp_protected_park::stats.record(wake.last_wait, slip, depth);
@@ -1389,7 +1393,9 @@ void cell_audio_thread::operator()()
 		{
 			// With little reserve left after a callback-sized slip, don't
 			// wait for a second late wake to protect normal mixer sleeps.
-			wake.observe(get_system_time(), slip, slip >= 10'000 && ringbuffer->get_enqueued_playtime() < 65'000);
+			const auto resumed = get_system_time();
+			wake.regular.observe(resumed, slip, active, wake.last_wait);
+			wake.observe(resumed, slip, slip >= 10'000 && ringbuffer->get_enqueued_playtime() < 65'000);
 			writer_timing.delayed = true;
 			++uwp_audio::totals.late_wakes;
 			if (slip >= 10'000) ++uwp_audio::totals.very_late_wakes;
@@ -1663,6 +1669,7 @@ void cell_audio_thread::operator()()
 #ifdef RPCS3_UWP
 			if (m_uwp_starts_seen)
 			{
+				wake.regular = {};
 				events = {};
 				edges = {};
 				event_budget = {};
@@ -1891,6 +1898,7 @@ void cell_audio_thread::operator()()
 				cellAudio.trace("enqueuing silence: no active ports, enqueued_buffers=%llu", enqueued_buffers);
 #ifdef RPCS3_UWP
 				grace = {};
+				wake.regular = {};
 				blanks = {};
 				mixer_clock = {};
 				events = {};

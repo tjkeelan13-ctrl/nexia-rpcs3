@@ -177,6 +177,9 @@ namespace vk
 				ptr->resourceId == b.resourceId &&
 				ptr->imageView == b.imageView &&
 				ptr->sampler == b.sampler &&
+#ifdef RPCS3_UWP
+				ptr->uwp_view == b.uwp_view && ptr->uwp_sampler == b.uwp_sampler &&
+#endif
 				ptr->imageLayout == b.imageLayout;
 		}
 
@@ -552,9 +555,9 @@ namespace vk
 						constexpr u64 buffers = (1ull << VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) |
 							(1ull << VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) | (1ull << VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
 						const u32 title = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
-						table.m_uwp_fixed_buffers = types && !(types & ~buffers) &&
-							(uwp_impact::tracked(title) || title == 4);
-						if (title == 4 && (types & (1ull << VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)))
+						constexpr u64 material = 1ull << VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+						table.m_uwp_tracked = types && !(types & ~(buffers | material)) && uwp_descriptors::track_draws(title);
+						if (table.m_uwp_tracked && (types & material))
 							table.m_uwp_recent.track_material_pressure();
 					}
 				}
@@ -823,7 +826,8 @@ namespace vk
 
 #ifdef RPCS3_UWP
 			m_uwp_immediate_writes.reset();
-			m_uwp_fixed_buffers = false;
+			m_uwp_tracked = false;
+			m_uwp_untracked_images = 0;
 			m_uwp_key = {};
 			m_uwp_recent = {};
 #endif
@@ -974,8 +978,13 @@ namespace vk
 				const auto& slot = m_descriptor_slots[i];
 				if (const auto image = std::get_if<VkDescriptorImageInfoEx>(&slot))
 				{
-					key = { image->resourceId, reinterpret_cast<uptr>(image->imageView),
-						reinterpret_cast<uptr>(image->sampler), static_cast<u64>(image->imageLayout) };
+					const bool known = uwp_descriptors::material_key(key, image->resourceId,
+						reinterpret_cast<uptr>(image->imageView), reinterpret_cast<uptr>(image->sampler),
+						static_cast<u32>(image->imageLayout), image->uwp_view, image->uwp_sampler);
+					// Layout and binding types are fixed. Dirty slots alone
+					// can change whether this set has complete identities.
+					if (known) m_uwp_untracked_images &= ~(1u << i);
+					else m_uwp_untracked_images |= 1u << i;
 				}
 				else if (const auto buffer = std::get_if<VkDescriptorBufferInfoEx>(&slot))
 				{
@@ -995,7 +1004,7 @@ namespace vk
 			if (!m_uwp_key.refresh(slots, read)) return commit();
 			const auto key = m_uwp_key.data();
 			const auto tag = m_uwp_key.tag();
-			const bool share = uwp_descriptors::reusable_buffers(m_uwp_fixed_buffers,
+			const bool share = uwp_descriptors::reusable_resources(m_uwp_tracked && !m_uwp_untracked_images,
 				m_descriptor_set.writes_immediately(), key);
 			uwp_descriptors::recorded.fetch_add(1, std::memory_order_relaxed);
 			if (m_descriptor_pool)

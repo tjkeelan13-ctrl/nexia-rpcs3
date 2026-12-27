@@ -24,19 +24,33 @@ LAYOUT = (
 )
 
 
+UNIFORM = ("context_requests", "context_reuses", "texture_param_requests", "texture_param_reuses")
+EXTRA = UNIFORM + ("second_batches second_over_18000", "sampled_frames colorful_frames",
+                   "colorful_with_skips peak_colorful_tiles")
+
+
 def unpack(row):
-    """Return the original .35 fields plus .36 measurements, leaving input intact."""
+    """Restore base fields and decode optional .36 or .37 measurements without mutating input."""
     base = list(row)
-    if len(base) < 352 or (base[351] & ~0x100) not in (0x4e320405, 0x4e320406):
+    if len(base) < 352:
+        return base, None
+    mark = base[351]
+    if (mark & ~0x300) in range(0x4e320801, 0x4e320805):
+        detail = dict(zip(UNIFORM, base[216:220]))
+        base[216:220] = [0] * 4
+        base[351] &= ~0x800
+        return base, detail
+    if (mark & ~0x900) not in (0x4e320405, 0x4e320406):
         return base, None
     if any(type(v) is not int or v < 0 or v > 0xffffffff for v in base):
         raise ValueError("Invalid numeric Gameplay row")
     slots = [108 + i if i < 108 else 221 + i - 108 for i in range(128)
              if base[216 + i // 32] & (1 << (i % 32))]
-    if len(slots) != len(LAYOUT):
+    layout = LAYOUT + EXTRA if mark & 0x800 else LAYOUT
+    if len(slots) != len(layout):
         raise ValueError("Invalid MK9 extension mask")
     detail = {}
-    for col, names in zip(slots, LAYOUT):
+    for col, names in zip(slots, layout):
         n = base[col]
         base[col] = 0
         keys = names.split()
@@ -45,7 +59,7 @@ def unpack(row):
             detail[name] = n & ((1 << bits) - 1)
             n >>= bits
     base[216:220] = [0] * 4
-    base[351] &= ~0x400
+    base[351] &= ~0xc00
     return base, detail
 
 
@@ -87,14 +101,14 @@ def main():
             if args.base:
                 print(",".join(map(str, base)))
                 continue
-            if len(base) < 352 or (base[351] & ~0x100) not in (0x4e320005, 0x4e320006):
+            if decoded is None and (len(base) < 352 or (base[351] & ~0x100) not in (0x4e320005, 0x4e320006)):
                 continue
-            result = dict(session=base[256], elapsed_ms=base[257], reason=base[29],
+            result = dict(title_code=base[351] & 15, session=base[256], elapsed_ms=base[257], reason=base[29],
                           duration_ms=base[0], frames=base[1], skipped_draws=base[258],
                           incomplete_frames=base[259], peak_ready_us=base[264], detail=decoded)
             if base[0] and base[29] in (1, 2):
                 result["window_fps"] = round(base[1] * 1000 / base[0], 2)
-            if decoded and decoded["draw_frame_us"]:
+            if decoded and decoded.get("draw_frame_us"):
                 result["draw_fps"] = round(decoded["draw_frames"] * 1e6 / decoded["draw_frame_us"], 2)
             print(json.dumps(result))
 

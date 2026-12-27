@@ -100,6 +100,42 @@ namespace uwp_recovery
 		us protect_until{}, park_until{};
 		us hazard{}, hazard_until{};
 		us next_preventive{};
+
+		// After a late wake, a single ordinary sleep used to drop straight
+		// back into up to 250 ms of whole-period CPU monitoring. In MK9
+		// the slowest wakes still occurred on unprotected sleeps even
+		// with 150 ms buffered. Recognize that cycle on this port group
+		// only. The extra protection ends on time even if a protected
+		// wake is late. No hold, notification or sample deadline moves.
+		struct regular_guard
+		{
+			unsigned ports{};
+			us previous{}, until{};
+			static constexpr us duration = 1'500'000;
+
+			void observe(us now, us slip, unsigned active, uwp_protected_park::path path)
+			{
+				if (!active || path != uwp_protected_park::path::ordinary || slip < 2'000) return;
+				if (ports == active && now < until && until - now <= duration) return;
+				if (ports == active && previous && now >= previous && now - previous < 1'000'000)
+				{
+					until = now + duration;
+					previous = 0;
+				}
+				else
+				{
+					ports = active;
+					previous = now;
+					until = 0;
+				}
+			}
+
+			bool use(us deadline, us depth, unsigned active) const
+			{
+				return active && active == ports && depth >= 65'000 && deadline < until &&
+					until - deadline <= duration;
+			}
+		} regular{};
 		uwp_protected_park::path last_wait{};
 		bool priority_failed{};
 		bool urgent(us now, us queued) const

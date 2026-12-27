@@ -649,13 +649,14 @@ namespace vk
 				// A low-priority claim under pressure counts for alternation.
 				// A lost claim must leave both alternation and cooldown intact.
 				const bool lbp2 = game == 2 && uwp_pacing::assist_lbp2.load(std::memory_order_relaxed);
-				const bool candidate = !lane || ((mk9 || lbp2 || lbp3) && lane < uwp_work::cold_lane);
+				const bool active = uwp_pacing::active.load(std::memory_order_relaxed);
+				const bool candidate = !lane || ((active || mk9 || lbp2 || lbp3) && lane < uwp_work::cold_lane);
 				if (candidate)
 				{
 					priority.pressure = guest_draw_pressure();
 					priority.optimizing = optimizer_pressure();
 					priority.lbp2 = lbp2;
-					const bool active = (mk9 || lbp2 || lbp3) && uwp_pacing::active.load(std::memory_order_relaxed);
+					priority.shared_live = active;
 					const auto frame = uwp_diagnostics::frame_beat.read();
 					const auto now = uwp_diagnostics::millis();
 					priority.advancing = uwp_work::fight_advancing(active, initial_frame, frame, now);
@@ -670,7 +671,7 @@ namespace vk
 					m_load.reserve();
 					uwp_work::pipeline_load::running account(m_load);
 					const auto start = mk9 || lbp2 ? get_system_time() : 0;
-					run(*job, candidate && priority.normal, (mk9 || lbp2) ? &flight : nullptr);
+					run(*job, candidate && priority.normal, &flight);
 					if (start)
 						uwp_work::dispatch32.finish(get_system_time() - start, candidate && priority.normal,
 							candidate && priority.pressure, candidate && priority.optimizing);

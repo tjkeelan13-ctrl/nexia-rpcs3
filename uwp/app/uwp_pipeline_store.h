@@ -43,6 +43,29 @@ namespace uwp_shader
 		return true;
 	}
 
+	// A masked output never consumes its own blend equation. The
+	// remaining equations can still depend on that source component
+	// (e.g. SRC_ALPHA on RGB-only writes), so leave them intact. Both
+	// startup descriptors and validated draw keys use this same copy.
+	template <typename Attachment>
+	constexpr void normalize_blend(Attachment& a)
+	{
+		// Core ADD through MAX only. Keep extension equations unchanged.
+		if (a.colorWriteMask > 15 || a.alphaBlendOp > 4 || a.colorBlendOp > 4) return;
+		if (!a.blendEnable || !(a.colorWriteMask & 7u))
+		{
+			a.srcColorBlendFactor = {};
+			a.dstColorBlendFactor = {};
+			a.colorBlendOp = {};
+		}
+		if (!a.blendEnable || !(a.colorWriteMask & 8u))
+		{
+			a.srcAlphaBlendFactor = {};
+			a.dstAlphaBlendFactor = {};
+			a.alphaBlendOp = {};
+		}
+	}
+
 	// RPCS3 stores the VkFormat of the depth/stencil attachment in bits
 	// 8..15. Dozen builds its D3D12 depth state before decoding a legacy
 	// render pass. Do not submit tests for absent aspects. Unknown formats
@@ -67,7 +90,11 @@ namespace uwp_shader
 		// A masked target still occupies its attachment index, but its
 		// blend factors must not create an extra or incompatible PSO.
 		for (unsigned i = 0; i < state.cs.attachmentCount && i < 4; ++i)
-			if (!state.att_state[i].colorWriteMask) state.att_state[i] = {};
+		{
+			auto& a = state.att_state[i];
+			if (!a.colorWriteMask) a = {};
+			else if (a.colorWriteMask != 15u || !a.blendEnable) normalize_blend(a);
+		}
 	}
 
 	// Render pass compatibility permits changing image layouts. Build a PSO

@@ -476,7 +476,7 @@ namespace uwp_work
 		bool lbp2 = false;
 		bool pressure = false;
 		bool optimizing{}, advancing{};
-		bool renewed{}, loading{};
+		bool renewed{}, loading{}, shared_live{};
 
 		// A short burst in LBP3 can leave an effect missing for many
 		// frames even when the primary is occupied. Lend its priority
@@ -850,13 +850,20 @@ namespace uwp_work
 				!priority->pressure && !priority->optimizing && !priority->normal &&
 				waiting_count <= 3 && !promotion.load(std::memory_order_relaxed) &&
 				best->misses->hits.load(std::memory_order_acquire) >= 2;
+			// A worker can spend seconds inside the driver before the
+			// next visible pass is submitted. Let a regular worker take
+			// an unused normal slot even when it was not lane zero that
+			// reached the new material. Only consider short, live bursts.
+			const bool live = scene && priority && priority->shared_live && lane < cold_lane &&
+				priority->advancing && !priority->pressure && !priority->optimizing &&
+				!priority->normal && waiting_count <= 4;
 			// Check before registering the new pair so a draw cannot
 			// collide with itself on a single-item or FIFO turn.
 			bool independent = true;
 			if constexpr (requires(const Job& job) { job.uwp_inflight_shader(); })
 			{
-				if (scene && (mk9 || story) && priority &&
-					(repeat_candidate || (mk9 && (followup || priority->loading)) || priority->normal || promotion.load(std::memory_order_relaxed)))
+				if (live || (scene && (mk9 || story) && priority &&
+					(repeat_candidate || (mk9 && (followup || priority->loading)) || priority->normal || promotion.load(std::memory_order_relaxed))))
 					independent = !best->job->uwp_inflight_shader();
 			}
 			if constexpr (requires(const Job& job) { job.uwp_claim_shader(lane); })
@@ -907,9 +914,20 @@ namespace uwp_work
 						independent && visible && age >= 500'000 && active >= 3 && waiting_count >= 4;
 					const bool repeated = repeat_candidate && !first && !fresh && independent && now >= best->queued &&
 						age < 33'333 && static_cast<std::uint32_t>(best->misses->seen.load(std::memory_order_relaxed)) == frame;
+					// .36 had 16 demand jobs, 15 with at least a second
+					// of driver work. Queue delays peaked near 300 ms and
+					// the half-second priority threshold missed these jobs.
+					// Use only a current, independent request. A second MK9
+					// slot still requires repeated or persistent demand.
+					const bool current = live && independent && now >= best->queued && age < 500'000 &&
+						static_cast<std::uint32_t>(best->misses->seen.load(std::memory_order_relaxed)) == frame;
+					const bool take_idle = current && !promotion.load(std::memory_order_relaxed) &&
+						(first || (active && (visible || age < 33'333)));
+					const bool pair_live = current && mk9 && active && !first && !fresh && !drain &&
+						(visible || best->misses->hits.load(std::memory_order_acquire) >= 2);
 					priority->select(lane, waiting_count, active_hits, age, now, visible, first || fresh, scene && mk9, scene && lbp3,
-						congested, isolated, drain, repeated);
-					if (scene && (mk9 || lbp3 || lbp2) && priority->normal)
+						congested, isolated, drain, repeated || take_idle || pair_live);
+					if (scene && (mk9 || lbp3 || lbp2 || priority->shared_live) && priority->normal)
 					{
 						// A slow driver call may occupy the first slot for seconds.
 						// An independent LBP2 material can use the same second
@@ -918,7 +936,7 @@ namespace uwp_work
 						const bool overdue_story = story && waiting_count >= 8 && running() >= 3 && age >= 1'000'000;
 						if (!promotion.exchange(true, std::memory_order_acq_rel))
 							flight->promotion = &promotion;
-						else if ((fresh || drain || ((mk9 || overdue_story) && priority->advancing && !priority->optimizing &&
+						else if ((fresh || drain || pair_live || ((mk9 || overdue_story) && priority->advancing && !priority->optimizing &&
 							independent && visible && age >= 500'000 && waiting_count + active >= 4)) &&
 							!fight_promotion.exchange(true, std::memory_order_acq_rel))
 						{
@@ -939,7 +957,7 @@ namespace uwp_work
 						if (first) followup = opening;
 						else if (fresh) followup = 0;
 					}
-					if ((mk9 || lbp3 || lbp2) && first && priority->normal) opening = 0;
+					if ((mk9 || lbp3 || lbp2 || priority->shared_live) && first && priority->normal) opening = 0;
 					if (lbp2)
 					{
 						totals.lbp2_recurring += visible;

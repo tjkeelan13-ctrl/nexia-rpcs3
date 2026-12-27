@@ -218,7 +218,7 @@ namespace uwp_graphics
 	{
 		word scale = 100, used_mib{}, budget_mib{}, draws{}, batches{};
 		us trim_us{};
-		bool direct{}, trimmed{}, spaced_geometry{}, feedback_armed{}, feedback_sent{};
+		bool direct{}, trimmed{}, spaced_geometry{}, feedback_armed{}, feedback_sent{}, feedback_tail{};
 		bool overlapped{}, padded{};
 		word fallback{};
 		word source_extent{};
@@ -265,6 +265,7 @@ namespace uwp_graphics
 		word primary_lists{};
 		bool first_report_late{}, blocked_prefix{}, query_lead{}, entry_lead{}, expediting{};
 		us texture_bind_us{};
+		std::array<word, 4> uniforms{}; // context requests, hits, texture requests, hits
 		std::array<word, 4> sky{}; // cube requests, corrections, null and valid fragment bindings
 		std::array<word, 2> cube_checks{}; // unexpected face layout, fewer mips than requested
 		std::array<word, 4> sky_detail{};
@@ -719,7 +720,8 @@ namespace uwp_graphics
 			return mk9 && arena_setup >= 2 && arena_lead && current.batches == 1 &&
 				current.target_splits == 1 && !current.dense_splits && !current.skipped_draws &&
 				!current.host_upload_bytes && !current.queries[0] && !query_pressure &&
-				!lead_frames && !previous_stream && !stream_frames;
+				!lead_frames && !previous_stream && !stream_frames &&
+				(!current.feedback_sent || (!current.pipeline_requests && !upload_bytes));
 		}
 
 		bool active() const { return (remaining && current.batches < 2) || arena_ready() || arena_tail() || fence_ready(); }
@@ -1022,9 +1024,8 @@ namespace uwp_graphics
 		bool at_target_change(us now)
 		{
 			if (!active() || now < first_draw) return false;
-			// A single completed batch at a natural render pass boundary.
-			// Start near one quarter of the previous fight frame, keeping
-			// a minimum payload. No second slot is enabled by this path.
+			// Start near one quarter of the previous fight frame. A
+			// readback hint alone never grants a second slot.
 			const bool feedback = first_draw && fence_ready() && current.geometry_draws >= 64 &&
 				current.geometry_draws <= previous_draws * 3 / 4;
 			const word floor = feedback ? (std::clamp)(previous_draws / 4, 64u, 96u) : 96u;
@@ -1078,8 +1079,14 @@ namespace uwp_graphics
 				if (after_dense || street) ++current.dense_deferrals;
 				return false;
 			}
+			// In .36 a readback hint suppressed the existing late-setup
+			// path even when both fired. 320 of 461 hinted frames in a
+			// busy interval still missed 18 ms. Keep the setup path only
+			// for a fully drawn lead with its original 96-draw payload.
+			if (current.feedback_sent && arena_tail()) current.feedback_tail = true;
 			if (feedback) current.feedback_sent = true;
-			arena_lead = !feedback && arena_ready() && arena_setup >= 2 && !current.host_upload_bytes &&
+			arena_lead = (!feedback || (pending >= 96 && !current.skipped_draws && !current.pipeline_requests)) &&
+				arena_ready() && arena_setup >= 2 && !current.host_upload_bytes &&
 				current.geometry_draws >= 96 && current.geometry_draws <= previous_draws / 2;
 			++current.target_splits;
 			++current.batches;

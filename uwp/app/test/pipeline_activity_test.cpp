@@ -679,13 +679,36 @@ static void test_attachment_state()
 		unsigned depthCompareOp = 5, minDepthBounds = 1, maxDepthBounds = 2;
 		unsigned stencilTestEnable = 1, front = 11, back = 12;
 	};
-	struct target { unsigned colorWriteMask{}, blendEnable{}, src{}, dst{}; };
+	struct target
+	{
+		unsigned colorWriteMask{}, blendEnable{}, srcAlphaBlendFactor{}, dstAlphaBlendFactor{};
+		unsigned srcColorBlendFactor{}, dstColorBlendFactor{}, colorBlendOp{}, alphaBlendOp{};
+	};
 	struct graphics
 	{
 		depth ds;
 		struct { unsigned attachmentCount = 3; } cs;
 		target att_state[4]{{15,1,3,4}, {0,1,1,7}, {8,1,5,6}, {0,1,5,9}};
 	};
+	// Every write mask. In particular preserve SRC_ALPHA and DST_ALPHA
+	// when only RGB is written and preserve the inverse case for alpha.
+	for (unsigned mask = 0; mask < 16; ++mask)
+	for (unsigned op = 0; op < 6; ++op)
+	for (unsigned enabled : {0, 1})
+	{
+		target a{mask, enabled, 2, 4, 6, 8, op, op};
+		const auto initial = a;
+		uwp_shader::normalize_blend(a);
+		const bool rgb = (enabled && (mask & 7)) || op == 5;
+		const bool alpha = (enabled && (mask & 8)) || op == 5;
+		assert(a.srcColorBlendFactor == (rgb ? 6u : 0) && a.dstColorBlendFactor == (rgb ? 8u : 0));
+		assert(a.colorBlendOp == (rgb ? op : 0) && a.alphaBlendOp == (alpha ? op : 0));
+		assert(a.srcAlphaBlendFactor == (alpha ? 2u : 0) && a.dstAlphaBlendFactor == (alpha ? 4u : 0));
+		assert(a.blendEnable == initial.blendEnable && a.colorWriteMask == initial.colorWriteMask);
+		const auto once = a;
+		uwp_shader::normalize_blend(a);
+		assert(!std::memcmp(&once, &a, sizeof(a)));
+	}
 	for (unsigned format : {0u, 124u, 126u, 129u, 130u, 255u})
 	{
 		graphics state{};
@@ -699,10 +722,10 @@ static void test_attachment_state()
 			const bool stencil = format && format != 124 && format != 126;
 			assert(d.stencilTestEnable == stencil && d.front == (stencil ? 11u : 0u) && d.back == (stencil ? 12u : 0u));
 			assert(state.cs.attachmentCount == 3);
-			assert(state.att_state[0].blendEnable && state.att_state[0].src == 3);
-			assert(!state.att_state[1].blendEnable && !state.att_state[1].colorWriteMask && !state.att_state[1].dst);
-			assert(state.att_state[2].colorWriteMask == 8 && state.att_state[2].dst == 6);
-			assert(state.att_state[3].blendEnable && state.att_state[3].dst == 9);
+			assert(state.att_state[0].blendEnable && state.att_state[0].srcAlphaBlendFactor == 3);
+			assert(!state.att_state[1].blendEnable && !state.att_state[1].colorWriteMask && !state.att_state[1].dstAlphaBlendFactor);
+			assert(state.att_state[2].colorWriteMask == 8 && state.att_state[2].dstAlphaBlendFactor == 6);
+			assert(state.att_state[3].blendEnable && state.att_state[3].dstAlphaBlendFactor == 9);
 		}
 	}
 }
@@ -1376,6 +1399,81 @@ static void test_fight_backlog()
 	}
 }
 
+static void test_live_materials()
+{
+	using namespace uwp_work;
+	struct pass
+	{
+		bool busy;
+		bool uwp_inflight_shader() const { return busy; }
+	};
+	for (unsigned title = 0; title <= 6; ++title)
+	for (unsigned gate = 0; gate < 10; ++gate)
+	{
+		const bool fight = title == 5 || title == 6;
+		draw_queue<pass> q;
+		draw_flight first, other, last;
+		scene_frame = 80;
+		q.submit(0, 10, std::make_shared<draw_demand>(), pass{false});
+		// An unpromoted primary is still working when the live draw arrives.
+		draw_priority low;
+		low.pressure = true;
+		assert(q.take(0, 11, &low, &first, true, fight, title == 3) && !low.normal);
+		auto demand = std::make_shared<draw_demand>();
+		q.submit(1, 100, demand, pass{gate == 1});
+		draw_priority helper;
+		helper.shared_live = gate != 2;
+		helper.advancing = gate != 3;
+		helper.optimizing = gate == 4;
+		helper.pressure = gate == 5;
+		helper.lbp2 = title == 2;
+		if (gate == 6) ++scene_frame;
+		if (gate == 7)
+			for (unsigned i = 0; i < 4; ++i) q.submit(1, 100, std::make_shared<draw_demand>(), pass{});
+		if (gate == 8) helper.eligible = 1'000;
+		assert(q.take(1, gate == 9 ? 33'433 : 101, &helper, &other, true, fight, title == 3));
+		assert(helper.normal == (gate == 0));
+		if (gate) continue;
+		// Outside MK9, a second simultaneous visible worker must
+		// not acquire an additional priority slot.
+		auto extra = std::make_shared<draw_demand>();
+		q.submit(1, 200, extra, pass{});
+		++scene_frame;
+		extra->observe(false);
+		draw_priority repeat;
+		repeat.shared_live = repeat.advancing = true;
+		repeat.lbp2 = title == 2;
+		assert(q.take(1, 300'200, &repeat, &last, true, fight, title == 3));
+		assert(repeat.normal == fight);
+	}
+	for (unsigned age : {99'999u, 300'000u, 499'999u})
+	for (bool independent : {false, true})
+	for (bool visible : {false, true})
+	for (bool pressed : {false, true})
+	{
+		draw_queue<pass> q;
+		draw_flight opener, second, third;
+		scene_frame = 100;
+		draw_priority p;
+		p.advancing = p.shared_live = true;
+		q.submit(0, 1, std::make_shared<draw_demand>(), pass{});
+		assert(q.take(0, 2, &p, &opener, true, true) && p.normal);
+		const auto more = [&](draw_flight& flight)
+		{
+			auto item = std::make_shared<draw_demand>();
+			q.submit(1, 10, item, pass{!independent});
+			if (visible) { ++scene_frame; item->observe(false); }
+			draw_priority helper;
+			helper.advancing = helper.shared_live = true;
+			helper.pressure = pressed;
+			assert(q.take(1, 10 + age, &helper, &flight, true, true));
+			return helper.normal;
+		};
+		assert(more(second) == (independent && visible && !pressed));
+		assert(!more(third));
+	}
+}
+
 static void test_fight_boost_limits()
 {
 	using namespace uwp_work;
@@ -1848,6 +1946,7 @@ int main()
 	test_fight_loading();
 	test_fight_backlog();
 	test_fight_boost_limits();
+	test_live_materials();
 	test_fight_callback();
 	test_scene_drain();
 	test_fight_renewal();

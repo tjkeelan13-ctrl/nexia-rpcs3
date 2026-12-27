@@ -52,6 +52,33 @@ static void test_link_schedule()
 		assert(stats[0] == UINT32_MAX && stats[1] >> 16 == (repeated ? 1 : n));
 		assert(stats[2] == (repeated ? (n - 1) * 65537u : 0u));
 	}
+	// Long batches of the same vertex stage defeat a nearby scan.
+	// A 1,381-job cache with a partial final row exercises each side
+	// of the opening/cold boundary and both empty partitions.
+	constexpr unsigned jobs = 1381;
+	for (unsigned warm : {0u, 1u, 817u, 1380u, jobs})
+	{
+		q.begin(jobs, 8, true);
+		for (unsigned i = 0; i < jobs; ++i)
+		{
+			q.keys[i] = {i / 50, i / 2};
+			q.hints[i] = i;
+		}
+		q.prepare(jobs, 1, [&](auto i) { return i >= warm; });
+		std::vector<bool> used(jobs);
+		for (unsigned i = 0; i < jobs; ++i)
+		{
+			const auto pos = q.index(i);
+			assert(pos < jobs && !used[pos] && (pos < warm) == (i < warm));
+			used[pos] = true;
+		}
+		const auto stats = uwp_shader::lbp2_preload.read();
+		assert((stats[2] >> 16) <= (stats[2] & 65535u));
+		assert((stats[3] >> 16) <= (stats[3] & 65535u));
+		if (!warm || warm == jobs)
+			assert((stats[3] & 65535u) == 1353 && !(stats[3] >> 16));
+		q.finish(10);
+	}
 	uwp_shader::lbp2_preload.reset();
 }
 

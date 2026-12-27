@@ -513,8 +513,86 @@ static void test_fight_report()
 	uwp_diagnostics::game_code.store(original);
 }
 
+static void test_measurements_37()
+{
+	using namespace uwp_fight_report;
+	uwp_floor::probe p{};
+	std::vector<std::uint8_t> pixels(1280 * 720 * 4, 32);
+	assert(!p.inspect(1, 100, 1281, 720, pixels).tested);
+	assert(!p.inspect(1, 100, 1920, 1080, pixels).tested);
+	auto a = p.inspect(1, 100, 1280, 720, pixels);
+	assert(a.tested && !a.tiles);
+	assert(!p.inspect(1, 599, 1280, 720, pixels).tested);
+	for (unsigned y = 360; y < 600; ++y)
+	for (unsigned x = 0; x < 1280; ++x)
+		pixels[(y * 1280 + x) * 4 + 2] = 230;
+	assert(!p.inspect(1, 600, 1280, 720, pixels).tiles);
+	for (unsigned y = 360; y < 600; ++y)
+	for (unsigned x = 0; x < 1280; ++x)
+	{
+		auto* px = pixels.data() + 4 * (y * 1280 + x);
+		px[2] = 32;
+		px[(x / 6) % 3] = 245;
+	}
+	const auto copy = pixels;
+	assert(p.inspect(2, 610, 1280, 720, pixels).tiles == 130);
+	assert(pixels == copy);
+	pixels.assign(1920 * 1080 * 4, 0);
+	assert(p.inspect(2, 1200, 1920, 1080, pixels).tested);
+
+	const std::array<word, 4> uses{100, 80, 200, 120};
+	for (unsigned title = 1; title <= 6; ++title)
+	{
+		uwp_gameplay::window w{};
+		w.data[26] = 720;
+		uwp_gameplay::counters f{};
+		f.rsx.graphics.geometry_draws = 324;
+		f.rsx.graphics.uniforms = uses;
+		f.rsx.graphics.feedback_tail = true;
+		f.rsx.graphics.skipped_draws = 1;
+		f.colors = {1, 5};
+		const auto saved = uwp_diagnostics::game_code.exchange(title);
+		w.add(20'000, 1200, 30, {}, f);
+		uwp_diagnostics::game_code.store(saved);
+		auto row = w.summarize(4);
+		row[351] = 0x4e320100 | title;
+		if (title <= 4)
+		{
+			auto blocked = row;
+			blocked[219] = 22;
+			assert(!attach_uniforms(blocked, uses) && blocked[219] == 22);
+			assert(attach_uniforms(row, uses));
+			assert(std::equal(uses.begin(), uses.end(), row.begin() + 216));
+			assert(row[351] == (0x4e320900u | title));
+		}
+		else
+		{
+			assert(w.followups == 1 && w.late_followups == 1 && w.tested == 1 && w.most_tiles == 5);
+			assert(w.colorful == 1 && w.with_skips == 1 && w.uniforms == uses);
+			const auto values = w.fight.collect({}, {}, {});
+			auto busy = row;
+			for (unsigned i = 0; i < 128; ++i) busy[column(i)] = i >= 40;
+			assert(attach(busy, values, uses));
+			assert(busy[351] == (0x4e320500u | title)); // fits .36 only
+			assert(attach(row, values, uses, {5, 6, 7}));
+			assert(row[351] == (0x4e320d00u | title));
+			unsigned n = 0;
+			for (unsigned i = 0; i < 128; ++i)
+			{
+				if (!(row[216 + i / 32] & (1u << (i % 32)))) continue;
+				const auto expect = n < 40 ? values[n] : n < 44 ? uses[n - 40] : n - 39;
+				assert(row[column(i)] == expect);
+				++n;
+			}
+			assert(n == 47);
+		}
+		assert(uwp_diagnostics::valid(uwp_diagnostics::encode_gameplay(std::string(32, 'a'), "1.4.0.37", row)));
+	}
+}
+
 int main()
 {
+	test_measurements_37();
 	test_fight_report();
 	trophy_test();
 	test_flash_probe();

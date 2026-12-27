@@ -1,3 +1,5 @@
+#include "uwp_uniform_reuse.h"
+#include <cstdio>
 #include "cube_cache_test.h"
 #include "uwp_spu_images.h"
 #include "uwp_depth_clip.h"
@@ -2091,8 +2093,136 @@ static void test_fight_feedback()
 	arena_feedback.delivered(0, 0, 0, {});
 }
 
+static void test_uniform_inputs()
+{
+	using namespace uwp_uniform;
+	struct descriptor { wide resourceId = 12, offset = 768, range = 6144; };
+	descriptor view{};
+	inputs cache;
+	wide offset = 0;
+	std::array<std::uint8_t, 768> payload{};
+	for (unsigned i = 0; i < payload.size(); ++i) payload[i] = i * 29;
+	assert(texture_span(0).bytes == 0);
+	for (unsigned mask = 1; mask < 65536; ++mask)
+	{
+		const auto span = texture_span(static_cast<std::uint16_t>(mask));
+		unsigned start = 0, end = 16;
+		while (!(mask & (1u << start))) ++start;
+		while (!(mask & (1u << (end - 1)))) --end;
+		assert(span.start == start * 48 && span.bytes == (end - start) * 48);
+		auto& last = cache.bucket(span);
+		last.remember(1, view, payload.data(), span, 768);
+		assert(last.find(1, 12, view, payload.data(), span, offset) && offset == 768);
+		auto different = payload;
+		different[span.start + span.bytes - 1] ^= 1;
+		assert(!last.find(1, 12, view, different.data(), span, offset));
+		if (start)
+		{
+			different = payload;
+			different[span.start - 1] ^= 1;
+			assert(last.find(1, 12, view, different.data(), span, offset));
+		}
+	}
+	auto& tex = cache.bucket(texture_span(5));
+	const auto region5 = texture_span(5);
+	tex.remember(1, view, payload.data(), region5, 0);
+	payload[48] ^= 1;
+	assert(!tex.find(1, 12, view, payload.data(), region5, offset)); // intervening slot
+	payload[48] ^= 1;
+	assert(!tex.find(1, 12, view, payload.data(), texture_span(1), offset));
+	assert(!tex.find(2, 12, view, payload.data(), region5, offset));
+	assert(!tex.find(1, 13, view, payload.data(), region5, offset));
+	assert(!tex.find(1, 12, descriptor{13,768,6144}, payload.data(), region5, offset));
+	assert(!tex.find(1, 12, descriptor{12,0,6144}, payload.data(), region5, offset));
+	assert(!tex.find(1, 12, descriptor{12,768,768}, payload.data(), region5, offset));
+	assert(tex.find(1, 12, view, payload.data(), region5, offset) && offset == 0);
+	for (auto invalid : {region{0, 0}, region{740, 48}, region{769, 0}})
+	{
+		tex.remember(1, view, payload.data(), invalid, 0);
+		assert(!tex.find(1, 12, view, payload.data(), invalid, offset));
+	}
+	tex.remember(1, view, payload.data(), region5, 5377);
+	assert(!tex.find(1, 12, view, payload.data(), region5, offset));
+	tex.remember(0, view, payload.data(), region5, 0);
+	assert(!tex.find(0, 12, view, payload.data(), region5, offset));
+	cache.context.remember(1, view, payload.data(), {0,32}, 32);
+	assert(cache.context.find(1, 12, view, payload.data(), {0,32}, offset) && offset == 32);
+	for (unsigned i = 0; i < 32; ++i)
+	{
+		payload[i] ^= 0x80;
+		assert(!cache.context.find(1, 12, view, payload.data(), {0,32}, offset));
+		payload[i] ^= 0x80;
+	}
+
+	// Alternate four masked programs. Recreate the backing buffer every
+	// recording, mutate a referenced parameter every 13th draw and verify
+	// the exact bytes at the resulting GPU address against a fresh upload.
+	unsigned writes = 0;
+	for (unsigned recording = 2; recording < 66; ++recording)
+	{
+		std::array<std::uint8_t, 6144> gpu{};
+		descriptor window{recording, 0, 6144};
+		wide pos = 0;
+		for (unsigned i = 0; i < 256; ++i)
+		{
+			if (i % 13 == 0) payload[8] ^= 1;
+			const auto part = texture_span((1u << (1 + i % 4)) - 1);
+			auto& last = cache.bucket(part);
+			if (!last.find(recording, recording, window, payload.data(), part, offset))
+			{
+				if (pos == window.range) { window.offset += window.range; pos = 0; gpu.fill(0); }
+				offset = pos;
+				std::memcpy(gpu.data() + pos, payload.data(), part.bytes);
+				last.remember(recording, window, payload.data(), part, pos);
+				pos += 768;
+				++writes;
+			}
+			assert(offset <= gpu.size() - 768 && !std::memcmp(gpu.data() + offset, payload.data(), part.bytes));
+		}
+	}
+	assert(writes < 8192);
+	std::printf("Fragment parameter writes %u / 16384, identical referenced data\n", writes);
+}
+
+static void test_combined_fight_hints()
+{
+	using namespace uwp_graphics;
+	for (unsigned n : {95u, 96u, 119u})
+	{
+		scheduler s;
+		s.mk9 = true;
+		s.previous_draws = 360;
+		s.arena_setup = s.arena_pressure = 2;
+		s.fence_lead = true;
+		auto draw = [&](unsigned count, unsigned time)
+		{
+			for (unsigned i = 0; i < count; ++i)
+			{
+				s.drew([=]{ return time; });
+				++s.current.geometry_draws;
+			}
+		};
+		draw(n, 100);
+		assert(s.at_target_change(2000) && s.current.feedback_sent);
+		if (n < 96) { assert(!s.arena_tail()); continue; }
+		assert(s.arena_tail());
+		draw(250 - n, 2400);
+		auto pending = s;
+		pending.current.pipeline_requests = 1;
+		assert(!pending.at_target_change(6500));
+		auto upload = s;
+		upload.upload_bytes = 100;
+		assert(!upload.at_target_change(6500));
+		assert(!s.at_target_change(6399));
+		assert(s.at_target_change(6400) && s.current.feedback_tail);
+		assert(s.current.batches == 2 && !s.active());
+	}
+}
+
 int main()
 {
+	test_combined_fight_hints();
+	test_uniform_inputs();
 	test_fight_feedback();
 	test_arena_target();
 	test_arena_overlap();

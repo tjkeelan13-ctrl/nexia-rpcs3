@@ -20,8 +20,28 @@ namespace uwp_fight_report
 	// an oversized payload always wins over this optional measurement.
 	// The mask names precisely the zeroes borrowed from the old layout.
 	constexpr unsigned column(unsigned bit) { return bit < 108 ? 108 + bit : 221 + bit - 108; }
+	constexpr word detail37 = 0x800;
 	template<class Row>
-	static bool attach(Row& row, const fields& values)
+	static bool attach_uniforms(Row& row, const std::array<word, 4>& values)
+	{
+		// Non-fight windows only lend four entirely unused polling words.
+		if (!(values[0] || values[2]) || !row[523] || row[523] > 4 ||
+			(row[351] & ~0x300u) != (0x4e320000u | row[523]) ||
+			row[216] || row[217] || row[218] || row[219]) return false;
+		unsigned bytes = 80;
+		for (word v : row)
+		{
+			bytes += 2;
+			while (v >= 10) { v /= 10; ++bytes; }
+		}
+		if (bytes + 36 > 4096) return false;
+		row[351] |= detail37;
+		std::copy(values.begin(), values.end(), row.begin() + 216);
+		return true;
+	}
+
+	template<class Row, std::size_t N>
+	static bool pack(Row& row, const std::array<word, N>& values)
 	{
 		if ((row[351] & ~0x100u) != 0x4e320005u && (row[351] & ~0x100u) != 0x4e320006u) return false;
 		if (row[216] || row[217] || row[218] || row[219]) return false;
@@ -47,12 +67,27 @@ namespace uwp_fight_report
 		for (word v : used) bytes += digits(v) - 1;
 		for (word v : values) bytes += digits(v) - 1;
 		if (bytes > 4096) return false;
-		row[351] |= marker;
+		row[351] |= marker | (N > 40 ? detail37 : 0u);
 		std::copy(used.begin(), used.end(), row.begin() + 216);
 		unsigned n = 0;
 		for (unsigned i = 0; i < 128; ++i)
 			if (used[i / 32] & (1u << (i % 32))) row[column(i)] = values[n++];
 		return true;
+	}
+
+	template<class Row>
+	static bool attach(Row& row, const fields& base, const std::array<word, 4>& uniforms = {},
+		const std::array<word, 3>& picture = {})
+	{
+		if (uniforms[0] || uniforms[2] || picture[0] || picture[1])
+		{
+			std::array<word, 47> extra{};
+			std::copy(base.begin(), base.end(), extra.begin());
+			std::copy(uniforms.begin(), uniforms.end(), extra.begin() + 40);
+			std::copy(picture.begin(), picture.end(), extra.begin() + 44);
+			if (pack(row, extra)) return true;
+		}
+		return pack(row, base);
 	}
 
 	// Producer stage times overlap other queues. These are correlations,

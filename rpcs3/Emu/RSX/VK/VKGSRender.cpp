@@ -1829,6 +1829,9 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 	m_uwp_graphics.infamous = ctx && uwp_spu::is_infamous(Emu.GetTitleID());
 	m_uwp_graphics.mk9 = ctx && uwp_spu::mk9_edition(Emu.GetTitleID());
 	m_uwp_arrays.enabled = m_uwp_arrays.lbp3 || m_uwp_graphics.infamous || m_uwp_graphics.mk9;
+	// Share direct sampler checks and exact transform uploads with LBP1
+	// and LBP2. Their vertex layout and HUD rules remain independent.
+	m_uwp_fast_setup = m_uwp_arrays.enabled || (ctx && (Emu.GetTitleID() == "BCUS98148" || Emu.GetTitleID() == "BCUS98372"));
 	m_uwp_sampler_checks = {};
 	m_uwp_sampler_recipes = {};
 	m_uwp_geometry = {};
@@ -1838,6 +1841,8 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 	m_uwp_graphics.dense_pressure = 0;
 	m_uwp_graphics.arena_pressure = 0;
 	m_uwp_graphics.arena_overlap = 0;
+	m_uwp_graphics.fence_lead = false;
+	m_uwp_uniforms = {};
 	m_uwp_graphics.geometry_pressure = 0;
 	m_uwp_graphics.dense_frames = 0;
 	m_uwp_graphics.submitted();
@@ -2794,7 +2799,7 @@ void VKGSRender::load_program_env()
 		m_instancing_constants_array_buffer_info = { *m_instancing_buffer_ring_info.heap, constants_data_table_offset, constants_array_buf.size() };
 	}
 #ifdef RPCS3_UWP
-	else if (update_transform_constants && m_uwp_arrays.enabled && !is_interpreter)
+	else if (update_transform_constants && m_uwp_fast_setup && !is_interpreter)
 	{
 		const auto bytes = uwp_draw::upload_transforms(*m_transform_constants_allocator,
 			m_transform_constants_ring_info, m_xform_constants_dynamic_offset,
@@ -2852,6 +2857,65 @@ void VKGSRender::load_program_env()
 		}
 	}
 
+#ifdef RPCS3_UWP
+	// Keep offsets relative to the descriptor currently bound. Heap
+	// growth changes its UID, and window changes also force a fresh write.
+	const auto recording = m_current_command_buffer->uwp_recording_id;
+	const bool can_reuse = recording && !is_interpreter && uwp_pacing::active.load(std::memory_order_relaxed);
+	auto& uses = m_uwp_graphics.current.uniforms;
+	if (update_fragment_env)
+	{
+		alignas(32) std::array<u8, 32> state;
+		RSX(m_ctx)->draw_processor()->fill_fragment_state_buffer(state.data(), m_ctx->program.fragment_program);
+		auto& heap = m_fragment_env_ring_info;
+		auto& view = m_fragment_env_buffer_info;
+		auto& pos = m_fragment_env_dynamic_offset;
+		auto& last = m_uwp_uniforms.context;
+		constexpr uwp_uniform::region all{0, 32};
+		const bool keep = can_reuse && !heap.has_shadow();
+		++uses[0];
+		if (keep && last.find(recording, heap.heap->uid(), view, state.data(), all, pos))
+		{
+			++uses[1];
+		}
+		else
+		{
+			const auto addr = heap.static_alloc<32>();
+			std::memcpy(heap.map(addr, 32), state.data(), 32);
+			heap.unmap();
+			view = heap.window<32>(addr, 32, gpu_limits.maxUniformBufferRange);
+			pos = addr - view.offset;
+			if (keep && !heap.has_shadow()) last.remember(recording, view, state.data(), all, pos);
+		}
+	}
+
+	if (update_fragment_texture_env)
+	{
+		const u16 mask = m_ctx->program.fp_metadata.referenced_textures_mask;
+		const auto part = uwp_uniform::texture_span(mask);
+		const auto& params = m_ctx->program.fragment_program.texture_params;
+		static_assert(sizeof(params.slots_) == 768);
+		auto& heap = m_fragment_texture_params_ring_info;
+		auto& view = m_fragment_texture_params_buffer_info;
+		auto& pos = m_texture_parameters_dynamic_offset;
+		auto& last = m_uwp_uniforms.bucket(part);
+		const bool keep = can_reuse && part.bytes && !heap.has_shadow();
+		++uses[2];
+		if (keep && last.find(recording, heap.heap->uid(), view, params.slots_, part, pos))
+		{
+			++uses[3];
+		}
+		else
+		{
+			const auto addr = heap.static_alloc<256, 768>();
+			params.write_to(heap.map(addr, 768), mask);
+			heap.unmap();
+			view = heap.window<768>(addr, 768, gpu_limits.maxUniformBufferRange);
+			pos = addr - view.offset;
+			if (keep && !heap.has_shadow()) last.remember(recording, view, params.slots_, part, pos);
+		}
+	}
+#else
 	if (update_fragment_env)
 	{
 		m_fragment_env_dynamic_offset = m_fragment_env_ring_info.static_alloc<32>();
@@ -2875,6 +2939,7 @@ void VKGSRender::load_program_env()
 		m_fragment_texture_params_buffer_info = m_fragment_texture_params_ring_info.window<768>(m_texture_parameters_dynamic_offset, 768, gpu_limits.maxUniformBufferRange);
 		m_texture_parameters_dynamic_offset -= m_fragment_texture_params_buffer_info.offset;
 	}
+#endif
 
 	if (update_raster_env)
 	{

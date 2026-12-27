@@ -3274,6 +3274,12 @@ void uwp_present_frame(const void* bgra_pixels, u32 width, u32 height, u64 fence
 					counts.picture = picture.sample(epoch, ms, width, height, submitted);
 					counts.flash = flash.sample(epoch, ms, width, height, submitted, source.graphics.skipped_draws != 0);
 				}
+				if (uwp_impact::tracked(uwp_diagnostics::game_code.load(order)))
+				{
+					static uwp_floor::probe floor;
+					counts.colors = floor.inspect(uwp_guest_progress::generation.load(order),
+						uwp_diagnostics::millis(), width, height, keep_display ? g_frame_spare : g_frame_pixels);
+				}
 				counts.polling = uwp_polling_audio::read();
 				counts.polling_extra = uwp_polling_audio::read_extra();
 				counts.cube_cache = uwp_cube_cache::read();

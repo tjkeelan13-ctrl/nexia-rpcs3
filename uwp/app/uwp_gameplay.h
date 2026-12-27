@@ -5,6 +5,7 @@
 #include "uwp_diagnostics.h"
 #include "uwp_graphics.h"
 #include "uwp_fight_report.h"
+#include "uwp_floor_probe.h"
 #include "uwp_mk_draw.h"
 #include "uwp_graphics_report.h"
 #include "uwp_guest_trace.h"
@@ -93,6 +94,7 @@ namespace uwp_gameplay
 		uwp_loading_probe::picture_probe::change picture{};
 		uwp_loading_probe::flash_probe::event flash{};
 		word whole_losses{};
+		uwp_floor::sample colors{};
 	};
 
 	inline counters read(submission rsx, word pipelines, word spu)
@@ -167,6 +169,8 @@ namespace uwp_gameplay
 		uwp_audio_observations::timeline audio{};
 		uwp_window_detail::totals diagnostics{};
 		uwp_fight_report::timings fight{};
+		std::array<word, 4> uniforms{};
+		word followups{}, late_followups{}, tested{}, colorful{}, with_skips{}, most_tiles{};
 
 		void automatic(row& out, bool consume = false) const
 		{
@@ -177,7 +181,13 @@ namespace uwp_gameplay
 			{
 				const auto extra = fight.collect(uwp_work::mk36_snapshot(consume),
 					uwp_mk_draw::snapshot(), uwp_iso::stats.detail36(consume));
-				uwp_fight_report::attach(out, extra);
+				const std::array<word, 3> picture{uwp_fight_report::pair(followups, late_followups),
+					uwp_fight_report::pair(tested, colorful), uwp_fight_report::pair(with_skips, most_tiles)};
+				uwp_fight_report::attach(out, extra, uniforms, picture);
+			}
+			else if (!quit.phase && out[523] && out[523] <= 4)
+			{
+				uwp_fight_report::attach_uniforms(out, uniforms);
 			}
 		}
 		uwp_queue_trace::sample events{};
@@ -581,7 +591,17 @@ namespace uwp_gameplay
 			const auto jump = delta(detail.jump, old.jump);
 			const auto semaphore = delta(detail.semaphore, old.semaphore);
 			const auto& waits = detail.waits;
-			if (diagnostics.extended_game) fight.add(us, fence, fifo + jump, semaphore, prev, now);
+			uwp_window_detail::totals::sum(uniforms, now.rsx.graphics.uniforms);
+			if (diagnostics.extended_game)
+			{
+				fight.add(us, fence, fifo + jump, semaphore, prev, now);
+				followups += now.rsx.graphics.feedback_tail;
+				late_followups += now.rsx.graphics.feedback_tail && us > 18'000;
+				tested += now.colors.tested;
+				colorful += now.colors.tiles >= 3;
+				with_skips += now.colors.tiles >= 3 && now.rsx.graphics.skipped_draws;
+				most_tiles = (std::max)(most_tiles, now.colors.tiles);
+			}
 			// A game spending 35–50 ms per frame misses 30 Hz even when
 			// none of the original >50 ms hitch counters fire.
 			if (us > 34'000 && us <= 50'000)
