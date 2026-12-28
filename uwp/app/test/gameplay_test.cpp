@@ -10,6 +10,88 @@
 #include <thread>
 #include "trophy_test.h"
 
+static void test_lbp_views()
+{
+	using namespace uwp_gameplay;
+	using frame = uwp_graphics::frame;
+	frame a{};
+	a.source_extent = 1280 | (720u << 16);
+	a.view_flags = frame::view_measured | frame::gamma | frame::auto_aa;
+	a.observe_color(256, 144, 999, true, true);
+	a.observe_color(1024, 1024, 999, true, true);
+	assert(!a.smaller_draws && !a.full_draws && !(a.view_flags & frame::host_msaa));
+	a.observe_color(1280, 720, 60, false, false);
+	a.observe_color(1024, 576, 90, true, false);
+	a.observe_color(1024, 576, 50, true, false);
+	view_window v{};
+	v.add(a);
+	assert(v.smaller == 1 && !v.full && v.peak == 140 && v.representative == (1024 | (576u << 12)));
+	frame b{};
+	b.source_extent = 1920 | (1080u << 16);
+	b.view_flags = frame::view_measured | frame::limited;
+	b.observe_color(1280, 720, 100, true, true);
+	v.add(b);
+	assert(v.full == 1 && v.varied && v.peak == 140);
+	frame mixed{};
+	mixed.source_extent = b.source_extent;
+	mixed.view_flags = frame::view_measured;
+	mixed.observe_color(640, 360, 10, false, false);
+	mixed.observe_color(960, 540, 10, false, false);
+	mixed.observe_color(1280, 720, 300, false, false);
+	view_window ambiguous{};
+	ambiguous.add(mixed);
+	assert(ambiguous.full == 1 && !ambiguous.representative);
+	frame blank{};
+	blank.source_extent = b.source_extent;
+	ambiguous = {};
+	ambiguous.add(blank);
+	assert(!ambiguous.source);
+	blank.view_flags = frame::view_measured;
+	blank.observe_color(1280, 720, 63, true, true);
+	ambiguous.add(blank);
+	row r{};
+	r[351] = 0x4e321b03u;
+	r[523] = 3;
+	r[390] = 123;
+	r[391] = 456;
+	auto copy = r;
+	assert(ambiguous.pack(copy) && copy[389] == 0x7f000000u);
+	for (unsigned slot : {387, 388, 389})
+	{
+		copy = r;
+		copy[slot] = 7;
+		auto before = copy;
+		assert(!v.pack(copy) && copy == before);
+	}
+	copy = r;
+	std::fill_n(copy.begin(), 340, UINT32_MAX);
+	assert(!v.pack(copy));
+	assert(v.pack(r) && r[351] == 0x4e323b03u && r[390] == 123 && r[391] == 456);
+	assert(r[388] == (1920u | (1080u << 12) | 0xfb000000u));
+	assert(r[389] == (1024u | (576u << 12) | 0xb2000000u));
+	assert(!v.pack(r));
+	for (unsigned id : {2u, 3u})
+	{
+		window w{};
+		w.data[26] = 720;
+		counters f{};
+		f.rsx.graphics = a;
+		f.rsx.graphics.uniforms = {100, 80, 100, 60};
+		const auto saved = uwp_diagnostics::game_code.exchange(id);
+		w.add(33'333, 0, 0, {}, f);
+		uwp_diagnostics::game_code = saved;
+		auto result = w.summarize(4);
+		// A real .32 publication tag is required for the optional fields.
+		uwp_window_detail::totals::pack32(result, id, {1});
+		w.automatic(result);
+		assert((result[351] & 0x2800u) == 0x2800u && result[216] == 100);
+		assert(result[388] == (1280u | (720u << 12) | 0x59000000u));
+		assert(result[389] == (1024u | (576u << 12) | 0x64000000u));
+		const auto body = uwp_diagnostics::encode_gameplay(std::string(32, 'f'), "1.4.0.38", result);
+		assert(uwp_diagnostics::valid(body) && std::count(body.begin(), body.end(), ',') == 567);
+	}
+}
+
 static void test_flash_probe()
 {
 	using probe = uwp_loading_probe::flash_probe;
@@ -605,12 +687,120 @@ static void test_measurements_37()
 	}
 }
 
+static void test_transition_semaphores()
+{
+	using namespace uwp_transition_semaphore;
+	using uwp_gameplay::row;
+	auto& sem = trace;
+	sem.begin(true);
+	uwp_stall_calls::sleep_observer scans;
+	scans.baseline(5, 1'000);
+	for (word id = 1; id <= 3; ++id) scans.running(id, 100);
+	sem.enter(1, 100, false);
+	sem.enter(2, 202, true);
+	sem.enter(3, 301, false);
+	sem.note(2, observer::other);
+	// Pre-existing idle threads and re-entered syscalls never arm.
+	for (word i = 1; i <= 3; ++i)
+	{
+		scans.begin(5, 1'000 + 2'000 * i, i);
+		for (word id = 1; id <= 3; ++id)
+		{
+			const word stamp = id == 1 ? 100 : id == 2 ? 202 : 300 + i;
+			const auto fresh = scans.observe(id, stamp, 1u << 18, true, false);
+			sem.sample(id, stamp, fresh, false);
+		}
+	}
+	const auto initial = sem.snapshot(false);
+	assert(initial[0] == 1 && initial[1] == 0x10129);
+	// Stamp mismatch after a thread's reuse cannot claim stale metadata.
+	sem.sample(2, 204, false, true);
+	assert(sem.snapshot(true) == initial);
+	// Follow the same sleep past the end of the quiet detector. A real
+	// post chose this waiter, yet the shell still observed it parked.
+	sem.note(2, observer::selected);
+	sem.sample(2, 202, false, false);
+	sem.note(2, observer::returned);
+	sem.sample(2, 202, false, false);
+	const auto after = sem.snapshot(true);
+	assert(after[0] == 0x01000100 && after[1] == 0x01010169);
+	sem.enter(2, 411, false);
+	sem.sample(2, 411, true, true);
+	sem.note(2, observer::expired);
+	sem.sample(2, 411, false, true);
+	const auto timed = sem.snapshot(true);
+	assert(timed[0] == 0x10001 && timed[1] == 0x116);
+	sem.enter(3, 0, false);
+	sem.sample(3, 0, true, false);
+	sem.enter(3, UINT64_MAX, false);
+	sem.sample(3, UINT64_MAX, true, false);
+	assert(sem.snapshot(true)[1] == 128);
+	sem.enter(3, 504, true);
+	sem.note(3, observer::selected);
+	for (word i = 0; i < 300; ++i) sem.sample(3, 504, true, false);
+	auto ready = sem.snapshot(false);
+	assert(ready[0] == 257 && ready[1] == 0xff00ff49);
+	row r{};
+	r[523] = 3;
+	r[351] = 0x4e320b03;
+	r[412] = 0x9040;
+	r[438] = 0xa1053;
+	r[216] = 3456;
+	auto v = r;
+	assert(pack(v, ready));
+	assert(v[351] == 0x4e321b03 && v[390] == ready[0] && v[391] == ready[1]);
+	assert(v[412] == r[412] && v[438] == r[438] && v[216] == r[216]);
+	assert(!pack(v, timed));
+	for (word k : {351, 387, 390, 391, 523})
+	{
+		v = r;
+		v[k] = 1;
+		const auto before = v;
+		assert(!pack(v, ready) && v == before);
+	}
+	v = r;
+	std::fill_n(v.begin(), 340, UINT32_MAX);
+	assert(!pack(v, ready));
+	uwp_window_detail::discard_pending();
+	assert(sem.snapshot(false) == report{});
+	// Validate a later window with returns but no fresh observations.
+	sem.enter(1, 722, true);
+	sem.sample(1, 722, true, false);
+	sem.snapshot(true);
+	sem.note(1, observer::selected);
+	sem.note(1, observer::returned);
+	uwp_stall_calls::quiet35.samples = 9;
+	uwp_stall_calls::quiet35.mask = 0x40;
+	uwp_gameplay::window w{};
+	w.uniforms = {500, 400, 300, 200};
+	uwp_gameplay::counters f{};
+	f.rsx.graphics.geometry_draws = 340;
+	for (unsigned i = 0; i < 300; ++i) w.add(20'000, 1200, 30, f, f);
+	auto live = w.summarize(4);
+	live[523] = 3;
+	live[26] = 720;
+	live[356] = 45;
+	live[357] = 63;
+	auto checkpoint = live;
+	w.automatic(checkpoint, false);
+	w.automatic(live, true);
+	assert(live == checkpoint && live[351] == 0x4e321b03u && live[412] == 0x9040);
+	assert(live[216] == 500 && live[219] == 200 && live[356] == 45 && live[357] == 63);
+	assert(live[390] == 0x01000100 && !live[391]);
+	assert(sem.snapshot(false) == report{});
+	assert(uwp_diagnostics::valid(uwp_diagnostics::encode_gameplay(std::string(32, 'a'), "1.4.0.38", live)));
+	sem.begin(false);
+	assert(!sem.enabled);
+}
+
 int main()
 {
+	test_transition_semaphores();
 	test_measurements_37();
 	test_fight_report();
 	trophy_test();
 	test_flash_probe();
+	test_lbp_views();
 	test_picture_probe();
 	test_load_audio_and_connect();
 	test_title_reports();

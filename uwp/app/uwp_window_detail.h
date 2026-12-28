@@ -12,6 +12,7 @@
 #include "uwp_queue_trace.h"
 #include "uwp_spu_startup_report.h"
 #include "uwp_stall_calls.h"
+#include "uwp_transition_semaphore.h"
 #include "uwp_error_classes.h"
 #include "uwp_protected_park.h"
 #include "uwp_pacing.h"
@@ -56,6 +57,7 @@ namespace uwp_window_detail
 		uwp_protected_park::overlay33.sample.store(0, std::memory_order_relaxed);
 		uwp_protected_park::overlay33.snapshot(true);
 		uwp_pacing::transition33.snapshot(true);
+		uwp_transition_semaphore::trace.snapshot(true);
 		uwp_stall_calls::quiet35.snapshot(true, uwp_pacing::transition33.workers, uwp_pacing::transition33.transfers);
 		uwp_pacing::flow34.snapshot(true);
 		uwp_recovery::pressure34.snapshot(true);

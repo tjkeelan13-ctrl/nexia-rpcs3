@@ -32,7 +32,11 @@ static void check_cache_flush()
 	using namespace uwp_read_peak;
 	static_assert(stream_flush(2, mount::hdd1, true, true));
 	static_assert(!stream_flush(1, mount::hdd1, true, true));
-	static_assert(!stream_flush(3, mount::hdd1, true, true));
+	static_assert(stream_flush(3, mount::hdd1, true, true));
+	static_assert(!stream_flush(3, mount::hdd1, false, true));
+	static_assert(!stream_flush(3, mount::hdd1, true, false));
+	static_assert(!stream_flush(3, mount::hdd0, true, true));
+	static_assert(!stream_flush(4, mount::hdd1, true, true));
 	static_assert(!stream_flush(2, mount::hdd0, true, true));
 	static_assert(!stream_flush(2, mount::hdd1, false, true));
 	static_assert(!stream_flush(2, mount::hdd1, true, false));
@@ -49,12 +53,17 @@ static void check_cache_flush()
 		bool try_lock_upgrade() { return false; }
 	} cache, writer, stream;
 	{
-		flush_lock guard(cache, writer, true);
+		flush_lock guard(cache, writer, stream_flush(3, mount::hdd1, true, true));
 		std::thread story([&]
 		{
 			assert(!cache.try_lock() && !writer.try_lock() && !writer.try_lock_shared());
 			read_lock data(cache, stream, uwp_read_peak::access::cursor, []{ return 0u; }, mount::hdd1);
-			assert(data.delay.readonly_hdd && flushes.active == 1);
+			assert(data.delay.readonly_hdd && data.delay.shared_flush && flushes.active == 1);
+			observer observation;
+			observation.observe(0, 0, 33'333, 65536, 65536, mount::hdd1, 0, false, &data.delay);
+			std::array<word, 2> io{};
+			observation.read(true, nullptr, &io);
+			assert(io[1] == 0x60010021u);
 		});
 		story.join();
 		assert(!guard.before_close());
@@ -275,14 +284,27 @@ static void check_read_detail()
 	reports.read(false, nullptr, &detail);
 	assert((detail == std::array<word, 2>{}));
 
-	for (const unsigned type : {0u, 1u, 2u})
+	for (unsigned game = 0; game <= 7; ++game)
+	for (auto drive : {mount::usb, mount::hdd1, mount::bdvd})
+	for (bool regular : {true, false})
+	for (bool read_only : {true, false})
+	{
+		waits w{};
+		w.select_disc(game, drive, regular, read_only);
+		const bool ok = regular && read_only && drive == mount::bdvd;
+		assert(w.fight_disc == (ok && (game == 5 || game == 6)));
+		assert(w.level_disc == (ok && game >= 1 && game <= 3));
+		assert(w.can_batch() == (w.fight_disc || w.level_disc));
+	}
+
+	for (const unsigned type : {0u, 1u, 2u, 3u})
 	for (const bool checked : {false, true})
-	for (const unsigned size : {0u, 65535u, 65536u, 65537u, 131071u, 131072u, 262145u, 1299166u})
+	for (const unsigned size : {0u, 65535u, 65536u, 65537u, 131071u, 131072u, 262145u, 316532u, 1299166u})
 	for (const auto available : {size, size / 3, 0u})
 	{
 		waits sample{};
 		sample.readonly_hdd = type == 1;
-		sample.fight_disc = type == 2;
+		sample.select_disc(type == 2 ? 6 : type == 3 ? 3 : 0, mount::bdvd, true, true);
 		wide t = 0;
 		std::vector<unsigned char> output(size + 1, 255);
 		const auto n = staged_read(size, &sample, checked,
@@ -304,6 +326,8 @@ static void check_read_detail()
 		const unsigned block = batch ? 262144u : 65536u;
 		const unsigned calls = available == size ? (size + block - 1) / block : available / block + 1;
 		assert(sample.calls == calls && sample.host_us == calls * 4000u);
+		if (type == 3 && checked && size == available && (size == 131072 || size == 316532))
+			assert(calls == (size == 131072 ? 1u : 2u) && !sample.fight_disc);
 		if (batch && size == 1299166 && size == available)
 		{
 			assert(calls == 5);

@@ -40,6 +40,7 @@
 #include "uwp_guest_progress.h"
 #include "uwp_loading_probe.h"
 #include "uwp_stall_calls.h"
+#include "uwp_transition_semaphore.h"
 #include "uwp_queue_trace.h"
 #include "uwp_error_classes.h"
 #include "uwp_polling_audio.h"
@@ -958,6 +959,7 @@ namespace
 			uwp_guest_progress::reset();
 			uwp_loading_probe::begin(uwp_diagnostics::millis());
 			uwp_pacing::begin(Emu.GetTitleID(), Emu.GetTitle());
+			uwp_transition_semaphore::trace.begin(uwp_pacing::transition33.enabled.load() && uwp_diagnostics::paired());
 			{
 				std::lock_guard lock(g_frame_mutex);
 				g_transition_probe = {};
@@ -1032,6 +1034,7 @@ namespace
 			uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::main, 52, __LINE__ + 1);
 			uwp_diagnostics::shutdown_step = uwp_diagnostics::exit_step::reports;
 			// Finish telemetry before retiring the last frame and its trace.
+			uwp_transition_semaphore::trace.enabled = false;
 			uwp_pacing::end_session();
 			flush_completed_trace();
 			uwp_diagnostics::stop();
@@ -2064,14 +2067,20 @@ namespace
 				sleepers.running(id, stamp);
 				// LV2 sets suspend for a normal blocked syscall. Inspect
 				// these sleepers separately from the runnable PC sample.
-				if (quiet)
+				if (watch)
 				{
 					const bool parked = (flags & cpu_flag::wait) && (flags & cpu_flag::suspend) &&
 						!(flags & (cpu_flag::pause + cpu_flag::signal));
-					const char* call = parked ? atomic_storage<const char*>::load(ppu.current_function) : nullptr;
-					transition.observe(id, stamp, parked ? uwp_stall_calls::classify(call ? call : "") : 0, parked, false);
+					bool persistent = false;
+					if (quiet)
+					{
+						const char* call = parked ? atomic_storage<const char*>::load(ppu.current_function) : nullptr;
+						const auto kind = parked ? uwp_stall_calls::classify(call ? call : "") : 0u;
+						persistent = transition.observe(id, stamp, kind, parked, false) && kind == (1u << 18);
+					}
+					else transition.running(id, stamp);
+					if (parked) uwp_transition_semaphore::trace.sample(id, stamp, persistent, id == ppu_thread::id_base);
 				}
-				else if (watch) transition.running(id, stamp);
 				if (flags & (cpu_flag::pause + cpu_flag::suspend)) return;
 				const bool waiting = !!(flags & cpu_flag::wait);
 				const char* f = waiting ? atomic_storage<const char*>::load(ppu.current_function) : nullptr;

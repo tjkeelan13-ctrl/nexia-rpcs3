@@ -1141,6 +1141,16 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		// The logical source rectangle before panel scaling, excluding pitch padding.
 		if (buffer_width && buffer_height && (buffer_width | buffer_height) <= 65535u)
 			m_uwp_graphics.current.source_extent = buffer_width | (buffer_height << 16);
+		if (m_uwp_graphics.probe_views)
+		{
+			using view = uwp_graphics::frame;
+			auto& flags = m_uwp_graphics.current.view_flags;
+			flags |= view::view_measured;
+			if (!rsx::fcmp(avconfig.gamma, 1.f)) flags |= view::gamma;
+			if (!use_full_rgb_range_output) flags |= view::limited;
+			if (avconfig.stereo_enabled) flags |= view::stereo;
+			if (g_cfg.video.antialiasing_level == msaa_level::_auto) flags |= view::auto_aa;
+		}
 		const bool effects = has_overlay || g_cfg.video.debug_overlay || need_media_capture ||
 			m_output_scaling == output_scaling_mode::fsr;
 		const bool exact = uwp_graphics::direct_copy(true, true, false, buffer_width, buffer_height,

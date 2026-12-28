@@ -2145,14 +2145,100 @@ static void test_uniform_inputs()
 	assert(!tex.find(1, 12, view, payload.data(), region5, offset));
 	tex.remember(0, view, payload.data(), region5, 0);
 	assert(!tex.find(0, 12, view, payload.data(), region5, offset));
-	cache.context.remember(1, view, payload.data(), {0,32}, 32);
-	assert(cache.context.find(1, 12, view, payload.data(), {0,32}, offset) && offset == 32);
+	std::array<std::uint8_t, 32> state{};
+	auto& first = cache.context(state);
+	first.remember(1, view, state.data(), {0,32}, 32);
+	assert(first.find(1, 12, view, state.data(), {0,32}, offset) && offset == 32);
 	for (unsigned i = 0; i < 32; ++i)
 	{
-		payload[i] ^= 0x80;
-		assert(!cache.context.find(1, 12, view, payload.data(), {0,32}, offset));
-		payload[i] ^= 0x80;
+		state[i] ^= 0x80;
+		assert(!first.find(1, 12, view, state.data(), {0,32}, offset));
+		state[i] ^= 0x80;
 	}
+	// At least two distinct byte strings will alias one of 16 slots.
+	// Neither a hash collision nor an offset from an earlier recording
+	// can stand in for exact state, even on a reused descriptor handle.
+	std::array<bool, 16> occupied{};
+	bool clash = false;
+	for (unsigned i = 1; i <= 17; ++i)
+	{
+		state[8] = static_cast<std::uint8_t>(i);
+		auto& slot = cache.context(state);
+		const auto ix = &slot - cache.contexts.data();
+		clash |= occupied[ix];
+		occupied[ix] = true;
+		assert(!slot.find(1, 12, view, state.data(), {0,32}, offset));
+		slot.remember(1, view, state.data(), {0,32}, 32 * i);
+		assert(slot.find(1, 12, view, state.data(), {0,32}, offset) && offset == 32 * i);
+		assert(!slot.find(2, 12, view, state.data(), {0,32}, offset));
+		assert(!slot.find(1, 13, view, state.data(), {0,32}, offset));
+		assert(!slot.find(1, 12, descriptor{13,768,6144}, state.data(), {0,32}, offset));
+		assert(!slot.find(1, 12, descriptor{12,0,6144}, state.data(), {0,32}, offset));
+		assert(!slot.find(1, 12, descriptor{12,768,3072}, state.data(), {0,32}, offset));
+	}
+	assert(clash);
+	// Vary alpha and ROP between four materials. Compare every returned
+	// offset against the simulated backing store before reusing it.
+	unsigned context_writes = 0;
+	for (unsigned recording = 2; recording < 66; ++recording)
+	{
+		std::array<std::uint8_t, 6144> gpu{};
+		wide pos = 0;
+		for (unsigned i = 0; i < 128; ++i)
+		{
+			const std::array<word, 8> input{0x3f800000, 0, (i & 1) << 4,
+				(i & 2) ? 0x3f000000u : 0u, 0, 0x3f800000, 0, 0};
+			state = std::bit_cast<decltype(state)>(input);
+			auto& slot = cache.context(state);
+			if (!slot.find(recording, 12, view, state.data(), {0,32}, offset))
+			{
+				offset = pos;
+				std::memcpy(gpu.data() + pos, state.data(), state.size());
+				slot.remember(recording, view, state.data(), {0,32}, pos);
+				pos += 32;
+				++context_writes;
+			}
+			assert(offset <= gpu.size() - 32 && !std::memcmp(gpu.data() + offset, state.data(), state.size()));
+		}
+	}
+	std::printf("Fragment context writes %u / 8192, identical data\n", context_writes);
+	assert(context_writes < 4096);
+
+	// Draw two materials with identical slot counts, including a change
+	// in the last referenced byte. Compare against a one-entry control
+	// and verify every reuse after the simulated buffer rolls over.
+	unsigned paired_writes = 0, single_writes = 0;
+	record<768> single;
+	for (unsigned recording = 66; recording < 130; ++recording)
+	{
+		std::array<std::uint8_t, 6144> gpu{};
+		descriptor window{recording, 0, 6144};
+		const auto part = texture_span(0x8004);
+		auto& pair = cache.bucket(part);
+		for (unsigned i = 0; i < 128; ++i)
+		{
+			if (i == 64) { window.offset += window.range; gpu.fill(0); }
+			payload.back() = i & 1;
+			if (!single.find(recording, recording, window, payload.data(), part, offset))
+			{
+				single.remember(recording, window, payload.data(), part, 0);
+				++single_writes;
+			}
+			if (!pair.find(recording, recording, window, payload.data(), part, offset))
+			{
+				offset = 768 * (i & 1);
+				std::memcpy(gpu.data() + offset + part.start, payload.data() + part.start, part.bytes);
+				pair.remember(recording, window, payload.data(), part, offset);
+				++paired_writes;
+			}
+			assert(offset <= gpu.size() - 768 &&
+				!std::memcmp(gpu.data() + offset + part.start, payload.data() + part.start, part.bytes));
+			assert(!pair.find(recording, recording + 1, window, payload.data(), part, offset));
+			assert(!pair.find(recording + 1, recording, window, payload.data(), part, offset));
+		}
+	}
+	assert(single_writes == 8192 && paired_writes == 256);
+	std::printf("Alternating materials %u -> %u writes, identical referenced data\n", single_writes, paired_writes);
 
 	// Alternate four masked programs. Recreate the backing buffer every
 	// recording, mutate a referenced parameter every 13th draw and verify

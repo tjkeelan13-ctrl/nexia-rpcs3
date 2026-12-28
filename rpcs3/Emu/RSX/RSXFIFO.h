@@ -4,6 +4,9 @@
 #include "Emu/RSX/gcm_enums.h"
 
 #include <span>
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_fifo_guard.h"
+#endif
 
 struct RsxDmaControl;
 
@@ -196,6 +199,7 @@ namespace rsx
 			u32 read_put() const;
 
 #ifdef RPCS3_UWP
+			uwp_fifo::cause uwp_issue = uwp_fifo::cause::method;
 			bool try_uwp_put_monitor(u64 idle_since, u32 sleep_us) const;
 #endif
 			void read(register_pair& data);

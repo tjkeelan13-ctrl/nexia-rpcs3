@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uwp_spu_defaults.h"
+#include "uwp_fifo_guard.h"
 #include "uwp_impact.h"
 #include "uwp_scanout.h"
 #include <atomic>
@@ -198,6 +199,7 @@ namespace uwp_diagnostics
 	inline void clear_sites() noexcept
 	{
 		spu_config = 0;
+		uwp_fifo::faults.summary = 0;
 		for (auto& slot : locations) slot.value.store(0, std::memory_order_relaxed);
 		join_index = 0;
 		first_vk_site = 0;
@@ -278,6 +280,7 @@ namespace uwp_diagnostics
 				now[38] = state >> 16;
 			}
 		}
+		uwp_fifo::faults.annotate(now);
 		return now;
 	}
 

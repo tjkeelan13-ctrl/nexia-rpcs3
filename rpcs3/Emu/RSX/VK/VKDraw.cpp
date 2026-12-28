@@ -1725,6 +1725,13 @@ void VKGSRender::emit_geometry(u32 sub_index)
 			const auto& guest_view = m_ctx->draw_state.viewport;
 			progress.observe_view(guest_view.clip_width, guest_view.clip_height, emitted.draws);
 		}
+		else if (m_uwp_graphics.probe_views && !m_draw_buffers.empty() && !m_fbo_images.empty())
+		{
+			const auto& guest_view = m_ctx->draw_state.viewport;
+			progress.observe_color(guest_view.clip_width, guest_view.clip_height, emitted.draws,
+				m_ctx->fb.layout.aa_mode != rsx::surface_antialiasing::center_1_sample,
+				m_fbo_images.front()->samples() > 1);
+		}
 		const unsigned primitive = static_cast<unsigned>(draw_call.primitive);
 		if (primitive && primitive <= progress.primitives.size()) ++progress.primitives[primitive - 1];
 		if (fan)

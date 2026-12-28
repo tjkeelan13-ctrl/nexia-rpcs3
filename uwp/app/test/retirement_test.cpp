@@ -241,13 +241,73 @@ static void test_long_sessions()
 		assert(step(story ? 1562 : 1720, story ? 1050 : 1237, links) == expected);
 		assert(step(story ? 1535 : 1663, 1100, links) < expected);
 		assert(step(1800, 1100, links) < expected);
-		assert(step(3000, 1400, expected + 1) < expected);
+		if (story) assert(step(3000, 1400, expected + 1) > expected);
+		else assert(step(3000, 1400, expected + 1) < expected);
 		assert(step(3000, 1400, links) == expected);
 		assert(step(3000, 895, links) < expected);
 		assert(step(3000, 1400, links, true) == 512 && b.retained == 0);
 		assert(step(3000, 1400, links) == expected);
 		assert(b.retention(false, 850, 1280, 1200, links) == 850 && !b.retained);
 	}
+}
+
+static void test_large_story_launch()
+{
+	uwp_graphics::pipeline_budget b;
+	b.keep_lbp2 = true;
+	std::uint64_t clock = 1;
+	const auto step = [&](unsigned free, unsigned video, unsigned links, bool pressure = false)
+	{
+		clock += 500'000;
+		const auto normal = b.normal(true, 512, clock, 1280, [&](auto& cap)
+		{
+			cap = 5120ull << 20;
+			return (5120ull - free) << 20;
+		}, pressure);
+		return b.retention(true, normal, 1280, video, links);
+	};
+
+	// .37 launch. Exercise the real eviction path at the measured
+	// minimum free memory in the first game window, then walk down
+	// through the headroom thresholds with all programs still linked.
+	for (unsigned n = 0; n <= 3526; ++n)
+		assert(step(3375, 1536, n) >= n);
+	const auto cap = step(2480, 1487, 3526);
+	assert(cap == 3712);
+	assert(uwp_shader::prediction_limit(true, 1152, cap, 2480, 1280, 1487) == 2432);
+	assert(b.retirement_batch(true, 1152, 0) == 12);
+	struct program { std::atomic<std::uint64_t> uwp_last_use{}; };
+	std::unordered_map<unsigned, std::unique_ptr<program>> old, live;
+	for (unsigned i = 0; i < 3526; ++i)
+	{
+		old[i] = std::make_unique<program>();
+		live[i] = std::make_unique<program>();
+	}
+	uwp_shader::pipeline_expiry before, after;
+	for (unsigned i = 0; i < 250; ++i)
+	{
+		const auto now = 240'000'000ull + i * 33'333;
+		before.collect(old, 2560, 10'000'000, now, old.at(0).get(), old.at(1).get(), 4);
+		assert(after.collect(live, cap, 10'000'000, now, live.at(0).get(), live.at(1).get(), 12).empty());
+	}
+	assert(old.size() == 2558 && live.size() == 3526);
+	assert(step(1653, 1052, 3526) == cap);
+	assert(step(1598, 1043, 3526) == 3328);
+	assert(step(1530, 1033, 3526) == 3072);
+	assert(step(1653, 1052, 3526) == 3072);
+	assert(step(1471, 1033, 3526) == 2432);
+	assert(step(1407, 1033, 3526) <= 1152);
+	assert(step(2559, 1400, 3526) <= 2688);
+	assert(step(2560, 1023, 3526) <= 2688);
+	assert(step(2560, 1024, 3526) == cap);
+	assert(step(2560, 895, 3526) <= 2560);
+	assert(step(2560, 383, 3526) <= 1152);
+	assert(step(3100, 1400, UINT32_MAX) == 4096);
+	assert(step(3100, 1400, 3526, true) == 512 && !b.retained);
+	assert(!b.retirement_batch(true, 512, 0));
+	assert(b.retention(false, 777, 1280, 1280, 3526) == 777 && !b.retained);
+	b.keep_lbp2 = false;
+	assert(step(3100, 1400, 3526) == 1152);
 }
 
 static void test_lbp3_retention()
@@ -439,6 +499,7 @@ int main()
 	test_primary_window();
 	test_first_retention();
 	test_story_dip();
+	test_large_story_launch();
 	test_long_sessions();
 	test_lbp3_retention();
 	test_lbp2_retention();

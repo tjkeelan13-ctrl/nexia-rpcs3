@@ -18,18 +18,18 @@ namespace uwp_spu
 	// removable game/cache drive or from a game-controlled path.
 	inline std::string private_root, object_abi;
 
-	inline std::string object_path(std::string_view root, std::string_view id)
+	inline std::string object_path(std::string_view root, std::string_view id, bool extra = false)
 	{
 		// Only canonical disc and PSN serials. Never interpret a title as
 		// a directory, drive, stream name or arbitrary filename.
 		if (root.empty() || id.size() != 9 ||
 			id.substr(0, 4).find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") != std::string_view::npos ||
 			id.substr(4).find_first_not_of("0123456789") != std::string_view::npos) return {};
-		return std::string(root) + "spu-" + std::string(id) + ".objects";
+		return std::string(root) + "spu-" + std::string(id) + (extra ? ".extra.objects" : ".objects");
 	}
 
-	// One bounded private file per title. A single
-	// read before the workers start and an atomic replacement after join keep
+	// One bounded private pack per title with at most one small update.
+	// Reading before the workers start and atomic replacement after join keep
 	// the compiler threads free of filesystem calls. Objects are relocatable,
 	// never copies of executable memory. No live mapping survives shutdown.
 	class object_pack
@@ -45,12 +45,18 @@ namespace uwp_spu
 		// blocks on every replay. Allow more entries within the same byte
 		// limits. Priority objects still displace short ones under pressure.
 		static constexpr std::size_t max_records = 6144;
+		// The update counts against the same title and global limits.
+		static constexpr std::size_t max_extra = 512u << 10;
+		static constexpr std::size_t max_extra_records = 128;
 		static constexpr std::size_t min_words = 128;
 		static constexpr std::size_t priority_words = 32; // .91 replay floor
 		using encoder = std::string (*)(std::string_view);
 		using decoder = bool (*)(std::string_view, std::span<char>);
 	private:
 		static constexpr std::string_view magic = "NSPUOBJ2";
+		static constexpr std::string_view extra_magic = "NSPUADD1";
+		key base_digest{};
+		std::size_t base_size{}, extra_records{};
 		static constexpr std::size_t overhead = sizeof(key) + 2 * sizeof(std::uint32_t);
 		struct record
 		{
@@ -59,6 +65,7 @@ namespace uwp_spu
 			bool used = false;
 			bool fresh = false;
 			bool spare = false;
+			bool extra = false;
 		};
 		std::map<key, record> records;
 		std::vector<record*> pending;
@@ -107,22 +114,37 @@ namespace uwp_spu
 			backend_us += elapsed_us;
 		}
 
-		// Validate the complete archive before exposing any bytes to LLVM.
+	private:
+		// Validate the entire file before exposing bytes to LLVM. An update
+		// is bound to the exact base and can never override an existing key.
 		template<typename Hash>
-		bool load(std::string_view input, Hash hash, bool preserve = false)
+		bool load_section(std::string_view input, Hash hash, bool extra, bool preserve)
 		{
-			if (!records.empty() || input.size() > max_file || input.size() <= magic.size() + sizeof(key) ||
-				!input.starts_with(magic)) return false;
+			const auto length = input.size();
+			const auto tag = extra ? extra_magic : magic;
+			if (extra)
+			{
+				if (!base_size || extra_records || length > max_extra || length > max_file - base_size) return false;
+			}
+			else if (!records.empty()) return false;
+			if (length > max_file || length <= tag.size() + sizeof(key) * (extra ? 2 : 1) ||
+				!input.starts_with(tag)) return false;
 			key expected{};
 			std::memcpy(expected.data(), input.data() + input.size() - expected.size(), expected.size());
 			input.remove_suffix(expected.size());
 			if (expected == key{} || hash(input) != expected) return false;
-			input.remove_prefix(magic.size());
+			input.remove_prefix(tag.size());
+			if (extra)
+			{
+				if (std::memcmp(input.data(), base_digest.data(), base_digest.size())) return false;
+				input.remove_prefix(base_digest.size());
+			}
 
 			decltype(records) checked;
 			while (!input.empty())
 			{
-				if (input.size() < overhead || checked.size() >= max_records) return false;
+				if (input.size() < overhead || checked.size() + records.size() >= max_records ||
+					(extra && checked.size() >= max_extra_records)) return false;
 				key id{};
 				std::uint32_t size = 0, original = 0;
 				std::memcpy(id.data(), input.data(), id.size());
@@ -131,14 +153,46 @@ namespace uwp_spu
 				input.remove_prefix(overhead);
 				if (!size || size > original || original > max_object || size > input.size() ||
 					(size < original && !expand)) return false;
-				if (!checked.emplace(id, record{std::string(input.substr(0, size)), original}).second) return false;
+				if ((extra && records.contains(id)) ||
+					!checked.emplace(id, record{std::string(input.substr(0, size)), original, false, false, false, extra}).second)
+					return false;
 				input.remove_prefix(size);
 			}
+			if (extra)
+			{
+				extra_records = checked.size();
+				records.merge(checked);
+				return true;
+			}
+			base_digest = expected;
+			base_size = length;
 			records.swap(checked);
 			// A speculative pass can read a good pack but won't replace it.
 			// Only a successful load changes the policy, before workers start.
 			read_only = preserve;
 			return true;
+		}
+
+		static void append_record(std::string& out, const key& id, const record& item)
+		{
+			const auto size = static_cast<std::uint32_t>(item.bytes.size());
+			out.append(reinterpret_cast<const char*>(id.data()), id.size());
+			out.append(reinterpret_cast<const char*>(&size), sizeof(size));
+			out.append(reinterpret_cast<const char*>(&item.original), sizeof(item.original));
+			out.append(item.bytes);
+		}
+
+	public:
+		template<typename Hash>
+		bool load(std::string_view input, Hash hash, bool preserve = false)
+		{
+			return load_section(input, hash, false, preserve);
+		}
+
+		template<typename Hash>
+		bool load_extra(std::string_view input, Hash hash)
+		{
+			return load_section(input, hash, true, false);
 		}
 
 		// Allocate only on a match. The caller owns the destination and must
@@ -250,6 +304,36 @@ namespace uwp_spu
 			++added;
 		}
 
+		// After join, a nearly unchanged pack can keep all existing objects
+		// plus the new ones. Replace just the small update, including the
+		// previous update's records. Never chain updates or omit a new key.
+		// If this would evict anything, let save() apply its normal priorities.
+		template<typename Hash>
+		std::string save_extra(Hash hash, std::size_t budget = max_file) const
+		{
+			if (read_only || invalid || !added || added > 32 || base_size < (1u << 20) ||
+				extra_records + added > max_extra_records || records.size() > max_records ||
+				hits < records.size() / 2) return {};
+			if (base_size >= budget) return {};
+			const auto limit = (std::min)(max_extra, (std::min)(budget, max_file) - base_size);
+			std::size_t size = extra_magic.size() + 2 * sizeof(key);
+			for (const auto& [id, item] : records)
+			{
+				if (!item.extra && !item.fresh) continue;
+				size += overhead + item.bytes.size();
+				if (size > limit) return {};
+			}
+			std::string out(extra_magic);
+			out.reserve(size);
+			out.append(reinterpret_cast<const char*>(base_digest.data()), base_digest.size());
+			for (const auto& [id, item] : records)
+				if (item.extra || item.fresh) append_record(out, id, item);
+			const auto sum = hash(out);
+			if (sum == key{}) return {};
+			out.append(reinterpret_cast<const char*>(sum.data()), sum.size());
+			return out;
+		}
+
 		template<typename Hash>
 		std::string save(Hash hash)
 		{
@@ -285,14 +369,7 @@ namespace uwp_spu
 			std::erase_if(records, [](const auto& entry) { return !entry.second.used; });
 			std::string out(magic);
 			out.reserve(occupied);
-			for (const auto& [id, item] : records)
-			{
-				const auto size = static_cast<std::uint32_t>(item.bytes.size());
-				out.append(reinterpret_cast<const char*>(id.data()), id.size());
-				out.append(reinterpret_cast<const char*>(&size), sizeof(size));
-				out.append(reinterpret_cast<const char*>(&item.original), sizeof(item.original));
-				out.append(item.bytes);
-			}
+			for (const auto& [id, item] : records) append_record(out, id, item);
 			const auto sum = hash(out);
 			if (sum == key{}) return {};
 			out.append(reinterpret_cast<const char*>(sum.data()), sum.size());

@@ -54,11 +54,11 @@ namespace uwp_read_peak
 			(flush ? disk->flushes : disk->writes).fetch_add(1, std::memory_order_relaxed);
 	}
 
-	// Only LBP2's scratch volume. Keep savedata, installed content,
+	// Only LBP2 and LBP3 scratch volumes. Keep savedata, installed content,
 	// wrappers, read-only closes and every other title on the old path.
 	constexpr bool stream_flush(unsigned game, mount drive, bool regular, bool writable)
 	{
-		return game == 2 && drive == mount::hdd1 && regular && writable;
+		return (game == 2 || game == 3) && drive == mount::hdd1 && regular && writable;
 	}
 
 	struct flush_activity
@@ -197,15 +197,24 @@ namespace uwp_read_peak
 		bool readonly_hdd{}, write{}, flush{}, concurrent{}, staged{}, batched{};
 		wide host_us{};
 		word calls{};
-		bool fight_disc{};
+		bool fight_disc{}, level_disc{}, shared_flush{};
+
+		void select_disc(word game, mount drive, bool regular, bool read_only)
+		{
+			const bool eligible = drive == mount::bdvd && regular && read_only;
+			fight_disc = eligible && (game == 5 || game == 6);
+			level_disc = eligible && game >= 1 && game <= 3;
+		}
+
+		bool can_batch() const { return readonly_hdd || fight_disc || level_disc; }
 	};
 
 	// Keep protected destinations behind the normal guest copy. Batch
-	// only checked, regular read-only HDD or selected fight disc ranges.
+	// only checked, regular read-only HDD or selected disc ranges.
 	template<class Fetch, class Copy, class Clock>
 	wide staged_read(wide bytes, waits* trace, bool checked, Fetch fetch, Copy copy, Clock now)
 	{
-		const bool batch = checked && trace && (trace->readonly_hdd || trace->fight_disc) && bytes >= (128u << 10);
+		const bool batch = checked && trace && trace->can_batch() && bytes >= (128u << 10);
 		if (trace)
 		{
 			trace->staged = true;
@@ -259,7 +268,10 @@ namespace uwp_read_peak
 			else reader = std::shared_lock(volume);
 			delay.acquired = now();
 			if (drive == mount::hdd1 && delay.readonly_hdd && flushes.active.load(std::memory_order_relaxed))
+			{
+				delay.shared_flush = true;
 				flushes.overlap.fetch_add(1, std::memory_order_relaxed);
+			}
 			if (disk && delay.acquired >= delay.mount_start + 10'000)
 			{
 				delay.write = writes != disk->writes.load(std::memory_order_relaxed);
@@ -317,7 +329,8 @@ namespace uwp_read_peak
 			overlap[1] = queue ? ms(queue->staged ? queue->host_us : end - transfer) |
 				((std::min)(255u, queue->staged ? queue->calls : 1u) << 16) |
 				(word{queue->write} << 24) | (word{queue->flush} << 25) | (word{queue->concurrent} << 26) |
-				(word{queue->staged} << 27) | (word{queue->batched} << 28) | (word{queue->readonly_hdd} << 29) : 0;
+				(word{queue->staged} << 27) | (word{queue->batched} << 28) | (word{queue->readonly_hdd} << 29) |
+				(word{queue->shared_flush} << 30) : 0;
 			peak = {elapsed, static_cast<word>((std::min)(setup, wide{UINT32_MAX})), detail};
 			breakdown = queue ? ms(queue->mount_start - queue->start) | (ms(end - transfer) << 16) : 0;
 		}

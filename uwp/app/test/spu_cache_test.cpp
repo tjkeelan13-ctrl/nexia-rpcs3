@@ -180,6 +180,8 @@ int main()
 	assert(!startup_batch::batched());
 	assert(object_path("/private/", "BCUS98148") == "/private/spu-BCUS98148.objects");
 	assert(object_path("/private/", "BCUS98372") == "/private/spu-BCUS98372.objects");
+	assert(object_path("/private/", "BCUS98372", true) == "/private/spu-BCUS98372.extra.objects");
+	assert(object_path("/private/", "../game", true).empty());
 	assert(object_path("/private/", "../game").empty() && object_path("", "BCUS98372").empty());
 	assert(object_path("/private/", "NPUA12345") == "/private/spu-NPUA12345.objects");
 	for (auto id : {"BCUS1234", "NPUA123456", "ABC123456", "BCU/98148", "BCUS98:48", "BCUS1234.", "bcus98148"})
@@ -338,6 +340,77 @@ int main()
 		std::memcpy(k.data(), &i, sizeof(i));
 		return k;
 	};
+	{
+		// A warm launch with 5,923 hits and three new objects should
+		// write only those three, without losing any hits on the next boot.
+		constexpr unsigned old_count = 5923;
+		const std::string data(4096, 'w');
+		std::string base, delta;
+		{
+			object_pack first;
+			for (unsigned i = 0; i < old_count; ++i) first.insert(numbered(i), data);
+			assert(first.save_extra(hash).empty());
+			base = first.save(hash);
+		}
+		{
+			object_pack warm;
+			assert(warm.load(base, hash));
+			for (unsigned i = 0; i < old_count; ++i) assert(warm.lookup(numbered(i)) == data);
+			for (unsigned i = old_count; i < old_count + 3; ++i)
+				warm.insert(numbered(i), data, i == old_count ? 1 : 128);
+			delta = warm.save_extra(hash);
+			assert(warm.hits == old_count && warm.added == 3 && warm.skipped == 0);
+			assert(delta.size() == 12480 && delta.size() * 1000 < base.size());
+			assert(warm.save_extra(hash, base.size() + delta.size() - 1).empty());
+			assert(warm.save_extra(hash, base.size() + delta.size()) == delta);
+		}
+		{
+			object_pack legacy, other;
+			assert(legacy.load(base, hash, true));
+			assert(!legacy.load_extra(std::string_view(delta).substr(1), hash));
+			assert(legacy.lookup(numbered(old_count)).empty());
+			assert(legacy.load_extra(delta, hash) && legacy.lookup(numbered(old_count)) == data);
+			legacy.insert(extra, "speculative");
+			assert(!legacy.added && legacy.save_extra(hash).empty());
+			assert(!other.load_extra(delta, hash));
+			assert(other.load(saved, hash) && !other.load_extra(delta, hash));
+			assert(other.lookup(a) == bytes);
+		}
+		std::string second;
+		{
+			object_pack replay;
+			assert(replay.load(base, hash));
+			auto bad = delta;
+			bad.back() ^= 1;
+			assert(!replay.load_extra(bad, hash) && replay.lookup(numbered(0)) == data);
+			assert(replay.load_extra(delta, hash) && !replay.load_extra(delta, hash));
+			for (unsigned i = 0; i < old_count + 3; ++i) assert(replay.lookup(numbered(i)) == data);
+			assert(replay.save_extra(hash).empty());
+			replay.insert(extra, "one more");
+			second = replay.save_extra(hash);
+			assert(second.size() > delta.size());
+		}
+		{
+			object_pack next, compact;
+			assert(next.load(base, hash) && next.load_extra(second, hash));
+			for (unsigned i = 0; i < old_count + 3; ++i) assert(next.lookup(numbered(i)) == data);
+			assert(next.lookup(extra) == "one more");
+			next.insert(b, std::string(object_pack::max_extra, 'b'));
+			assert(next.save_extra(hash).empty()); // full compaction
+			assert(compact.load(next.save(hash), hash) && !compact.load_extra(second, hash));
+			assert(compact.lookup(extra) == "one more" && compact.lookup(b).size() == object_pack::max_extra);
+			for (unsigned i = 0; i < old_count + 3; ++i) assert(compact.lookup(numbered(i)) == data);
+		}
+	}
+	{
+		object_pack initial, bounded;
+		const std::string data(192, 'r');
+		for (unsigned i = 0; i < object_pack::max_records; ++i) initial.insert(numbered(i), data);
+		assert(bounded.load(initial.save(hash), hash));
+		for (unsigned i = 0; i < object_pack::max_records; ++i) assert(bounded.lookup(numbered(i)) == data);
+		bounded.insert(extra, "overflow");
+		assert(bounded.save_extra(hash).empty() && bounded.save(hash).empty());
+	}
 	{
 		// Synthetic 5,302-program pass. The first 5,045 objects fit
 		// in a 24 MiB pack, but the complete set is larger.

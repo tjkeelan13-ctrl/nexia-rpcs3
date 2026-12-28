@@ -30,6 +30,10 @@ namespace uwp_cache
 	// live, straight-line replay functions. The complete verified IR key,
 	// object format, target, LLVM build and launcher ABI are unchanged.
 	inline constexpr std::string_view spu_14012_cleanup = "17580638c465b7f9f61a9e7f85bea84d9832491f51a475ba740bca7b9ec3bfec";
+	// 1.4.0.38 adds a separately validated SPU update file. The compiler,
+	// IR key, LLVM SDK and base object representation match .37 exactly.
+	inline constexpr std::string_view spu_14037 = "676e9919096f5f78246d3985fea9d211349e83c88a526c5133a5294b7bae5c54";
+	inline constexpr std::string_view spu_14038_updates = "e0eb861d035a108fbfb5d5643ef12c4132c441a838935b8fb2307024aa37c2a4";
 	inline constexpr std::string_view glsl_90 = "0e456f0b1202b4784848b8ecd24d68043c6852533f406719f0f80b79a256ddc3";
 	inline constexpr std::string_view legacy_90 =
 		"0.1.35.90/0.0.43-1-2c688b73 Alpha | xbox/first-run-and-cache | local_build";
@@ -42,6 +46,7 @@ namespace uwp_cache
 			inputs == spu_94_dispatch || inputs == spu_1406_startup || inputs == spu_14010_pack ||
 			inputs == spu_14011_timer || inputs == spu_14012_cleanup)))
 			return std::string(legacy_90);
+		if (baseline == spu_90 && inputs == spu_14038_updates) inputs = spu_14037;
 		return "xbox-codegen-v1/" + std::string(inputs);
 	}
 }

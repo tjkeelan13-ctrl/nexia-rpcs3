@@ -1042,16 +1042,28 @@ void spu_cache::initialize(bool build_existing_cache)
 		prefetch = uwp_spu::overlap_pack_read(usage, limit, gate::headroom_mb, gate::job_mb);
 	}
 
-	bool loaded = false;
+	const auto extra_path = archive.empty() ? std::string{} :
+		uwp_spu::object_path(uwp_spu::private_root, Emu.GetTitleID(), true);
+	bool loaded = false, extra_exists = false, extra_regular = false, extra_loaded = false;
 	uwp_spu::pack_reader reader(read_archive, prefetch, [&]
 	{
 		// No compiler, runtime, title or shared configuration on this thread.
-		fs::file input{archive, fs::read};
-		if (!input) return;
-		const u64 size = input.size();
-		if (!size || size > uwp_spu::object_pack::max_file) return;
-		std::string bytes(static_cast<usz>(size), 0);
-		if (input.read(bytes.data(), size) == size) loaded = objects.load(bytes, checksum, warm_game);
+		const auto read_pack = [&](const std::string& path, u64 limit, bool extra)
+		{
+			fs::file input{path, fs::read};
+			if (!input) return false;
+			const u64 size = input.size();
+			if (!size || size > limit) return false;
+			std::string bytes(static_cast<usz>(size), 0);
+			if (input.read(bytes.data(), size) != size) return false;
+			return extra ? objects.load_extra(bytes, checksum) : objects.load(bytes, checksum, warm_game);
+		};
+		loaded = read_pack(archive, uwp_spu::object_pack::max_file, false);
+		fs::stat_t prior{};
+		extra_exists = fs::get_stat(extra_path, prior);
+		extra_regular = extra_exists && !prior.is_directory && !prior.is_symlink;
+		if (loaded && extra_regular)
+			extra_loaded = read_pack(extra_path, uwp_spu::object_pack::max_extra, true);
 	});
 	const auto interpreter_start = std::chrono::steady_clock::now();
 #endif
@@ -1570,20 +1582,38 @@ void spu_cache::initialize(bool build_existing_cache)
 		if (objects.added && (!warm_game || !loaded) &&
 			fs::statfs(uwp_spu::private_root, st) && st.avail_free >= (256ull << 20))
 		{
-			const auto bytes = objects.save(checksum);
-			packed_kib = static_cast<u32>(bytes.size() >> 10);
 			fs::dir root{uwp_spu::private_root};
+			u64 prior_extra = 0;
 			u64 remaining = root ? uwp_spu::object_pack::max_total : 0;
 			for (auto&& entry : root)
 			{
 				if (entry.is_directory || !entry.name.starts_with("spu-") || !entry.name.ends_with(".objects") ||
 					uwp_spu::private_root + entry.name == archive) continue;
-				remaining -= std::min<u64>(remaining, entry.size);
+				if (uwp_spu::private_root + entry.name == extra_path) prior_extra = entry.size;
+				else remaining -= std::min<u64>(remaining, entry.size);
 			}
+			// Only replace the small update when all original objects fit
+			// alongside it. Fall back to the normal compactor under pressure.
+			auto bytes = loaded && (!extra_exists || extra_loaded)
+				? objects.save_extra(checksum, remaining) : std::string{};
+			const bool incremental = !bytes.empty();
+			if (!incremental)
+			{
+				bytes = objects.save(checksum);
+				// The old update stays on disk until after a successful commit.
+				remaining -= std::min<u64>(remaining, prior_extra);
+			}
+			const auto& target = incremental ? extra_path : archive;
+			packed_kib = static_cast<u32>(bytes.size() >> 10);
 			fs::pending_file output;
 			if (!bytes.empty() && bytes.size() <= remaining && st.avail_free - (256ull << 20) >= bytes.size() &&
-				output.open(archive) && output.file.write(bytes.data(), bytes.size()) == bytes.size())
+				output.open(target) && output.file.write(bytes.data(), bytes.size()) == bytes.size())
 				saved = output.commit();
+			// A failed full replacement leaves both old files untouched.
+			// Interrupted cleanup is safe since updates check the base digest.
+			if (saved && !incremental && extra_regular) fs::remove_file(extra_path);
+			spu_log.notice("UWP SPU archive: base %llu bytes, update loaded=%u, incremental=%u, output %llu bytes",
+				info.size, static_cast<u32>(extra_loaded), static_cast<u32>(incremental), static_cast<u64>(bytes.size()));
 		}
 		report.written = saved ? 1u : 0u;
 		report.save_ms = uwp_spu::startup_ms(std::chrono::steady_clock::now() - dispatch_end);

@@ -597,7 +597,9 @@ namespace uwp_shader
 			return (std::max)(normal, retained - 128);
 		if (!story || normal <= 512 || retained < 2048 || video_free < 512 ||
 			free_mib < 1664 || free_mib - 384 < reserve) return normal;
-		return (std::max)(normal, retained - 128);
+		// The extra LBP2 capacity above the previous large-cache
+		// cutoff is for existing programs and real draws only.
+		return (std::max)(normal, (retained > 2688 ? 2560u : retained) - 128);
 	}
 
 	inline bool predict_when_idle(unsigned free_mib, unsigned reserve, unsigned queued,

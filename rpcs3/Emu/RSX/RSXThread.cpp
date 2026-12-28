@@ -23,6 +23,7 @@
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/IdManager.h"
 #include "uwp/app/uwp_shell_recovery.h"
+#include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_protected_park.h"
 #endif
 #include "Emu/Cell/timers.hpp"
@@ -1029,7 +1030,13 @@ namespace rsx
 			}
 
 			// Note a possible rollback address
+#ifdef RPCS3_UWP
+			// A wait for PUT can return from run_FIFO partway through
+			// a packet. Its arguments are never valid rollback headers.
+			if (sync_point_request && can_switch_context())
+#else
 			if (sync_point_request && !m_ctx->in_begin_end)
+#endif
 			{
 				restore_point = fifo_ctrl->get_pos();
 				saved_fifo_ret = fifo_ret_addr;
@@ -1920,6 +1927,13 @@ namespace rsx
 			recovered_fifo_cmds_history.pop();
 		}
 
+#ifdef RPCS3_UWP
+		const bool ordered = g_cfg.core.rsx_fifo_accuracy && uwp_fifo::faults.ordered(
+			uwp_diagnostics::game_code.load(std::memory_order_relaxed),
+			g_cfg.core.rsx_fifo_accuracy >= rsx_fifo_mode::atomic_ordered);
+		uwp_fifo::faults.record(std::exchange(fifo_ctrl->uwp_issue, uwp_fifo::cause::method),
+			ordered, fifo_ctrl->get_remaining_args_count() != 0, fifo_ctrl->get_pos() == restore_point, kill_itself);
+#endif
 		if (kill_itself)
 		{
 			fmt::throw_exception("Dead FIFO commands queue state has been detected!"

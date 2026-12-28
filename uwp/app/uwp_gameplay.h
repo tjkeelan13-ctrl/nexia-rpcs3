@@ -160,6 +160,61 @@ namespace uwp_gameplay
 		return r;
 	}
 
+	// LBP2/3. A logical scanout may be assembled from smaller passes.
+	// Keep its last extent and the strongest exact majority seen in one
+	// frame. Weigh each busy frame equally for the sub-720p percentage.
+	struct view_window
+	{
+		word source{}, flags{}, representative{}, peak{}, smaller{}, full{};
+		bool varied{};
+
+		void add(const uwp_graphics::frame& frame)
+		{
+			const word w = frame.source_extent & 65535u, h = frame.source_extent >> 16;
+			if (!(frame.view_flags & uwp_graphics::frame::view_measured) || !w || !h || w > 4095 || h > 4095) return;
+			const word extent = w | (h << 12);
+			if (source && source != extent) flags |= 128u;
+			source = extent;
+			flags |= frame.view_flags & 127u;
+			const wide total = wide{frame.smaller_draws} + frame.full_draws;
+			if (total < 64 || total >= UINT32_MAX) return;
+			smaller += frame.smaller_draws > frame.full_draws;
+			full += frame.full_draws > frame.smaller_draws;
+			for (const auto& bin : frame.views)
+			{
+				if (bin.draws <= total / 2) continue;
+				varied |= representative && representative != bin.extent;
+				if (bin.draws > peak)
+				{
+					peak = bin.draws;
+					representative = bin.extent;
+				}
+			}
+		}
+
+		bool pack(row& out) const
+		{
+			// Borrow only two empty gap-detail columns when there is no
+			// interruption. Keep both the .37 and transition tags intact.
+			if (!source || (out[523] != 2 && out[523] != 3) ||
+				(out[351] & ~(out[523] == 3 ? 0x1b00u : 0x900u)) != (0x4e320000u | out[523]) ||
+				out[387] || out[388] || out[389]) return false;
+			unsigned bytes = 80 + 18;
+			for (word n : out)
+			{
+				bytes += 2;
+				while (n >= 10) { n /= 10; ++bytes; }
+			}
+			if (bytes > 4096) return false;
+			const wide count = wide{smaller} + full;
+			const word percent = count ? static_cast<word>((smaller * 100ull + count / 2) / count) : 127u;
+			out[351] |= 0x2000u;
+			out[388] = source | (flags << 24);
+			out[389] = representative | (percent << 24) | (word{varied} << 31);
+			return true;
+		}
+	};
+
 	struct window
 	{
 		wide time{}, requested{}, missing{}, queue_sum{};
@@ -169,6 +224,7 @@ namespace uwp_gameplay
 		uwp_audio_observations::timeline audio{};
 		uwp_window_detail::totals diagnostics{};
 		uwp_fight_report::timings fight{};
+		view_window views{};
 		std::array<word, 4> uniforms{};
 		word followups{}, late_followups{}, tested{}, colorful{}, with_skips{}, most_tiles{};
 
@@ -189,6 +245,9 @@ namespace uwp_gameplay
 			{
 				uwp_fight_report::attach_uniforms(out, uniforms);
 			}
+			const auto waits = uwp_transition_semaphore::trace.snapshot(consume);
+			if (!quit.phase && out[523] == 3) uwp_transition_semaphore::pack(out, waits);
+			if (!quit.phase) views.pack(out);
 		}
 		uwp_queue_trace::sample events{};
 		uwp_loading_probe::sample loading_waits{};
@@ -566,6 +625,7 @@ namespace uwp_gameplay
 			// The monitor may serialize this window after the next boot.
 			const auto game = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
 			data[523] = game <= 4 ? game : 0;
+			if (game == 2 || game == 3) views.add(now.rsx.graphics);
 			diagnostics.extended_game = uwp_impact::tracked(game) ? game : 0;
 			time += us;
 			audio.add(time, us, prev, now);

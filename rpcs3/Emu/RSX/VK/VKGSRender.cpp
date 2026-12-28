@@ -1828,6 +1828,8 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 	m_uwp_arrays.lbp3 = ctx && uwp_rsx::is_lbp3(Emu.GetTitleID());
 	m_uwp_graphics.infamous = ctx && uwp_spu::is_infamous(Emu.GetTitleID());
 	m_uwp_graphics.mk9 = ctx && uwp_spu::mk9_edition(Emu.GetTitleID());
+	const auto view_title = ctx ? uwp_diagnostics::identify_game(Emu.GetTitleID(), {}) : 0u;
+	m_uwp_graphics.probe_views = view_title == 2 || view_title == 3;
 	m_uwp_arrays.enabled = m_uwp_arrays.lbp3 || m_uwp_graphics.infamous || m_uwp_graphics.mk9;
 	// Share direct sampler checks and exact transform uploads with LBP1
 	// and LBP2. Their vertex layout and HUD rules remain independent.
@@ -2870,7 +2872,7 @@ void VKGSRender::load_program_env()
 		auto& heap = m_fragment_env_ring_info;
 		auto& view = m_fragment_env_buffer_info;
 		auto& pos = m_fragment_env_dynamic_offset;
-		auto& last = m_uwp_uniforms.context;
+		auto& last = m_uwp_uniforms.context(state);
 		constexpr uwp_uniform::region all{0, 32};
 		const bool keep = can_reuse && !heap.has_shadow();
 		++uses[0];

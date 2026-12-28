@@ -100,7 +100,7 @@ namespace uwp_stall_calls
 			stable = recent = timed = restarted = first_call = calls = 0;
 		}
 
-		void observe(word id, wide stamp, word call, bool sleeping, bool first_slot)
+		bool observe(word id, wide stamp, word call, bool sleeping, bool first_slot)
 		{
 			auto& prev = slots[id % slots.size()];
 			const bool adjacent = id && prev.id == id && prev.scan + 1 == scan;
@@ -111,7 +111,7 @@ namespace uwp_stall_calls
 			const bool changed = entered || (adjacent && prev.changed);
 			prev = {stamp, id, scan, parked ? call : 0u, repeats, changed};
 			if (entered && scan > 1) ++restarted;
-			if (repeats < 3) return;
+			if (repeats < 3) return false;
 			++stable;
 			if (stamp & 1) ++timed;
 			if (first_slot) first_call = static_cast<word>(std::bit_width(call));
@@ -120,6 +120,7 @@ namespace uwp_stall_calls
 				++recent;
 				calls |= call;
 			}
+			return changed;
 		}
 
 		wait_detail read() const

@@ -49,6 +49,13 @@ int main()
 		altered.back() = altered.back() == 'f' ? 'e' : 'f';
 		assert(identity(altered, spu_90, "next") != old);
 	}
+	const auto current = identity(spu_14037, spu_90, "prior");
+	assert(current != old && current == "xbox-codegen-v1/" + std::string(spu_14037));
+	assert(identity(spu_14038_updates, spu_90, "next") == current);
+	assert(identity(spu_14038_updates, glsl_90, "next") != current);
+	auto modified = std::string(spu_14038_updates);
+	modified.back() = modified.back() == 'f' ? 'e' : 'f';
+	assert(identity(modified, spu_90, "next") != current);
 	assert(identity(glsl_90, glsl_90, "new package") == old);
 	assert(identity(changed, glsl_90, "one") != old);
 	assert(identity(changed, glsl_90, "one") == identity(changed, glsl_90, "two"));

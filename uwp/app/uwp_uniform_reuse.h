@@ -64,13 +64,48 @@ namespace uwp_uniform
 		}
 	};
 
+	// Keep a second material for alternating draws with the same texture
+	// span. Consecutive hits still need just one comparison. A slot index
+	// selects the newest entry without copying a block of parameters.
+	struct texture_pair
+	{
+		std::array<record<768>, 2> entries{};
+		unsigned newest{};
+
+		template<class Descriptor>
+		bool find(wide recording, wide heap_id, const Descriptor& view, const void* source,
+			region part, wide& offset)
+		{
+			if (entries[newest].find(recording, heap_id, view, source, part, offset)) return true;
+			if (!entries[newest ^ 1u].find(recording, heap_id, view, source, part, offset)) return false;
+			newest ^= 1u;
+			return true;
+		}
+
+		template<class Descriptor>
+		void remember(wide recording, const Descriptor& view, const void* source, region part, wide offset)
+		{
+			newest ^= 1u;
+			entries[newest].remember(recording, view, source, part, offset);
+		}
+	};
+
 	struct inputs
 	{
-		// Preserve common one-to-four-slot cases across material switches.
-		// Each bucket retains exactly one full comparison, never a hash hit.
-		std::array<record<768>, 8> textures{};
-		record<32> context{};
-		record<768>& bucket(region part)
+		std::array<texture_pair, 8> textures{};
+		// Consecutive draws tend to change the output state and then
+		// switch back. A single entry missed nearly every LBP2 request.
+		// Fold the exact fog, ROP, alpha and window bits into a slot.
+		// A match still needs the complete descriptor and all 32 bytes.
+		std::array<record<32>, 16> contexts{};
+		record<32>& context(const std::array<std::uint8_t, 32>& state)
+		{
+			const auto words = std::bit_cast<std::array<wide, 4>>(state);
+			const wide mix = words[0] ^ std::rotl(words[1], 17) ^ std::rotl(words[2], 33) ^ std::rotl(words[3], 49);
+			return contexts[(mix * 11400714819323198485ull) >> 60];
+		}
+
+		texture_pair& bucket(region part)
 		{
 			return textures[(part.bytes / 48 + part.start / 48) & 7];
 		}

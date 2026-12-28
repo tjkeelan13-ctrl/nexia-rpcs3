@@ -275,12 +275,34 @@ namespace uwp_graphics
 		// Count widescreen draws separately from square maps and tiny
 		// thumbnails. This describes the workload, not texture quality.
 		word smaller_draws{}, full_draws{};
-		void observe_view(word width, word height, word count)
+		bool observe_view(word width, word height, word count)
 		{
 			if (width < 640 || height < 360 || width > 4096 || height > 4096 ||
-				width * 2 < height * 3 || width > height * 2) return;
+				width * 2 < height * 3 || width > height * 2) return false;
 			auto& draws_at_size = width < 1280 || height < 720 ? smaller_draws : full_draws;
 			draws_at_size += (std::min)(count, UINT32_MAX - draws_at_size);
+			return true;
+		}
+
+		// LBP color passes only. Other sizes still count toward the total,
+		// so a third extent can hide a majority but never create a false one.
+		struct view_bin { word extent{}, draws{}; };
+		std::array<view_bin, 2> views{};
+		enum : word { gamma = 1, limited = 2, stereo = 4, auto_aa = 8,
+			guest_msaa = 16, host_msaa = 32, dropped_msaa = 64, view_measured = 128 };
+		word view_flags{};
+		void observe_color(word width, word height, word count, bool guest_multi, bool host_multi)
+		{
+			if (!count || !observe_view(width, height, count)) return;
+			if (guest_multi) view_flags |= guest_msaa;
+			if (host_multi) view_flags |= host_msaa;
+			if (guest_multi && !host_multi) view_flags |= dropped_msaa;
+			if (width > 4095 || height > 4095) return;
+			const word extent = width | (height << 12);
+			auto& bin = views[views[0].extent && views[0].extent != extent];
+			if (bin.extent && bin.extent != extent) return;
+			bin.extent = extent;
+			bin.draws += (std::min)(count, UINT32_MAX - bin.draws);
 		}
 
 		void finish_query(us elapsed, us fence, us publication, word guest_draws, bool split,
@@ -357,7 +379,8 @@ namespace uwp_graphics
 		{
 			if (target) return 48;
 			if (!adjustable || normal_limit <= 512) return 0;
-			return keep_lbp2 && (retained == 2432 || retained == 2560) ? 4 : 24;
+			if (keep_lbp2 && (retained == 2432 || retained == 2560)) return 4;
+			return keep_lbp2 && retained > 2688 ? 12 : 24;
 		}
 
 		template <typename Probe>
@@ -440,14 +463,25 @@ namespace uwp_graphics
 			// full story set. Never enlarge it on marginal headroom.
 			if (!automatic || !keep_lbp2 || normal_limit <= 512 || video_free_mib < 384)
 				retained = 0;
-			// .32 linked 2,530 at launch and later rebuilt 132 preloads.
-			// Only admit a full story set during a roomy launch, then use
-			// measured headroom (which includes its cost). A pressure
-			// sample, custom limit, or loss of either reserve still wins.
-			else if (linked > 2304 && linked <= 2688 && video_free_mib >= 896 &&
-				extra >= (retained == 2688 ? 256u : 1024u))
+			// .37 linked 3,526 programs but the upper cutoff at 2,688
+			// reduced the cap to 2,560 before play. 968 unseen programs
+			// were discarded, then 349 preloads had to be rebuilt.
+			// Admit an existing set plus one 128-program demand margin
+			// only with both heaps roomy. Never spend this on prediction.
+			else if (linked > 2688 && video_free_mib >= 1024 && extra >= 1280)
+				retained = (((std::min)(linked, 3968u) + 127u) / 128u + 1u) * 128u;
+			else if (linked > 2688 && retained > 2688 && video_free_mib >= 896 && extra >= 192)
+			{
+				// The sampled free bytes already include these programs.
+				// Release cold groups as the measured reserve shrinks and
+				// require full admission headroom before growing again.
+				if (extra < 256) retained = (std::min)(retained, 3072u);
+				else if (extra < 320) retained = (std::min)(retained, 3328u);
+			}
+			else if (linked > 2304 && video_free_mib >= 896 &&
+				extra >= (retained >= 2688 ? 256u : 1024u))
 				retained = 2688;
-			else if (linked > 2304 && linked <= 2688 && video_free_mib >= 896 &&
+			else if (linked > 2304 && video_free_mib >= 896 &&
 				retained >= 2432 && extra >= 128 && extra < 512)
 				retained = (std::min)(retained, extra >= 192 ? 2560u : 2432u);
 			else if (video_free_mib >= 768 && extra >= (retained >= 2560 ? 512u : 1536u))
@@ -527,7 +561,7 @@ namespace uwp_graphics
 		us previous_submit{}, previous_idle{};
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
 		word costly_frames{}, dense_pressure{}, geometry_pressure{}, compact_pressure{}, arena_pressure{};
-		bool query_pressure{}, previous_prefix{}, infamous{}, mk9{};
+		bool query_pressure{}, previous_prefix{}, infamous{}, mk9{}, probe_views{};
 		word arena_setup{}, arena_overlap{};
 		bool arena_lead{}, fence_lead{};
 		word lead_frames{};

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decode local Gameplay exports. Accept a CSV row, queued report or JSON list."""
+"""Decode local Gameplay and tagged FIFO incident exports. Accept a CSV row, queued report or JSON list."""
 import argparse
 import json
 from pathlib import Path
@@ -30,13 +30,50 @@ EXTRA = UNIFORM + ("second_batches second_over_18000", "sampled_frames colorful_
 
 
 def unpack(row):
-    """Restore base fields and decode optional .36 or .37 measurements without mutating input."""
+    """Restore base fields and decode optional measurements without mutating input."""
     base = list(row)
     if len(base) < 352:
         return base, None
     mark = base[351]
+    measurements = {}
+    if (mark & ~0x900) == 0x4e322002 or (mark & ~0x1b00) == 0x4e322003:
+        if len(base) < (392 if mark & 0x1000 else 390):
+            return base, None
+        source, view = base[388:390]
+        if any(type(v) is not int or v < 0 or v > 0xffffffff for v in (source, view)):
+            raise ValueError("Invalid LBP view measurements")
+        percent = (view >> 24) & 127
+        measurements.update(source_width=source & 4095, source_height=(source >> 12) & 4095,
+                            peak_majority_width=(view & 4095) or None, peak_majority_height=((view >> 12) & 4095) or None,
+                            smaller_frame_percent=percent if percent <= 100 else None,
+                            majority_varied=bool(view >> 31))
+        for bit, name in enumerate(("gamma_adjusted", "limited_rgb", "stereo", "auto_aa", "guest_msaa",
+                                    "host_msaa", "guest_multi_host_single", "source_varied"), 24):
+            measurements[name] = bool(source & (1 << bit))
+        base[388:390] = [0, 0]
+        base[351] &= ~0x2000
+        mark = base[351]
+    if (mark & ~0xb00) == 0x4e321003:
+        if len(base) < 392:
+            return base, None
+        counts, info = base[390:392]
+        if any(type(v) is not int or v < 0 or v > 0xffffffff for v in (counts, info)):
+            raise ValueError("Invalid transition measurements")
+        measurements.update(sem_armed=counts & 255, sem_selections=(counts >> 8) & 255,
+                          sem_timeouts=(counts >> 16) & 255, sem_returns=counts >> 24,
+                          sem_observations=(info >> 8) & 255, sem_other_post_observations=(info >> 16) & 255,
+                          sem_selected_parked_observations=info >> 24)
+        for bit, name in enumerate(("untimed", "timed", "fifo", "priority", "primary", "other_post",
+                                    "selected_parked", "uncertain")):
+            measurements["sem_" + name] = bool(info & (1 << bit))
+        base[390:392] = [0, 0]
+        base[351] &= ~0x1000
+        mark = base[351]
+    if measurements and not mark & 0x800:
+        return base, measurements
     if (mark & ~0x300) in range(0x4e320801, 0x4e320805):
         detail = dict(zip(UNIFORM, base[216:220]))
+        detail.update(measurements)
         base[216:220] = [0] * 4
         base[351] &= ~0x800
         return base, detail
@@ -63,6 +100,25 @@ def unpack(row):
     return base, detail
 
 
+def fifo_fault(sample):
+    """Decode the optional .38 terminal record on the last incident sample."""
+    if len(sample) != 66 or sample[50] != 0x46333801:
+        return None
+    bits = sample[51]
+    if type(bits) is not int or not 0x80000000 <= bits <= 0xffffffff:
+        return None
+    kinds = ("unknown", "method", "header_mapping", "malformed_control", "first_argument",
+             "later_argument", "nested_call", "unmatched_return")
+    first, last, attempts = bits & 15, (bits >> 4) & 15, (bits >> 16) & 255
+    if first not in range(1, 8) or last not in range(1, 8) or not attempts:
+        return None
+    return dict(title_code=sample[59], elapsed_ms=sample[0], fifo_terminal=True,
+                first=kinds[first], last=kinds[last], attempts=attempts,
+                seen=[kinds[i] for i in range(1, 8) if bits & (1 << (i + 7))],
+                ordered=bool(bits & (1 << 24)), inside_packet=bool(bits & (1 << 25)),
+                at_restore=bool(bits & (1 << 26)))
+
+
 def rows(data):
     if isinstance(data, dict):
         for name in ("last_sample", "rows", "reports"):
@@ -77,9 +133,15 @@ def rows(data):
                 yield from rows(item)
     elif isinstance(data, str):
         for line in data.splitlines():
-            if "|" in line and not line.startswith("7|"):
+            body = line.rsplit("|", 1)[-1].strip()
+            fields = body.rsplit(";", 1)[-1].split(",")
+            if len(fields) == 66 and all(s.isdecimal() and len(s) <= 10 for s in fields):
+                sample = [int(s) for s in fields]
+                if fifo_fault(sample):
+                    yield sample
                 continue
-            fields = line.rsplit("|", 1)[-1].strip().split(",")
+            if ";" in body or ("|" in line and not line.startswith("7|")):
+                continue
             # A truncated database projection may end midway through the last number.
             if len(fields) < 352 or not all(s.isdecimal() for s in fields[:352]):
                 continue
@@ -97,6 +159,11 @@ def main():
     for path in args.files or [None]:
         raw = path.read_text(encoding="utf-8-sig") if path else sys.stdin.read()
         for row in rows(json.loads(raw) if raw.lstrip().startswith(("[", "{")) else raw):
+            incident = fifo_fault(row)
+            if incident:
+                if not args.base:
+                    print(json.dumps(incident))
+                continue
             base, decoded = unpack(row)
             if args.base:
                 print(",".join(map(str, base)))

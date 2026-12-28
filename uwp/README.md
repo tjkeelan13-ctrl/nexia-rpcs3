@@ -1897,3 +1897,25 @@ For title codes 1–4, columns 216–219 record fragment context requests, conte
 For MK9 the .36 masks instead select 47 previously empty cells. Words 40–43 hold the same four metrics in the same order. Words 44–46 each hold two unsigned 16-bit counts, low half first. They cover second batches and those on frames over 18 ms, sampled pictures and pictures with at least three qualifying tiles, then qualifying pictures with skipped draws and the peak qualifying tile count. If space is tight the writer tries the 40-word .36 layout before omitting the optional extension.
 
 The picture check runs at most twice per second on an existing 720p or 1080p BGRA display copy before filtering. A tile needs six or more bright saturated samples. A row needs at least three such tiles spanning at least three hue categories in total. Only aggregate counts leave the check. No coordinates or pixels are included.
+
+## Xbox beta 1.4.0.38
+
+This update targets LittleBigPlanet crashes, level transitions and rendering stalls. Several changes apply across games.
+
+- **LittleBigPlanet** starts with stricter checks on the default RSX command queue. Recovery now preserves the first command after a reset and avoids saving a recovery point inside a packet. Other games using Atomic mode switch to stricter reads after a fault.
+- **LittleBigPlanet 2** can retain more graphics programs prepared at startup when both system and graphics memory have room. Memory pressure still releases cold programs, and manual limits still apply.
+- **Level loading** uses larger blocks for eligible read-only disc transfers in all three LittleBigPlanet games. LBP3 can read an independent temporary file while another flushes. Saves, writes and file closure retain their exclusive locks.
+- **Shared rendering and startup** reuse matching shader settings and alternating texture parameters within a command buffer. Small additions to a warm SPU cache can be saved separately, preserving the original archive.
+- **Automatic reports** can identify the type of a terminal command queue fault. LBP2 and LBP3 record internal draw sizes and anti-aliasing. LBP3 also tracks whether a thread waiting during a quiet transition was picked to wake up and whether it resumed.
+
+Keep the existing caches and defaults. Console checks should cover the LBP1 crash location, a busy LBP2 story level and the LBP3 transition after the cutscene. Frame limits and resolution settings are unchanged. Recovery, picture quality and sustained frame rates still need confirmation on Xbox.
+
+## Automatic measurements in 1.4.0.38
+
+Run `python3 uwp/bench/mk9_report.py export.json` on local reports. The decoder supports tagged FIFO incidents as well as gameplay exports. The `--base` option restores the earlier gameplay columns. All indexes below start at zero. Existing gap details and live driver records take precedence.
+
+A terminal FIFO failure may add the marker `0x46333801` to column 50 of a 66-word incident sample. Column 51 carries the first and most recent recovery categories in the low two nibbles. Values 1–7 identify a method fault, unavailable header mapping, malformed control, first argument, later argument, nested call or unmatched return. Bits 8–14 record all categories seen, bits 16–23 count recoveries up to 255, and bits 24–26 indicate ordered reads, remaining arguments and the restore position. Bit 31 indicates termination. No command words or addresses are included.
+
+For LBP2 and LBP3, bit 13 of column 351 marks the optional view data. Columns 388 and 389 each store width and height in successive 12-bit fields. The first is the latest logical display source. Its upper byte indicates gamma adjustment, limited RGB, stereo, automatic AA, guest multisampling, host multisampling, a guest multisample pass using a single host sample, and a change of source size. The second is the strongest exact majority among the first two distinct eligible color viewports tracked per busy frame. Bits 24–30 give the percentage of qualifying frames dominated by smaller widescreen draws, with 127 for unknown. Ties are excluded. Bit 31 flags changes in majority size. These measurements cannot by themselves determine final picture quality.
+
+For LBP3, bit 12 of column 351 marks transition data. The four bytes of column 390, low first, count newly watched long semaphore waits, selections by a post, timeouts and successful returns. The low byte of column 391 flags untimed and timed waits, FIFO and priority scheduling, primary thread involvement, a post selecting another waiter, a selected thread still parked, and uncertain observations. The other bytes count observations, observations with a competing post and observations still parked after selection. The same wait can span several windows. No wakeups are forced. In the storage timing layout, bit 30 of the peak read detail in column 121 indicates a read acquired during a shared temporary-volume flush.

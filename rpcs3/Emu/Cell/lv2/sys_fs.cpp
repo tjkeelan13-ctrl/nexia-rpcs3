@@ -775,6 +775,8 @@ u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt
 #endif
 {
 #ifdef RPCS3_UWP
+	// LBP level reads use only the exact requested range. Leave
+	// speculative ISO reads restricted to trained fight streams.
 	const uwp_iso::stream_scope stream(trace && trace->fight_disc);
 #endif
 	if (u64 region = buf.addr() >> 28, region_end = (buf.addr() + size) >> 28;
@@ -787,7 +789,7 @@ u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt
 
 #ifdef RPCS3_UWP
 	// Retain the protected guest copy even on a checked, writable range.
-	const bool checked = trace && (trace->readonly_hdd || trace->fight_disc) && size >= (128u << 10) &&
+	const bool checked = trace && trace->can_batch() && size >= (128u << 10) &&
 		size <= UINT32_MAX - buf.addr() && vm::check_addr(buf.addr(), vm::page_writable, static_cast<u32>(size));
 	return uwp_read_peak::staged_read(size, trace, checked,
 		[&](u64 offset, void* dst, u64 count)
@@ -1552,11 +1554,10 @@ static uwp_read_peak::mount read_drive(const lv2_fs_mount_point* info)
 		info == &g_mp_sys_dev_usb ? mount::usb : mount::other;
 }
 
-static bool fight_disc_read(const lv2_file& file, uwp_read_peak::mount drive)
+static void select_disc_read(uwp_read_peak::waits& trace, const lv2_file& file, uwp_read_peak::mount drive)
 {
-	return drive == uwp_read_peak::mount::bdvd && file.type == lv2_file_type::regular &&
-		(file.flags & CELL_FS_O_ACCMODE) == CELL_FS_O_RDONLY &&
-		uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed));
+	trace.select_disc(uwp_diagnostics::game_code.load(std::memory_order_relaxed), drive,
+		file.type == lv2_file_type::regular, (file.flags & CELL_FS_O_ACCMODE) == CELL_FS_O_RDONLY);
 }
 
 static bool share_cache_flush(const lv2_file& file)
@@ -1568,7 +1569,7 @@ static bool share_cache_flush(const lv2_file& file)
 static bool time_lbp_storage()
 {
 	const auto title = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
-	return title == 1 || title == 2;
+	return title == 1 || title == 2 || title == 3;
 }
 
 struct uwp_fs_interval
@@ -1668,7 +1669,7 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 		? get_guest_system_time() : umax;
 	const u64 read_offset = read_start != umax ? file->file.pos() : 0;
 #ifdef RPCS3_UWP
-	lock.delay.fight_disc = fight_disc_read(*file, drive);
+	select_disc_read(lock.delay, *file, drive);
 	const u64 io_transfer = get_system_time();
 	const u64 read_bytes = read_guest_data(file->file, buf, nbytes, umax, &lock.delay);
 	const u64 io_end = get_system_time();
@@ -2749,7 +2750,7 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 			? get_guest_system_time() : umax;
 		const u64 transfer_size = arg->size;
 #ifdef RPCS3_UWP
-		io_lock.delay.fight_disc = reading_offset && fight_disc_read(*file, drive);
+		if (reading_offset) select_disc_read(io_lock.delay, *file, drive);
 		const u64 io_transfer = reading_offset ? get_system_time() : 0;
 		const u64 done_size = reading_offset
 			? read_guest_data(file->file, arg->buf, transfer_size, op_pos, &io_lock.delay)

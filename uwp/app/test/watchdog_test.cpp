@@ -4,8 +4,69 @@
 #include <cassert>
 #include <iostream>
 
+static void check_fifo_recovery()
+{
+	using namespace uwp_diagnostics;
+	using namespace uwp_fifo;
+	clear_sites();
+	game_code = 1;
+	assert(faults.ordered(1, false));
+	assert(!faults.ordered(2, false) && !faults.ordered(3, false));
+	assert(faults.ordered(0, true));
+	assert(!last_sites({})[23]);
+
+	for (unsigned count = 1; count <= 2047; ++count)
+	{
+		const unsigned end = 0x1000u + 4u + 4u * count;
+		assert(finish_packet(end - 4, end) == end);
+		// A method called set_get followed by abort. Keep its new header.
+		assert(finish_packet(0x200, 0x200) == 0x200);
+	}
+	assert(finish_packet(0xfffffffcu, 0) == 0);
+
+	// An active writer past PUT is not changing a submitted command.
+	std::array<unsigned char, 128> line{}, other{};
+	assert(!same_prefix(line.data(), other.data(), 0));
+	assert(!same_prefix(line.data(), other.data(), 2));
+	assert(!same_prefix(line.data(), other.data(), 132));
+	for (unsigned n = 4; n <= 128; n += 4)
+	{
+		for (unsigned i = 0; i < 128; ++i)
+		{
+			other[i] = 1;
+			assert(same_prefix(line.data(), other.data(), n) == (i >= n));
+			other[i] = 0;
+		}
+	}
+	faults.record(cause::first_argument, false, true, false, false);
+	assert(faults.ordered(2, false));
+	assert(!last_sites({})[23]);
+	for (unsigned i = 1; i < 20; ++i)
+		faults.record(cause::header_mapping, true, false, false, false);
+	faults.record(cause::malformed_control, true, false, true, true);
+	const auto sites = last_sites({});
+	assert(sites[32] == 1 && sites[23] == history::tag);
+	assert((sites[24] & 255u) == 0x34 && ((sites[24] >> 16) & 255) == 21);
+	assert((sites[24] & 0x7f00) == 0x0e00 && (sites[24] >> 24) == 0x85);
+	assert(valid(encode(event::failure, std::string(32, 'a'), "1.4.0.38", fatal | graphics, 0, detector{}, &sites)));
+	for (unsigned field : {16u, 20u, 23u, 24u, 26u})
+	{
+		site_sample other_sites{};
+		other_sites[field] = 16;
+		const auto original = other_sites;
+		faults.annotate(other_sites);
+		assert(other_sites == original);
+	}
+	for (unsigned i = 0; i < 300; ++i) faults.record(cause::method, true, true, false, true);
+	assert((last_sites({})[24] >> 16 & 255u) == 255u);
+	clear_sites();
+	game_code = 0;
+	assert(!faults.ordered(0, false) && !last_sites({})[23]);
+}
+
 int main()
 {
+	check_fifo_recovery();
 	using namespace uwp_diagnostics;
 	static_assert(identify_game("BCUS98148", "") == 1);
 	static_assert(identify_game("BCUS98208", "") == 1);
