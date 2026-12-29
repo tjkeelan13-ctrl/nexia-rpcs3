@@ -280,6 +280,24 @@ namespace uwp_profiles
 			std::chrono::steady_clock::now().time_since_epoch()).count();
 	}
 
+	// Explicit reassignment is the only reason to forget a confirmed
+	// guest here. A routine refresh must preserve other players' links.
+	inline void clear_lbp_choice(unsigned index)
+	{
+		std::lock_guard lock(join_mutex);
+		if (!lbp_session || !index || index >= joins.size()) return;
+		auto& join = joins[index];
+		const id prior = session_slots[index];
+		std::erase_if(confirmed, [&](const auto& entry) {
+			return entry.second == prior || (!join.device.empty() && join.device == entry.first);
+		});
+		session_slots[index] = 0;
+		join.pressed = join.returned = 0;
+		join.selected = 0;
+		join.by_slot = false;
+		++join.generation;
+	}
+
 	inline void refresh_guests(const bindings& slots)
 	{
 		std::lock_guard lock(join_mutex);

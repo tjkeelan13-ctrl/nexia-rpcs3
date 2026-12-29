@@ -22,6 +22,17 @@
 #include "util/cctype.hpp"
 #include "Crypto/utils.h"
 
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_save_routes.h"
+
+static uwp_save_routes::route profile_directory(std::string_view dir)
+{
+	return uwp_save_routes::identify(uwp_diagnostics::game_code.load(std::memory_order_relaxed),
+		Emu.GetTitleID(), dir, true);
+}
+#endif
+
 #include <span>
 
 LOG_CHANNEL(cellGame);
@@ -904,6 +915,10 @@ error_code cellGameDataCheck(u32 type, vm::cptr<char> dirName, vm::ptr<CellGameC
 
 	const std::string dir = type == CELL_GAME_GAMETYPE_DISC ? "/dev_bdvd/PS3_GAME"s : "/dev_hdd0/game/" + name;
 
+#ifdef RPCS3_UWP
+	const auto profile = profile_directory(dir);
+	profile.note(uwp_save_routes::checked);
+#endif
 	// TODO: not sure what should be checked there
 
 	auto& perm = g_fxo->get<content_permission>();
@@ -935,6 +950,9 @@ error_code cellGameDataCheck(u32 type, vm::cptr<char> dirName, vm::ptr<CellGameC
 	{
 		if (psf_error != psf::error::stream)
 		{
+#ifdef RPCS3_UWP
+			profile.note(uwp_save_routes::directory_error);
+#endif
 			init.cancel();
 			return {CELL_GAME_ERROR_BROKEN, "psf::error='%s', type='%d' CATEGORY='%s'", psf_error, type, cat};
 		}
@@ -956,6 +974,9 @@ error_code cellGameDataCheck(u32 type, vm::cptr<char> dirName, vm::ptr<CellGameC
 
 	if (sfo.empty())
 	{
+#ifdef RPCS3_UWP
+		profile.note(uwp_save_routes::missing_directory);
+#endif
 		cellGame.warning("cellGameDataCheck(): directory '%s' not found", dir);
 		return not_an_error(CELL_GAME_RET_NONE);
 	}
@@ -985,6 +1006,9 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 
 	const std::string dir = perm.dir.empty() ? "/dev_bdvd/PS3_GAME"s : "/dev_hdd0/game/" + perm.dir;
 
+#ifdef RPCS3_UWP
+	const auto profile = profile_directory(dir);
+#endif
 	if (perm.temp.empty() && !perm.exists)
 	{
 		perm.reset();
@@ -1017,7 +1041,13 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 				return;
 			}
 
+#ifdef RPCS3_UWP
+			// The destination is not live until rename succeeds. Flush
+			// open writers inside the *staging* directory first.
+			if (uwp_save_routes::inside_stage(perm.temp, file.real_path))
+#else
 			if (real_dir.starts_with(file.real_path))
+#endif
 			{
 				if (!file.file)
 				{
@@ -1038,17 +1068,32 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 			file->file.sync();
 		}
 
+#ifdef RPCS3_UWP
+		if (!lv2_files.empty() && profile.user) uwp_save_routes::flags(uwp_save_routes::staged_sync);
+#endif
 		// Make temporary directory persistent (atomically)
 		if (vfs::host::rename(perm.temp, real_dir, &g_mp_sys_dev_hdd0, false, false))
 		{
 			cellGame.success("cellGameContentPermit(): directory '%s' has been created", dir);
 
+#ifdef RPCS3_UWP
+			profile.note(uwp_save_routes::created);
+#endif
 			// Prevent cleanup
 			perm.temp.clear();
 		}
 		else
 		{
 			cellGame.error("cellGameContentPermit(): failed to initialize directory '%s' (%s)", dir, fs::g_tls_error);
+#ifdef RPCS3_UWP
+			// Do not hand out a path that failed to publish. Keep the
+			// existing directory and any uncommitted staging data intact.
+			profile.note(uwp_save_routes::directory_error);
+			perm.reset();
+			strcpy_trunc(*contentInfoPath, "");
+			strcpy_trunc(*usrdirPath, "");
+			return CELL_GAME_ERROR_ACCESS_ERROR;
+#endif
 		}
 	}
 	else if (perm.can_create)
@@ -1088,6 +1133,11 @@ error_code cellGameDataCheckCreate2(ppu_thread& ppu, u32 version, vm::cptr<char>
 
 	const u32 new_data = psf_error == psf::error::stream ? CELL_GAMEDATA_ISNEWDATA_YES : CELL_GAMEDATA_ISNEWDATA_NO;
 
+#ifdef RPCS3_UWP
+	const auto profile = profile_directory(dir);
+	profile.note(uwp_save_routes::checked);
+	if (new_data) profile.note(uwp_save_routes::missing_directory);
+#endif
 	if (!new_data)
 	{
 		const auto cat = psf::get_string(sfo, "CATEGORY", "");
@@ -1097,6 +1147,9 @@ error_code cellGameDataCheckCreate2(ppu_thread& ppu, u32 version, vm::cptr<char>
 			// completion right after this returns, which must not happen before its creator resumes
 			lv2_sleep(5000, &ppu);
 
+#ifdef RPCS3_UWP
+			profile.note(uwp_save_routes::directory_error);
+#endif
 			return CELL_GAMEDATA_ERROR_BROKEN;
 		}
 	}
@@ -1172,6 +1225,9 @@ error_code cellGameDataCheckCreate2(ppu_thread& ppu, u32 version, vm::cptr<char>
 
 			if (!fs::create_path(vfs::get(usrdir)))
 			{
+#ifdef RPCS3_UWP
+				profile.note(uwp_save_routes::directory_error);
+#endif
 				return {CELL_GAME_ERROR_ACCESS_ERROR, usrdir};
 			}
 		}
@@ -1202,6 +1258,9 @@ error_code cellGameDataCheckCreate2(ppu_thread& ppu, u32 version, vm::cptr<char>
 			{
 				// This results in CELL_OK, broken SFO and CELL_GAMEDATA_ERROR_BROKEN on the next load
 				// Avoid creation for now
+#ifdef RPCS3_UWP
+				profile.note(uwp_save_routes::directory_error);
+#endif
 				cellGame.error("Broken SFO paramters: %s", sfo);
 				return CELL_OK;
 			}
@@ -1209,6 +1268,9 @@ error_code cellGameDataCheckCreate2(ppu_thread& ppu, u32 version, vm::cptr<char>
 			fs::pending_file temp(vfs::get(dir + "/PARAM.SFO"));
 			temp.file.write(psf::save_object(sfo));
 			ensure(temp.commit());
+#ifdef RPCS3_UWP
+			if (new_data) profile.note(uwp_save_routes::created);
+#endif
 		}
 
 		return CELL_OK;

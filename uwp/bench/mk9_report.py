@@ -36,6 +36,25 @@ def unpack(row):
         return base, None
     mark = base[351]
     measurements = {}
+    if (mark & ~0x900) == 0x4e324001 or \
+            (mark & ~0x2900) == 0x4e324002 or (mark & ~0x3b00) == 0x4e324003:
+        if len(base) < 394:
+            return base, None
+        owners, detail = base[392:394]
+        if any(type(v) is not int or v < 0 or v > 0xffffffff for v in (owners, detail)):
+            raise ValueError("Invalid LBP profile measurements")
+        ops = ("checked missing_directory created directory_error opened_read opened_write missing_file "
+               "open_error big_read little_read big_write little_write synced_after_write big_rename "
+               "little_rename transfer_error").split()
+        roles = ("p2_configured other_nonhost alternate_sku unresolved_path staged_sync native_host "
+                 "native_nonhost native_p2 native_cancel fallback_used fallback_cancel host_savedata "
+                 "nonhost_savedata p2_savedata nonhost_load p2_load").split()
+        for field, value, labels in (("host", owners, ops), ("nonhost", owners >> 16, ops),
+                                     ("configured_p2", detail, ops), ("flags", detail >> 16, roles)):
+            measurements["lbp_" + field] = [name for bit, name in enumerate(labels) if value & (1 << bit)]
+        base[392:394] = [0, 0]
+        base[351] &= ~0x4000
+        mark = base[351]
     if (mark & ~0x900) == 0x4e322002 or (mark & ~0x1b00) == 0x4e322003:
         if len(base) < (392 if mark & 0x1000 else 390):
             return base, None

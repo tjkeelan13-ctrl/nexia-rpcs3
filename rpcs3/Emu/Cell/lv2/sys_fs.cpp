@@ -5,6 +5,7 @@
 #include "uwp/app/uwp_read_peak.h"
 #include "uwp/app/uwp_diagnostics.h"
 #include "uwp/app/uwp_iso_read.h"
+#include "uwp/app/uwp_save_routes.h"
 #endif
 #include "sys_sync.h"
 #include "sys_fs.h"
@@ -1494,6 +1495,23 @@ lv2_file::open_result_t lv2_file::open(std::string_view vpath, s32 flags, s32 /*
 	return {.error = error, .ppath = std::move(path), .real_path = std::move(local_path), .file = std::move(file), .type = type};
 }
 
+#ifdef RPCS3_UWP
+// Classify the already resolved guest path. Never inspect save payloads or
+// change the file selected by the game. Ordinary disc traffic exits early.
+static uwp_save_routes::route profile_file(std::string_view path)
+{
+	if (!path.starts_with("/dev_hdd0/game/") || path.find("_USER", 15) == path.npos) return {};
+	return uwp_save_routes::identify(uwp_diagnostics::game_code.load(std::memory_order_relaxed),
+		Emu.GetTitleID(), path);
+}
+
+static uwp_save_routes::route profile_file(const lv2_file& file)
+{
+	if (file.mp.mp != &g_mp_sys_dev_hdd0 || file.type != lv2_file_type::regular) return {};
+	return profile_file(file.name.data());
+}
+#endif
+
 error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<u32> fd, s32 mode, vm::cptr<void> arg, u64 size)
 {
 	lv2_obj::sleep(ppu);
@@ -1509,6 +1527,10 @@ error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<
 
 	auto [error, ppath, real, file, type] = lv2_file::open(vpath, flags, mode, arg.get_ptr(), size);
 
+#ifdef RPCS3_UWP
+	const auto live_profile = profile_file(ppath);
+	if (error && error != CELL_EEXIST) live_profile.note(error == CELL_ENOENT ? uwp_save_routes::missing_file : uwp_save_routes::open_error);
+#endif
 	if (error)
 	{
 		if (error == CELL_EEXIST)
@@ -1534,10 +1556,16 @@ error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<
 	}))
 	{
 		ppu.check_state();
+#ifdef RPCS3_UWP
+		live_profile.note((flags & CELL_FS_O_ACCMODE) ? uwp_save_routes::opened_write : uwp_save_routes::opened_read);
+#endif
 		*fd = id;
 		return CELL_OK;
 	}
 
+#ifdef RPCS3_UWP
+	live_profile.note(uwp_save_routes::open_error);
+#endif
 	// Out of file descriptors
 	return {CELL_EMFILE, path};
 }
@@ -1688,6 +1716,7 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 	const u64 read_end = file->schedule_read(read_bytes, read_start, read_offset);
 	lock.unlock();
 #ifdef RPCS3_UWP
+	profile_file(*file).transfer(true, nbytes, read_bytes, failure);
 	uwp_read_peak::stats.observe(io_start, io_transfer, io_end, nbytes, read_bytes, drive, static_cast<u32>(file->type), false, &lock.delay);
 #endif
 	lv2_file::wait_read(ppu, read_end);
@@ -1750,6 +1779,9 @@ error_code sys_fs_write(ppu_thread& ppu, u32 fd, vm::cptr<void> buf, u64 nbytes,
 
 	if (file->mp.read_only || file->mp.mp->flags & lv2_mp_flag::read_only)
 	{
+#ifdef RPCS3_UWP
+		profile_file(*file).note(uwp_save_routes::transfer_error);
+#endif
 		nwrite.try_write(0);
 		return CELL_EROFS;
 	}
@@ -1770,6 +1802,9 @@ error_code sys_fs_write(ppu_thread& ppu, u32 fd, vm::cptr<void> buf, u64 nbytes,
 
 	if (file->lock)
 	{
+#ifdef RPCS3_UWP
+		profile_file(*file).note(uwp_save_routes::transfer_error);
+#endif
 		if (file->lock == 2)
 		{
 			nwrite.try_write(0);
@@ -1788,6 +1823,7 @@ error_code sys_fs_write(ppu_thread& ppu, u32 fd, vm::cptr<void> buf, u64 nbytes,
 	const u64 written = file->op_write(buf, nbytes);
 	file->writes_total += written;
 #ifdef RPCS3_UWP
+	profile_file(*file).transfer(false, nbytes, written);
 	interval.finish(drive, uwp_read_peak::operation::write);
 	uwp_read_peak::completed(drive, false);
 #endif
@@ -1882,6 +1918,8 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 		// Ensure Host file handle won't be kept open after this syscall
 		file->file.close();
 #ifdef RPCS3_UWP
+		if (must_sync && file->writes_total.load())
+			profile_file(*file).note(uwp_save_routes::synced_after_write);
 		interval.finish(drive, must_sync ? uwp_read_peak::operation::close_sync : uwp_read_peak::operation::close, shared, reacquired);
 #endif
 	}
@@ -2453,6 +2491,9 @@ error_code sys_fs_rename(ppu_thread& ppu, vm::cptr<char> from, vm::cptr<char> to
 
 	if (!vfs::host::rename(local_from, local_to, mp.mp, false))
 	{
+#ifdef RPCS3_UWP
+		profile_file(vto).note(uwp_save_routes::transfer_error);
+#endif
 		switch (auto error = fs::g_tls_error)
 		{
 		case fs::error::notdir: return {CELL_ENOTDIR, from};
@@ -2470,6 +2511,10 @@ error_code sys_fs_rename(ppu_thread& ppu, vm::cptr<char> from, vm::cptr<char> to
 		}
 	}
 
+#ifdef RPCS3_UWP
+	const auto destination = profile_file(vto);
+	destination.note(destination.little ? uwp_save_routes::little_rename : uwp_save_routes::big_rename);
+#endif
 	sys_fs.notice("sys_fs_rename(): %s renamed to %s", from, to);
 	return CELL_OK;
 }
@@ -2755,6 +2800,7 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 		const u64 done_size = reading_offset
 			? read_guest_data(file->file, arg->buf, transfer_size, op_pos, &io_lock.delay)
 			: file->op_write(arg->buf, transfer_size);
+		profile_file(*file).transfer(reading_offset, transfer_size, done_size);
 		const u64 io_end = reading_offset ? get_system_time() : 0;
 		if (reading_offset)
 		{
@@ -3413,6 +3459,7 @@ error_code sys_fs_fdatasync(ppu_thread& ppu, u32 fd)
 
 	file->file.sync();
 #ifdef RPCS3_UWP
+	if (file->writes_total.load()) profile_file(*file).note(uwp_save_routes::synced_after_write);
 	interval.finish(drive, uwp_read_peak::operation::datasync, shared);
 	uwp_read_peak::completed(drive, true);
 #endif
@@ -3449,6 +3496,7 @@ error_code sys_fs_fsync(ppu_thread& ppu, u32 fd)
 
 	file->file.sync();
 #ifdef RPCS3_UWP
+	if (file->writes_total.load()) profile_file(*file).note(uwp_save_routes::synced_after_write);
 	interval.finish(drive, uwp_read_peak::operation::fsync, shared);
 	uwp_read_peak::completed(drive, true);
 #endif

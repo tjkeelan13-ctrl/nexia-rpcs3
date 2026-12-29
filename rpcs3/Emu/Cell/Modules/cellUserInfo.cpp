@@ -10,7 +10,9 @@
 
 #include "cellUserInfo.h"
 #ifdef RPCS3_UWP
+#include "Emu/Memory/vm.h"
 #include "uwp/app/uwp_profiles.h"
+#include "uwp/app/uwp_save_routes.h"
 #endif
 
 #include "Utilities/StrUtil.h"
@@ -113,6 +115,41 @@ error_code cellUserInfoGetStat(u32 id, vm::ptr<CellUserInfoUserStat> stat)
 	return CELL_OK;
 }
 
+#ifdef RPCS3_UWP
+static error_code user_selection_fallback(std::vector<u32> allowed, u32 title_addr, u32 focus,
+	vm::ptr<CellUserInfoFinishCallback> callback, vm::ptr<void> userdata)
+{
+	std::string title;
+	if (title_addr && (!vm::read_string(title_addr, CELL_USERINFO_TITLE_SIZE, title) || title.size() >= CELL_USERINFO_TITLE_SIZE))
+		return CELL_USERINFO_ERROR_PARAM;
+	const auto number = uwp_couch::mapped_controller(uwp_profiles::lbp_controller_number(title));
+	const auto choice = uwp_profiles::choose(focus, allowed, uwp_profiles::now_ms(), number);
+	sysutil_register_cb([choice, number, allowed = std::move(allowed), callback, userdata](ppu_thread& ppu) -> s32
+	{
+		vm::var<CellUserInfoUserStat> result;
+		const u32 user = uwp_save_routes::fallback_owner(choice, number, allowed);
+		const std::string name = user ? get_username(user) : std::string{};
+		if (!user || name.empty() || !name.front())
+		{
+			// Returning the current user unconditionally here used to
+			// defeat NOCURRENT and the game's explicit allowed list.
+			result->id = 0;
+			result->name[0] = 0;
+			uwp_save_routes::selection(0, true);
+			callback(ppu, CELL_USERINFO_RET_CANCEL, result, userdata);
+			return CELL_OK;
+		}
+		result->id = user;
+		strcpy_trunc(result->name, name);
+		uwp_profiles::record_selection(user);
+		uwp_save_routes::selection(user, true);
+		callback(ppu, CELL_USERINFO_RET_OK, result, userdata);
+		return CELL_OK;
+	});
+	return CELL_OK;
+}
+#endif
+
 error_code cellUserInfoSelectUser_ListType(vm::ptr<CellUserInfoTypeSet> listType, vm::ptr<CellUserInfoFinishCallback> funcSelect, u32 container, vm::ptr<void> userdata)
 {
 	cellUserInfo.warning("cellUserInfoSelectUser_ListType(listType=*0x%x, funcSelect=*0x%x, container=0x%x, userdata=*0x%x)", listType, funcSelect, container, userdata);
@@ -207,6 +244,9 @@ error_code cellUserInfoSelectUser_ListType(vm::ptr<CellUserInfoTypeSet> listType
 					uwp_profiles::record_selection(selected_user_id);
 #endif
 				}
+#ifdef RPCS3_UWP
+				uwp_save_routes::selection(selected_user_id);
+#endif
 				funcSelect(ppu, callback_result, selectUser, userdata);
 				return CELL_OK;
 			});
@@ -215,6 +255,9 @@ error_code cellUserInfoSelectUser_ListType(vm::ptr<CellUserInfoTypeSet> listType
 		return result;
 	}
 
+#ifdef RPCS3_UWP
+	return user_selection_fallback(std::move(user_ids), listType->title.addr(), listType->focus, funcSelect, userdata);
+#else
 	cellUserInfo.error("User selection is only possible when the native user interface is enabled in the settings. The currently active user will be selected as a fallback.");
 
 	sysutil_register_cb([=](ppu_thread& ppu) -> s32
@@ -227,6 +270,7 @@ error_code cellUserInfoSelectUser_ListType(vm::ptr<CellUserInfoTypeSet> listType
 	});
 
 	return CELL_OK;
+#endif
 }
 
 error_code cellUserInfoSelectUser_SetList(vm::ptr<CellUserInfoListSet> setList, vm::ptr<CellUserInfoFinishCallback> funcSelect, u32 container, vm::ptr<void> userdata)
@@ -319,6 +363,9 @@ error_code cellUserInfoSelectUser_SetList(vm::ptr<CellUserInfoListSet> setList, 
 					uwp_profiles::record_selection(selected_user_id);
 #endif
 				}
+#ifdef RPCS3_UWP
+				uwp_save_routes::selection(selected_user_id);
+#endif
 				funcSelect(ppu, callback_result, selectUser, userdata);
 				return CELL_OK;
 			});
@@ -327,6 +374,9 @@ error_code cellUserInfoSelectUser_SetList(vm::ptr<CellUserInfoListSet> setList, 
 		return result;
 	}
 
+#ifdef RPCS3_UWP
+	return user_selection_fallback(std::move(user_ids), setList->title.addr(), setList->focus, funcSelect, userdata);
+#else
 	cellUserInfo.error("User selection is only possible when the native user interface is enabled in the settings. The currently active user will be selected as a fallback.");
 
 	sysutil_register_cb([=](ppu_thread& ppu) -> s32
@@ -339,6 +389,7 @@ error_code cellUserInfoSelectUser_SetList(vm::ptr<CellUserInfoListSet> setList, 
 	});
 
 	return CELL_OK;
+#endif
 }
 
 void cellUserInfoEnableOverlay(s32 enable)

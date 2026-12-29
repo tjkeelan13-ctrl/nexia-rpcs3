@@ -310,6 +310,78 @@ static void test_large_story_launch()
 	assert(step(3100, 1400, 3526) == 1152);
 }
 
+static void test_costly_launch()
+{
+	// LBP2 .38 linked 3,607 programs, 2,012 with at least 50 ms
+	// of driver time. Replay one conservative heap sample per window
+	// through the .38 and .39 paths, starting at a roomy admission.
+	struct program { std::atomic<std::uint64_t> uwp_last_use{}; };
+	std::unordered_map<unsigned, std::unique_ptr<program>> old, live;
+	for (unsigned i = 0; i < 3607; ++i)
+	{
+		old[i] = std::make_unique<program>();
+		live[i] = std::make_unique<program>();
+	}
+	uwp_shader::pipeline_expiry before, after;
+	uwp_graphics::pipeline_budget b;
+	b.keep_lbp2 = true;
+	std::uint64_t now = 60'000'000;
+	const auto sample = [&](unsigned free, unsigned video, unsigned base, unsigned next)
+	{
+		const auto normal = b.normal(true, 512, now, 1280, [&](auto& cap)
+		{
+			cap = 5120ull << 20;
+			return (5120ull - free) << 20;
+		});
+		const auto admission = b.retention(true, normal, 1280, video, 3607);
+		const auto idle = uwp_shader::prediction_limit(true, normal, admission, free, 1280, video);
+		assert(admission == base);
+		const auto cap = b.protect_launch(true, normal, admission, 1280, video, 3607, 2012);
+		assert(cap == next && b.retained == (base == normal ? 0u : base));
+		assert(idle <= 2432 && (free >= 1664 || idle == normal));
+		const auto batch = b.retirement_batch(true, normal, 0);
+		for (unsigned i = 0; i < 250; ++i, now += 33'333)
+		{
+			before.collect(old, base, 10'000'000, now, old.at(0).get(), old.at(1).get(), batch);
+			after.collect(live, cap, 10'000'000, now, live.at(0).get(), live.at(1).get(), batch);
+		}
+		assert(old.size() <= base && live.size() <= next && live.size() >= old.size());
+	};
+	sample(3100, 1100, 3840, 3840);
+	sample(1487, 943, 3072, 3607);
+	assert(live.size() == 3607 && old.size() == 3067);
+	sample(1443, 927, 2432, 3328);
+	sample(1441, 1151, 2432, 3328);
+	assert(live.size() == 3327 && old.size() == 2431);
+	sample(1423, 1148, 2432, 2848);
+	sample(1405, 1069, 1024, 2464);
+	assert(live.size() >= 2441 && old.size() <= 1024);
+	sample(1404, 1063, 1024, 2464);
+	sample(1379, 1040, 1024, 1792);
+	sample(1375, 1181, 768, 1696);
+	sample(1487, 1040, 768, 1696); // rising margin alone cannot re-admit
+	assert(live.size() >= 1673);
+	sample(1343, 1040, 512, 512);
+	assert(!b.costly_set && old.size() == 448 && live.size() == 448);
+
+	// Simulate immediate demand for memory, custom limits, elevated
+	// reserves and inexpensive titles. A late release cannot turn into
+	// a new admission, even when expensive programs were kept before.
+	for (unsigned reason = 0; reason < 7; ++reason)
+	{
+		b.free_mib = 2600;
+		assert(b.protect_launch(true, 1152, 2048, 1280, 1100, 1900, 475) == 2048);
+		b.free_mib = 1490;
+		assert(b.protect_launch(true, 1024, 1024, 1280, 896, 1900, 475) == 1900);
+		const auto limit = reason == 0 ? 512u : reason == 1 ? 777u : 1024u;
+		assert(b.protect_launch(reason != 1, limit, limit, reason == 2 ? 1536 : 1280,
+			reason == 3 ? 895 : 896, reason == 4 ? 1023 : 1900,
+			reason == 5 ? 474 : reason == 6 ? 0 : 475) == limit);
+		assert(!b.costly_set);
+		assert(b.protect_launch(true, 1024, 1024, 1280, 896, 1900, 475) == 1024);
+	}
+}
+
 static void test_lbp3_retention()
 {
 	uwp_graphics::pipeline_budget b;
@@ -500,6 +572,7 @@ int main()
 	test_first_retention();
 	test_story_dip();
 	test_large_story_launch();
+	test_costly_launch();
 	test_long_sessions();
 	test_lbp3_retention();
 	test_lbp2_retention();

@@ -373,7 +373,32 @@ namespace uwp_graphics
 		us next_probe{}, evicted{};
 		word free_mib{}, capacity = 512;
 		bool keep_lbp2{}, keep_lbp1{}, keep_lbp3{};
-		word retained{};
+		word retained{}, costly_set{};
+
+		// A .38 story session spent 1,075 of 1,092 draw requests relinking
+		// preloads. One drop from 2,432 to 1,024 retired 1,492 programs.
+		// Carry forward only a previously admitted, expensive startup set.
+		// The original retention and prediction policies remain independent.
+		word protect_launch(bool adjustable, word normal_limit, word admitted, word reserve_mib,
+			word video_free_mib, word linked, word slow)
+		{
+			const word reserve = (std::max)(reserve_mib, 1280u);
+			const word extra = free_mib > reserve ? free_mib - reserve : 0;
+			if (!adjustable || normal_limit <= 512 || video_free_mib < 896 || extra < 64 ||
+				linked < 1024 || us{slow} * 4 < linked)
+			{
+				costly_set = 0;
+				return admitted;
+			}
+			// Require at least one quarter of the launch calls to have
+			// taken 50 ms or more. Never expand on a marginal recovery.
+			// Roll off from 4,096 to 1,024 across 128 MiB above the
+			// existing 64 MiB guard, in groups of 96 per 4 MiB.
+			const word ceiling = 1024u + (std::min)(32u, (extra - 64) / 4) * 96u;
+			const word prior = (std::max)(costly_set, admitted > normal_limit ? admitted : 0u);
+			costly_set = (std::min)({prior, linked, ceiling});
+			return (std::max)(admitted, costly_set);
+		}
 
 		word retirement_batch(bool adjustable, word normal_limit, word target) const
 		{

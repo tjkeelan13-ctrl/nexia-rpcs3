@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "uwp_watchdog.h"
+#include "uwp_save_routes.h"
 #include "uwp_present.h"
 #include "uwp_rsx_transfer.h"
 #include "uwp_storage.h"
@@ -1190,6 +1191,7 @@ namespace uwp_diagnostics
 		uwp_quit_progress::clear();
 		shutdown_step = exit_step::running;
 		clear_sites();
+		uwp_save_routes::reset_session();
 		reports.begin(active_id, millis(), frames.load());
 		uwp_work::scene_ready_us.store(0, std::memory_order_relaxed);
 		uwp_gameplay::reports.begin(reports.session, reports.boot);

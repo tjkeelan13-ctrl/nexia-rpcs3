@@ -114,9 +114,29 @@ namespace uwp_lbp_rejoin
 		dialog screen{};
 		bool paused{};
 
+		// Consume this return, not just the current picture of the menu.
+		// A fade or a pause after a timeout must not send another Cross.
+		// Leave the guest pending so a manual choice can still be learned.
+		void stop_assist(bool timeout = false, bool uncertain_choice = false)
+		{
+			if (screen.automatic && screen.owner && screen.owner < ports)
+			{
+				auto& g = players[screen.owner];
+				g.returning = false;
+				// A player manually confirming the old, stable target has
+				// not selected a new name. An unknown row cannot inherit it.
+				const auto& saved = g.learned;
+				const bool same = screen.stable >= 2 && saved.count &&
+					matches(screen.last.heading, saved.title) &&
+					matches(screen.last.name, saved.rows[saved.count - 1]);
+				if (screen.sent || (uncertain_choice && !same)) g.learned = {};
+			}
+			screen.stop(timeout);
+		}
 		void reset_dialog() { screen = {}; }
 		void pause(bool value)
 		{
+			if (value && screen.automatic && screen.sent) stop_assist();
 			paused = value;
 			reset_dialog();
 		}
@@ -208,7 +228,7 @@ namespace uwp_lbp_rejoin
 			if (d.transferring && (!view.ready || d.card != card || !matches(view.heading, d.last.heading) ||
 				!matches(view.name, d.last.name)))
 			{
-				d.stop();
+				stop_assist();
 			}
 			if (!view.found)
 			{
@@ -232,7 +252,11 @@ namespace uwp_lbp_rejoin
 				// picker to the TV or issue a blind press during the gap.
 				if (d.automatic && !d.sent && now <= d.frame_at + (d.issued ? 260 : 150) && now <= d.since + 3800)
 					return true;
-				if (d.automatic && !d.sent) record(seek::lost);
+				if (d.automatic && !d.sent)
+				{
+					record(seek::lost);
+					stop_assist();
+				}
 				if (d.absent >= 2) { finish(); return false; }
 				return d.automatic && d.sent;
 			}
@@ -247,15 +271,15 @@ namespace uwp_lbp_rejoin
 			d.absent = 0;
 			d.frame_at = now;
 			if (d.automatic && (now > d.since + 3800 || (d.issued && now > d.issued + 550)))
-				d.stop(true);
-			if ((d.manual || d.sent) && now > d.issued + 550) d.stop(true);
+				stop_assist(true);
+			if ((d.manual || d.sent) && now > d.issued + 550) stop_assist(true);
 			if (!view.ready)
 			{
 				checkpoint(stage::incomplete);
 				d.stable = 0;
 				d.next = key::none;
 				if (d.sent) d.interrupted = true;
-				if (d.automatic && !d.issued && !d.moves && now > d.since + 500) d.stop(true);
+				if (d.automatic && !d.issued && !d.moves && now > d.since + 500) stop_assist(true);
 				return d.automatic;
 			}
 			if (d.stable && d.card == card && matches(view.heading, d.last.heading) && matches(view.name, d.last.name))
@@ -304,13 +328,13 @@ namespace uwp_lbp_rejoin
 				// highlight. Never learn the row it just moved away from.
 				if (matches(view.heading, d.trail.title) && matches(view.name, d.trail.rows[d.trail.count - 1]))
 					return false;
-				d.stop();
+				stop_assist();
 			}
 			note_link(event::stable);
 			checkpoint(stage::label);
 			if (d.trail.count && !matches(view.heading, d.trail.title))
 			{
-				d.stop();
+				stop_assist();
 				d.trail.count = 0;
 			}
 			if (!d.trail.count || !matches(view.name, d.trail.rows[d.trail.count - 1]))
@@ -327,11 +351,11 @@ namespace uwp_lbp_rejoin
 			if (!matches(view.heading, saved.title) || d.owner != pending(0, false))
 			{
 				checkpoint(!matches(view.heading, saved.title) ? stage::wrong_heading : stage::no_owner);
-				d.stop();
+				stop_assist();
 				return false;
 			}
 			if (d.actor == ports) d.actor = saved.actor;
-			if (d.actor && d.actor != d.owner) { d.stop(); return false; }
+			if (d.actor && d.actor != d.owner) { stop_assist(); return false; }
 			// A glyph can be close to the last frame without being close
 			// to the saved row. Require both reads to agree on the target
 			// before keeping a queued movement or confirming the choice.
@@ -365,7 +389,7 @@ namespace uwp_lbp_rejoin
 				note_link(event::candidate);
 				return true;
 			}
-			if (d.moves >= 36) { record(seek::budget); d.stop(); return false; }
+			if (d.moves >= 36) { record(seek::budget); stop_assist(); return false; }
 			if (d.issued && matches(view.name, d.from))
 			{
 				// The opening fade can swallow a movement. Allow one
@@ -380,7 +404,7 @@ namespace uwp_lbp_rejoin
 				}
 				else
 				{
-					if (d.reversed) { record(seek::exhausted); d.stop(); return false; }
+					if (d.reversed) { record(seek::exhausted); stop_assist(); return false; }
 					// At a clamped end neither port can advance the list.
 					// Start the opposite direction on the original pad.
 					if (d.trial_move)
@@ -401,7 +425,7 @@ namespace uwp_lbp_rejoin
 					record(seek::advanced);
 					d.trial_move = false;
 					d.retried = false;
-					if (matches(view.name, d.origin)) { record(seek::wrapped); d.stop(); return false; }
+					if (matches(view.name, d.origin)) { record(seek::wrapped); stop_assist(); return false; }
 				}
 				else if (!d.moves) d.origin = view.name;
 				if (cursor == saved.count)
@@ -442,7 +466,7 @@ namespace uwp_lbp_rejoin
 					if (cross || circle)
 					{
 						record(seek::interrupted);
-						d.stop();
+						stop_assist(false, cross);
 					}
 					return idle;
 				}
@@ -456,20 +480,25 @@ namespace uwp_lbp_rejoin
 					if (circle || cross || (p && (up || down)) || (d.transferring && physical))
 					{
 						record(seek::interrupted);
-						d.stop();
+						stop_assist(false, cross);
 					}
 					return idle;
 				}
 				if (d.transferring && physical)
 				{
 					record(seek::interrupted);
-					d.stop();
+					stop_assist(false, cross);
 					return idle;
 				}
 			}
 			if (d.sent)
 			{
-				if (circle || other || up || down || cross) d.interrupted = true;
+				if (cross || circle || up || down)
+				{
+					record(seek::interrupted);
+					stop_assist(false, true);
+				}
+				else if (other) d.interrupted = true;
 				return idle;
 			}
 			if (d.manual && !circle) return idle;
@@ -478,8 +507,8 @@ namespace uwp_lbp_rejoin
 			if (other && !circle && !up && !down && !cross) return idle;
 			if (circle || other || up || down || cross)
 			{
-				if (d.automatic) { record(seek::interrupted); d.stop(); }
-				if (circle) { d.stop(); d.manual = false; return idle; }
+				if (d.automatic) { record(seek::interrupted); stop_assist(false, cross); }
+				if (circle) { stop_assist(); d.manual = false; return idle; }
 				if (up != down)
 				{
 					checkpoint(stage::scrolling);
@@ -587,6 +616,24 @@ namespace uwp_lbp_rejoin
 		std::lock_guard lock(mutex);
 		++generation;
 		if (current) current->pause(open);
+	}
+	// A shell profile assignment can change while a player stays online.
+	// Drop only its stored menu route. Never manufacture a connection
+	// transition or inject an input to make a running character change.
+	inline void clear_profile(unsigned physical)
+	{
+		if (!physical || physical >= ports) return;
+		std::lock_guard lock(mutex);
+		if (!current) return;
+		++generation;
+		for (unsigned p = 1; p < ports; ++p)
+		{
+			if (mapping[p] != physical + 1) continue;
+			auto& g = current->players[p];
+			g.returning = false;
+			g.learned = {};
+			if (current->screen.owner == p || !current->screen.owner) current->reset_dialog();
+		}
 	}
 	inline void changed(unsigned physical)
 	{

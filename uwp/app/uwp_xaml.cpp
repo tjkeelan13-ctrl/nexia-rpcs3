@@ -14,6 +14,7 @@
 #include "uwp_diagnostics.h"
 #include "uwp_frame_timing.h"
 #include "uwp_profiles.h"
+#include "uwp_lbp_activity.h"
 #include "uwp_frontend.h"
 #include "uwp_search.h"
 #include "uwp_update.h"
@@ -1708,6 +1709,11 @@ namespace uwp_xaml
 
 			void sync_profile_detail()
 			{
+				if (uwp_lbp_activity::tracked(uwp_diagnostics::game_code.load()))
+				{
+					set_text(find_el<ITextBlock>(root, L"PauseProfilesDetail"), uwp_lbp_activity::summary());
+					return;
+				}
 				set_text(find_el<ITextBlock>(root, L"PauseProfilesDetail"), "Player 1    " + uwp_profiles::display_name() +
 					"    /    Game saves this run    " + std::to_string(uwp_profiles::writes.load()));
 			}
@@ -1727,7 +1733,8 @@ namespace uwp_xaml
 				if (page == pause_page::saves)
 				{
 					set_text(t_pause_title, "Saved Data Utility (PS3)");
-					set_text(t_pause_subtitle, uwp_profiles::display_name() + "    /    Game saves this run    " +
+					set_text(t_pause_subtitle, uwp_lbp_activity::tracked(uwp_diagnostics::game_code.load()) ?
+						uwp_lbp_activity::summary() : uwp_profiles::display_name() + "    /    Game saves this run    " +
 						std::to_string(uwp_profiles::writes.load()));
 					request_focus(find_el<IInspectable>(root, L"PauseSaveState"));
 					return;

@@ -20,6 +20,7 @@
 #include "uwp/app/uwp_profiles.h"
 #include "uwp/app/uwp_manual_save.h"
 #include "uwp/app/uwp_savedata.h"
+#include "uwp/app/uwp_save_routes.h"
 #endif
 #include "cellMsgDialog.h"
 
@@ -2359,6 +2360,7 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 			uwp_savedata::recent.commit(base_dir, save_entry.dirName, auto_save);
 		if (auto_save) uwp_manual_save::observe(uwp_manual_save::slot_event::auto_commit);
 		uwp_profiles::record_save(save_owner);
+		uwp_save_routes::savedata(save_owner, true);
 		uwp_manual_save::record(uwp_manual_save::event::saved);
 #endif
 
@@ -2385,6 +2387,7 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 		 operation == SAVEDATA_OP_LIST_LOAD || operation == SAVEDATA_OP_FIXED_LOAD))
 	{
 		uwp_profiles::record_load(save_owner);
+		uwp_save_routes::savedata(save_owner, false);
 		uwp_manual_save::record(uwp_manual_save::event::loaded);
 	}
 #endif
@@ -2398,7 +2401,9 @@ static NEVER_INLINE error_code savedata_get_list_item(vm::cptr<char> dirName, vm
 	{
 		userId = Emu.GetUsrId();
 	}
-	else if (userId > CELL_USERINFO_USER_MAX)
+	// Sixteen is the maximum count of listed users, not the largest
+	// possible ID. Match cellUserInfoGetStat and savedata_check_args.
+	else if (userId > CELL_SYSUTIL_USERID_MAX)
 	{
 		// ****** sysutil savedata parameter error : 137 ******
 		return {CELL_SAVEDATA_ERROR_PARAM, "137 (userId=0x%x)", userId};

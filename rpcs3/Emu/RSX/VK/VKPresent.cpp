@@ -652,8 +652,13 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 		m_uwp_graphics.current.free_mib = adjustable ? budget.free_mib : 0;
 		const u32 video_free = video_used < video_budget ? video_budget - video_used : 0u;
-		const auto retention = budget.retention(adjustable, normal, gate::headroom_mb, video_free,
-			(fight || keep_lbp2 || keep_lbp1) ? uwp_shader::launch19.calls.load(std::memory_order_relaxed) : 0u, fight);
+		const auto linked = adjustable && (fight || keep_lbp2 || keep_lbp1 || budget.keep_lbp3)
+			? uwp_shader::launch19.calls.load(std::memory_order_relaxed) : 0u;
+		const auto retention = budget.retention(adjustable, normal, gate::headroom_mb, video_free, linked, fight);
+		// Carry existing programs through a soft dip only. Predictions
+		// still see the original ceiling and memory relief takes priority.
+		const auto keep_live = budget.protect_launch(adjustable, normal, retention, gate::headroom_mb,
+			video_free, linked, linked >= 1024 ? uwp_shader::launch19.slow.load(std::memory_order_relaxed) : 0u);
 		const u32 target = m_uwp_graphics.relief.target(waiting && gate::idle(), normal,
 			adaptive ? uwp_diagnostics::spu_optimized.load(std::memory_order_relaxed) : 0, now);
 		// Preserve active, previous and pending pipelines. Limit the two extra
@@ -662,7 +667,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		// keeps the original immediate reclamation behavior. Victim order
 		// can still protect imminent draws without reducing the trim.
 		const u32 batch = budget.retirement_batch(adjustable, normal, target);
-		const u32 effective_limit = target ? target : retention;
+		const u32 effective_limit = target ? target : keep_live;
 		uwp_diagnostics::at(uwp_diagnostics::lane::submit, uwp_diagnostics::unit::present, 22, __LINE__ + 1);
 		const auto retired = m_prog_buffer->evict_idle_pipelines(effective_limit,
 			target ? 30'000'000 : 10'000'000, m_program, m_prev_program,

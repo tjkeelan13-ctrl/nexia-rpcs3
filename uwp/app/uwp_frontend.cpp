@@ -19,6 +19,8 @@
 #include "uwp_couch.h"
 #include "uwp_input.h"
 #include "uwp_profile_store.h"
+#include "uwp_lbp_activity.h"
+#include "uwp_lbp_rejoin.h"
 #include "uwp_savedata.h"
 #include "uwp_manual_save.h"
 #include <cstring>
@@ -2562,6 +2564,12 @@ namespace uwp_frontend
 			g_ui->dirty = true;
 		}
 
+		void clear_lbp_picker(unsigned port)
+		{
+			uwp_profiles::clear_lbp_choice(port);
+			uwp_lbp_rejoin::clear_profile(port);
+		}
+
 		void choose_user(unsigned port, u32 user)
 		{
 			auto disk = profiles();
@@ -2571,6 +2579,11 @@ namespace uwp_frontend
 			{
 				show_modal("Profiles", "Could not save the assignment. Check your game drive and choose a valid Player 1 first.");
 				return;
+			}
+			if (g_in_game && uwp_lbp_rejoin::enabled())
+			{
+				for (unsigned i = 1; i < next.size(); ++i)
+					if (!previous || (*previous)[i] != next[i]) clear_lbp_picker(i);
 			}
 			uwp_profiles::refresh_guests(next);
 			show_profiles();
@@ -2896,6 +2909,8 @@ namespace uwp_frontend
 			menu->header = [data, choosing, edit, renaming]()
 			{
 				if (renaming) return std::string("Pick any local profile, including unassigned users. Its saves, trophies and player slot stay the same.");
+				if (choosing && edit && g_in_game && uwp_lbp_rejoin::enabled())
+					return std::string("Choose the same name inside LBP when you rejoin. Changing the assignment here cannot switch a player who is already in the game.");
 				if (choosing) return std::string(edit ?
 					"Press Start to join after switching. Confirm the matching name in the game's user picker. The game controls its saves." :
 					"Player 1 owns normal game saves and trophies. Changes apply the next time you launch from Games.");
@@ -2905,6 +2920,13 @@ namespace uwp_frontend
 				{
 					const auto active = uwp_profiles::active.load();
 					line = "Playing as " + data->name(active);
+					if (uwp_lbp_activity::tracked(uwp_diagnostics::game_code.load()))
+					{
+						line += "    /    LBP profile files this run";
+						line += "\nChoose a name inside LBP for each player. One save can change a file several times.";
+						if (active != data->slots[0]) line += "\nRelaunch from Games to change Player 1.";
+						return line + "\n" + pad_status();
+					}
 					if (const auto count = uwp_profiles::writes.load())
 						fmt::append(line, "    Saves this run  %u    Last  %s", count, data->name(uwp_profiles::last_write.load()));
 					else
@@ -2945,7 +2967,14 @@ namespace uwp_frontend
 						const auto it = data->users.find(user);
 						auto detail = it == data->users.end() ? std::string("Choose or create a profile") :
 							fmt::format("%s    %u save folders    A to switch or rename", uwp_profiles::folder(user), it->second.saves);
-						if (g_in_game && user)
+						if (g_in_game && uwp_lbp_activity::tracked(uwp_diagnostics::game_code.load()))
+						{
+							if (user)
+								detail = std::string("LBP    ") + uwp_lbp_activity::status_for(user) +
+									"    /    A for options";
+							else detail = "No profile assigned here. Pick a name inside LBP to keep progress.";
+						}
+						else if (g_in_game && user)
 						{
 							const auto activity = uwp_profiles::activity_for(user);
 							fmt::append(detail, "\nThis run: %u selected / %u loaded / %u saved", activity.selections, activity.reads, activity.writes);
@@ -2953,6 +2982,18 @@ namespace uwp_frontend
 						const bool pending = data->valid && g_in_game && (i ? user == uwp_profiles::active : user != uwp_profiles::active);
 						items.push_back({fmt::format("Player %u%s    %s", i + 1, pending ? " next launch" : "",
 							data->valid ? data->name(user) : "Choose profile"), detail, [i] { show_profiles(i); }});
+					}
+					// LBP can load an unassigned name from its own list.
+					if (g_in_game && uwp_lbp_activity::tracked(uwp_diagnostics::game_code.load()))
+					{
+						for (const auto& [id, info] : data->users)
+						{
+							if (uwp_profiles::assigned_to(data->slots, id) < uwp_couch::ports) continue;
+							const auto mask = uwp_save_routes::activity_for(id);
+							if (!mask) continue;
+							items.push_back({"LBP    " + info.name, uwp_lbp_activity::status_for(id) +
+								"    /    No controller assignment here", [] { show_modal("LBP profile", "This profile had file activity in LBP. The game can choose a different name from the controller assignment."); }});
+						}
 					}
 					if (data->users.size() < uwp_profiles::limit)
 						items.push_back({"Create profile", "Save a new profile without changing any player or replacing their saves.",
@@ -2974,6 +3015,13 @@ namespace uwp_frontend
 					return items;
 				}
 				const auto current = data->valid ? data->slots[edit] : 0;
+				if (edit && g_in_game && uwp_lbp_rejoin::enabled())
+					items.push_back({"Choose again on rejoin", "Forget the automatic LBP choice for this controller. Keep its profile and progress.",
+						[edit]
+						{
+							clear_lbp_picker(edit);
+							show_modal("Choose again on rejoin", "Leave and rejoin inside LBP, then choose the correct name. The current character and saved files are unchanged.");
+						}});
 				if (current)
 					items.push_back({"Rename " + data->name(current), "Keep the same PS3 user number, saves and trophies.",
 						[data, current, edit] { name_user(edit, current, data->name(current)); }});

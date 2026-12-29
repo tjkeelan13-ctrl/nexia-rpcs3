@@ -7,6 +7,7 @@
 #include "uwp_fight_report.h"
 #include "uwp_floor_probe.h"
 #include "uwp_mk_draw.h"
+#include "uwp_lbp_activity.h"
 #include "uwp_graphics_report.h"
 #include "uwp_guest_trace.h"
 #include "uwp_pacing.h"
@@ -248,6 +249,16 @@ namespace uwp_gameplay
 			const auto waits = uwp_transition_semaphore::trace.snapshot(consume);
 			if (!quit.phase && out[523] == 3) uwp_transition_semaphore::pack(out, waits);
 			if (!quit.phase) views.pack(out);
+			if (!quit.phase && uwp_lbp_activity::tracked(out[523]))
+			{
+				const auto activity = uwp_save_routes::snapshot(consume);
+				if (!uwp_lbp_activity::pack(out, activity) && consume)
+				{
+					// A gap owns these columns. Retain the observation for
+					// the next eligible report in this session.
+					uwp_save_routes::publish(activity[0] | (wide{activity[1]} << 32));
+				}
+			}
 		}
 		uwp_queue_trace::sample events{};
 		uwp_loading_probe::sample loading_waits{};

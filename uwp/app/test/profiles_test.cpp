@@ -539,6 +539,25 @@ static void test_lbp_respawn()
 		assert(view({}) && !view({}) && !s.wanted());
 	}
 
+	// The .38 trace showed confirmation, timeout, then an interruption
+	// on the same connection. Fades and pause must not rearm a timeout.
+	for (bool pause : {false, true})
+	{
+		leave();
+		assert(view(c) && view(c) && pad(1) == key::cross && pad(1) == key::release);
+		now += 600;
+		assert(!view(c) && !s.players[1].returning && s.players[1].pending);
+		assert(!s.players[1].learned.count);
+		if (pause) { s.pause(true); s.pause(false); }
+		else { assert(!view({}) && !view({})); }
+		assert(!view(c) && !view(c) && pad(1) == key::none && pad(0) == key::none);
+		assert(!view(a) && !view(a));
+		assert(pad(1, key::down) == key::none && !view(b) && !view(b));
+		assert(pad(1, key::down) == key::none && !view(c) && !view(c));
+		assert(pad(1, key::cross) == key::none && !view({}) && !view({}));
+		assert(!s.wanted() && s.players[1].learned.count);
+	}
+
 	// A queued Cross must be cancelled if the latest glyph no longer
 	// matches the saved choice, even when it resembles the prior frame.
 	leave();
@@ -1085,6 +1104,44 @@ static void test_numbered_rejoin()
 	assert(!uwp_pad_activity::selection(false));
 }
 
+static void test_change_profile()
+{
+	using namespace uwp_profiles;
+	namespace rejoin = uwp_lbp_rejoin;
+	constexpr bindings roster{1,2,3,4,5,6};
+	uwp_profiles::begin(roster);
+	reset_links(true);
+	connected(1, false, 1, false, L"P2");
+	connected(2, false, 1, false, L"P3");
+	assert(complete_choice(choose(0, roster, 2, 2), 2));
+	assert(complete_choice(choose(0, roster, 2, 3), 3));
+	const auto old = choose(0, roster, 3, 2);
+	assert(old.automatic);
+	clear_lbp_choice(1);
+	refresh_guests({1,4,3,0,0,0});
+	assert(!complete_choice(old, 2));
+	clear_join(1);
+	connected(1, true, 4, false, L"P2");
+	const auto next = choose(0, roster, 5, 2);
+	assert(!next.automatic && next.focus == 4);
+	assert(choose(0, roster, 5, 3).automatic && active == 1);
+	rejoin::begin(true, {1, 4, 3, 2, 5, 6});
+	rejoin::physical(1, true);
+	auto& target = rejoin::current->players[3];
+	auto& untouched = rejoin::current->players[1];
+	target.learned.count = untouched.learned.count = 1;
+	rejoin::current->screen.owner = 3;
+	rejoin::current->screen.next = rejoin::key::cross;
+	rejoin::clear_profile(1);
+	assert(target.online && !target.learned.count && untouched.learned.count == 1);
+	assert(rejoin::current->screen.next == rejoin::key::none);
+	rejoin::physical(1, false);
+	rejoin::physical(1, true);
+	assert(!target.returning && target.pending && target.online);
+	rejoin::begin(false);
+	reset_links();
+}
+
 static void test_p1_read_observations()
 {
 	using namespace uwp_pad_activity;
@@ -1124,6 +1181,7 @@ static void test_p1_read_observations()
 
 int main()
 {
+	test_change_profile();
 	test_p1_read_observations();
 	test_lbp_prompts();
 	test_numbered_rejoin();
