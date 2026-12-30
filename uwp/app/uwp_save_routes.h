@@ -34,6 +34,9 @@ namespace uwp_save_routes
 	// together. Only bits, no username, ID, filename or profile contents.
 	static_assert(std::atomic<wide>::is_always_lock_free);
 	inline std::atomic<wide> window{};
+	// Session totals survive periodic uploads. Never transfer the local IDs.
+	inline std::atomic<word> game_data_events{};
+	enum game_data_event : word { reused_directory = 1, publish_failed = 2, published = 4 };
 	inline void publish(wide mask)
 	{
 		if ((window.load(relaxed) & mask) != mask) window.fetch_or(mask, relaxed);
@@ -47,8 +50,24 @@ namespace uwp_save_routes
 	// A separate, local-only activity view persists across report windows.
 	// Match the complete decimal user ID, including imported IDs above 16.
 	inline std::array<std::atomic<wide>, uwp_profiles::limit> users{};
+	inline word incident_summary()
+	{
+		word guests_seen = 0, synced = 0, errors = 0;
+		const auto host = uwp_profiles::active.load(relaxed);
+		for (auto& item : users)
+		{
+			const auto v = item.load(relaxed);
+			if (!(v >> 32)) continue;
+			if (v & (directory_error | open_error | transfer_error)) ++errors;
+			if ((v >> 32) == host) continue;
+			if (v & (little_read | little_write | little_rename)) ++guests_seen;
+			if (v & synced_after_write) ++synced;
+		}
+		return guests_seen | (synced << 8) | (errors << 16) | (game_data_events.load(relaxed) << 24);
+	}
 	inline void reset_session()
 	{
+		game_data_events.store(0, relaxed);
 		for (auto& item : users) item.store(0, relaxed);
 		window.store(0, relaxed);
 	}
@@ -211,6 +230,41 @@ namespace uwp_save_routes
 			return choice.focus;
 		}
 		return offered(host) ? host : 0;
+	}
+
+	// LBP2 Special Edition can use either its own ID or the original disc's
+	// Game Data root. Restrict reuse to a complete destination and an empty
+	// staging directory. A staged guest file must never be silently ignored.
+	inline constexpr bool reusable_root(std::string_view title, std::string_view folder, word owner)
+	{
+		if (title != "BCUS98372") return false;
+		if (!owner) return folder == title || folder == "BCUS98245";
+		if (!folder.starts_with("BCUS98372_USER") && !folder.starts_with("BCUS98245_USER")) return false;
+		folder.remove_prefix(14);
+		if (folder.empty() || folder.size() > 8) return false;
+		word parsed = 0;
+		for (char digit : folder)
+		{
+			if (digit < '0' || digit > '9') return false;
+			parsed = parsed * 10 + (digit - '0');
+		}
+		return parsed == owner;
+	}
+
+	template<class Dir>
+	bool empty_game_data_stage(const Dir& root, const Dir& content)
+	{
+		if (!root || !content) return false;
+		bool found = false;
+		for (const auto& entry : root)
+		{
+			if (entry.name == "." || entry.name == "..") continue;
+			if (!entry.is_directory || entry.name != "USRDIR" || found) return false;
+			found = true;
+		}
+		for (const auto& entry : content)
+			if (entry.name != "." && entry.name != "..") return false;
+		return found;
 	}
 
 	// The staged Game Data directory is a host path supplied by VFS.

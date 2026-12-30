@@ -1937,3 +1937,17 @@ Run `python3 uwp/bench/mk9_report.py export.json` to decode the new LBP fields. 
 Column 392 carries separate 16-bit flags for the host and all other local accounts, low half first. The low half of column 393 repeats the same flags for events matching the configured second account. They include Game Data checks and creation, file opens, progress and content transfers, sync calls, renames and errors. The upper half of 393 distinguishes account configuration, path matching, staged sync, native picker results and ordinary Save Data operations. A secondary account in the game can differ from the shell assignment. Events are aggregated, so several users or operations can contribute within a single window.
 
 The per-name activity counter stays on the console and resets at launch. The new report fields contain no profile names, user numbers, controller IDs, filenames or save contents.
+
+## Xbox beta 1.4.0.40
+
+- **LittleBigPlanet 2 Special Edition (BCUS98372)** now defaults to Safe SPU blocks as a stability precaution. An explicit per-game block size still wins. The first launch with Safe can take longer while a separate cache warms up.
+- **Game Data** can reuse an existing LBP2 Special Edition folder when it has a USRDIR and the staging folder contains only an empty USRDIR. The game gets usable paths instead of an error on that collision. Existing metadata stays in place. New metadata uses a no-replace commit for reused folders. A staging folder with new user content cannot take this shortcut.
+- **Crash reporting** can distinguish a repeat of the LBP2 main-thread read fault from other low-address reads. Paired reports include the effective SPU mode, Game Data results and counts of profiles with activity. No names, file contents or addresses are sent.
+
+Update over the existing installation. Keep saves and caches. The specific cause of the PPU fault is unconfirmed. For console validation, repeat the same local co-op sequence and check that both players can return to the Pod, load another level and retain progress after restarting.
+
+## Automatic measurements in 1.4.0.40
+
+On an eligible live 66-word LBP2 incident, column 50 contains 0x50343001. Column 51 classifies unmapped PPU main-thread reads below 4 KiB. Code 3 means the reported site and offset, 2 means the same site with another low offset, and 1 means another site. Other evidence, including live draws and shutdown, takes precedence. A missing tag is inconclusive.
+
+Column 55 uses the existing SPU block size and decoder codes (two bits each, block size first). Column 56 records three session counts in its low three bytes, respectively guest accounts with progress-file activity, guest accounts with a sync after a write and accounts with a directory, open or transfer error. The upper byte flags reuse, publication failure and successful new Game Data publication in bits 0, 1 and 2. These are session observations and can precede the crash by several minutes.

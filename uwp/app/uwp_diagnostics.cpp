@@ -945,6 +945,7 @@ namespace uwp_diagnostics
 				auto current = observe(base, built, loaded, crash ? &d.last.work : nullptr);
 				// A fatal wake skips the memory probe but still needs a fresh phase.
 				sites = last_sites(first ? site_sample{} : sites, rsx::g_uwp_rsx_where.observe());
+				if (crash && enabled) lbp2_read.annotate(sites);
 				const auto [quitting, hold, exit_changed] = monitor_snapshot(sites, previous_exit, paused, suspended);
 				const auto trace = enabled ? &sites : nullptr;
 				if (trace && work_sample::needed(sites, quitting, hold, crash))
@@ -1198,6 +1199,7 @@ namespace uwp_diagnostics
 		paused = false;
 		failure_saved = false;
 		fatal_detail = 0;
+		lbp2_read.first = 0;
 		flags = 0;
 		missing_roots = 0;
 		gpu_error = 0;

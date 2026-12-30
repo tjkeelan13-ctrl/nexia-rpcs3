@@ -26,7 +26,9 @@ namespace uwp_spu
 	// verification policy independent of the recompiler block size.
 	inline constexpr bool safe_blocks(std::string_view serial)
 	{
-		return mk9_edition(serial) || lbp3_release(serial);
+		// LBP2 Special Edition shares the original game's Game Data ID.
+		// Use the boot serial here. The original disc keeps its own policy.
+		return serial == "BCUS98372" || mk9_edition(serial) || lbp3_release(serial);
 	}
 
 	inline constexpr bool is_infamous(std::string_view serial)

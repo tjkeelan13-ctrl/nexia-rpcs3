@@ -450,6 +450,45 @@ namespace uwp_diagnostics
 		return (source << 27) | (reason << 22);
 	}
 
+	// The live monitor can distinguish a repeat of the LBP2 main-thread
+	// fault from a different low-page read. Retain only a fixed category.
+	struct lbp2_read_context
+	{
+		static constexpr number tag = 0x50343001u;
+		static constexpr number signature = (3u << 27) | (3u << 22);
+		counter first{};
+
+		static number identify(std::string_view message, std::string_view prefix) noexcept
+		{
+			constexpr std::string_view read = "Access violation reading location 0x";
+			constexpr std::string_view main_pc = "] Thread (main_thread) [0x";
+			const auto start = prefix.find(main_pc);
+			if (!prefix.starts_with("PPU[") || start == prefix.npos || !message.starts_with(read)) return 0;
+			message.remove_prefix(read.size());
+			prefix.remove_prefix(start + main_pc.size());
+			number address{}, pc{};
+			const auto value = std::from_chars(message.data(), message.data() + message.size(), address, 16);
+			const auto site = std::from_chars(prefix.data(), prefix.data() + prefix.size(), pc, 16);
+			if (value.ec != std::errc{} || address >= 4096 || site.ec != std::errc{} ||
+				!message.substr(value.ptr - message.data()).starts_with(" (unmapped memory)") ||
+				site.ptr - prefix.data() != 8 || !prefix.substr(8).starts_with("]")) return 0;
+			return pc != 0x0013d2fcu ? 1u : address != 0x20u ? 2u : 3u;
+		}
+
+		void annotate(site_sample& sites) const noexcept
+		{
+			if (sites[32] != 2 || (sites[16] >> 4) || sites[20] || sites[23] || sites[24] || sites[26]) return;
+			if (const auto code = first.load(std::memory_order_acquire))
+			{
+				sites[23] = tag;
+				sites[24] = code;
+				if (!sites[28]) sites[28] = spu_config.load(std::memory_order_relaxed) & 15u;
+				if (!sites[29]) sites[29] = uwp_save_routes::incident_summary();
+			}
+		}
+	};
+	inline lbp2_read_context lbp2_read;
+
 	inline void record_fatal(std::string_view channel, std::string_view message,
 		std::string_view prefix, number detail) noexcept
 	{
@@ -459,6 +498,8 @@ namespace uwp_diagnostics
 		while (!flags.compare_exchange_weak(observed,
 			observed | mask | ((observed & signature_mask) ? 0u : signature),
 			std::memory_order_release, std::memory_order_relaxed)) {}
+		if (!(observed & signature_mask) && signature == lbp2_read_context::signature && game_code.load() == 2)
+			lbp2_read.first.store(lbp2_read_context::identify(message, prefix), std::memory_order_release);
 	}
 
 	// Recovery calls this only on the bounded log segment AFTER verifying

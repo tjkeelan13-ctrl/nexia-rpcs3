@@ -4,6 +4,57 @@
 #include <cassert>
 #include <iostream>
 
+static void check_lbp2_read()
+{
+	using namespace uwp_diagnostics;
+	using context = lbp2_read_context;
+	constexpr auto main = "PPU[0x1000000] Thread (main_thread) [0x0013d2fc]";
+	constexpr auto exact = "Access violation reading location 0x20 (unmapped memory)";
+	assert(context::identify(exact, main) == 3);
+	assert(context::identify("Access violation reading location 0xfff (unmapped memory)", main) == 2);
+	assert(context::identify(exact, "PPU[0x1000000] Thread (main_thread) [0x0013d2fd]") == 1);
+	assert(!context::identify(exact, "PPU[0x1000000] Thread (worker) [0x0013d2fc]"));
+	assert(!context::identify(exact, "PPU[0x1000000] Thread (main_thread) [0x0013d2fc0]"));
+	assert(!context::identify("Access violation reading location 0x1000 (unmapped memory)", main));
+	assert(!context::identify("Access violation reading location 0x20z (unmapped memory)", main));
+	assert(!context::identify("Access violation writing location 0x20 (unmapped memory)", main));
+	clear_sites();
+	flags = 0;
+	game_code = 1;
+	record_fatal("VM", exact, main, 0);
+	assert(!lbp2_read.first);
+	flags = 0;
+	game_code = 2;
+	record_fatal("RSX", "VK_TIMEOUT", {}, 0);
+	record_fatal("VM", exact, main, 0);
+	assert(!lbp2_read.first);
+	flags = 0;
+	record_fatal("VM", exact, main, 0);
+	record_fatal("VM", "Access violation reading location 0x24 (unmapped memory)", main, 0);
+	assert((flags & signature_mask) == context::signature);
+	auto sites = last_sites({});
+	spu_config = 5;
+	uwp_save_routes::reset_session();
+	uwp_profiles::begin({1, 2, 3});
+	uwp_save_routes::route{3}.note(uwp_save_routes::little_read);
+	lbp2_read.annotate(sites);
+	assert(sites[23] == context::tag && sites[24] == 3);
+	assert(sites[28] == 5 && sites[29] == 1);
+	uwp_save_routes::reset_session();
+	spu_config = 0;
+	const auto body = encode(event::failure, std::string(32, 'a'), "1.4.0.40", flags, 0, detector{}, &sites);
+	assert(valid(body) && std::count(body.begin(), body.end(), ',') == 65 && body.find("0x") == body.npos);
+	for (auto index : {16, 20, 23, 24, 26, 32})
+	{
+		auto other = last_sites({});
+		other[index] = 16;
+		const auto original = other;
+		lbp2_read.annotate(other);
+		assert(other == original);
+	}
+	flags = game_code = lbp2_read.first = 0;
+}
+
 static void check_fifo_recovery()
 {
 	using namespace uwp_diagnostics;
@@ -66,6 +117,7 @@ static void check_fifo_recovery()
 
 int main()
 {
+	check_lbp2_read();
 	check_fifo_recovery();
 	using namespace uwp_diagnostics;
 	static_assert(identify_game("BCUS98148", "") == 1);

@@ -88,6 +88,55 @@ static void check_paths()
 		nonhost_load | p2_load | native_p2 | native_nonhost | fallback_used | fallback_cancel | native_cancel));
 }
 
+static void check_existing()
+{
+	static_assert(reusable_root("BCUS98372", "BCUS98245", 0));
+	static_assert(reusable_root("BCUS98372", "BCUS98372", 0));
+	static_assert(!reusable_root("BCUS98372", "BCUS98245_USER", 0));
+	static_assert(!reusable_root("BCUS98372", "BCUS98245/../OTHER", 0));
+	static_assert(!reusable_root("BCUS98245", "BCUS98245", 0));
+	static_assert(!reusable_root("BCUS98372", "BCUS98245_USER3", 2));
+	static_assert(!reusable_root("BCUS98372", "BCUS98245_USER3/../OTHER", 3));
+	static_assert(reusable_root("BCUS98372", "BCUS98245_USER00000003", 3));
+	static_assert(!reusable_root("BCUS98362", "BCUS98362_USER1", 1));
+	const auto guest = identify(2, "BCUS98372", "/dev_hdd0/game/BCUS98245_USER3", true);
+	assert(guest.user == 3 && reusable_root("BCUS98372", "BCUS98245_USER3", guest.user));
+	struct entry { std::string name; bool is_directory; };
+	struct dir : std::vector<entry>
+	{
+		bool valid = true;
+		explicit operator bool() const { return valid; }
+	};
+	dir root, content;
+	assert(!empty_game_data_stage(root, content));
+	root.push_back({".", true});
+	root.push_back({"..", true});
+	root.push_back({"USRDIR", true});
+	assert(empty_game_data_stage(root, content));
+	content.push_back({"littlefart1", false});
+	assert(!empty_game_data_stage(root, content));
+	content.clear();
+	content.valid = false;
+	assert(!empty_game_data_stage(root, content));
+	content.valid = true;
+	root.back().is_directory = false;
+	assert(!empty_game_data_stage(root, content));
+	root.back().is_directory = true;
+	root.push_back({"other", false});
+	assert(!empty_game_data_stage(root, content));
+	uwp_profiles::begin({1, 10, 3});
+	reset_session();
+	game_data_events.fetch_or(reused_directory);
+	route{1}.note(little_write | synced_after_write);
+	guest.note(little_write | synced_after_write);
+	route{10}.note(little_read);
+	route{10}.note(open_error);
+	snapshot(true);
+	assert(incident_summary() == 0x01010102u);
+	reset_session();
+	assert(!incident_summary());
+}
+
 static void check_staging()
 {
 	constexpr auto root = "D:/Games/dev_hdd0/game/_GDATA_123";
@@ -146,6 +195,7 @@ static void check_concurrent()
 int main()
 {
 	check_paths();
+	check_existing();
 	check_staging();
 	check_fallback();
 	check_concurrent();

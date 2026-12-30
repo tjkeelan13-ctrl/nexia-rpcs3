@@ -1029,10 +1029,41 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 
 		std::lock_guard lock(g_mp_sys_dev_hdd0.mutex);
 
+#ifdef RPCS3_UWP
+		// LBP2 SE may request the original disc's Game Data folder when
+		// USRDIR is already present. A no-replace rename onto it fails.
+		// Never redirect a nonempty staging tree or switch profile IDs.
+		const bool reuse = uwp_save_routes::reusable_root(Emu.GetTitleID(), perm.dir, profile.user) &&
+			fs::is_dir(real_dir + "USRDIR") &&
+			uwp_save_routes::empty_game_data_stage(fs::dir(perm.temp), fs::dir(perm.temp + "/USRDIR"));
+		const auto fail_publish = [&]() -> error_code
+		{
+			uwp_save_routes::game_data_events.fetch_or(uwp_save_routes::publish_failed, std::memory_order_relaxed);
+			profile.note(uwp_save_routes::directory_error);
+			perm.reset();
+			strcpy_trunc(*contentInfoPath, "");
+			strcpy_trunc(*usrdirPath, "");
+			return CELL_GAME_ERROR_ACCESS_ERROR;
+		};
+		// Keep an existing SFO intact. If the metadata is missing, only
+		// publish the game's own new metadata with a no-replace commit.
+		const auto metadata = (reuse ? real_dir : perm.temp + "/") + "PARAM.SFO";
+		if (!reuse || !fs::is_file(metadata))
+		{
+			fs::pending_file temp(metadata);
+			const auto data = psf::save_object(perm.sfo);
+			if (!temp.file || temp.file.write(data.data(), data.size()) != data.size() || !temp.commit(!reuse))
+			{
+				cellGame.error("cellGameContentPermit(): could not publish staged Game Data metadata");
+				return fail_publish();
+			}
+		}
+#else
 		// Create PARAM.SFO
 		fs::pending_file temp(perm.temp + "/PARAM.SFO");
 		temp.file.write(psf::save_object(perm.sfo));
 		ensure(temp.commit());
+#endif
 
 		idm::select<lv2_fs_object, lv2_file>([&](u32 id, lv2_file& file)
 		{
@@ -1070,6 +1101,15 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 
 #ifdef RPCS3_UWP
 		if (!lv2_files.empty() && profile.user) uwp_save_routes::flags(uwp_save_routes::staged_sync);
+		if (reuse)
+		{
+			// Only remove our two empty temporary directories. No recursive
+			// delete, no copying the live files, no rename over an account.
+			if (fs::remove_dir(perm.temp + "/USRDIR")) fs::remove_dir(perm.temp);
+			uwp_save_routes::game_data_events.fetch_or(uwp_save_routes::reused_directory, std::memory_order_relaxed);
+			cellGame.notice("cellGameContentPermit(): retained existing LBP2 game data");
+		}
+		else
 #endif
 		// Make temporary directory persistent (atomically)
 		if (vfs::host::rename(perm.temp, real_dir, &g_mp_sys_dev_hdd0, false, false))
@@ -1077,6 +1117,7 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 			cellGame.success("cellGameContentPermit(): directory '%s' has been created", dir);
 
 #ifdef RPCS3_UWP
+			uwp_save_routes::game_data_events.fetch_or(uwp_save_routes::published, std::memory_order_relaxed);
 			profile.note(uwp_save_routes::created);
 #endif
 			// Prevent cleanup
@@ -1086,13 +1127,7 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 		{
 			cellGame.error("cellGameContentPermit(): failed to initialize directory '%s' (%s)", dir, fs::g_tls_error);
 #ifdef RPCS3_UWP
-			// Do not hand out a path that failed to publish. Keep the
-			// existing directory and any uncommitted staging data intact.
-			profile.note(uwp_save_routes::directory_error);
-			perm.reset();
-			strcpy_trunc(*contentInfoPath, "");
-			strcpy_trunc(*usrdirPath, "");
-			return CELL_GAME_ERROR_ACCESS_ERROR;
+			return fail_publish();
 #endif
 		}
 	}
