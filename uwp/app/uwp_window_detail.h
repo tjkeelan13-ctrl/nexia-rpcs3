@@ -61,6 +61,7 @@ namespace uwp_window_detail
 		uwp_stall_calls::quiet35.snapshot(true, uwp_pacing::transition33.workers, uwp_pacing::transition33.transfers);
 		uwp_pacing::flow34.snapshot(true);
 		uwp_recovery::pressure34.snapshot(true);
+		uwp_recovery::lbp1_poll.snapshot(true);
 		uwp_work::dispatch32.snapshot(true);
 		uwp_pad_activity::routes.snapshot(true);
 		uwp_protected_park::audio_detail.recovery32(true);
@@ -560,11 +561,13 @@ namespace uwp_window_detail
 				title == 4 ? quartet{overlay[0], overlay[1], overlay[2], audio33[0]} : quartet{};
 			const auto flow = uwp_pacing::flow34.snapshot(consume);
 			const auto probes34 = uwp_recovery::pressure34.snapshot(consume);
+			const auto poll41 = uwp_recovery::lbp1_poll.snapshot(consume);
 			// LBP2's deferred counts remain at 566/567. Only replace
 			// their optional mirror. The tag preserves all base fields.
 			std::array<word, 3> extra34{title <= 3 ? connection : 0u,
 				title == 2 ? audio33[1] : title == 3 ? transition : 0u,
 				title == 2 ? probes34 : title == 3 ? flow : 0u};
+			if (title == 1) extra34 = {connection, poll41[0], poll41[1]};
 			if (title == 4) extra34 = cadence;
 			if (fight)
 			{

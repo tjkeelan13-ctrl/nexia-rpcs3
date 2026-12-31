@@ -65,11 +65,21 @@ namespace uwp_mk_draw
 		std::uintptr_t sampler{};
 
 		static key capture(const word* registers, word control2, word control3,
-			word remap, word features, word anisotropy, float lod_bias)
+			word remap, word features, word anisotropy, float lod_bias, word direct_mips = 0)
 		{
-			return {registers[1], registers[2], registers[3], registers[4],
+			key result{registers[1], registers[2], registers[3], registers[4],
 				registers[5], registers[6], registers[7], control2, control3,
 				remap, features, anisotropy, std::bit_cast<word>(lod_bias)};
+			if (direct_mips)
+			{
+				// For direct 2D color images, dimensions only affect
+				// sampler setup through the clamped mip count. Pitch
+				// and depth still participate in the image lookup.
+				result[0] &= 0xffffu;
+				result[5] = direct_mips;
+				result[8] = 0;
+			}
+			return result;
 		}
 
 		bool matches(std::uintptr_t current, const key& request) const

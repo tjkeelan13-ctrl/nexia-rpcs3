@@ -646,6 +646,7 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 	});
 	m_uwp_started_mask = m_uwp_missing_mask = m_uwp_front_mask = 0;
 	m_uwp_ahead = 0;
+	m_uwp_lbp1_group = 0;
 	m_uwp_near_wrap = false;
 	m_uwp_lookahead.last_pair = false;
 	m_uwp_lookahead.successors = 0;
@@ -664,6 +665,8 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 		if (!port.num_channels) continue;
 #ifdef RPCS3_UWP
 		m_uwp_started_mask |= 1u << port_index;
+		if (cfg.uwp_recovery_enabled && m_uwp_polling && port.num_blocks == 8 && (port.num_channels == 2 || port.num_channels == 8))
+			m_uwp_lbp1_group |= 1u << port_index;
 		if (cfg.uwp_recovery_enabled && port.num_blocks > 1 && (port.num_channels == 2 || port.num_channels == 8))
 		{
 			// Read-only lookahead under the same mutex as the tag reader.
@@ -808,6 +811,9 @@ std::tuple<u32, u32, u32, u32> cell_audio_thread::count_port_buffer_tags()
 	}
 
 #ifdef RPCS3_UWP
+	if (active < 2 || m_uwp_lbp1_group != m_uwp_open_mask ||
+		uwp_diagnostics::game_code.load(std::memory_order_relaxed) != 1)
+		m_uwp_lbp1_group = 0;
 	if (pending_pair && active == 1 && !in_progress && !untouched && !incomplete)
 	{
 		m_uwp_lookahead.scan(pending_pair->num_blocks, m_uwp_near_wrap, [&](unsigned offset)
@@ -894,6 +900,7 @@ bool cell_audio_thread::consume_ports(u64 timestamp)
 	// Convert once at consumption so a later pause or clock adjustment
 	// cannot change the guest time reported for a completed block.
 	const auto guest_time = cfg.uwp_lbp_media ? get_guest_system_time(timestamp) : 0;
+	m_uwp_group_lead = 7;
 #endif
 
 	for (audio_port& port : ports)
@@ -905,6 +912,14 @@ bool cell_audio_thread::consume_ports(u64 timestamp)
 		port.timestamp = timestamp;
 #ifdef RPCS3_UWP
 		if (cfg.uwp_lbp_media) m_uwp_tags[port.number].commit(m_counter, guest_time);
+		// Just the tag marks ahead of the consumed slot. No lookahead
+		// data can authorize a read or move an index.
+		if (m_uwp_lbp1_group && !m_uwp_missing_mask && m_uwp_group_lead)
+			m_uwp_group_lead = uwp_recovery::contiguous_lead(m_uwp_group_lead + 1, [&](unsigned offset)
+			{
+				return uwp_audio::slot_written(get_buffer(port, static_cast<s32>(offset)),
+					port.block_size(), port.num_channels, true);
+			});
 #endif
 
 		port.cur_pos = port.position(1);
@@ -1194,6 +1209,7 @@ void cell_audio_thread::operator()()
 	uwp_recovery::mixer_wake wake;
 	uwp_audio::mixer_edges edges;
 	uwp_recovery::polling_gap polling;
+	uwp_recovery::polling_handoff handoff;
 	uwp_polling_audio::stream single;
 	const auto polling_port = [&]() -> u32
 	{
@@ -1265,6 +1281,11 @@ void cell_audio_thread::operator()()
 		const bool capped = lbp && !starts && (event_group(commit_time) || polling_group(commit_time)) &&
 			group.finish(m_uwp_started_mask, missing, sound, !m_uwp_polling, writers.held);
 		bool repaid = false;
+		if (starts || !m_uwp_lbp1_group || !polling_group(commit_time))
+			handoff = {};
+		else
+			handoff.commit(commit_time, m_uwp_lbp1_group, missing, sound, writers.held,
+				m_uwp_near_wrap, m_uwp_group_lead, uwp_recovery::lbp1_poll);
 		if (starts || !polling_group(commit_time))
 			polling = {};
 		else
@@ -1561,6 +1582,7 @@ void cell_audio_thread::operator()()
 					wake = {};
 					mixer_clock = {};
 					media = {};
+					handoff = {};
 					events = {};
 					edges = {};
 					event_budget = {};
@@ -1585,7 +1607,8 @@ void cell_audio_thread::operator()()
 					limited = false;
 					empty_run = quiet_run = partial_run = {};
 					m_uwp_queue_pressure = 0;
-					recovery.restart(cfg.desired_buffer_duration, uwp_audio::totals.missing_us.load(), !m_counter);
+					recovery.restart(cfg.desired_buffer_duration, uwp_audio::totals.missing_us.load(), !m_counter,
+						resuming ? ringbuffer->get_enqueued_playtime() : UINT64_MAX);
 					uwp_audio::totals.target_ms = static_cast<u32>(recovery.target / 1000);
 					// Never splice priming silence into an existing stream.
 					if (!resuming)
@@ -1674,6 +1697,7 @@ void cell_audio_thread::operator()()
 				edges = {};
 				event_budget = {};
 				polling = {};
+				handoff = {};
 				single = {};
 				restarted |= m_uwp_starts_seen;
 				for (u32 i = 0; i < AUDIO_PORT_COUNT; ++i)
@@ -1894,7 +1918,7 @@ void cell_audio_thread::operator()()
 			// Fast path for 0 ports active
 			if (active_ports == 0)
 			{
-				// no need to mix, just enqueue silence and advance time
+				// No need to mix. Keep the guest clock advancing while idle.
 				cellAudio.trace("enqueuing silence: no active ports, enqueued_buffers=%llu", enqueued_buffers);
 #ifdef RPCS3_UWP
 				grace = {};
@@ -1905,6 +1929,7 @@ void cell_audio_thread::operator()()
 				edges = {};
 				event_budget = {};
 				polling = {};
+				handoff = {};
 				single = {};
 				sources = {};
 				writers = {};
@@ -1918,8 +1943,10 @@ void cell_audio_thread::operator()()
 				previous_missing = 0;
 				uwp_pacing::update_audio(0, false);
 				empty_run = quiet_run = partial_run = {};
+				if (!lbp || !cfg.uwp_recovery_enabled ||
+					uwp_recovery::reserve::idle_silence(enqueued_playtime, cfg.desired_buffer_duration, cfg.audio_block_period))
 #endif
-				ringbuffer->enqueue_silence();
+					ringbuffer->enqueue_silence();
 				untouched_expected = 0;
 				advance(timestamp);
 				continue;
@@ -2028,6 +2055,10 @@ void cell_audio_thread::operator()()
 					until = group.limit(now, depth, cfg.audio_block_period, m_uwp_started_mask, m_uwp_missing_mask,
 						!m_uwp_polling, m_uwp_ahead || m_uwp_queue_pressure || m_uwp_near_wrap, until,
 						lbp2_reserve && !pending && !wake.recent_hazard(now) && events.retry_ring(m_uwp_started_mask));
+				if (m_uwp_lbp1_group && polling_group(now) && !restarted && group.stable >= 8)
+					until = handoff.limit(now, depth, m_uwp_lbp1_group, m_uwp_missing_mask,
+						m_uwp_ahead || m_uwp_queue_pressure || m_uwp_near_wrap ||
+						pending || wake.recent_hazard(now), until);
 				// Keep every normal pressure guard and the existing event
 				// cadence. Recheck only the current tags, without advancing
 				// the index or sending another MIX. Do not stack waits.

@@ -26,7 +26,7 @@ namespace uwp_diagnostics
 		static bool needed(const site_sample& sites, bool quitting, bool hold, bool crash)
 		{
 			const bool fight = uwp_impact::tagged(sites[17]);
-			return !quitting && ((!hold && (sites[32] == 3 || fight)) || (crash && fight));
+			return !quitting && ((!hold && (sites[32] == 2 || sites[32] == 3 || fight)) || (crash && fight));
 		}
 		static constexpr number driver_site(number result)
 		{
@@ -45,6 +45,7 @@ namespace uwp_diagnostics
 		number config{}, pending{}, active{}, readbacks{}, retries{}, throttled{};
 		uwp_work::pipeline_sample driver{};
 		instant render{};
+		number memory_waiters{};
 
 		static constexpr number pair(number lo, number hi)
 		{
@@ -53,8 +54,11 @@ namespace uwp_diagnostics
 
 		void annotate(site_sample& sites, instant now) const
 		{
-			if ((sites[16] >> 4) || sites[20] || sites[23] || sites[26] ||
-				(sites[32] != 3 && !uwp_impact::tagged(sites[17]))) return;
+			if ((sites[16] >> 4) || sites[20] || sites[23] || sites[24] || sites[26] ||
+				(sites[32] != 2 && sites[32] != 3 && !uwp_impact::tagged(sites[17]))) return;
+			// Only a tagged, idle LBP2 record uses the spare draw byte.
+			// A real draw, FIFO failure or PPU fault always has precedence.
+			if (sites[32] == 2) sites[33] = (std::min)(memory_waiters, 255u);
 			const auto when = render >> 4;
 			const auto age = when && when <= now ? (std::min)(now - when, instant{0xfffffff}) : 0;
 			sites[23] = tag | (config & 15u);

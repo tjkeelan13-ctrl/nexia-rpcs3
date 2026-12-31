@@ -487,6 +487,7 @@ public:
 	u32 m_uwp_started_mask{}, m_uwp_missing_mask{}, m_uwp_front_mask{};
 	u32 m_uwp_queue_pressure{};
 	u32 m_uwp_ahead{};
+	u32 m_uwp_lbp1_group{}, m_uwp_group_lead{};
 	bool m_uwp_near_wrap{}, m_uwp_polling{};
 	uwp_audio::polling_lookahead m_uwp_lookahead{};
 #endif

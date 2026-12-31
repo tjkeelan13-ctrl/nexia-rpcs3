@@ -955,7 +955,7 @@ namespace uwp_diagnostics
 					const work_sample work{spu_config.load(order), uwp_spu::live_pending.load(order),
 						uwp_spu::live_active.load(order), uwp_present::pending_readbacks.load(order),
 						event_retries.load(order), uwp_spu::live_stall_deferred.load(order),
-						uwp_work::graphics.snapshot(stamp), render_beat.read()};
+						uwp_work::graphics.snapshot(stamp), render_beat.read(), uwp_work::memory_waiters.load(order)};
 					work.annotate(sites, stamp);
 				}
 				if (trace && quitting && (sites[16] >> 4) >= static_cast<number>(exit_step::objects))

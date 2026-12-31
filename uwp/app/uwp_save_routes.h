@@ -267,6 +267,24 @@ namespace uwp_save_routes
 		return found;
 	}
 
+	// The firmware grants permission to update existing Game Data on a
+	// check. A read-only check must not replace a more recent PARAM.SFO.
+	// New/staged data is published independently of this flag.
+	struct metadata_update
+	{
+		std::atomic<bool> dirty{};
+
+		void mark() { dirty.store(true, relaxed); }
+		void reset() { dirty.store(false, relaxed); }
+		bool needed(bool writable) const { return writable && dirty.load(relaxed); }
+	};
+
+	template<class Pending, class Data>
+	bool publish_metadata(Pending& temp, const Data& data, bool overwrite)
+	{
+		return temp.file && temp.file.write(data.data(), data.size()) == data.size() && temp.commit(overwrite);
+	}
+
 	// The staged Game Data directory is a host path supplied by VFS.
 	// Require a component boundary and ignore sibling prefixes.
 	inline constexpr bool inside_stage(std::string_view stage, std::string_view file)

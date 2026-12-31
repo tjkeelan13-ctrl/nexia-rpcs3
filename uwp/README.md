@@ -1951,3 +1951,19 @@ Update over the existing installation. Keep saves and caches. The specific cause
 On an eligible live 66-word LBP2 incident, column 50 contains 0x50343001. Column 51 classifies unmapped PPU main-thread reads below 4 KiB. Code 3 means the reported site and offset, 2 means the same site with another low offset, and 1 means another site. Other evidence, including live draws and shutdown, takes precedence. A missing tag is inconclusive.
 
 Column 55 uses the existing SPU block size and decoder codes (two bits each, block size first). Column 56 records three session counts in its low three bytes, respectively guest accounts with progress-file activity, guest accounts with a sync after a write and accounts with a directory, open or transfer error. The upper byte flags reuse, publication failure and successful new Game Data publication in bits 0, 1 and 2. These are session observations and can precede the crash by several minutes.
+
+## Xbox beta 1.4.0.41
+
+- **LittleBigPlanet 2 Special Edition** returns to Mega SPU blocks by default. During large bursts of new code after gameplay starts, at most two background optimizers can claim new work. If both the game and interface stop updating, that limit falls to one. Explicit block settings still take precedence.
+- **LittleBigPlanet audio** preserves the actual queued sound on resume and lets excess silence drain while ports are idle. LBP1 can shorten a single wait after repeated missed audio slots show a full eight- or sixteen-block gap. The sample rate stays fixed.
+- **Mortal Kombat 9 and Komplete Edition** can submit a second group of draws earlier in medium-sized fights when setup and display waits repeatedly run long. Compatible 2D textures can reuse sampler settings. A visible effect still waiting after a second can use an idle priority slot even at the end of a queue.
+- **Shared graphics and compiler changes** let repeated requests for a visible shader use an available priority slot during larger bursts. The compiler now prevents overlapping memory commits by parallel workers. A missing LLVM result leaves the fast entry intact.
+- **Game Data** avoids rewriting unchanged metadata during read-only checks. Failed metadata writes return an access error to the game.
+
+Update in place over .40 and keep your saves and caches. The first launch can warm the Mega cache if it is missing. The level-entry failure and audio delay still need console verification. Try successive pod-to-level transitions in LBP2, pause and resume during a longer LBP1 level, and play back-to-back MK9 fights with different arenas.
+
+## Automatic measurements in 1.4.0.41
+
+Run `python3 uwp/bench/mk9_report.py export.json` to decode the optional measurements. On tagged LBP1 gameplay rows with bit 8 set in column 351, column 438 carries the mean contiguous lead in 1/256 blocks and the group count in the upper half. Column 374 holds four bytes from low to high for empty groups near wrap, learned handoffs, shortened probes and audible returns.
+
+An idle LBP2 incident can carry the existing 0x574b2300 work marker plus the low four SPU configuration bits in column 50. The record includes pending and active work, render stage and age, driver delays, readbacks, retries and deferred work. Column 60 counts memory waiters up to 255. Live draw, FIFO and PPU fault data take precedence. Missing fields are inconclusive.

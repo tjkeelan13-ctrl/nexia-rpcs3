@@ -79,8 +79,45 @@ static void test_regular_wakes()
 	}
 }
 
+static void test_polling_handoff()
+{
+	using namespace uwp_recovery;
+	assert(contiguous_lead(8, [](unsigned n) { return n != 3; }) == 2);
+	assert(contiguous_lead(8, [](unsigned n) { return n == 7; }) == 0);
+	assert(contiguous_lead(8, [](unsigned) { return true; }) == 7);
+	constexpr us now = 1'000'000, original = now + 5'333;
+	for (unsigned n : {1u, 7u, 8u, 9u, 16u, 17u})
+	for (bool wrap : {false, true})
+	for (bool held : {false, true})
+	{
+		polling_report report;
+		polling_handoff h;
+		h.commit(1, 3, 0, 1, false, false, 0, report);
+		for (unsigned i = 0; i < n; ++i)
+			h.commit(2 + i, 3, 3, 0, held && !i, wrap && i == 0, 0, report);
+		h.commit(100, 3, 0, 1, false, false, 3, report);
+		const bool earned = wrap && held && (n == 8 || n == 16);
+		assert(h.limit(now, 51'000, 3, 1, false, original) == original);
+		assert(h.limit(now, 51'000, 3, 3, true, original) == original);
+		assert(h.limit(now, 51'000, 7, 7, false, original) == original);
+		assert(h.limit(now, 39'999, 3, 3, false, original) == original);
+		assert(h.limit(now, 65'000, 3, 3, false, original) == original);
+		assert(h.limit(now, 51'000, 3, 3, false, now + 500) == now + 500);
+		assert(h.limit(now, 51'000, 3, 3, false, original) == (earned ? now + 1'500 : original));
+		assert(h.limit(now + 500, 51'000, 3, 3, false, original) == (earned ? now + 1'500 : original));
+		h.commit(now + 500, 3, 0, 1, true, false, 5, report);
+		assert(h.limit(now + 1000, 51'000, 3, 3, false, original) == original);
+		const auto a = report.snapshot(false);
+		assert(a[0] == (2u << 16 | 4u << 8));
+		assert(a[1] == ((wrap ? 1u : 0u) | (earned ? 0x01010100u : 0u)));
+		assert(report.snapshot(true) == a);
+		assert(report.snapshot(false)[0] == 0 && report.snapshot(false)[1] == 0);
+	}
+}
+
 int main()
 {
+	test_polling_handoff();
 	test_regular_wakes();
 	{
 		using namespace uwp_recovery;
@@ -1636,6 +1673,19 @@ int main()
 	assert(!mixer.debt && !mixer.recovery_step);
 	assert(mixer.ready_period(5333, 0, 100'000) == 2666);
 	assert(mixer.period(314'223, 5333, 200'000, 100'000) == 6399);
+	static_assert(reserve::idle_silence(105'332, 100'000, 5333));
+	static_assert(!reserve::idle_silence(105'333, 100'000, 5333));
+	static_assert(!reserve::idle_silence(180'000, 100'000, 5333));
+	static_assert(reserve::idle_silence(40'000, 100'000, 5333));
+	reserve resumed;
+	resumed.floor = 100'000;
+	resumed.target = 140'000;
+	resumed.restart(100'000, 10'000, false, 30'000);
+	assert(resumed.crest == 30'000);
+	resumed.observe(300'000, 30'000, 10'000, 5333);
+	assert(resumed.target == 140'000);
+	resumed.observe(305'333, 0, 60'000, 5333);
+	assert(resumed.target > 140'000);
 	reserve r;
 	r.restart(100'000, 91'000, true);
 	r.observe(1, 90'000, 91'000, 0);

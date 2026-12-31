@@ -1843,6 +1843,9 @@ void VKGSRender::on_bind_context(rsx::context* ctx)
 	m_uwp_graphics.dense_pressure = 0;
 	m_uwp_graphics.arena_pressure = 0;
 	m_uwp_graphics.arena_overlap = 0;
+	m_uwp_graphics.arena_setup = 0;
+	m_uwp_graphics.compact_setup = 0;
+	m_uwp_graphics.arena_lead = false;
 	m_uwp_graphics.fence_lead = false;
 	m_uwp_uniforms = {};
 	m_uwp_graphics.geometry_pressure = 0;

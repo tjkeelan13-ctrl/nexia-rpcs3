@@ -147,6 +147,9 @@ struct content_permission final
 
 	// SFO file
 	psf::registry sfo;
+#ifdef RPCS3_UWP
+	uwp_save_routes::metadata_update metadata;
+#endif
 
 	// Temporary directory path
 	std::string temp;
@@ -176,6 +179,9 @@ struct content_permission final
 	{
 		dir.clear();
 		sfo.clear();
+#ifdef RPCS3_UWP
+		metadata.reset();
+#endif
 		temp.clear();
 		can_create = 0;
 		exists = false;
@@ -1008,6 +1014,15 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 
 #ifdef RPCS3_UWP
 	const auto profile = profile_directory(dir);
+	const auto fail_publish = [&]() -> error_code
+	{
+		uwp_save_routes::game_data_events.fetch_or(uwp_save_routes::publish_failed, std::memory_order_relaxed);
+		profile.note(uwp_save_routes::directory_error);
+		perm.reset();
+		strcpy_trunc(*contentInfoPath, "");
+		strcpy_trunc(*usrdirPath, "");
+		return CELL_GAME_ERROR_ACCESS_ERROR;
+	};
 #endif
 	if (perm.temp.empty() && !perm.exists)
 	{
@@ -1036,15 +1051,6 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 		const bool reuse = uwp_save_routes::reusable_root(Emu.GetTitleID(), perm.dir, profile.user) &&
 			fs::is_dir(real_dir + "USRDIR") &&
 			uwp_save_routes::empty_game_data_stage(fs::dir(perm.temp), fs::dir(perm.temp + "/USRDIR"));
-		const auto fail_publish = [&]() -> error_code
-		{
-			uwp_save_routes::game_data_events.fetch_or(uwp_save_routes::publish_failed, std::memory_order_relaxed);
-			profile.note(uwp_save_routes::directory_error);
-			perm.reset();
-			strcpy_trunc(*contentInfoPath, "");
-			strcpy_trunc(*usrdirPath, "");
-			return CELL_GAME_ERROR_ACCESS_ERROR;
-		};
 		// Keep an existing SFO intact. If the metadata is missing, only
 		// publish the game's own new metadata with a no-replace commit.
 		const auto metadata = (reuse ? real_dir : perm.temp + "/") + "PARAM.SFO";
@@ -1052,7 +1058,7 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 		{
 			fs::pending_file temp(metadata);
 			const auto data = psf::save_object(perm.sfo);
-			if (!temp.file || temp.file.write(data.data(), data.size()) != data.size() || !temp.commit(!reuse))
+			if (!uwp_save_routes::publish_metadata(temp, data, !reuse))
 			{
 				cellGame.error("cellGameContentPermit(): could not publish staged Game Data metadata");
 				return fail_publish();
@@ -1131,6 +1137,17 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 #endif
 		}
 	}
+#ifdef RPCS3_UWP
+	else if (perm.metadata.needed(perm.can_create.load() != 0))
+	{
+		fs::pending_file temp(vfs::get(dir + "/PARAM.SFO"));
+		if (!uwp_save_routes::publish_metadata(temp, psf::save_object(perm.sfo), true))
+		{
+			cellGame.error("cellGameContentPermit(): could not update Game Data metadata");
+			return fail_publish();
+		}
+	}
+#else
 	else if (perm.can_create)
 	{
 		// Update PARAM.SFO
@@ -1138,6 +1155,7 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 		temp.file.write(psf::save_object(perm.sfo));
 		ensure(temp.commit());
 	}
+#endif
 
 	// This function is very slow by nature
 	lv2_sleep(utils::sub_saturate<u64>(!perm.temp.empty() || perm.can_create ? 200000 : 2000, get_guest_system_time() - start_sleep), &ppu);
@@ -1301,10 +1319,18 @@ error_code cellGameDataCheckCreate2(ppu_thread& ppu, u32 version, vm::cptr<char>
 			}
 
 			fs::pending_file temp(vfs::get(dir + "/PARAM.SFO"));
+#ifdef RPCS3_UWP
+			if (!uwp_save_routes::publish_metadata(temp, psf::save_object(sfo), true))
+			{
+				uwp_save_routes::game_data_events.fetch_or(uwp_save_routes::publish_failed, std::memory_order_relaxed);
+				profile.note(uwp_save_routes::directory_error);
+				cellGame.error("cellGameDataCheckCreate2(): could not update Game Data metadata");
+				return CELL_GAMEDATA_ERROR_ACCESS_ERROR;
+			}
+			if (new_data) profile.note(uwp_save_routes::created);
+#else
 			temp.file.write(psf::save_object(sfo));
 			ensure(temp.commit());
-#ifdef RPCS3_UWP
-			if (new_data) profile.note(uwp_save_routes::created);
 #endif
 		}
 
@@ -1730,6 +1756,9 @@ error_code cellGameSetParamString(s32 id, vm::cptr<char> buf)
 	}
 
 	psf::assign(perm.sfo, key.name, psf::string(key.max_size, buf.get_ptr()));
+#ifdef RPCS3_UWP
+	perm.metadata.mark();
+#endif
 
 	return CELL_OK;
 }

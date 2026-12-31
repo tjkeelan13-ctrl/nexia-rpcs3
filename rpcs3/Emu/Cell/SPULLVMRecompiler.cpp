@@ -4653,6 +4653,16 @@ public:
 				replay_functions, straight_functions, us(key_start - verify_start));
 		}
 #endif
+#ifdef RPCS3_UWP
+		// A failed lookup cannot replace a working fast entry or wake
+		// concurrent compilers with a null "built" entry. The build guard
+		// releases the claim, and the caller still reports the failure.
+		if (!fn)
+		{
+			if (add_to_file) add_loc->cached = 0;
+			return nullptr;
+		}
+#endif
 		// Install unconditionally, possibly replacing existing one from spu_fast
 		add_loc->compiled = fn;
 
@@ -4661,7 +4671,7 @@ public:
 
 		// Rebuild trampoline if necessary
 #ifdef RPCS3_UWP
-		if (!fn || (!uwp_spu::startup_batch::defer(func.data[0]) && !m_spurt->rebuild_ubertrampoline(func.data[0])))
+		if (!uwp_spu::startup_batch::defer(func.data[0]) && !m_spurt->rebuild_ubertrampoline(func.data[0]))
 #else
 		if (!m_spurt->rebuild_ubertrampoline(func.data[0]))
 #endif

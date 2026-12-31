@@ -587,7 +587,7 @@ namespace uwp_graphics
 		word busy_frames{}, dense_frames{}, stream_frames{}, previous_draws{};
 		word costly_frames{}, dense_pressure{}, geometry_pressure{}, compact_pressure{}, arena_pressure{};
 		bool query_pressure{}, previous_prefix{}, infamous{}, mk9{}, probe_views{};
-		word arena_setup{}, arena_overlap{};
+		word arena_setup{}, arena_overlap{}, compact_setup{};
 		bool arena_lead{}, fence_lead{};
 		word lead_frames{};
 		// Repeated video-sized uploads can arrive in bursts interspersed
@@ -632,6 +632,14 @@ namespace uwp_graphics
 			// intervals, not shaders loading or one delayed menu frame.
 			arena_setup = arena && current.geometry_draws >= 336 && current.setup_us >= 10'000 ?
 				(arena_setup ? 2u : 1u) : 0;
+			// The .40 Komplete fights averaged 225-277 draws, below the
+			// 336-draw threshold. Train separately on two clean, CPU-heavy
+			// frames. A fresh display-fence hint is also required to submit.
+			const bool compact_fight = late_fight && current.geometry_draws < 336 &&
+				idle - previous_idle <= elapsed / 3 && current.setup_us >= 8'333 &&
+				!current.skipped_draws && !current.pipeline_requests && !current.host_upload_bytes &&
+				!current.queries[0];
+			compact_setup = compact_fight ? (compact_setup ? 2u : 1u) : 0;
 			const bool busy = previous_submit && elapsed >= 43'000 && elapsed <= 125'000 &&
 				idle >= previous_idle && idle - previous_idle < elapsed / 3 && current.draws >= 384;
 			// A producer narrowly missing 30 Hz can leave thousands of draws
@@ -749,7 +757,7 @@ namespace uwp_graphics
 			arena_lead = false;
 			if (!enabled) fence_lead = false;
 			current.feedback_armed = fence_lead;
-			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = geometry_pressure = compact_pressure = arena_pressure = arena_setup = arena_overlap = 0;
+			if (!enabled) remaining = stream_frames = costly_frames = dense_pressure = geometry_pressure = compact_pressure = arena_pressure = arena_setup = arena_overlap = compact_setup = 0;
 			else if (late) remaining = 8;
 			else if ((busy_frames >= 2 || stream_frames) && remaining < 3) remaining = 3;
 			else if (remaining) --remaining;
@@ -776,7 +784,8 @@ namespace uwp_graphics
 		// labels, queries and every existing safety check ahead of it.
 		bool arena_tail() const
 		{
-			return mk9 && arena_setup >= 2 && arena_lead && current.batches == 1 &&
+			return mk9 && (arena_setup >= 2 || (compact_setup >= 2 && current.feedback_sent)) &&
+				arena_lead && current.batches == 1 &&
 				current.target_splits == 1 && !current.dense_splits && !current.skipped_draws &&
 				!current.host_upload_bytes && !current.queries[0] && !query_pressure &&
 				!lead_frames && !previous_stream && !stream_frames &&
@@ -1087,16 +1096,21 @@ namespace uwp_graphics
 			// readback hint alone never grants a second slot.
 			const bool feedback = first_draw && fence_ready() && current.geometry_draws >= 64 &&
 				current.geometry_draws <= previous_draws * 3 / 4;
-			const word floor = feedback ? (std::clamp)(previous_draws / 4, 64u, 96u) : 96u;
+			// A 225-draw fight has only 86 draws between a 64-draw
+			// lead and the two-thirds boundary. Scale the second group
+			// only when both setup and the fence repeatedly ran long.
+			const bool compact_tail = compact_setup >= 2 && arena_tail();
+			const word floor = feedback ? (std::clamp)(previous_draws / 4, 64u, 96u) :
+				compact_tail ? (std::clamp)(previous_draws / 3, 64u, 96u) : 96u;
 			if (pending < floor || (!feedback && !remaining && !arena_ready() && !arena_tail())) return false;
 			// Move just the first eligible batch to an existing framebuffer
 			// boundary. Leave the second slot to labels and ordinary work.
-			if (now - first_draw < (feedback ? 1'800u : arena_ready() ? 2'500u : 4'000u)) return false;
+			if (now - first_draw < (feedback ? 1'800u : arena_ready() ? 2'500u : compact_tail ? 3'000u : 4'000u)) return false;
 			// The recorded fight averaged 418 draws. Start the second
 			// substantial group near the last third, leaving a useful
 			// CPU tail. A normal late-readback hint still takes priority.
 			if (!remaining && current.batches &&
-				(pending < 128 || current.geometry_draws < previous_draws * 2 / 3 ||
+				(pending < (compact_tail ? floor : 128u) || current.geometry_draws < previous_draws * 2 / 3 ||
 				 current.geometry_draws > previous_draws - previous_draws / 8))
 				return false;
 			// A burst can start after a light frame. Keep the last slot
@@ -1147,6 +1161,8 @@ namespace uwp_graphics
 			arena_lead = (!feedback || (pending >= 96 && !current.skipped_draws && !current.pipeline_requests)) &&
 				arena_ready() && arena_setup >= 2 && !current.host_upload_bytes &&
 				current.geometry_draws >= 96 && current.geometry_draws <= previous_draws / 2;
+			if (feedback && compact_setup >= 2 && !current.skipped_draws && current.geometry_draws <= previous_draws / 2)
+				arena_lead = true;
 			++current.target_splits;
 			++current.batches;
 			submitted();

@@ -137,6 +137,50 @@ static void check_existing()
 	assert(!incident_summary());
 }
 
+static void check_metadata()
+{
+	metadata_update update;
+	assert(!update.needed(true));
+	update.mark();
+	assert(update.needed(true) && !update.needed(false));
+	update.reset();
+	assert(!update.needed(true));
+
+	struct pending
+	{
+		struct writer
+		{
+			bool valid = false, short_write = false;
+			unsigned calls = 0;
+			explicit operator bool() const { return valid; }
+			std::size_t write(const void*, std::size_t size)
+			{
+				++calls;
+				return short_write ? size - 1 : size;
+			}
+		} file;
+		unsigned commits = 0;
+		bool success = true, overwrite = false;
+		bool commit(bool replace)
+		{
+			++commits;
+			overwrite = replace;
+			return success;
+		}
+	} temp;
+	const std::array<unsigned char, 4> bytes{1, 2, 3, 4};
+	assert(!publish_metadata(temp, bytes, true) && !temp.file.calls && !temp.commits);
+	temp.file.valid = true;
+	temp.file.short_write = true;
+	assert(!publish_metadata(temp, bytes, true) && temp.file.calls == 1 && !temp.commits);
+	temp.file.short_write = false;
+	temp.success = false;
+	assert(!publish_metadata(temp, bytes, true) && temp.commits == 1);
+	temp.success = true;
+	assert(publish_metadata(temp, bytes, false) && !temp.overwrite);
+	assert(publish_metadata(temp, bytes, true) && temp.overwrite);
+}
+
 static void check_staging()
 {
 	constexpr auto root = "D:/Games/dev_hdd0/game/_GDATA_123";
@@ -196,6 +240,7 @@ int main()
 {
 	check_paths();
 	check_existing();
+	check_metadata();
 	check_staging();
 	check_fallback();
 	check_concurrent();

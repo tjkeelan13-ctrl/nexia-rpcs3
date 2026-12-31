@@ -280,6 +280,13 @@ namespace uwp_recovery
 	// arrive before it refills. Timely audio on a quiet port still counts.
 	struct reserve
 	{
+		// With no open ports, leave real PCM intact and let excess depth
+		// drain. Preserve the base reserve and continue guest notifications.
+		static constexpr bool idle_silence(us depth, us base, us period)
+		{
+			return !base || !period || depth <= base || depth - base < period;
+		}
+
 		us target = 0, baseline = 0;
 		us floor{}, crest{}, shortfall{}, relax_at{};
 		us gap{}, gap_until{}, wake{}, wake_until{}, run{};
@@ -297,11 +304,13 @@ namespace uwp_recovery
 			gap_until = relax_at = now + 5'000'000;
 		}
 
-		void restart(us base, us missing, bool fresh)
+		void restart(us base, us missing, bool fresh, us preserved = UINT64_MAX)
 		{
 			if (fresh || !target || floor != base) target = base;
 			floor = base;
-			crest = target; // Primed on start and resume.
+			// Resuming an existing stream skips priming. The unfilled
+			// part of its target was never played and is not an outage.
+			crest = (std::min)(target, preserved);
 			shortfall = relax_at = run = 0;
 			gap = gap_until = wake = wake_until = 0;
 			baseline = missing;
@@ -883,6 +892,107 @@ namespace uwp_recovery
 	{
 		return !ahead && queued >= 65'000 ? std::max(tick, proposed) : proposed;
 	}
+
+	// LBP1's polling producers can refill a just-cleared slot. A late
+	// mark at the back alone is not proof of a full playback queue.
+	template<class Written>
+	unsigned contiguous_lead(unsigned blocks, Written written)
+	{
+		unsigned n = 0;
+		while (n + 1 < blocks && written(n + 1)) ++n;
+		return n;
+	}
+
+	struct polling_report
+	{
+		using word = std::uint32_t;
+		std::atomic<us> groups{};
+		std::atomic<word> wraps{}, learned{}, probes{}, returned{};
+
+		// Sample only committed, audible, complete groups. A single atomic
+		// keeps the numerator and denominator together across a checkpoint.
+		void observe(unsigned lead)
+		{
+			groups.fetch_add((us{1} << 32) + lead, std::memory_order_relaxed);
+		}
+
+		std::array<word, 2> snapshot(bool consume)
+		{
+			const auto read = [consume](auto& item)
+			{
+				return consume ? item.exchange(0, std::memory_order_relaxed) : item.load(std::memory_order_relaxed);
+			};
+			const us pair = read(groups);
+			const us count = pair >> 32;
+			const word average = count ? static_cast<word>((pair & 0xffffffffu) * 256 / count) : 0;
+			const auto byte = [&](auto& counter) { return (std::min)(255u, read(counter)); };
+			const word events = byte(wraps) | (byte(learned) << 8) | (byte(probes) << 16) | (byte(returned) << 24);
+			return {average | (static_cast<word>((std::min)(us{65535}, count)) << 16), events};
+		}
+	};
+	inline polling_report lbp1_poll;
+
+	// A 5.5 ms unsuccessful wait followed by a late wrap and a return
+	// after a whole ring suggests dependency on the read index. A 30 ms
+	// failed-wait threshold cannot learn this pattern at 52 ms of PCM.
+	// Earn just one shorter check, never change the sample clock or
+	// advance a guest index before its scheduled period.
+	struct polling_handoff
+	{
+		unsigned ports{}, holes{};
+		bool wrapped{};
+		us expires{}, until{};
+
+		us limit(us now, us queued, unsigned active, unsigned missing, bool unsafe, us existing)
+		{
+			if (ports != active || !active || active != missing || unsafe || now >= expires ||
+				queued < 40'000 || queued >= 65'000 || !existing) return existing;
+			if (!until && existing > now + 1'500) until = now + 1'500;
+			return until ? (std::min)(until, existing) : existing;
+		}
+
+		void commit(us now, unsigned active, unsigned missing, unsigned sound, bool held,
+			bool wrapping, unsigned lead, polling_report& report)
+		{
+			if (!active || !(active & (active - 1)) || ports != active)
+			{
+				*this = {};
+				ports = active;
+				return;
+			}
+			if (until)
+			{
+				if (held)
+				{
+					report.probes.fetch_add(1, std::memory_order_relaxed);
+					if (!missing && sound) report.returned.fetch_add(1, std::memory_order_relaxed);
+				}
+				until = expires = 0;
+			}
+			if (missing == active && !sound)
+			{
+				if (!holes && held) holes = 1;
+				else if (holes) holes = (std::min)(17u, holes + 1);
+				if (wrapping)
+				{
+					report.wraps.fetch_add(1, std::memory_order_relaxed);
+					if (holes) wrapped = true;
+				}
+				return;
+			}
+			if (!missing && sound)
+			{
+				report.observe(lead);
+				if (wrapped && (holes == 8 || holes == 16))
+				{
+					expires = now + 60'000'000;
+					report.learned.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+			holes = 0;
+			wrapped = false;
+		}
+	};
 
 	// A game can poll multiple read indices in lockstep without a media
 	// decoder or MIX listener. When all those writers stop simultaneously

@@ -246,6 +246,26 @@ int main()
 			work.annotate(busy, 1500);
 			assert(busy == original);
 		}
+		site_sample story{};
+		story[32] = 2;
+		assert(work_sample::needed(story, false, false, false));
+		assert(!work_sample::needed(story, true, false, false));
+		assert(!work_sample::needed(story, false, true, false));
+		work.memory_waiters = 2;
+		work.annotate(story, 1500);
+		assert(story[23] == (work_sample::tag | 5u) && story[24] == (90u | 3u << 16));
+		assert(story[33] == 2 && story[31] == ((300u << 4) | 13u));
+		assert(valid(encode(event::interrupted, id, "1.4.0.41", 0, 0, d, &story)));
+		for (unsigned tag : {uwp_fifo::history::tag, lbp2_read_context::tag})
+		{
+			site_sample fault{};
+			fault[32] = 2;
+			fault[23] = tag;
+			fault[24] = 3;
+			const auto original = fault;
+			work.annotate(fault, 1800);
+			assert(fault == original);
+		}
 		site_sample mk9{};
 		work.annotate(mk9, 0);
 		assert(!mk9[23]);

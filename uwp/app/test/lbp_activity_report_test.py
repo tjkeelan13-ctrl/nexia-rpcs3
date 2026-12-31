@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bench"))
-from mk9_report import unpack
+from mk9_report import level_work, rows, unpack
 
 
 class ProfileActivity(unittest.TestCase):
@@ -33,6 +33,35 @@ class ProfileActivity(unittest.TestCase):
                     self.assertEqual(values[k], v)
                 self.assertEqual(unpack(row[:393]), (row[:393], None))
                 self.assertEqual(unpack(row[:394]), (expected[:394], values))
+
+    def test_polling(self):
+        row = [0] * 568
+        row[351] = 0x4e324901
+        row[438], row[374] = (77 << 16) | 384, 0x01020304
+        before = row[:]
+        base, values = unpack(row)
+        self.assertEqual(row, before)
+        self.assertEqual(base[351], 0x4e320101)
+        self.assertEqual(values["poll_groups"], 77)
+        self.assertEqual(values["poll_lead_blocks"], 1.5)
+        self.assertEqual([values["poll_" + n] for n in ("wraps", "learned", "probes", "returns")], [4, 3, 2, 1])
+        self.assertNotIn("poll_groups", unpack(row[:438])[1])
+        row[351] = 0x4e324801
+        self.assertNotIn("poll_groups", unpack(row)[1])
+
+    def test_level_work(self):
+        row = [0] * 66
+        row[50:52] = [0x574b2305, 90 | (3 << 16)]
+        row[58:61] = [(300 << 4) | 13, 2, 8]
+        self.assertEqual(list(rows(",".join(map(str, row)))), [row])
+        info = level_work(row)
+        self.assertEqual((info["spu_pending"], info["spu_active"], info["render_age_ms"], info["memory_waiters"]),
+                         (90, 3, 300, 8))
+        self.assertIsNone(level_work(row[:-1]))
+        row[59] = 3
+        self.assertIsNone(level_work(row))
+        row[59], row[50] = 2, 0x50343001
+        self.assertIsNone(level_work(row))
 
     def test_bad_data(self):
         row = [0] * 568

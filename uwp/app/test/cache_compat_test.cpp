@@ -53,6 +53,11 @@ int main()
 	assert(current != old && current == "xbox-codegen-v1/" + std::string(spu_14037));
 	assert(identity(spu_14038_updates, spu_90, "next") == current);
 	assert(identity(spu_14038_updates, glsl_90, "next") != current);
+	assert(identity(spu_14041_dispatch, spu_90, "next") == current);
+	assert(identity(spu_14041_dispatch, glsl_90, "next") != current);
+	auto altered_dispatch = std::string(spu_14041_dispatch);
+	altered_dispatch[0] = altered_dispatch[0] == '0' ? '1' : '0';
+	assert(identity(altered_dispatch, spu_90, "other") != current);
 	auto modified = std::string(spu_14038_updates);
 	modified.back() = modified.back() == 'f' ? 'e' : 'f';
 	assert(identity(modified, spu_90, "next") != current);

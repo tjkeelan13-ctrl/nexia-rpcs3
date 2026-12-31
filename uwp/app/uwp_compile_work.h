@@ -439,6 +439,18 @@ namespace uwp_work
 		return width < available ? width : available;
 	}
 
+	// A level can enqueue several hundred new programs between flips.
+	// Keep the fast path running and narrow only new background claims.
+	// A late frame alone never serializes the optimizer. Require both
+	// the deep live queue and a late shell heartbeat for the last step.
+	inline constexpr unsigned level_budget(unsigned budget, bool story, std::size_t pending,
+		std::uint64_t initial, std::uint64_t frame, std::uint64_t main, std::uint64_t now)
+	{
+		if (!story || pending < 2 * burst_threshold || frame <= initial || now < frame) return budget;
+		const bool shell_late = main > initial && now >= main && now - main >= 100;
+		return (std::min)(budget, shell_late && now - frame >= 100 ? 1u : 2u);
+	}
+
 	// The scheduler is the only producer. Count all outstanding jobs,
 	// including ones outside a recently narrowed memory window. Jobs can
 	// finish during this check, in which case the next probe sees the slot.
@@ -853,10 +865,13 @@ namespace uwp_work
 			// A worker can spend seconds inside the driver before the
 			// next visible pass is submitted. Let a regular worker take
 			// an unused normal slot even when it was not lane zero that
-			// reached the new material. Only consider short, live bursts.
+			// reached the new material. Beyond four queued jobs require
+			// repeated demand. The frame, age and shader checks below
+			// still apply, even on an oldest-first turn.
 			const bool live = scene && priority && priority->shared_live && lane < cold_lane &&
 				priority->advancing && !priority->pressure && !priority->optimizing &&
-				!priority->normal && waiting_count <= 4;
+				!priority->normal && (waiting_count <= 4 ||
+					best->misses->hits.load(std::memory_order_acquire) >= 2);
 			// Check before registering the new pair so a draw cannot
 			// collide with itself on a single-item or FIFO turn.
 			bool independent = true;
@@ -900,7 +915,13 @@ namespace uwp_work
 						best->misses->visibility(frame);
 					const bool isolated = first && (mk9 || lbp2) && priority->optimizing && waiting_count == 1 && !running();
 					const auto active = running();
-					const bool congested = scene && mk9 && priority->normal && independent && active >= 3;
+					// When one driver call holds a slot for seconds, the
+					// final pass can still be absent every frame. Allow the
+					// spare slot on sustained demand even as the queue empties.
+					const bool tail = scene && mk9 && priority->shared_live && priority->advancing &&
+						!priority->optimizing && !priority->pressure && active && independent &&
+						visible && age >= 1'000'000 && lane < cold_lane;
+					const bool congested = scene && mk9 && priority->normal && independent && (active >= 3 || tail);
 					// The renderer may enqueue the next pass of a fight a few
 					// microseconds later. Once claimed it cannot be promoted,
 					// even if the next 200 frames all miss the same material.
@@ -936,7 +957,7 @@ namespace uwp_work
 						const bool overdue_story = story && waiting_count >= 8 && running() >= 3 && age >= 1'000'000;
 						if (!promotion.exchange(true, std::memory_order_acq_rel))
 							flight->promotion = &promotion;
-						else if ((fresh || drain || pair_live || ((mk9 || overdue_story) && priority->advancing && !priority->optimizing &&
+						else if ((fresh || drain || tail || pair_live || ((mk9 || overdue_story) && priority->advancing && !priority->optimizing &&
 							independent && visible && age >= 500'000 && waiting_count + active >= 4)) &&
 							!fight_promotion.exchange(true, std::memory_order_acq_rel))
 						{

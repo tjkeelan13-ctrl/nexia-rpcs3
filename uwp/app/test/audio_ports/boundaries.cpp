@@ -12,6 +12,7 @@
 #if __has_include("uwp/app/uwp_source_timing.h")
 #include "uwp/app/uwp_source_timing.h"
 #endif
+namespace uwp_diagnostics { inline std::atomic<u32> game_code{}; }
 namespace fmt
 {
 template <class... T> [[noreturn]] void throw_exception(T...) { std::abort(); }
@@ -134,7 +135,7 @@ struct cell_audio_thread
 		u64 audio_block_period = 5333;
 	} cfg;
 	u32 m_uwp_open_mask{}, m_uwp_sound_mask{}, m_uwp_started_mask{}, m_uwp_missing_mask{}, m_uwp_front_mask{},
-		m_uwp_ahead{};
+		m_uwp_ahead{}, m_uwp_lbp1_group{}, m_uwp_group_lead{};
 	bool m_uwp_polling{}, m_uwp_near_wrap{};
 	uwp_audio::polling_lookahead m_uwp_lookahead{};
 	u64 m_counter = 100, m_last_period_end = get_system_time();
@@ -883,6 +884,32 @@ int main()
 		a.m_uwp_lookahead.enabled = false;
 		assert(!cellAudioPortStop(t.ppu, 2));
 	}
+	// Exercise the group classification and read-only lead measurement
+	// with two eight-slot producers and a gap in the shorter queue.
+	a.open(2, 2, 8);
+	a.open(3, 8, 8);
+	assert(!cellAudioPortStart(2) && !cellAudioPortStart(3));
+	for (unsigned id : {2u, 3u})
+	{
+		auto& port = a.ports[id];
+		for (unsigned n : {0u, 1u, 2u, 3u, 4u})
+			if (id != 3 || n != 2)
+				std::fill_n(a.get_buffer(port, n), port.block_size(), .125f);
+	}
+	uwp_diagnostics::game_code = 2;
+	a.count_port_buffer_tags();
+	assert(!a.m_uwp_lbp1_group);
+	uwp_diagnostics::game_code = 1;
+	a.count_port_buffer_tags();
+	assert(a.m_uwp_lbp1_group == 12 && !a.m_uwp_missing_mask);
+	const auto next = p.position(1);
+	assert(a.consume_ports(a.m_last_period_end + 5333));
+	assert(a.m_uwp_group_lead == 1 && p.cur_pos == next);
+	assert(!cellAudioPortStop(t.ppu, 3));
+	a.count_port_buffer_tags();
+	assert(!a.m_uwp_lbp1_group);
+	assert(!cellAudioPortStop(t.ppu, 2));
+
 #endif
 #else
 	assert(start_loss == 29184 && restart_loss == 29184 && !control_loss && stale == 10 && bad_time == 10 &&

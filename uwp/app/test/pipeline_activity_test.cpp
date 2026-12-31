@@ -1474,6 +1474,69 @@ static void test_live_materials()
 	}
 }
 
+static void test_live_backlog()
+{
+	using namespace uwp_work;
+	struct pass
+	{
+		bool busy{};
+		bool uwp_inflight_shader() const { return busy; }
+	};
+	// Hold the first promotion in the driver, then claim the last
+	// recurring draw. At most two simultaneous MK9 slots.
+	for (unsigned gate = 0; gate < 9; ++gate)
+	for (bool previous : {false, true})
+	{
+		draw_queue<pass> q;
+		draw_flight opener, second, extra;
+		scene_frame = 100;
+		draw_priority p;
+		p.advancing = p.shared_live = true;
+		q.submit(0, 1, std::make_shared<draw_demand>(), pass{});
+		assert(q.take(0, 2, &p, &opener, true, true) && p.normal);
+		const auto claim = [&](draw_flight& slot)
+		{
+			auto d = std::make_shared<draw_demand>();
+			q.submit(1, 10, d, pass{gate == 1});
+			if (gate != 2) { ++scene_frame; d->observe(false); }
+			draw_priority next;
+			next.shared_live = gate != 3;
+			next.pressure = gate == 4;
+			next.optimizing = gate == 5;
+			next.advancing = gate != 6;
+			next.normal = previous;
+			if (previous) next.finished(999'999);
+			assert(q.take(1, gate == 7 ? 1'000'009 : 1'000'010, &next, &slot, true, gate != 8));
+			return next.normal;
+		};
+		assert(claim(second) == (gate == 0));
+		assert(!claim(extra));
+	}
+	// Other titles can share a vacant primary in a larger burst.
+	// A stale, dependent or once-only request cannot borrow it.
+	for (unsigned gate = 0; gate < 7; ++gate)
+	{
+		draw_queue<pass> q;
+		draw_flight low, promoted;
+		scene_frame = 100;
+		q.submit(0, 1, std::make_shared<draw_demand>(), pass{});
+		assert(q.take(0, 2, nullptr, &low, true));
+		auto repeated = std::make_shared<draw_demand>();
+		q.submit(1, 100, repeated, pass{gate == 1});
+		for (unsigned i = 0; i < 10; ++i)
+			q.submit(1, 100, std::make_shared<draw_demand>(), pass{});
+		if (gate != 2) { repeated->observe(false); repeated->observe(false); }
+		if (gate == 3) ++scene_frame;
+		draw_priority next;
+		next.pressure = gate == 4;
+		next.advancing = gate != 5;
+		next.optimizing = gate == 6;
+		next.shared_live = true;
+		assert(q.take(1, 105, &next, &promoted, true));
+		assert(next.normal == (gate == 0));
+	}
+}
+
 static void test_fight_boost_limits()
 {
 	using namespace uwp_work;
@@ -1947,6 +2010,7 @@ int main()
 	test_fight_backlog();
 	test_fight_boost_limits();
 	test_live_materials();
+	test_live_backlog();
 	test_fight_callback();
 	test_scene_drain();
 	test_fight_renewal();

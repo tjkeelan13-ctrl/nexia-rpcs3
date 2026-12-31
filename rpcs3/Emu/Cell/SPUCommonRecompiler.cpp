@@ -9785,16 +9785,22 @@ struct spu_llvm
 			// profiler can still reprioritize the queue. Recheck actual pipeline
 			// activity at dispatch time, independently of the 250 ms memory probe.
 			bool stalled = false;
-			if (policy.watch_stalls && adaptive && slots > 2 && enqueued.size() >= uwp_work::burst_threshold &&
+			u64 frame = 0, shell = 0, tick = 0;
+			if (policy.watch_stalls && adaptive && slots > 1 && enqueued.size() >= uwp_work::burst_threshold &&
 				!uwp_diagnostics::paused.load(std::memory_order_relaxed) && !uwp_diagnostics::suspended.load(std::memory_order_relaxed))
 			{
-				stalled = uwp_work::stalled_burst(enqueued.size(), initial_frame, uwp_diagnostics::frame_beat.read(),
-					uwp_diagnostics::millis(), uwp_diagnostics::event_retries.load(std::memory_order_relaxed) != 0);
+				frame = uwp_diagnostics::frame_beat.read();
+				shell = uwp_diagnostics::main_beat.read();
+				tick = uwp_diagnostics::millis();
+				stalled = uwp_work::stalled_burst(enqueued.size(), initial_frame, frame,
+					tick, uwp_diagnostics::event_retries.load(std::memory_order_relaxed) != 0);
 			}
 			const u32 pipelines = policy.share_cpu && adaptive && slots > 1 ? uwp_work::busy.load(std::memory_order_relaxed) : 0;
 			const bool audio = pipelines >= 3 && uwp_pacing::audio_pending(get_system_time());
 			const bool writer = pipelines >= 3 && uwp_pacing::signal_pending();
-			const u32 limit = uwp_work::optimizer_budget(slots, pipelines, writer, audio, stalled);
+			const u32 budget = uwp_work::optimizer_budget(slots, pipelines, writer, audio, stalled);
+			const u32 limit = uwp_work::level_budget(budget, policy.lbp2 && policy.share_cpu, enqueued.size(),
+				initial_frame, frame, shell, tick);
 			const bool limited = limit < worker_count;
 			if (limited != constrained.load(std::memory_order_relaxed))
 				constrained.store(limited, std::memory_order_relaxed);

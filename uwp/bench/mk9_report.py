@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decode local Gameplay and tagged FIFO incident exports. Accept a CSV row, queued report or JSON list."""
+"""Decode local Gameplay and tagged incident exports. Accept a CSV row, queued report or JSON list."""
 import argparse
 import json
 from pathlib import Path
@@ -88,6 +88,14 @@ def unpack(row):
         base[390:392] = [0, 0]
         base[351] &= ~0x1000
         mark = base[351]
+    # LBP1 used the second and third optional words as padding before .41.
+    if (mark & ~0x800) == 0x4e320101 and len(base) >= 439 and (base[438] or base[374]):
+        lead, events = base[438], base[374]
+        if any(type(v) is not int or not 0 <= v <= 0xffffffff for v in (lead, events)):
+            raise ValueError("Invalid LBP1 polling measurements")
+        measurements.update(poll_groups=lead >> 16, poll_lead_blocks=(lead & 65535) / 256 if lead >> 16 else None,
+                            poll_wraps=events & 255, poll_learned=(events >> 8) & 255,
+                            poll_probes=(events >> 16) & 255, poll_returns=events >> 24)
     if measurements and not mark & 0x800:
         return base, measurements
     if (mark & ~0x300) in range(0x4e320801, 0x4e320805):
@@ -138,6 +146,21 @@ def fifo_fault(sample):
                 at_restore=bool(bits & (1 << 26)))
 
 
+def level_work(sample):
+    """Decode work from an eligible LBP2 watchdog checkpoint."""
+    if len(sample) != 66 or sample[59] != 2 or any(type(n) is not int or not 0 <= n <= 0xffffffff for n in sample):
+        return None
+    if (sample[50] & ~15) != 0x574b2300:
+        return None
+    return dict(title_code=2, elapsed_ms=sample[0], spu_config=sample[50] & 15,
+                spu_pending=sample[51] & 65535, spu_active=sample[51] >> 16,
+                gfx_oldest_ms=sample[55], gfx_queued=sample[56] & 65535, gfx_active=sample[56] >> 16,
+                gfx_longest_ms=sample[57], render_stage=sample[58] & 15,
+                render_age_ms=(sample[58] >> 4) if sample[58] else None,
+                memory_waiters=sample[60], readbacks=sample[62] & 65535, retries=sample[62] >> 16,
+                gfx_deferred=sample[63], spu_stall_deferred=sample[64])
+
+
 def rows(data):
     if isinstance(data, dict):
         for name in ("last_sample", "rows", "reports"):
@@ -156,7 +179,7 @@ def rows(data):
             fields = body.rsplit(";", 1)[-1].split(",")
             if len(fields) == 66 and all(s.isdecimal() and len(s) <= 10 for s in fields):
                 sample = [int(s) for s in fields]
-                if fifo_fault(sample):
+                if fifo_fault(sample) or level_work(sample):
                     yield sample
                 continue
             if ";" in body or ("|" in line and not line.startswith("7|")):
@@ -178,7 +201,7 @@ def main():
     for path in args.files or [None]:
         raw = path.read_text(encoding="utf-8-sig") if path else sys.stdin.read()
         for row in rows(json.loads(raw) if raw.lstrip().startswith(("[", "{")) else raw):
-            incident = fifo_fault(row)
+            incident = fifo_fault(row) or level_work(row)
             if incident:
                 if not args.base:
                     print(json.dumps(incident))

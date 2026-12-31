@@ -1599,6 +1599,22 @@ static void test_mk_materials()
 	slot.sampler = 0;
 	assert(!slot.matches(1, capture()));
 
+	const auto direct = [&](word mips, word control3)
+	{
+		return sampler_recipe::capture(regs.data(), 9, control3, 11, 12, 13, -0.5f, mips);
+	};
+	regs[1] = (8u << 16) | 2u;
+	regs[6] = (16u << 16) | 16u;
+	slot = {direct(5, 8192), 1};
+	regs[1] = (6u << 16) | 2u;
+	regs[6] = (16u << 16) | 8u;
+	assert(slot.matches(1, direct(5, 256)));
+	assert(!slot.matches(1, direct(4, 256)));
+	assert(!slot.matches(2, direct(5, 256)));
+	assert(!slot.matches(1, capture()));
+	++regs[5];
+	assert(!slot.matches(1, direct(5, 256)));
+
 	std::atomic<std::uint64_t> aggregate{};
 	for (unsigned i = 0; i < 10000; ++i) probe(i < 9800);
 	assert(aggregate.load() == 0);

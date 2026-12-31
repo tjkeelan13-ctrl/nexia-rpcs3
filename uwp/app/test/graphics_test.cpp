@@ -2270,6 +2270,62 @@ static void test_uniform_inputs()
 	std::printf("Fragment parameter writes %u / 16384, identical referenced data\n", writes);
 }
 
+static void test_compact_fight_hints()
+{
+	using namespace uwp_graphics;
+	arena_feedback.delivered(0, 0, 0, {});
+	frame g{};
+	g.draws = g.geometry_draws = 225;
+	g.setup_us = 10'450;
+	scheduler s;
+	s.mk9 = true;
+	s.observe_submission(1, 0);
+	for (unsigned i = 1; i <= 2; ++i)
+	{
+		s.current = g;
+		arena_feedback.delivered(22'000, 4'000, 1 + (i - 1) * 22'000, g);
+		s.observe_submission(1 + i * 22'000, i * 5'000);
+		s.next_frame(true, false);
+		assert(s.compact_setup == i);
+		if (i == 1) assert(!s.active());
+	}
+	auto draw = [&](unsigned count, unsigned time)
+	{
+		for (unsigned i = 0; i < count; ++i)
+		{
+			s.drew([=]{ return time; });
+			++s.current.geometry_draws;
+		}
+	};
+	draw(64, 100);
+	auto no_hint = s;
+	no_hint.fence_lead = false;
+	assert(!no_hint.at_target_change(1900));
+	assert(s.at_target_change(1900) && s.current.feedback_sent && s.arena_tail());
+	draw(85, 2400);
+	assert(!s.at_target_change(6500));
+	draw(1, 5300);
+	assert(!s.at_target_change(5399));
+	auto reject = [&](auto block)
+	{
+		auto copy = s;
+		block(copy);
+		assert(!copy.at_target_change(5400));
+	};
+	reject([](scheduler& t){ t.current.skipped_draws = 1; });
+	reject([](scheduler& t){ t.current.host_upload_bytes = 1; });
+	reject([](scheduler& t){ t.current.pipeline_requests = 1; });
+	reject([](scheduler& t){ t.current.queries[0] = 1; });
+	reject([](scheduler& t){ t.pending = 74; });
+	reject([](scheduler& t){ t.current.geometry_draws = 198; });
+	reject([](scheduler& t){ t.mk9 = false; });
+	assert(s.at_target_change(5400) && s.current.feedback_tail);
+	assert(s.current.batches == 2 && !s.active());
+	s.next_frame(false, false);
+	assert(!s.compact_setup);
+	arena_feedback.delivered(0, 0, 0, {});
+}
+
 static void test_combined_fight_hints()
 {
 	using namespace uwp_graphics;
@@ -2307,6 +2363,7 @@ static void test_combined_fight_hints()
 
 int main()
 {
+	test_compact_fight_hints();
 	test_combined_fight_hints();
 	test_uniform_inputs();
 	test_fight_feedback();

@@ -62,6 +62,16 @@ int main()
 	static_assert(optimizer_budget(4, 6, false, false) == 2);
 	static_assert(optimizer_budget(4, 7, true, true) == 1);
 	static_assert(optimizer_budget(1, 7, true, true) == 1);
+	using uwp_work::level_budget;
+	static_assert(level_budget(4, true, 127, 100, 200, 200, 300) == 4);
+	static_assert(level_budget(4, true, 128, 100, 200, 210, 215) == 2);
+	static_assert(level_budget(4, true, 512, 100, 200, 201, 300) == 2);
+	static_assert(level_budget(2, true, 512, 100, 200, 200, 300) == 1);
+	static_assert(level_budget(2, true, 512, 100, 200, 0, 300) == 2);
+	static_assert(level_budget(4, true, 512, 100, 100, 200, 300) == 4);
+	static_assert(level_budget(4, true, 512, 100, 201, 200, 200) == 4);
+	static_assert(level_budget(4, false, 512, 100, 200, 200, 300) == 4);
+	static_assert(level_budget(1, true, 512, 100, 200, 220, 230) == 1);
 	// A stale previous game's heartbeat, a new frame or a short pause
 	// between submissions must leave normal CPU-only dispatch unchanged.
 	using uwp_work::stalled_burst;

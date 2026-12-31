@@ -519,6 +519,7 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			}
 		}
 
+		const auto mipmap_count = tex.get_exact_mipmap_count();
 #ifdef RPCS3_UWP
 		const bool simple_material = m_uwp_fast_setup && (checks.fragment & (1u << i)) &&
 			(mk9 || sampler_state->image_type == rsx::texture_dimension_extended::texture_dimension_2d);
@@ -529,7 +530,8 @@ rsx::flags32_t VKGSRender::load_texture_env()
 				regs[NV4097_SET_TEXTURE_CONTROL2 + i], regs[NV4097_SET_TEXTURE_CONTROL3 + i],
 				static_cast<u32>(sampler_state->format_ex.texel_remap_control),
 				static_cast<u32>(sampler_state->format_ex.host_features),
-				static_cast<u32>(tex.max_aniso()), static_cast<float>(g_cfg.video.texture_lod_bias.get()));
+				static_cast<u32>(tex.max_aniso()), static_cast<float>(g_cfg.video.texture_lod_bias.get()),
+				mk9 && sampler_state->image_type == rsx::texture_dimension_extended::texture_dimension_2d ? mipmap_count : 0u);
 			auto& recipe = m_uwp_sampler_recipes[i];
 			if (recipe.matches(fs_sampler_handles[i] ? fs_sampler_handles[i]->uwp_id : 0, key))
 			{
@@ -610,7 +612,6 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			can_sample_linear = m_device->get_format_properties(vk_format).optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
 		}
 
-		const auto mipmap_count = tex.get_exact_mipmap_count();
 		min_filter = vk::get_min_filter(tex.min_filter());
 
 		if (can_sample_linear)
