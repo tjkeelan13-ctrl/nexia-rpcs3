@@ -51,6 +51,11 @@
 #include "Crypto/sha256.h"
 #include "../rsx_cache.h"
 
+bool uwp_shader::descriptor_checksum(std::string_view source, descriptor_index::digest& key)
+{
+	return mbedtls_sha256_ret(reinterpret_cast<const u8*>(source.data()), source.size(), key.data(), 0) == 0;
+}
+
 bool uwp_shader::replace_cache_file(const std::string& path, const void* data, std::size_t size)
 {
 	// Optional cache writes must tolerate a full or unplugged drive. Use
@@ -792,7 +797,11 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 				return mbedtls_sha256_ret(reinterpret_cast<const u8*>(source.data()), source.size(), key.data(), 0) == 0;
 			});
 		plan.enabled = !m_uwp_order_path.empty() && !fs::is_symlink(fs::get_parent_dir(m_uwp_order_path));
-		if (plan.enabled) m_uwp_order_path += ".order";
+		if (plan.enabled)
+		{
+			m_shaders_cache->set_descriptor_index(m_uwp_order_path + ".descriptors");
+			m_uwp_order_path += ".order";
+		}
 		const auto& path = m_uwp_order_path;
 		if (fs::stat_t stat{}; plan.enabled && fs::get_stat(path, stat) && !stat.is_directory && !stat.is_symlink &&
 			stat.size && stat.size <= plan.max_bytes && stat.size % sizeof(u64) == 0)

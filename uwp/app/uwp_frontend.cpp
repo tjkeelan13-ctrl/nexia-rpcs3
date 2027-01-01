@@ -5376,8 +5376,12 @@ namespace uwp_frontend
 		if (uwp_manual_save::state.load() == uwp_manual_save::status::pending)
 		{
 			v.active = true;
-			v.title = "Saving game state";
-			v.detail = "Keep the drive connected while Nexia creates the snapshot.";
+			const auto& step = uwp_manual_save::phases[uwp_manual_save::phase.load()];
+			v.title = fmt::format("Saving game state  ·  %u s", uwp_manual_save::elapsed_seconds());
+			const auto mib = uwp_manual_save::snapshot.written.load(std::memory_order_relaxed) >> 20;
+			v.detail = step.caption;
+			if (mib) v.detail += fmt::format("  ·  %u MiB written", static_cast<u32>(mib));
+			v.detail += ". Keep the drive connected.";
 		}
 		else if (g_native_busy)
 		{

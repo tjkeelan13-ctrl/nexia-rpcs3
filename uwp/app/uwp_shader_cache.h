@@ -142,6 +142,103 @@ namespace uwp_shader
 		}
 	};
 
+	// Optional LocalState copy of fixed-size pipeline descriptors. The live
+	// directory is authoritative. A missing, replaced or newly discovered
+	// file never inherits an ordinal from a previous directory walk.
+	class descriptor_index
+	{
+		static constexpr std::size_t header = 48, name_bytes = 72, prefix = name_bytes + 8;
+		static constexpr std::string_view magic = "NXDESC01";
+		std::size_t width{}, stride{};
+		std::string old, next;
+		std::unordered_map<std::string_view, const char*> records;
+		std::atomic<unsigned> reused{}, filled{};
+
+		bool eligible(std::string_view name, std::int64_t stamp) const
+		{
+			return width && stamp > 0 && name.size() < name_bytes && name.ends_with(".bin") &&
+				name.find_first_not_of("0123456789ABCDEF+") == name.size() - 4;
+		}
+
+	public:
+		static constexpr std::size_t limit = 12u << 20;
+		using digest = std::array<std::uint8_t, 32>;
+
+		bool begin(std::size_t count, std::size_t size)
+		{
+			if (width || !count || count > 8192 || !size || size > (limit - header) / count - prefix)
+				return false;
+			width = size;
+			stride = prefix + size;
+			next.resize(header + count * stride);
+			std::memcpy(next.data() + 32, magic.data(), magic.size());
+			const std::uint64_t format = size;
+			std::memcpy(next.data() + 40, &format, sizeof(format));
+			return true;
+		}
+
+		template<class Hash>
+		bool restore(std::string bytes, Hash hash)
+		{
+			if (!width || !old.empty() || bytes.size() <= header || bytes.size() > limit ||
+				(bytes.size() - header) % stride || (bytes.size() - header) / stride > 8192 ||
+				bytes.compare(32, 16, next, 32, 16)) return false;
+			digest expected{};
+			if (!hash(std::string_view(bytes).substr(32), expected) ||
+				std::memcmp(expected.data(), bytes.data(), expected.size())) return false;
+			old = std::move(bytes);
+			for (std::size_t i = header; i < old.size(); i += stride)
+			{
+				const char* slot = old.data() + i;
+				if (!slot[0]) continue;
+				const auto len = std::string_view(slot, name_bytes).find(char{});
+				if (len == std::string_view::npos || !records.emplace(std::string_view(slot, len), slot).second)
+				{
+					records.clear();
+					return false;
+				}
+			}
+			return true;
+		}
+
+		// Lookup is read-only while workers run. Revalidate the reconstructed
+		// descriptor filename on the caller before using any packed bytes.
+		bool lookup(std::string_view name, std::int64_t stamp, void* out) const
+		{
+			if (!eligible(name, stamp)) return false;
+			const auto it = records.find(name);
+			if (it == records.end() || std::memcmp(it->second + name_bytes, &stamp, sizeof(stamp))) return false;
+			std::memcpy(out, it->second + prefix, width);
+			return true;
+		}
+
+		void record(std::size_t index, std::string_view name, std::int64_t stamp, const void* data, bool hit)
+		{
+			if (!eligible(name, stamp) || index >= (next.size() - header) / stride) return;
+			// Every load worker owns a different directory position.
+			char* slot = next.data() + header + index * stride;
+			std::memcpy(slot, name.data(), name.size());
+			std::memcpy(slot + name_bytes, &stamp, sizeof(stamp));
+			std::memcpy(slot + prefix, data, width);
+			if (hit) reused.fetch_add(1, std::memory_order_relaxed);
+			filled.fetch_add(1, std::memory_order_relaxed);
+		}
+
+		unsigned hits() const { return reused.load(std::memory_order_relaxed); }
+
+		template<class Hash>
+		std::string finish(Hash hash)
+		{
+			// Avoid wear on unchanged launches, even if the listing order
+			// differs. Partial listings cannot displace a larger good index.
+			if (!width || filled == hits() || filled < records.size()) return {};
+			digest sum{};
+			if (!hash(std::string_view(next).substr(32), sum)) return {};
+			std::memcpy(next.data(), sum.data(), sum.size());
+			return std::move(next);
+		}
+	};
+
 	// Many PSOs reference the same raw program. Keep this index only for the
 	// duration of the parallel preload. Give each consumer its own mutable copy.
 	template <typename T>
@@ -157,6 +254,8 @@ namespace uwp_shader
 		};
 
 		std::array<bucket, 32> buckets;
+		// A slow file open should not monopolize the entire map bucket.
+		std::array<std::mutex, 256> readers;
 
 	public:
 		// At most 4 MiB of retained program bytes per stage, plus a bounded index.
@@ -166,11 +265,14 @@ namespace uwp_shader
 		template <typename Open>
 		std::vector<T> read(std::uint64_t hash, Open open)
 		{
-			// Serialize opens of the same program, leaving other buckets independent.
-			auto& slot = buckets[(hash ^ (hash >> 32)) % buckets.size()];
-			std::lock_guard lock(slot.mutex);
-			if (const auto it = slot.entries.find(hash); it != slot.entries.end())
-				return it->second;
+			const auto lane = hash ^ (hash >> 32);
+			auto& slot = buckets[lane % buckets.size()];
+			std::lock_guard reader(readers[lane % readers.size()]);
+			{
+				std::lock_guard lock(slot.mutex);
+				if (const auto it = slot.entries.find(hash); it != slot.entries.end())
+					return it->second;
+			}
 
 			auto file = open();
 			const std::uint64_t size = file ? file.size() : 0;
@@ -182,6 +284,7 @@ namespace uwp_shader
 			if (file.read(data.data(), size) != size)
 				return {};
 
+			std::lock_guard lock(slot.mutex);
 			if (size <= bucket_bytes - slot.bytes && slot.entries.size() < bucket_entries)
 			{
 				slot.entries.emplace(hash, data);

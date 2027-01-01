@@ -3948,14 +3948,26 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			}
 		}
 
-		auto set_progress_message = [&](std::string_view text)
-		{
-			*verbose_message = stx::make_single<std::string>(text);
-		};
-
 #ifdef RPCS3_UWP
 		const bool manual_save = savestate && uwp_manual_save::state.load() == uwp_manual_save::status::pending;
 #endif
+		auto set_progress_message = [&](std::string_view text)
+		{
+#ifdef RPCS3_UWP
+			if (manual_save)
+			{
+				// A long snapshot used to stay at the generic "joined"
+				// checkpoint. Only expose fixed phase numbers to reports.
+				if (const unsigned phase = uwp_manual_save::phase_for(text))
+				{
+					uwp_manual_save::phase = phase;
+					uwp_diagnostics::at(uwp_diagnostics::lane::quit, uwp_diagnostics::unit::system, 51 + phase, __LINE__);
+				}
+			}
+#endif
+			*verbose_message = stx::make_single<std::string>(text);
+		};
+
 		while (savestate)
 		{
 			set_progress_message("Creating File");
@@ -3983,7 +3995,11 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			}
 
 			auto serial_ptr = stx::make_single<utils::serial>();
-			serial_ptr->m_file_handler = make_compressed_zstd_serialization_file_handler(file.file);
+			auto handler = make_compressed_zstd_serialization_file_handler(file.file);
+#ifdef RPCS3_UWP
+			if (manual_save) handler->m_uwp_snapshot = &uwp_manual_save::snapshot;
+#endif
+			serial_ptr->m_file_handler = std::move(handler);
 			*to_ar = std::move(serial_ptr);
 
 			signal_system_cache_can_stay();
@@ -4165,6 +4181,15 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			// Join it
 			emu_state_cap_thread();
 
+#ifdef RPCS3_UWP
+			if (manual_save && uwp_manual_save::snapshot.failed)
+			{
+				sys_log.error("Failed to write a complete snapshot frame");
+				to_ar->reset();
+				savestate = false;
+			}
+			else
+#endif
 			if (emu_state_cap_thread == thread_state::errored)
 			{
 				sys_log.error("Saving savestate failed due to fatal error!");
@@ -4219,6 +4244,9 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 					m_path = path;
 				}
 
+#ifdef RPCS3_UWP
+				if (manual_save) set_progress_message("Cleaning snapshots");
+#endif
 				// Clean savestates
 				// Cap by number and aggregate file size
 				const u64 max_files = g_cfg.savestate.max_files;

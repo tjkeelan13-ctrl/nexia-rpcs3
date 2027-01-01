@@ -1198,6 +1198,7 @@ void cell_audio_thread::operator()()
 	const bool lbp = uwp_lbp::supported(Emu.GetTitleID(), Emu.GetTitle());
 	const bool infamous = uwp_spu::is_infamous(Emu.GetTitleID());
 	m_uwp_lookahead.enabled = infamous;
+	const bool lbp1_reserve = lbp && Emu.GetTitleID() == "BCUS98148";
 	const bool lbp2_reserve = lbp && Emu.GetTitleID() == "BCUS98372";
 	const bool story_mix = lbp2_reserve || (lbp && uwp_rsx::is_lbp3(Emu.GetTitleID()));
 	uwp_protected_park::source_transitions sources;
@@ -1740,7 +1741,8 @@ void cell_audio_thread::operator()()
 				const auto before = recovery.target;
 				grace.partial.observe(timestamp, time_since_last_period, before);
 				recovery.observe(timestamp, enqueued_playtime,
-					uwp_audio::totals.missing_us.load(std::memory_order_relaxed), time_since_last_period);
+					uwp_audio::totals.missing_us.load(std::memory_order_relaxed), time_since_last_period,
+					lbp1_reserve && m_uwp_started_mask && !m_uwp_queue_pressure && !grace.empty_run);
 				if (before != recovery.target)
 					uwp_audio::totals.target_ms = static_cast<u32>(recovery.target / 1000);
 				m_dynamic_period = mixer_clock.period(m_last_period_end, cfg.audio_block_period, enqueued_playtime,

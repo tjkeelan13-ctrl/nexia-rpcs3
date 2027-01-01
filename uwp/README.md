@@ -1967,3 +1967,19 @@ Update in place over .40 and keep your saves and caches. The first launch can wa
 Run `python3 uwp/bench/mk9_report.py export.json` to decode the optional measurements. On tagged LBP1 gameplay rows with bit 8 set in column 351, column 438 carries the mean contiguous lead in 1/256 blocks and the group count in the upper half. Column 374 holds four bytes from low to high for empty groups near wrap, learned handoffs, shortened probes and audible returns.
 
 An idle LBP2 incident can carry the existing 0x574b2300 work marker plus the low four SPU configuration bits in column 50. The record includes pending and active work, render stage and age, driver delays, readbacks, retries and deferred work. Column 60 counts memory waiters up to 255. Live draw, FIFO and PPU fault data take precedence. Missing fields are inconclusive.
+
+## Xbox beta 1.4.0.42
+
+- **LittleBigPlanet 2 startup** changes the handoff after the last SPU module. Xbox checks each worker for completion before reading its result and builds the dispatch table on the coordinating thread. Shared gaps in SPU programs no longer trigger repeated sorts. The progress screen names the final step instead of counting down at 100%.
+- **Cached shaders** can reuse a local index on subsequent launches. The first pass builds the index from the existing files. Changed entries and cache misses use the ordinary reader. The index shares the private driver cache budget. Parallel readers can open unrelated programs in the same bucket concurrently.
+- **Pipeline linking** uses validated shader states and skips duplicate scheduling hints across games. On large LBP1 and LBP2 caches with matching history, the loader can postpone secondary variants beyond the first 1,792 matching entries. It still links each distinct shader stage. Idle prediction and real draws can share a pending link when the full pipeline key matches. Graphics settings stay unchanged.
+- **LittleBigPlanet audio** can ease an elevated recovery target back to the default after stable playback in the original game. A shallow queue, fresh loss or repeated interruptions keep the extra protection. Playback stays at the original sample rate.
+- **Manual save states** use faster compression with the existing snapshot format. The overlay shows the current phase, elapsed time and compressed MiB written. A short frame write prevents replacement of the previous save. Snapshots may be larger.
+
+Update in place over .41 and keep your caches. Compare the first and second launches of the same game. Check LBP2 through the pod and into a level, then try a longer LBP1 session with a manual save and restore. Startup times, the final SPU handoff and audio synchronization need console verification.
+
+## Automatic measurements in 1.4.0.42
+
+During startup, when there is no higher-priority stall or shutdown record, zero-based column 212 can contain 0x53500000 plus a phase number. Columns 213 and 214 hold the completed and total worker count for phase 1, linked and total prefixes for phase 2, zeroes during packing (3), zero and planned KiB for writing (4), and zeroes during publication (5). During graphics linking, phase 6 gives descriptor index hits and listed files. Missing tags are inconclusive. Completed launches retain the existing boot measurements.
+
+For manual saves, system operations 52 through 60 in the quit lane identify opening, header, game cache, installed data, memory, system objects, compression finalization, file commit and cleanup, respectively. No filenames or guest data are added to the reports.

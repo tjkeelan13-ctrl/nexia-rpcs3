@@ -686,7 +686,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 		// Use spare capacity only after real demand has subsided. Never
 		// evict a working pipeline just to make room for a prediction.
-		const auto idle_limit = uwp_shader::prediction_limit(keep_lbp2, normal, retention,
+		const auto idle_limit = uwp_shader::prediction_limit(keep_lbp2 || (keep_lbp1 && plan.postponed), normal, retention,
 			budget.free_mib, gate::headroom_mb, video_free, fight);
 		if (fight)
 			uwp_work::mk36.scene(effective_limit, idle_limit, plan.scheduled, plan.postponed,

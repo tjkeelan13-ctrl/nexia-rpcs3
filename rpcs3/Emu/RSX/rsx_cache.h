@@ -23,6 +23,7 @@
 namespace uwp_shader
 {
 	// VKGSRender.cpp keeps the Windows I/O declarations out of shared RSX headers.
+	bool descriptor_checksum(std::string_view source, descriptor_index::digest& key);
 	bool replace_cache_file(const std::string& path, const void* data, std::size_t size);
 }
 #endif
@@ -90,6 +91,7 @@ namespace rsx
 		backend_storage& m_storage;
 #ifdef RPCS3_UWP
 		uwp_shader::link_schedule link_order;
+		std::string descriptor_index_path;
 		uwp_shader::recent_files vertex_files, fragment_files;
 		uwp_shader::recent_descriptors<pipeline_data> descriptor_files;
 		uwp_shader::write_queue<pipeline_data> writes;
@@ -141,15 +143,32 @@ namespace rsx
 			atomic_t<u32> processed(0);
 #ifdef RPCS3_UWP
 			uwp_shader::preload reads;
-			// Each worker owns its directory position. The last-write time
-			// is already in the listing and requires no additional file I/O.
+			uwp_shader::descriptor_index packed;
+			const bool use_index = !descriptor_index_path.empty() && entry_count >= 128 &&
+				!fs::is_symlink(fs::get_parent_dir(descriptor_index_path)) &&
+				packed.begin(entry_count, sizeof(pipeline_data));
+			if (use_index)
+			{
+				fs::stat_t info{};
+				if (fs::get_stat(descriptor_index_path, info) && !info.is_directory && !info.is_symlink &&
+					info.size && info.size <= uwp_shader::descriptor_index::limit)
+				{
+					fs::file file{descriptor_index_path};
+					std::string bytes(info.size, char{});
+					if (file && file.size() == info.size && file.read(bytes.data(), info.size) == info.size)
+						packed.restore(std::move(bytes), uwp_shader::descriptor_checksum);
+				}
+			}
+			// The link pass is indexed by successfully unpacked slot, not by
+			// raw directory position. Legacy restart strips preload only their
+			// stages and cannot consume a scene-plan slot.
 			std::vector<uwp_shader::scene_plan::stamp> hints;
 			if constexpr (requires { m_storage.predictions(); })
 			{
 				const auto& plan = m_storage.predictions();
-				const bool full_story = Emu.GetTitleID() == "BCUS98372" && entry_count <= uwp_shader::scene_plan::capacity;
-				if (plan.enabled && (plan.previous() < uwp_shader::scene_plan::capacity || full_story))
-					hints.resize(std::min<u32>(entry_count, uwp_shader::scene_plan::capacity));
+				const bool story = Emu.GetTitleID() == "BCUS98372" || Emu.GetTitleID() == "BCUS98148";
+				if (plan.enabled && (plan.previous() < uwp_shader::scene_plan::capacity || story))
+					hints.resize(link_order.keys.empty() ? std::min<u32>(entry_count, uwp_shader::scene_plan::capacity) : entry_count);
 			}
 #endif
 
@@ -162,24 +181,23 @@ namespace rsx
 					fs::dir_entry tmp = entries[pos];
 
 					const auto filename = directory_path + "/" + tmp.name;
-					fs::file f(filename);
-
-					if (!f)
-					{
-						// Unexpected error, but avoid crash
-						continue;
-					}
-
-					if (f.size() != sizeof(pipeline_data))
-					{
-						rsx_log.error("Removing cached pipeline object %s since it's not binary compatible with the current shader cache", tmp.name.c_str());
-						fs::remove_file(filename);
-						continue;
-					}
-
 					pipeline_data pdata{};
-					if (f.read(&pdata, sizeof(pdata)) != sizeof(pdata))
-						continue;
+#ifdef RPCS3_UWP
+					const bool cacheable = use_index && !tmp.is_symlink && tmp.size == sizeof(pdata) && tmp.mtime > 0;
+					const bool hit = cacheable && packed.lookup(tmp.name, tmp.mtime, &pdata) && descriptor_path(pdata) == filename;
+					if (!hit)
+#endif
+					{
+						fs::file f(filename);
+						if (!f) continue;
+						if (f.size() != sizeof(pipeline_data))
+						{
+							rsx_log.error("Removing cached pipeline object %s since it's not binary compatible with the current shader cache", tmp.name.c_str());
+							fs::remove_file(filename);
+							continue;
+						}
+						if (f.read(&pdata, sizeof(pdata)) != sizeof(pdata)) continue;
+					}
 
 #ifdef RPCS3_UWP
 					// Old and new descriptor filenames share the same binary format.
@@ -207,6 +225,8 @@ namespace rsx
 					if constexpr (requires { pdata.pipeline_properties.state.cs.pAttachments = nullptr; })
 						pdata.pipeline_properties.state.cs.pAttachments = nullptr;
 					descriptor_files.remember(pdata);
+					if (cacheable && (hit || descriptor_path(pdata) == filename))
+						packed.record(pos, tmp.name, tmp.mtime, &pdata, hit);
 					// Select the startup variant on the decoded copy only. Compute
 					// the order hint and link from the same input assembly.
 					if constexpr (requires { m_storage.prepare_preload(std::get<0>(entry)); })
@@ -219,7 +239,7 @@ namespace rsx
 					}
 					if constexpr (requires { m_storage.scene_hint(std::get<1>(entry), std::get<2>(entry), std::get<0>(entry)); })
 					{
-						if (pos < hints.size() && tmp.mtime > 0)
+						if (link_order.keys.empty() && pos < hints.size() && tmp.mtime > 0)
 							hints[pos] = {tmp.mtime, m_storage.scene_hint(std::get<1>(entry), std::get<2>(entry), std::get<0>(entry))};
 					}
 					if constexpr (requires { m_storage.preload_stages(std::get<1>(entry), std::get<2>(entry)); })
@@ -229,7 +249,7 @@ namespace rsx
 							const auto stages = m_storage.preload_stages(std::get<1>(entry), std::get<2>(entry));
 							const auto slot = unpacked.push_begin();
 							link_order.keys[slot] = stages;
-							if (pos < hints.size()) link_order.hints[slot] = hints[pos].second;
+							if (slot < hints.size()) hints[slot].first = tmp.mtime;
 							unpacked[slot] = std::move(entry);
 							continue;
 						}
@@ -245,8 +265,37 @@ namespace rsx
 
 			await_workers(nb_workers, 0, shader_load_worker, processed, entry_count, dlg);
 #ifdef RPCS3_UWP
+			if (use_index && !Emu.IsStopped() && !dlg->skip_requested())
+			{
+				uwp_shader::launch19.descriptors = uwp_shader::launch_cost::pair(packed.hits(), entry_count);
+				auto bytes = packed.finish(uwp_shader::descriptor_checksum);
+				bool saved = false;
+				if (!bytes.empty())
+				{
+					const auto dir = fs::get_parent_dir(descriptor_index_path);
+					fs::device_stat info{};
+					if (fs::create_path(dir) && !fs::is_symlink(dir) && fs::statfs(dir, info) &&
+						uwp_shader::driver_cache::fits(bytes.size(), fs::get_dir_size(dir, 4096), info.avail_free))
+						saved = uwp_shader::replace_cache_file(descriptor_index_path, bytes.data(), bytes.size());
+				}
+				rsx_log.notice("UWP: shader descriptors reused %u of %u, index written %u",
+					packed.hits(), entry_count, static_cast<u32>(saved));
+			}
 			if constexpr (requires { m_storage.predictions(); })
-				m_storage.predictions().seed(hints, hints.size() == entry_count, Emu.GetTitleID() == "BCUS98372");
+			{
+				auto& plan = m_storage.predictions();
+				const bool story = Emu.GetTitleID() == "BCUS98372" || Emu.GetTitleID() == "BCUS98148";
+				if (!link_order.keys.empty() && !Emu.IsStopped())
+				{
+					plan.seed_links(hints, link_order.hints, unpacked.size(), story, [&](unsigned slot)
+					{
+						const auto& [properties, vp, fp] = unpacked[slot];
+						return m_storage.preload_hint(vp, fp, properties);
+					});
+				}
+				else if (link_order.keys.empty())
+					plan.seed(hints, hints.size() == entry_count, story);
+			}
 #endif
 		}
 
@@ -397,6 +446,8 @@ namespace rsx
 		}
 
 #ifdef RPCS3_UWP
+		void set_descriptor_index(std::string path) { descriptor_index_path = std::move(path); }
+
 		// Renderer thread only, once the pipeline producers have joined.
 		// The writer consumes owned raw bytes and descriptors and never
 		// touches m_storage. It can drain while GPU objects are released.

@@ -37,6 +37,9 @@ namespace uwp_cache
 	// 1.4.0.41 changes dispatch limits and rejects a missing symbol before
 	// publication. The verified IR, object format, target and SDK match .38.
 	inline constexpr std::string_view spu_14041_dispatch = "264d192ab36954844d15dc93dc13bfcf76e8bb021624475f5bd7c95f04e1a901";
+	// .42 changes worker completion and the traversal of already sorted
+	// dispatch prefixes only. The archived LLVM objects are unchanged.
+	inline constexpr std::string_view spu_14042_finish = "9b13cc86428b97c50952b1c33b01c5ae820ed8bbff29597d4c15a8e09d65eb7f";
 	inline constexpr std::string_view glsl_90 = "0e456f0b1202b4784848b8ecd24d68043c6852533f406719f0f80b79a256ddc3";
 	inline constexpr std::string_view legacy_90 =
 		"0.1.35.90/0.0.43-1-2c688b73 Alpha | xbox/first-run-and-cache | local_build";
@@ -49,7 +52,7 @@ namespace uwp_cache
 			inputs == spu_94_dispatch || inputs == spu_1406_startup || inputs == spu_14010_pack ||
 			inputs == spu_14011_timer || inputs == spu_14012_cleanup)))
 			return std::string(legacy_90);
-		if (baseline == spu_90 && (inputs == spu_14038_updates || inputs == spu_14041_dispatch)) inputs = spu_14037;
+		if (baseline == spu_90 && (inputs == spu_14038_updates || inputs == spu_14041_dispatch || inputs == spu_14042_finish)) inputs = spu_14037;
 		return "xbox-codegen-v1/" + std::string(inputs);
 	}
 }

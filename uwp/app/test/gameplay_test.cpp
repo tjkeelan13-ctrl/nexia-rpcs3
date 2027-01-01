@@ -1744,6 +1744,11 @@ int main()
 		assert(row[220] == (t.tag | t.cubes) && row[195] == 0xff000003 && row[196] == 0x1ffffff);
 		assert(row[212] == 44 && row[213] == 129 && row[214] == 706 && !row[215]);
 		uwp_spu::reset_startup_report();
+		uwp_spu::checkpoint(uwp_spu::boot_step::dispatch, 1495, 5973);
+		row = {};
+		t.write(row, {}, {});
+		assert(row[212] == 0x53500002u && row[213] == 1495 && row[214] == 5973);
+		uwp_spu::reset_startup_report();
 	}
 	{
 		using errors = uwp_error_classes::counts;

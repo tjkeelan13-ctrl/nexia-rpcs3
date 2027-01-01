@@ -4,6 +4,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <chrono>
+#include <iterator>
+#include <string_view>
 
 namespace uwp_manual_save
 {
@@ -110,10 +113,67 @@ namespace uwp_manual_save
 	enum class status { idle, pending, spu_busy, video_busy, game_busy, storage, complete, unavailable };
 	inline std::atomic<status> state{status::idle};
 
-	inline bool begin()
+	// The existing progress callback only runs in suspend mode. The Xbox
+	// pause menu also needs updates while saving and continuing the game.
+	struct checkpoint { std::string_view message; const char* caption; };
+	inline constexpr checkpoint phases[] = {
+		{"", "Pausing the game"}, {"Creating File", "Opening the snapshot"},
+		{"Creating Header", "Preparing system data"}, {"Saving HDD1", "Saving the game cache"},
+		{"Saving HDD0", "Saving installed game data"}, {"Saving VMemory", "Saving memory"},
+		{"Saving FXO", "Saving system state"}, {"Finalizing File", "Finishing compression"},
+		{"Commiting File", "Committing the snapshot"}, {"Cleaning snapshots", "Checking older snapshots"}
+	};
+	inline constexpr unsigned phase_for(std::string_view message)
+	{
+		for (unsigned i = 1; i < std::size(phases); ++i)
+			if (phases[i].message == message) return i;
+		return 0;
+	}
+
+	struct snapshot_writer
+	{
+		static constexpr int compression_level = 1;
+		std::atomic<std::uint64_t> written{};
+		// Only the file writer sets this flag. Check it after the writer
+		// joins, before publishing the temporary file.
+		std::atomic<bool> failed{};
+
+		template<class File, class Data>
+		void append(File& file, const Data& frame)
+		{
+			// After a short write still drain the compression queue so
+			// that producers can finish and release their buffers.
+			if (failed) return;
+			if (file.write(frame.data(), frame.size()) != frame.size()) failed = true;
+			else written.fetch_add(frame.size(), std::memory_order_relaxed);
+		}
+	};
+
+	inline snapshot_writer snapshot;
+	inline std::atomic<unsigned> phase{};
+	inline std::atomic<std::uint64_t> started{};
+
+	inline std::uint64_t clock_ms()
+	{
+		using namespace std::chrono;
+		return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+	}
+
+	inline unsigned elapsed_seconds(std::uint64_t now = clock_ms())
+	{
+		const auto start = started.load();
+		return now >= start ? static_cast<unsigned>((now - start) / 1000) : 0;
+	}
+
+	inline bool begin(std::uint64_t now = clock_ms())
 	{
 		auto expected = status::idle;
-		return state.compare_exchange_strong(expected, status::pending);
+		if (!state.compare_exchange_strong(expected, status::pending)) return false;
+		phase = 0;
+		started = now;
+		snapshot.written = 0;
+		snapshot.failed = false;
+		return true;
 	}
 
 	inline void finish(status result)

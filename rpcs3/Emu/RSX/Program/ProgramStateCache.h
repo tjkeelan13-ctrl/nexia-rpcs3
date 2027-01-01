@@ -369,6 +369,17 @@ public:
 		return rpcs3::hash64(stages, rpcs3::hash_struct<pipeline_properties>(properties));
 	}
 
+	// Only after the read workers have joined. They can insert a shader
+	// before its output masks are initialized. Hash the exact normalized
+	// properties used by get_graphics_pipeline, never the raw disk copy.
+	u64 preload_hint(const RSXVertexProgram& vp, const RSXFragmentProgram& fp, pipeline_properties properties)
+	{
+		const auto& vertex = std::get<0>(search_vertex_program(nullptr, vp));
+		const auto& fragment = std::get<0>(search_fragment_program(nullptr, fp));
+		backend_traits::validate_pipeline_properties(vertex, fragment, properties);
+		return scene_hint(vp, fp, properties);
+	}
+
 	// Read-only second chance after the normal missed-draw yield. Check
 	// the full render state, including the output mask, exactly as on the
 	// first lookup. No demand update, duplicate compilation or cache I/O.
@@ -533,16 +544,16 @@ public:
 							m_plan.from_preload += it->second.preloaded;
 						}
 					}
-					it->second.deferred = false;
+					const bool deferred = std::exchange(it->second.deferred, false);
 					// Only the exact recipe above may supersede a prediction.
-					// A running MK9 preload already owns the exact stages and
+					// A running deferred link already owns the exact stages and
 					// persisted descriptor. Let it publish for an asynchronous
 					// draw. Synchronous builds never wait for a prediction.
 					if (allow_notification && hint == m_prediction_hint)
 					{
 						if (auto prediction = m_prediction.lock())
 						{
-							if (compile_async && m_plan.fight && it->second.preloaded && prediction->adopt_or_cancel())
+							if (compile_async && (m_plan.fight || deferred) && it->second.preloaded && prediction->adopt_or_cancel())
 							{
 								++m_plan.adopted;
 								m_plan.observe(hint, true);

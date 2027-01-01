@@ -316,7 +316,7 @@ namespace uwp_recovery
 			baseline = missing;
 		}
 
-		void observe(us timestamp, us queued, us missing, us elapsed)
+		void observe(us timestamp, us queued, us missing, us elapsed, bool first_game = false)
 		{
 			const us loss = missing >= baseline ? missing - baseline : 0;
 			baseline = missing;
@@ -343,7 +343,14 @@ namespace uwp_recovery
 			const us need = std::min(ceiling, (std::max(buffer, interruption + 50'000) + 999) / 1000 * 1000);
 			// Don't shed reserve while repeated dips are still using the
 			// faster refill path. The next one may overlap a second stall.
-			if (!relax_at || need + 5'000 >= target || queued < target * 3 / 4 || elapsed >= 10'000)
+			// LBP1 can sustain a healthy 80-95 ms queue after a loading
+			// stall but never reach 75% of a 180 ms emergency target.
+			// After a clean interval, measure recovery against the user's
+			// normal depth. Any new loss or writer gap still re-arms it.
+			const bool steady = first_game && floor == 100'000 && target > floor &&
+				!loss && !shortfall && !run && timestamp >= wake_until && timestamp >= gap_until;
+			const us threshold = steady ? 65'000 : target * 3 / 4;
+			if (!relax_at || need + 5'000 >= target || queued < threshold || elapsed >= 10'000)
 				relax_at = timestamp + 5'000'000;
 			if (need > target)
 			{

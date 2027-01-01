@@ -15,6 +15,56 @@ namespace
 	using queue = uwp_shader::write_queue<record>;
 	using block = std::array<unsigned char, 16>;
 
+	void descriptor_walk()
+	{
+		using pack = uwp_shader::descriptor_index;
+		const auto hash = [](std::string_view bytes, pack::digest& out)
+		{
+			for (std::size_t i = 0; i < bytes.size(); ++i)
+				out[i % out.size()] ^= static_cast<unsigned char>(bytes[i]);
+			return true;
+		};
+		const auto name = [](unsigned i) { return std::to_string(i) + "+B+2+FFF.bin"; };
+		constexpr unsigned count = 3652;
+		pack first;
+		assert(!first.begin(0, 1) && !first.begin(8193, 1) && !first.begin(count, pack::limit));
+		assert(first.begin(count, sizeof(record)));
+		std::array<std::thread, 8> workers;
+		for (unsigned lane = 0; lane < workers.size(); ++lane)
+		{
+			workers[lane] = std::thread([&, lane]
+			{
+				for (unsigned i = lane; i < count; i += workers.size())
+				{
+					record value{0, i, 555};
+					first.record(i, name(i), 100, &value, false);
+				}
+			});
+		}
+		for (auto& worker : workers) worker.join();
+		auto bytes = first.finish(hash);
+		assert(!bytes.empty());
+		pack warm;
+		assert(warm.begin(count, sizeof(record)) && warm.restore(bytes, hash));
+		for (unsigned i = 0; i < count; ++i)
+		{
+			record value{};
+			assert(warm.lookup(name(i), 100, &value));
+			assert(value.vertex_program_hash == i && value.pipeline == 555);
+			warm.record(count - 1 - i, name(i), 100, &value, true);
+		}
+		assert(warm.hits() == count && warm.finish(hash).empty());
+		record value{};
+		assert(!warm.lookup(name(0), 101, &value) && !warm.lookup(name(count), 100, &value));
+		assert(!warm.lookup("../ABC.bin", 100, &value));
+		pack stale;
+		assert(stale.begin(count, sizeof(record) + 1) && !stale.restore(bytes, hash));
+		pack broken;
+		assert(broken.begin(count, sizeof(record)) && !broken.restore(bytes.substr(1), hash));
+		bytes.back() ^= 1;
+		assert(!broken.restore(bytes, hash) && !broken.lookup(name(0), 100, &value));
+	}
+
 	void ownership_and_shutdown()
 	{
 		queue q;
@@ -124,6 +174,7 @@ namespace
 
 int main()
 {
+	descriptor_walk();
 	ownership_and_shutdown();
 	short_writes();
 	pressure();

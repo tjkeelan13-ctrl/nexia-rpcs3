@@ -8,6 +8,45 @@
 
 namespace uwp_spu
 {
+	// A terminal result is required, including during shutdown. Calling a
+	// named worker too early enters its infinite notification wait. Sample
+	// its published state on the coordinator, never on a compilation lane.
+	template<class State, class Wait>
+	bool wait_terminal(State state, Wait pause)
+	{
+		using status = decltype(state());
+		for (;;)
+		{
+			const status current = state();
+			if (current == status::finished) return true;
+			if (current == status::errored) return false;
+			pause();
+		}
+	}
+
+	enum class boot_step : unsigned { idle, workers, dispatch, packing, writing, publishing };
+	inline std::atomic<std::uint64_t> boot_position{};
+	inline void checkpoint(boot_step step, unsigned done = 0, unsigned total = 0)
+	{
+		constexpr unsigned limit = 0x0fffffffu;
+		boot_position.store(static_cast<unsigned>(step) |
+			(std::uint64_t{std::min(done, limit)} << 8) |
+			(std::uint64_t{std::min(total, limit)} << 36), std::memory_order_relaxed);
+	}
+
+	inline const char* final_step(std::uint64_t position)
+	{
+		switch (static_cast<boot_step>(position & 255))
+		{
+		case boot_step::workers: return "Finishing SPU workers";
+		case boot_step::dispatch: return "Linking SPU functions";
+		case boot_step::packing: return "Packing SPU cache";
+		case boot_step::writing: return "Writing SPU cache";
+		case boot_step::publishing: return "Starting game";
+		default: return nullptr;
+		}
+	}
+
 	// Numeric measurements only. A successful build includes cache hits. An
 	// object added in memory is durable only if written is also set.
 	struct startup_report
@@ -82,6 +121,7 @@ namespace uwp_spu
 		std::lock_guard lock(startup_detail::mutex);
 		startup_detail::generation.fetch_add(1, std::memory_order_relaxed);
 		startup_detail::last = {};
+		checkpoint(boot_step::idle);
 		live_pending.store(0, std::memory_order_relaxed);
 		live_active.store(0, std::memory_order_relaxed);
 		live_deferred.store(0, std::memory_order_relaxed);

@@ -784,6 +784,22 @@ namespace uwp_window_detail
 					start = 206;
 				}
 				const auto boot = uwp_spu::read_startup_report();
+				const auto position = uwp_spu::boot_position.load(std::memory_order_relaxed);
+				if (!gap.age_ms && !boot.mode && (position & 255))
+				{
+					row[212] = 0x53500000u | static_cast<word>(position & 255);
+					row[213] = static_cast<word>((position >> 8) & 0x0fffffffu);
+					row[214] = static_cast<word>(position >> 36);
+					return;
+				}
+				if (const word records = uwp_shader::launch19.descriptors.load(std::memory_order_relaxed);
+					records && !gap.age_ms && !boot.mode && !uwp_shader::launch19.link_ms.load(std::memory_order_relaxed))
+				{
+					row[212] = 0x53500006u;
+					row[213] = records & 65535;
+					row[214] = records >> 16;
+					return;
+				}
 				row[start] = boot.miss_profile;
 				row[start + 1] = boot.overflow;
 				row[start + 2] = boot.backend_ms;

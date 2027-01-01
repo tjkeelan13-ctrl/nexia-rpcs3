@@ -217,6 +217,58 @@ static void test_opening_first()
 	assert(q.hints.empty() && q.index(1) == 1);
 }
 
+static void test_eligible_link_survey()
+{
+	// A large listing can fit after excluding stage-only strips and
+	// merging duplicate hints. The link schedule itself stays complete.
+	constexpr unsigned listed = 4300, candidates = 3719, unique = 3652;
+	plan history;
+	for (unsigned i = 1; i <= unique; ++i) history.observe(i);
+	const auto saved = history.save();
+	for (unsigned mode = 0; mode < 6; ++mode)
+	{
+		plan run;
+		run.enabled = true;
+		if (mode != 3) assert(run.restore(saved));
+		std::vector<plan::stamp> stamps(listed);
+		uwp_shader::link_schedule q;
+		q.begin(listed, 8, true);
+		for (unsigned i = 0; i < candidates; ++i)
+		{
+			stamps[i].first = mode == 0 ? candidates - i : 100;
+			q.keys[i] = {i % 100, i % 1100};
+		}
+		if (mode == 4) stamps.front().first = 0;
+		run.seed_links(stamps, q.hints, candidates, mode != 2, [&](unsigned i)
+		{
+			return static_cast<plan::id>(mode == 5 && i == 0 ? unique + 1 : unique - i % unique);
+		});
+		assert(stamps.size() == unique + (mode == 5));
+		q.prepare(candidates, 20, [&](plan::id key) { return run.later_variant(key); });
+		std::vector<bool> seen(candidates), claimed(unique + 2);
+		for (unsigned i = 0; i < candidates; ++i)
+		{
+			const auto slot = q.index(i);
+			assert(slot < candidates && !seen[slot]);
+			seen[slot] = true;
+			const auto key = q.hints[slot];
+			assert(key == (mode == 5 && !slot ? unique + 1 : unique - slot % unique));
+			if (claimed[key]) continue;
+			claimed[key] = true;
+			const bool defer = run.postpone_preload(key, key % 100, key % 1100);
+			assert(defer == (mode < 2 && key > 1792));
+		}
+		run.finish_preload();
+		assert(run.postponed == (mode < 2 ? unique - 1792 : 0u));
+	}
+	plan over;
+	over.enabled = true;
+	std::vector<plan::stamp> many(listed, {1, 0});
+	std::vector<plan::id> tokens(listed);
+	over.seed_links(many, tokens, listed, true, [](unsigned i) { return i + 1; });
+	assert(!over.inferred() && !over.postpone_preload(4000, 7, 8));
+}
+
 static void test_story_history()
 {
 	plan saved;
@@ -505,6 +557,8 @@ static void test_fight_preload()
 int main()
 {
 	test_fight_preload();
+	test_eligible_link_survey();
+	static_assert(uwp_shader::prediction_limit(true, 1152, 2112, 1664, 1280, 896) == 1984);
 	test_story_history();
 	test_opening_first();
 	test_link_schedule();

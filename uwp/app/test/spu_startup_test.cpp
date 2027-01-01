@@ -293,6 +293,18 @@ namespace
 
 int main()
 {
+	enum class status { created, aborting, errored, finished };
+	for (const auto terminal : {status::finished, status::errored})
+	{
+		unsigned waits = 0;
+		assert(wait_terminal([&] { return waits < 4 ? status::created : waits < 7 ? status::aborting : terminal; },
+			[&] { ++waits; }) == (terminal == status::finished));
+		assert(waits == 7);
+	}
+	checkpoint(boot_step::workers, 3, 8);
+	assert(std::string_view(final_step(boot_position)) == "Finishing SPU workers");
+	reset_startup_report();
+	assert(!boot_position && !final_step(boot_position));
 	replay_cleanup();
 	std::thread also(live_dispatch_buffers);
 	live_dispatch_buffers();

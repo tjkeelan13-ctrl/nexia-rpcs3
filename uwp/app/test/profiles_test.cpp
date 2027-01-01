@@ -1256,6 +1256,27 @@ int main()
 			assert(generation.load() & 1u);
 		}
 		assert(generation.load() == before + 2);
+		static_assert(phase_for("Saving VMemory") == 5 && phase_for("Commiting File") == 8);
+		static_assert(phase_for("other") == 0 && phase_for("Cleaning snapshots") == 9);
+		struct test_file
+		{
+			unsigned calls{};
+			std::size_t write(const void*, std::size_t size) { return ++calls == 2 ? size - 1 : size; }
+		} target;
+		const std::array<unsigned char, 100> frame{};
+		assert(begin(1500) && !phase.load() && !elapsed_seconds(1400));
+		phase = phase_for("Saving VMemory");
+		snapshot.append(target, frame);
+		assert(!begin(5000) && phase == 5 && elapsed_seconds(91'500) == 90);
+		assert(!snapshot.failed && snapshot.written == frame.size());
+		snapshot.append(target, frame);
+		snapshot.append(target, frame);
+		assert(snapshot.failed && target.calls == 2 && snapshot.written == frame.size());
+		finish(status::storage);
+		assert(take() == status::storage);
+		assert(begin(2500) && !phase.load() && !snapshot.failed && !snapshot.written.load());
+		finish(status::complete);
+		assert(take() == status::complete);
 		for (auto outcome : {status::spu_busy, status::video_busy, status::game_busy, status::storage,
 			status::complete, status::unavailable})
 		{

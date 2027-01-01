@@ -7,6 +7,9 @@
 #include "Utilities/File.h"
 #include "Utilities/StrFmt.h"
 #include "serialization_ext.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_manual_save.h"
+#endif
 
 #include <zlib.h>
 #include <zstd.h>
@@ -1208,6 +1211,10 @@ void compressed_zstd_serialization_file_handler::finalize(utils::serial& ar)
 	{
 		// Join here to avoid log messages in the destructor
 		(*m_file_writer_thread)();
+#ifdef RPCS3_UWP
+		if (m_uwp_snapshot && *m_file_writer_thread == thread_state::errored)
+			m_uwp_snapshot->failed = true;
+#endif
 	}
 
 	m_compression_threads.clear();
@@ -1223,6 +1230,12 @@ void compressed_zstd_serialization_file_handler::finalize(utils::serial& ar)
 void compressed_zstd_serialization_file_handler::stream_data_prepare_thread_op()
 {
 	ZSTD_CCtx* m_zc = ZSTD_createCCtx();
+	// Only change the search effort for interactive snapshots. Keep the
+	// same independent frames, their order and the existing stream reader.
+	int level = ZSTD_btultra;
+#ifdef RPCS3_UWP
+	if (m_uwp_snapshot) level = uwp_manual_save::snapshot_writer::compression_level;
+#endif
 
 	std::vector<u8> stream_data;
 
@@ -1249,7 +1262,7 @@ void compressed_zstd_serialization_file_handler::stream_data_prepare_thread_op()
 		}
 
 		stream_data.resize(::ZSTD_compressBound(data->size()));
-		const usz out_size = ZSTD_compressCCtx(m_zc, stream_data.data(), stream_data.size(), data->data(), data->size(), ZSTD_btultra);
+		const usz out_size = ZSTD_compressCCtx(m_zc, stream_data.data(), stream_data.size(), data->data(), data->size(), level);
 
 		ensure(!ZSTD_isError(out_size) && out_size);
 
@@ -1295,6 +1308,13 @@ void compressed_zstd_serialization_file_handler::file_writer_thread_op()
 			break;
 		}
 
+#ifdef RPCS3_UWP
+		if (m_uwp_snapshot)
+		{
+			m_uwp_snapshot->append(*m_file, *data);
+			continue;
+		}
+#endif
 		m_file->write(*data);
 	}
 }

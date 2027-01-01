@@ -8,6 +8,7 @@
 #include "Emu/Cell/timers.hpp"
 #include "Crypto/sha256.h"
 #include <memory>
+#include <thread>
 #include <zstd.h>
 #endif
 
@@ -919,7 +920,14 @@ void spu_cache::initialize(bool build_existing_cache)
 	struct startup_display
 	{
 		bool enabled;
-		~startup_display() { if (enabled) uwp_spu::building = false; }
+		~startup_display()
+		{
+			if (enabled)
+			{
+				uwp_spu::checkpoint(uwp_spu::boot_step::idle);
+				uwp_spu::building = false;
+			}
+		}
 	} display{game_start};
 	if (game_start)
 	{
@@ -1149,6 +1157,7 @@ void spu_cache::initialize(bool build_existing_cache)
 		archive.empty() ? nullptr : &objects, uwp_spu::replay_threshold(func_list));
 	// A soft time budget for cold starts only. Never interrupt LLVM mid-job.
 	const auto compile_start = std::chrono::steady_clock::now();
+	if (game_start) uwp_spu::checkpoint(uwp_spu::boot_step::workers, 0, worker_count);
 	const auto warm_until = compile_start + std::chrono::seconds(6);
 	const auto warm_expired = [&]() { return warm_game && std::chrono::steady_clock::now() >= warm_until; };
 #endif
@@ -1537,41 +1546,53 @@ void spu_cache::initialize(bool build_existing_cache)
 
 	u32 built_total = 0;
 
-	// Join (implicitly) and print individual results
+	// Do not consume an unconstructed result after a worker error.
 	for (u32 i = 0; i < workers.size(); i++)
 	{
-		spu_log.notice("SPU Runtime: Worker %u built %u programs.", i + 1, workers[i]);
-		built_total += workers[i];
+#ifdef RPCS3_UWP
+		if (game_start)
+		{
+			auto& worker = workers.begin()[i];
+			const bool ready = uwp_spu::wait_terminal([&] { return static_cast<thread_state>(worker); },
+				[] { std::this_thread::sleep_for(std::chrono::milliseconds(2)); });
+			uwp_spu::checkpoint(uwp_spu::boot_step::workers, i + 1, workers.size());
+			if (!ready)
+			{
+				fail_flag |= 1;
+				continue;
+			}
+		}
+#endif
+		const u32 result = workers[i];
+		spu_log.notice("SPU Runtime: Worker %u built %u programs.", i + 1, result);
+		built_total += result;
 	}
 
 #ifdef RPCS3_UWP
 	const auto compile_end = std::chrono::steady_clock::now();
+	if (game_start) uwp_spu::checkpoint(uwp_spu::boot_step::dispatch);
 	const auto keys = dispatch.keys();
 	if (!fail_flag && !Emu.IsStopped() && !keys.empty())
 	{
-		// Each key owns a separate dispatcher slot. The scratch vectors are
-		// thread-local, and the existing JIT allocator supports concurrent
-		// compilation. No worker may rebuild the same prefix twice.
-		std::atomic<usz> next{};
-		const u32 count = game_start && keys.size() >= 128 ? std::max(1u, std::min(4u, worker_count)) : 1u;
-		const auto finish_prefixes = [&]()
+		// All code generators have finished. Dispatch publication is short
+		// and each prefix is unique. Avoid creating and joining another
+		// thread group at the completed-module barrier.
+		jit_write_guard guard;
+		u32 linked = 0;
+		for (const u32 key : keys)
 		{
-			jit_write_guard guard;
-			for (usz i = next.fetch_add(1); i < keys.size() && !fail_flag && !Emu.IsStopped(); i = next.fetch_add(1))
+			if (Emu.IsStopped()) break;
+			if (game_start) uwp_spu::checkpoint(uwp_spu::boot_step::dispatch, linked, ::size32(keys));
+			if (!g_fxo->get<spu_runtime>().rebuild_ubertrampoline(key))
 			{
-				if (!g_fxo->get<spu_runtime>().rebuild_ubertrampoline(keys[i]))
-				{
-					fail_flag |= 1;
-					break;
-				}
+				fail_flag |= 1;
+				break;
 			}
-		};
-		// Pass an owned callable to named_thread_group, whose constructor takes an rvalue.
-		named_thread_group finalizers("SPU Dispatch ", count - 1, [&finish_prefixes]() { finish_prefixes(); });
-		finish_prefixes();
-		finalizers.join();
+			++linked;
+		}
 	}
 	const auto dispatch_end = std::chrono::steady_clock::now();
+	if (game_start) uwp_spu::checkpoint(uwp_spu::boot_step::packing);
 	if (!archive.empty() && !fail_flag && !Emu.IsStopped())
 	{
 		bool saved = false;
@@ -1605,6 +1626,7 @@ void spu_cache::initialize(bool build_existing_cache)
 			}
 			const auto& target = incremental ? extra_path : archive;
 			packed_kib = static_cast<u32>(bytes.size() >> 10);
+			if (game_start) uwp_spu::checkpoint(uwp_spu::boot_step::writing, 0, packed_kib);
 			fs::pending_file output;
 			if (!bytes.empty() && bytes.size() <= remaining && st.avail_free - (256ull << 20) >= bytes.size() &&
 				output.open(target) && output.file.write(bytes.data(), bytes.size()) == bytes.size())
@@ -1623,6 +1645,7 @@ void spu_cache::initialize(bool build_existing_cache)
 	}
 	if (game_start)
 	{
+		uwp_spu::checkpoint(uwp_spu::boot_step::publishing);
 		report.mode = static_cast<u32>(startup_mode) + 1;
 		report.workers = worker_count;
 		report.read_ms = uwp_spu::startup_ms(read_end - init_start);
@@ -1994,6 +2017,17 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 				}
 
 				const u32 x1 = ::at32(w.beg->first, w.level);
+#ifdef RPCS3_UWP
+				// The range is sorted by the remaining suffix. Equal end
+				// words imply a common prefix, including a shared hole.
+				// Do not re-sort every suffix of a long zero-filled gap.
+				const auto tail = (w.end - 1)->first;
+				if (w.level < tail.size() && tail[w.level] == x1)
+				{
+					++w.level;
+					continue;
+				}
+#endif
 
 				if (!x1)
 				{

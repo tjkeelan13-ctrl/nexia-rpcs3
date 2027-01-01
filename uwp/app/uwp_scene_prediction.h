@@ -55,12 +55,13 @@ namespace uwp_shader
 		using wide = std::uint64_t;
 		std::atomic<word> calls{}, slow{}, cached{}, peak_lanes{}, longest_us{}, active{}, unsupported{};
 		std::atomic<word> presented{}, combined{}, read_ms{}, link_ms{};
+		std::atomic<word> descriptors{};
 		std::atomic<wide> progress_us{}, driver_us{};
 
 		void reset()
 		{
 			calls = slow = cached = peak_lanes = longest_us = active = unsupported = 0;
-			presented = combined = read_ms = link_ms = 0;
+			presented = combined = read_ms = link_ms = descriptors = 0;
 			progress_us = driver_us = 0;
 		}
 
@@ -341,6 +342,32 @@ namespace uwp_shader
 			return true;
 		}
 
+		// Compact the scheduling survey only. Every candidate still goes
+		// through full pipeline equality and the normal driver path. Distinct
+		// filenames can describe the same validated recipe after remapping.
+		template<class Token>
+		void seed_links(std::vector<stamp>& dates, std::span<id> tokens, std::size_t count, bool story, Token token)
+		{
+			if (!count || count > dates.size() || count > tokens.size() || count > link_schedule::capacity) return;
+			dates.resize(count);
+			bool complete = true;
+			for (unsigned i = 0; i < count; ++i)
+			{
+				tokens[i] = dates[i].second = token(i);
+				if (!tokens[i] || dates[i].first <= 0) complete = false;
+			}
+			std::sort(dates.begin(), dates.end(), [](const stamp& a, const stamp& b)
+			{
+				return a.second == b.second ? a.first < b.first : a.second < b.second;
+			});
+			dates.erase(std::unique(dates.begin(), dates.end(), [](const stamp& a, const stamp& b)
+			{
+				return a.second == b.second;
+			}), dates.end());
+			if (dates.size() > capacity) return;
+			seed(dates, complete, story);
+		}
+
 		// Last writes of cached descriptors often follow the original level
 		// order. A copied cache can have identical or missing dates. Use
 		// distinct dates only, after loading finishes, never worker order.
@@ -351,10 +378,16 @@ namespace uwp_shader
 			std::sort(files.begin(), files.end());
 			const auto valid = [](const stamp& file) { return file.first > 0 && file.second; };
 			const auto first = std::find_if(files.begin(), files.end(), valid);
-			if (first == files.end() || std::none_of(first, files.end(), [&](const stamp& file)
-				{ return valid(file) && file.first != first->first; })) return;
-			for (const auto& file : files)
-				if (valid(file)) append(file.second);
+			if (first == files.end()) return;
+			const bool ordered = std::any_of(first, files.end(), [&](const stamp& file)
+				{ return valid(file) && file.first != first->first; });
+			// A copied directory may have one timestamp. Only use actual
+			// saved first-use order in that case, and only if the current
+			// LBP listing validates the entire candidate set.
+			if (!ordered && (!story || fight || !complete || restored <= 2048)) return;
+			if (ordered)
+				for (const auto& file : files)
+					if (valid(file)) append(file.second);
 			seeded = static_cast<unsigned>(route.size()) - restored;
 
 			// Automatic speculative admission tops out at 1152 pipelines.
@@ -377,7 +410,7 @@ namespace uwp_shader
 				dates[it->second] = file.first;
 				++present;
 			}
-			if (present <= ceiling) return;
+			if (present <= ceiling || (!ordered && present != files.size())) return;
 			if (fight)
 			{
 				// Require a substantial matching history and complete

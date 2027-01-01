@@ -55,7 +55,9 @@ int main()
 	assert(identity(spu_14038_updates, glsl_90, "next") != current);
 	assert(identity(spu_14041_dispatch, spu_90, "next") == current);
 	assert(identity(spu_14041_dispatch, glsl_90, "next") != current);
-	auto altered_dispatch = std::string(spu_14041_dispatch);
+	assert(identity(spu_14042_finish, spu_90, "next") == current);
+	assert(identity(spu_14042_finish, glsl_90, "next") != current);
+	auto altered_dispatch = std::string(spu_14042_finish);
 	altered_dispatch[0] = altered_dispatch[0] == '0' ? '1' : '0';
 	assert(identity(altered_dispatch, spu_90, "other") != current);
 	auto modified = std::string(spu_14038_updates);

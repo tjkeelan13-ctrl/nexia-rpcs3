@@ -1677,6 +1677,24 @@ int main()
 	static_assert(!reserve::idle_silence(105'333, 100'000, 5333));
 	static_assert(!reserve::idle_silence(180'000, 100'000, 5333));
 	static_assert(reserve::idle_silence(40'000, 100'000, 5333));
+	for (const auto base : {100'000u, 120'000u})
+	{
+		for (const bool first : {false, true})
+		{
+			reserve queue;
+			queue.restart(base, 0, true);
+			queue.observe(1, 0, 90'000, 180'000, first);
+			assert(queue.target == 180'000);
+			for (us t = 5'334; t < 35'000'000; t += 5333)
+				queue.observe(t, 82'000, 90'000, 5333, first);
+			assert(queue.target == ((first && base == 100'000) ? base : 180'000));
+			queue.observe(35'000'000, 0, 170'000, 110'000, first);
+			assert(queue.target == 180'000);
+			for (us t = 35'005'333; t < 50'000'000; t += 5333)
+				queue.observe(t, 60'000, 170'000, 5333, first);
+			assert(queue.target == 180'000);
+		}
+	}
 	reserve resumed;
 	resumed.floor = 100'000;
 	resumed.target = 140'000;

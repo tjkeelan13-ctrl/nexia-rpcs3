@@ -2661,7 +2661,12 @@ void ppu_thread::cpu_task()
 					return;
 				}
 
+#ifdef RPCS3_UWP
+				// Recheck both stop and close even if the notification was missed.
+				g_progr_ptotal.wait(v, atomic_wait_timeout{20'000'000});
+#else
 				g_progr_ptotal.wait(v);
+#endif
 			}
 
 			g_fxo->get<progress_dialog_workaround>().show_overlay_message_only = true;

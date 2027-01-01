@@ -119,6 +119,9 @@ inline std::unique_ptr<compressed_serialization_file_handler> make_compressed_se
 }
 
 struct compressed_zstd_stream_data;
+#ifdef RPCS3_UWP
+namespace uwp_manual_save { struct snapshot_writer; }
+#endif
 
 // Compressed file serialization handler
 struct compressed_zstd_serialization_file_handler : utils::serialization_file_handler
@@ -136,6 +139,11 @@ struct compressed_zstd_serialization_file_handler : utils::serialization_file_ha
 		, m_file(std::addressof(file))
 	{
 	}
+
+#ifdef RPCS3_UWP
+	// Set before starting the writer. Owned by the manual save operation.
+	uwp_manual_save::snapshot_writer* m_uwp_snapshot{};
+#endif
 
 	compressed_zstd_serialization_file_handler(const compressed_zstd_serialization_file_handler&) = delete;
 	compressed_zstd_serialization_file_handler& operator=(const compressed_zstd_serialization_file_handler&) = delete;
