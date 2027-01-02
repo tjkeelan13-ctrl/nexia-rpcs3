@@ -134,6 +134,99 @@ static void check_cache_flush()
 	}
 }
 
+static void check_profile_flush()
+{
+	using namespace uwp_read_peak;
+	using mode = uwp_read_peak::access;
+	const auto writer = []{ return backing{1, 3, 5}; };
+	const auto story = []{ return backing{1, 7, 5}; };
+	const auto clock = []{ return 0u; };
+	unsigned calls = 0;
+	assert(!profile.run({}, [&]{ ++calls; }));
+	assert(calls == 1);
+	assert(!profile.run(writer(), [&]
+	{
+		for (auto id : {backing{}, writer(), backing{2, 4, 5}, backing{1, 7, 5, true}})
+			assert(!profile.try_read(mount::hdd0, mode::cursor, 2048, [&]{ return id; }));
+		for (auto access : {mode::independent_offset, mode::exclusive, mode::positioned, mode::sync_offset})
+			assert(!profile.try_read(mount::hdd0, access, 2048, story));
+		for (auto drive : {mount::hdd1, mount::bdvd, mount::usb, mount::other})
+			assert(!profile.try_read(drive, mode::cursor, 2048, story));
+		assert(!profile.try_read(mount::hdd0, mode::cursor, 0, story));
+		assert(!profile.try_read(mount::hdd0, mode::cursor, 16385, story));
+	}));
+	assert(profile.run(writer(), [&]
+	{
+		for (unsigned i = 0; i < 16; ++i)
+			assert(profile.try_read(mount::hdd0, mode::cursor, 16384, story));
+		assert(!profile.try_read(mount::hdd0, mode::cursor, 2048, story));
+	}));
+	assert(!profile.try_read(mount::hdd0, mode::cursor, 2048, story));
+
+	// Model the three synchronization sites. A queued reader stays on
+	// the original lock. A different handle on the same file also waits.
+	struct volume_lock : std::shared_mutex
+	{
+		std::atomic<unsigned> queued{};
+		void lock_shared() { ++queued; std::shared_mutex::lock_shared(); }
+		bool try_lock_upgrade() { return false; }
+	};
+	for (auto op : {operation::fsync, operation::datasync, operation::close_sync})
+	{
+		volume_lock disk, fd, stream, alias, early;
+		std::thread before, same, other;
+		std::atomic<bool> started{}, release{}, done{};
+		std::atomic<unsigned> full_waits{};
+		{
+			flush_lock flush(disk, fd, false);
+			before = std::thread([&]
+			{
+				read_lock queued(disk, early, mode::cursor, clock, mount::hdd0, 2048, story);
+				assert(!queued.delay.profile_read);
+				++full_waits;
+			});
+			while (disk.queued != 1) std::this_thread::yield();
+			const bool overlap = profile.run(writer(), [&]
+			{
+				same = std::thread([&]
+				{
+					read_lock saved(disk, alias, mode::cursor, clock, mount::hdd0, 2048, writer);
+					assert(!saved.delay.profile_read);
+					++full_waits;
+				});
+				while (disk.queued != 2) std::this_thread::yield();
+				other = std::thread([&]
+				{
+					// Rename, write, close and ordinary shared operations stay excluded.
+					assert(!disk.try_lock() && !disk.try_lock_shared());
+					read_lock playing(disk, stream, mode::cursor, clock, mount::hdd0, 14336, story);
+					assert(playing.delay.profile_read && playing.delay.readonly_hdd);
+					observer observation;
+					observation.observe(0, 0, 33'333, 14336, 14336, mount::hdd0, 0, false, &playing.delay);
+					std::array<word, 2> io{};
+					observation.read(true, nullptr, &io);
+					assert(io[1] == 0xa0010021u);
+					started = true;
+					while (!release) std::this_thread::yield();
+					done = true;
+				});
+				while (!started) std::this_thread::yield();
+				assert(!stream.try_lock() && !stream.try_lock_shared());
+				assert(!profile.try_read(mount::hdd0, mode::cursor, 2048, story));
+				release = true;
+			});
+			assert(overlap && done && !full_waits);
+			if (op == operation::close_sync) assert(flush.before_close());
+			std::thread renaming([&]{ assert(!disk.try_lock() && !disk.try_lock_shared()); });
+			renaming.join();
+		}
+		other.join();
+		same.join();
+		before.join();
+		assert(full_waits == 2);
+	}
+}
+
 static void check_read_locks()
 {
 	using namespace uwp_read_peak;
@@ -639,6 +732,7 @@ int main()
 	check_read_detail();
 	check_peaks();
 	check_read_locks();
+	check_profile_flush();
 	check_cache_flush();
 	check_mutation_peak();
 	using uwp_iso::read_ahead;

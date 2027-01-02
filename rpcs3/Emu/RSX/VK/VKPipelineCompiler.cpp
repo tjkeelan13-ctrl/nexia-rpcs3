@@ -172,7 +172,7 @@ namespace vk
 					uwp_diagnostics::shutdown_step.load(std::memory_order_relaxed) == uwp_diagnostics::exit_step::running;
 			}, []
 			{
-				return uwp_pacing::audio_pending(get_system_time());
+				return uwp_pacing::graphics_audio_pressure(get_system_time());
 			}, [](u32 delay)
 			{
 				uwp_diagnostics::at(uwp_diagnostics::lane::cache, uwp_diagnostics::unit::pipeline, 84, __LINE__ + 1);
@@ -447,7 +447,7 @@ namespace vk
 
 	static bool guest_draw_pressure()
 	{
-		return uwp_work::memory_waiters.load(std::memory_order_relaxed) || uwp_pacing::audio_pending(get_system_time()) ||
+		return uwp_work::memory_waiters.load(std::memory_order_relaxed) || uwp_pacing::graphics_audio_pressure(get_system_time()) ||
 			uwp_pacing::signal_pending() ||
 			uwp_diagnostics::paused.load(std::memory_order_relaxed) || uwp_diagnostics::suspended.load(std::memory_order_relaxed) ||
 			uwp_diagnostics::event_retries.load(std::memory_order_relaxed);
@@ -484,7 +484,7 @@ namespace vk
 		const auto available = static_cast<unsigned>((limit - usage) >> 20);
 		if (lane >= 4 && available < rpcs3::utils::uwp_compile_gate::headroom_mb) return 500'000;
 		const auto delay = uwp_work::assist_delay(lane, available, uwp_work::memory_waiters.load(std::memory_order_relaxed) != 0,
-			lane >= 4 && uwp_pacing::audio_pending(get_system_time()), true, uwp_work::graphics.queued_calls() >= 16);
+			lane >= 4 && uwp_pacing::graphics_audio_pressure(get_system_time()), true, uwp_work::graphics.queued_calls() >= 16);
 		if (delay || lane < 3) return delay;
 		const bool mk9 = uwp_impact::tracked(uwp_diagnostics::game_code.load(std::memory_order_relaxed)) &&
 			uwp_pacing::active.load(std::memory_order_relaxed);
@@ -1150,7 +1150,7 @@ namespace vk
 						if (delivered && uwp_diagnostics::shutdown_step.load(std::memory_order_relaxed) == uwp_diagnostics::exit_step::running &&
 							uwp_work::save_due(now_count != saved, quiet, false, get_system_time() - last_save))
 						{
-							if (!reads.ready(last_check, last_save) || uwp_pacing::audio_pending(last_check) ||
+							if (!reads.ready(last_check, last_save) || uwp_pacing::graphics_audio_pressure(last_check) ||
 								!uwp_capture_allowed(last_check - started) ||
 								!uwp_diagnostics::allow_snapshot(delivered, deferrals, uwp_diagnostics::millis(),
 								uwp_diagnostics::frame_beat.read(), uwp_diagnostics::burst_beat.read()))

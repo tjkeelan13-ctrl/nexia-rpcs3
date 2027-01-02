@@ -1050,6 +1050,9 @@ void cell_audio_thread::advance(u64 timestamp, bool consumed)
 		}
 	}
 	uwp_mix_delivered = queue_count != 0;
+	// Snapshot once per period. Multiple notification queues rejecting
+	// this same advance do not establish a second pressure event.
+	const bool recent_full_mix = m_uwp_queue_pressure != 0;
 	const u64 send_start = advance_start ? get_system_time() : 0;
 	if (advance_start) uwp_audio::record_delay(uwp_audio::totals.advance_peak, send_start - advance_start);
 #endif
@@ -1066,6 +1069,7 @@ void cell_audio_thread::advance(u64 timestamp, bool consumed)
 		{
 			// A guest consumer is behind. Do not issue accelerated MIX
 			// events on top of its full queue or duplicate the old event.
+			uwp_pacing::note_full_mix(get_system_time(), recent_full_mix);
 			m_uwp_queue_pressure = 8;
 			++uwp_audio::totals.queue_full;
 			if (uwp_diagnostics::game_code.load(std::memory_order_relaxed) == 2)
@@ -1333,7 +1337,7 @@ void cell_audio_thread::operator()()
 			auto& owed = driven ? media.refill.deferred : polling.credit;
 			const bool ready = !repaid && sound && !missing && !held && !m_uwp_queue_pressure &&
 				commit_time <= media.due + cfg.audio_block_period / 12;
-			const bool wrapped = ready && driven && owed && steady.supplied_wrap(story_mix, m_uwp_near_wrap,
+			const bool wrapped = ready && driven && steady.supplied_wrap(story_mix, m_uwp_near_wrap,
 				m_uwp_started_mask, m_uwp_ahead, wake.recent_hazard(commit_time));
 			const auto refund = steady.commit(m_uwp_started_mask, driven, ready && (!m_uwp_near_wrap || wrapped),
 				owed ? ringbuffer->get_enqueued_playtime() : 0,
@@ -1343,11 +1347,12 @@ void cell_audio_thread::operator()()
 			if (lbp2_reserve && driven)
 			{
 				const bool outage = events.covered || (m_uwp_queue_pressure && missing == m_uwp_started_mask);
-				const auto step = reserve.commit(m_uwp_started_mask, ready && !m_uwp_near_wrap && !wake.recent_hazard(commit_time),
+				const auto step = reserve.commit(m_uwp_started_mask, ready && (!m_uwp_near_wrap || wrapped) && !wake.recent_hazard(commit_time),
 					outage, ordinary, ringbuffer->get_enqueued_playtime(), cfg.desired_buffer_duration, cfg.audio_block_period);
 				if (step && media.due > step)
 				{
 					media.due -= step;
+					if (wrapped) steady.wrapped_step = step;
 					uwp_protected_park::audio_detail.reserve_us.fetch_add(static_cast<u32>(step), std::memory_order_relaxed);
 				}
 			}
@@ -1776,14 +1781,18 @@ void cell_audio_thread::operator()()
 						story_mix && m_uwp_queue_pressure && event_group(timestamp) &&
 							m_uwp_missing_mask == m_uwp_open_mask && !m_uwp_ahead && !m_uwp_near_wrap &&
 							!wake.recent_hazard(timestamp) && (writer_timing.open || writer_timing.audible));
+					const bool supplied_wrap = m_uwp_near_wrap && event_group(timestamp) && !restarted && !untouched &&
+						!m_uwp_missing_mask && !in_progress && !incomplete && !m_uwp_queue_pressure && !paced && !writers.held &&
+						!grace.waiting && steady.supplied_wrap(story_mix, m_uwp_near_wrap, m_uwp_started_mask,
+							m_uwp_ahead, wake.recent_hazard(timestamp));
 					auto period = media.period(m_last_period_end, AUDIO_BUFFER_SAMPLES, cfg.audio_sampling_rate,
-						enqueued_playtime, uwp_recovery::emergency_capacity(cfg.desired_buffer_duration), complete, ahead, paced);
-					if (steady.wrapped_step && event_group(timestamp) && !restarted && !untouched && !m_uwp_missing_mask &&
-						!in_progress && !incomplete && !m_uwp_queue_pressure && !paced && !writers.held && !grace.waiting)
+						enqueued_playtime, uwp_recovery::emergency_capacity(cfg.desired_buffer_duration), complete, ahead, paced,
+						lbp2_reserve && supplied_wrap);
+					if (steady.wrapped_step && supplied_wrap)
 					{
 						const auto original = period;
-						period = steady.period(period, m_last_period_end, media.due, cfg.audio_block_period, m_uwp_started_mask,
-							steady.supplied_wrap(story_mix, m_uwp_near_wrap, m_uwp_started_mask, m_uwp_ahead, wake.recent_hazard(timestamp)));
+						period = steady.period(period, m_last_period_end, media.due, cfg.audio_block_period,
+							m_uwp_started_mask, supplied_wrap);
 						supply_limited = period < original;
 					}
 					limited = m_dynamic_period < period;

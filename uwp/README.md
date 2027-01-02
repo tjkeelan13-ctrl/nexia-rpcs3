@@ -1983,3 +1983,15 @@ Update in place over .41 and keep your caches. Compare the first and second laun
 During startup, when there is no higher-priority stall or shutdown record, zero-based column 212 can contain 0x53500000 plus a phase number. Columns 213 and 214 hold the completed and total worker count for phase 1, linked and total prefixes for phase 2, zeroes during packing (3), zero and planned KiB for writing (4), and zeroes during publication (5). During graphics linking, phase 6 gives descriptor index hits and listed files. Missing tags are inconclusive. Completed launches retain the existing boot measurements.
 
 For manual saves, system operations 52 through 60 in the quit lane identify opening, header, game cache, installed data, memory, system objects, compression finalization, file commit and cleanup, respectively. No filenames or guest data are added to the reports.
+
+## Xbox beta 1.4.0.43
+
+- **LittleBigPlanet 2 audio** targets repeated or missing sound during level changes. If the game fills its MIX queue repeatedly, background graphics work gives it a short break. After a late wake, the mixer can rebuild its buffer gradually when the game has supplied all active ports across a ring wrap. Repeatedly unsuccessful waits for an empty group can end earlier so the game gets its next notification. Sample rate and samples per block stay unchanged.
+- **Level streaming** lets a small read continue during a profile flush when Xbox can verify a separate read-only file on the same volume. The original save still finishes before close. Shared files, uncertain identities and changes to the filesystem retain the usual lock.
+- **Graphics loading** lets a large LBP2 shader cache prepare up to 192 postponed pipelines during idle time when memory permits. Existing expensive pipelines can survive a brief dip in available memory. Visible materials waiting in a long queue can use a second existing worker at normal priority while frames are advancing. Memory pressure and audio take priority. No resolution or texture quality changes.
+
+Update in place over .42 and keep your caches. The SPU startup path is unchanged. For a direct comparison, enter a level where sound repeated, return to the pod and enter it again. Listen for music or speech repeating when loading finishes and check how quickly the background appears. These changes have host test coverage. Actual load times, graphics and playback need console verification.
+
+## Automatic measurements in 1.4.0.43
+
+In tagged cache windows with type 1, title 2 and free first-game fields, columns 133 and 137 contain cumulative postponed/late links and scheduled/adopted predictions respectively (low/high 16 bits, saturated). These counts cover the whole prediction plan. For HDD0 the peak read detail uses bit 31 for a profile-sync overlap. Bit 6 of the peak mutation descriptor on an HDD0 sync marks an admitted read. File names, file identifiers and profile contents stay local. An absent marker on a peak does not rule out other overlaps.

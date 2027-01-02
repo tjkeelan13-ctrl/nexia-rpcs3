@@ -490,6 +490,17 @@ namespace uwp_work
 		bool optimizing{}, advancing{};
 		bool renewed{}, loading{}, shared_live{};
 
+		// Large level changes leave independent materials in the queue
+		// for seconds. Lend the second slot earlier in deep bursts. Keep
+		// an overdue visible tail eligible while a slow job is in flight.
+		bool story_slot(unsigned lane, unsigned depth, unsigned active, std::uint64_t age) const
+		{
+			if (!assist_lbp2(lane, depth)) return false;
+			if (depth >= 16 && active >= 3 && age >= 500'000 && shared_live) return true;
+			if (age < 1'000'000) return false;
+			return depth >= 8 ? active >= 3 : shared_live && active != 0;
+		}
+
 		// A short burst in LBP3 can leave an effect missing for many
 		// frames even when the primary is occupied. Lend its priority
 		// slot to an existing worker only during live, uncongested play.
@@ -500,7 +511,7 @@ namespace uwp_work
 		}
 
 		// Story level changes in BCUS98372 can leave 40+ pending draws.
-		// Share one normal-priority slot among the existing six regular
+		// Share up to two normal-priority slots among the six regular
 		// workers. Borrowed workers always keep their background priority.
 		bool assist_lbp2(unsigned lane, unsigned depth) const
 		{
@@ -954,10 +965,11 @@ namespace uwp_work
 						// An independent LBP2 material can use the same second
 						// slot as MK9 under sustained demand. The fresh
 						// follow-up and frame-gap exceptions are MK9 only.
-						const bool overdue_story = story && waiting_count >= 8 && running() >= 3 && age >= 1'000'000;
+						const bool overdue_story = story && priority->story_slot(lane, waiting_count, active, age) &&
+							independent && visible;
 						if (!promotion.exchange(true, std::memory_order_acq_rel))
 							flight->promotion = &promotion;
-						else if ((fresh || drain || tail || pair_live || ((mk9 || overdue_story) && priority->advancing && !priority->optimizing &&
+						else if ((fresh || drain || tail || pair_live || overdue_story || (mk9 && priority->advancing && !priority->optimizing &&
 							independent && visible && age >= 500'000 && waiting_count + active >= 4)) &&
 							!fight_promotion.exchange(true, std::memory_order_acq_rel))
 						{

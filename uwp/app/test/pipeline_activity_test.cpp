@@ -812,6 +812,55 @@ static void test_pressure_release()
 	}
 }
 
+static void test_story_drain()
+{
+	using namespace uwp_work;
+	struct material
+	{
+		bool shared;
+		bool uwp_inflight_shader() const { return shared; }
+	};
+	for (unsigned depth : {1u, 7u, 8u, 15u, 16u, 97u})
+	for (unsigned age : {499'999u, 500'000u, 999'999u, 1'000'000u})
+	for (unsigned gate = 0; gate < 6; ++gate)
+	{
+		draw_queue<material> q;
+		scene_frame = 90;
+		std::vector<demand> passes;
+		for (unsigned i = 0; i < depth + 3; ++i)
+		{
+			passes.emplace_back(std::make_shared<draw_demand>());
+			q.submit(0, 100, passes.back(), material{gate == 4});
+		}
+		++scene_frame;
+		if (gate != 5) for (const auto& item : passes) item->observe(false);
+		std::array<draw_flight, 5> jobs;
+		for (unsigned lane = 0; lane < 3; ++lane)
+		{
+			draw_priority p{};
+			p.lbp2 = p.advancing = p.shared_live = true;
+			// Hold the first priority slot and two ordinary jobs.
+			p.pressure = lane != 0;
+			assert(q.take(lane, 101, &p, &jobs[lane], true));
+			assert(p.normal == (lane == 0));
+		}
+		draw_priority p{};
+		p.lbp2 = p.shared_live = true;
+		p.advancing = gate != 1;
+		p.pressure = gate == 2;
+		p.optimizing = gate == 3;
+		assert(q.take(0, 100 + age, &p, &jobs[3], true));
+		const bool expected = gate == 0 && age >= (depth >= 16 ? 500'000u : 1'000'000u);
+		assert(p.normal == expected);
+		if (p.normal && depth > 1)
+		{
+			draw_priority next{};
+			next.lbp2 = next.advancing = next.shared_live = true;
+			assert(q.take(1, 100 + age, &next, &jobs[4], true) && !next.normal);
+		}
+	}
+}
+
 static void test_lbp2_story()
 {
 	using namespace uwp_work;
@@ -1998,6 +2047,7 @@ static void test_fight_handoff()
 int main()
 {
 	test_fight_handoff();
+	test_story_drain();
 	test_lbp2_story();
 	test_lbp3_priority();
 	test_fight_priority();

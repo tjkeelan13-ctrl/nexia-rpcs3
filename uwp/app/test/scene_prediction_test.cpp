@@ -269,6 +269,52 @@ static void test_eligible_link_survey()
 	assert(!over.inferred() && !over.postpone_preload(4000, 7, 8));
 }
 
+static void test_level_refill()
+{
+	// .42 launched 2,680 links and deferred 972. Simulate a reordered
+	// cache with the first 888 later states introducing unique stages.
+	constexpr unsigned count = 3652, opening = 2680;
+	plan history;
+	std::vector<plan::stamp> files;
+	for (unsigned i = 1; i <= count; ++i)
+	{
+		history.observe(i);
+		files.emplace_back(i, i);
+	}
+	for (bool levels : {false, true})
+	{
+		plan p;
+		p.levels = levels;
+		p.enabled = true;
+		assert(p.restore(history.save()));
+		p.seed(files, true, true);
+		for (unsigned i = 1; i <= opening; ++i)
+			assert(!p.postpone_preload(i, i, i));
+		for (unsigned i = count; i > opening; --i)
+			assert(p.postpone_preload(i, i % 31 + 1, i % 127 + 1));
+		p.finish_preload();
+		assert(p.postponed == 972 && p.level_queue() == levels);
+		assert(!p.pending());
+		p.observe(1);
+		assert(!p.pending());
+		p.observe(2);
+		unsigned warmed = 0;
+		for (unsigned j = 0; j < 250 && p.pending(); ++j)
+		{
+			unsigned probes = 0;
+			const auto id = p.next([&](auto i) { ++probes; return i > opening; });
+			assert(probes <= 8);
+			if (id) assert(id == opening + ++warmed);
+		}
+		assert(!p.pending() && warmed == (levels ? 192u : 0u));
+		// A real sequence change can still reach later states.
+		p.observe(3010);
+		assert(!p.pending());
+		p.observe(3011);
+		assert(p.next([](auto) { return true; }) == 3012);
+	}
+}
+
 static void test_story_history()
 {
 	plan saved;
@@ -560,6 +606,7 @@ int main()
 	test_eligible_link_survey();
 	static_assert(uwp_shader::prediction_limit(true, 1152, 2112, 1664, 1280, 896) == 1984);
 	test_story_history();
+	test_level_refill();
 	test_opening_first();
 	test_link_schedule();
 	{

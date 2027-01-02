@@ -359,6 +359,7 @@ namespace uwp_window_detail
 		bool varied{}, original{};
 		word first_min{}, first_max{}, first_retired{};
 		word cap_min{}, cap_max{}, retired{};
+		word level_deferred{}, level_late{}, level_jobs{}, level_adopted{};
 
 		template<class Dest, class Src>
 		static void sum(Dest& dest, const Src& src)
@@ -469,6 +470,10 @@ namespace uwp_window_detail
 				cap_min = cap_min ? (std::min)(cap_min, cap) : cap;
 				cap_max = (std::max)(cap_max, cap);
 				retired = (std::max)(retired, g.pipeline_retired);
+				level_deferred = (std::max)(level_deferred, g.postponed);
+				level_late = (std::max)(level_late, g.late_links);
+				level_jobs = (std::max)(level_jobs, g.prediction_jobs);
+				level_adopted = (std::max)(level_adopted, g.prediction_adoptions);
 			}
 			if (g.first_cap)
 			{
@@ -679,7 +684,12 @@ namespace uwp_window_detail
 				const auto startup = launch.read();
 				// Only LBP1 has first-cap data. Reuse those two words for
 				// MK9 and inFamous without overwriting timing or tile fields.
-				const std::array<word, 2> first{first_min | (first_max << 16), first_retired};
+				std::array<word, 2> first{first_min | (first_max << 16), first_retired};
+				// LBP2 rarely has space for the full prediction summary.
+				// Keep cumulative counts in the tagged cache layout as well.
+				if (type == 1 && title == 2 && !any(first))
+					first = {uwp_shader::launch_cost::pair(level_deferred, level_late),
+						uwp_shader::launch_cost::pair(level_jobs, level_adopted)};
 				const auto fields19 = mk9 ? claims : (type == 3 && ((reasons[0] >> 4) & 15) == 4) ? pads : first;
 				const auto path19 = type == 2 ? trace.detail19() :
 					quartet{fields19[0], fields19[1], launch.read_ms.load(), launch.link_ms.load()};

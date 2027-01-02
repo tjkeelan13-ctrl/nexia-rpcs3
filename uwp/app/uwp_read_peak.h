@@ -191,13 +191,92 @@ namespace uwp_read_peak
 		}
 	};
 
+	// A known LBP2 profile sync holds the original exclusive HDD0 lock
+	// from validation through final close. Lend access to one short read
+	// of a different native file during FlushFileBuffers only. The extra
+	// mutex is a lifetime barrier; the owner must recover it before any
+	// descriptor or mapping can change. No guest path or ID is reported.
+	struct backing
+	{
+		wide volume{}, low{}, high{};
+		bool legacy{};
+		explicit operator bool() const { return volume && (low || high); }
+		bool distinct(backing other) const
+		{
+			return *this && other && legacy == other.legacy && volume == other.volume &&
+				(low != other.low || high != other.high);
+		}
+	};
+
+	backing identify_handle(void* native);
+	struct no_handle { backing operator()() const { return {}; } };
+
+	class profile_window
+	{
+		std::mutex gate;
+		std::atomic<bool> active{};
+		backing owner{};
+		unsigned admitted{};
+
+		struct interval
+		{
+			profile_window& state;
+			bool& used;
+			~interval()
+			{
+				state.active.store(false, std::memory_order_release);
+				std::lock_guard lock(state.gate);
+				used = state.admitted != 0;
+				state.owner = {};
+			}
+		};
+	public:
+		// Called under the HDD0 writer lock, never for a guest write.
+		template<class Sync>
+		bool run(backing id, Sync sync)
+		{
+			if (!id)
+			{
+				sync();
+				return false;
+			}
+			bool used = false;
+			{
+				interval scope{*this, used};
+				{
+					std::lock_guard lock(gate);
+					owner = id;
+					admitted = 0;
+					active.store(true, std::memory_order_release);
+				}
+				sync();
+			}
+			return used;
+		}
+
+		template<class Query>
+		std::unique_lock<std::mutex> try_read(mount drive, access mode, wide size, Query id)
+		{
+			if (drive != mount::hdd0 || mode != access::cursor || !size || size > 16384 ||
+				!active.load(std::memory_order_acquire)) return {};
+			std::unique_lock lock(gate, std::try_to_lock);
+			// Query only while the owner pins the entire mount. Waiters
+			// already queued on the original mutex keep their place.
+			if (!lock || !active.load(std::memory_order_acquire) || admitted >= 16 ||
+				!owner.distinct(id())) return {};
+			++admitted;
+			return lock;
+		}
+	};
+	inline profile_window profile;
+
 	struct waits
 	{
 		wide start{}, mount_start{}, acquired{};
 		bool readonly_hdd{}, write{}, flush{}, concurrent{}, staged{}, batched{};
 		wide host_us{};
 		word calls{};
-		bool fight_disc{}, level_disc{}, shared_flush{};
+		bool fight_disc{}, level_disc{}, shared_flush{}, profile_read{};
 
 		void select_disc(word game, mount drive, bool regular, bool read_only)
 		{
@@ -249,12 +328,14 @@ namespace uwp_read_peak
 	{
 		std::unique_lock<Mutex> cursor, writer;
 		std::shared_lock<Mutex> offset, reader;
+		std::unique_lock<std::mutex> profile_lease;
 
 	public:
 		waits delay{};
 
-		template<class Clock>
-		read_lock(Mutex& volume, Mutex& handle, access mode, Clock now, mount drive = mount::other)
+		template<class Clock, class Query = no_handle>
+		read_lock(Mutex& volume, Mutex& handle, access mode, Clock now, mount drive = mount::other,
+			wide bytes = 0, Query id = {})
 		{
 			delay.start = now();
 			if (mode == access::cursor) cursor = std::unique_lock(handle);
@@ -264,7 +345,9 @@ namespace uwp_read_peak
 			const auto* disk = counters(drive);
 			const auto writes = disk ? disk->writes.load(std::memory_order_relaxed) : 0u;
 			const auto prior_flushes = disk ? disk->flushes.load(std::memory_order_relaxed) : 0u;
-			if (mode == access::exclusive) writer = std::unique_lock(volume);
+			profile_lease = profile.try_read(drive, mode, bytes, id);
+			if (profile_lease) delay.profile_read = true;
+			else if (mode == access::exclusive) writer = std::unique_lock(volume);
 			else reader = std::shared_lock(volume);
 			delay.acquired = now();
 			if (drive == mount::hdd1 && delay.readonly_hdd && flushes.active.load(std::memory_order_relaxed))
@@ -281,6 +364,7 @@ namespace uwp_read_peak
 
 		void unlock()
 		{
+			if (profile_lease) profile_lease.unlock();
 			if (reader) reader.unlock();
 			if (writer) writer.unlock();
 			if (offset) offset.unlock();
@@ -330,7 +414,7 @@ namespace uwp_read_peak
 				((std::min)(255u, queue->staged ? queue->calls : 1u) << 16) |
 				(word{queue->write} << 24) | (word{queue->flush} << 25) | (word{queue->concurrent} << 26) |
 				(word{queue->staged} << 27) | (word{queue->batched} << 28) | (word{queue->readonly_hdd} << 29) |
-				(word{queue->shared_flush} << 30) : 0;
+				(word{queue->shared_flush} << 30) | (word{queue->profile_read} << 31) : 0;
 			peak = {elapsed, static_cast<word>((std::min)(setup, wide{UINT32_MAX})), detail};
 			breakdown = queue ? ms(queue->mount_start - queue->start) | (ms(end - transfer) << 16) : 0;
 		}

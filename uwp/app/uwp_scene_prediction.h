@@ -324,7 +324,8 @@ namespace uwp_shader
 			return value;
 		}
 	public:
-		bool enabled{}, fight{};
+		bool enabled{}, fight{}, levels{};
+		bool level_queue() const { return levels && !fight && postponed >= 256; }
 		unsigned scheduled{}, ready_hits{}, reclaims{}, adopted{};
 		unsigned from_preload{}, new_states{}, new_stages{}, unseen_retired{};
 		unsigned postponed{}, late_links{};
@@ -485,6 +486,7 @@ namespace uwp_shader
 			const bool new_vertex = vertices.insert(vertex).second;
 			const bool new_fragment = fragments.insert(fragment).second;
 			if (new_vertex || new_fragment || !cold[it->second]) return false;
+			if (levels) refill.push_back(token);
 			++deferred_count;
 			return true;
 		}
@@ -497,6 +499,10 @@ namespace uwp_shader
 			// Claims can finish out of order. Refill the oldest missing
 			// material first, after the regular near-scene scan.
 			std::sort(refill.begin(), refill.end(), [this](id a, id b) { return index.at(a) < index.at(b); });
+			// Only the first group of postponed story materials can
+			// follow the near-scene scan. These are validated recipes in
+			// recorded/inferred order, never worker completion order.
+			if (levels && !fight) refill.resize(level_queue() ? (std::min)(refill.size(), std::size_t{192}) : 0);
 			decltype(cold){}.swap(cold);
 			decltype(vertices){}.swap(vertices);
 			decltype(fragments){}.swap(fragments);
@@ -602,7 +608,7 @@ namespace uwp_shader
 		}
 
 		bool nearby_pending() const { return seek < route.size() && seek < cursor + ahead; }
-		bool pending() const { return locked && !alternate && (nearby_pending() || (fight && refill_cursor < postponed)); }
+		bool pending() const { return locked && !alternate && (nearby_pending() || refill_cursor < refill.size()); }
 		template<typename Missing>
 		id next(Missing missing)
 		{
@@ -621,7 +627,7 @@ namespace uwp_shader
 	// 2,000 resident links. Spend only a portion of *already granted*
 	// retention, leaving room for real draws. Pressure still wins.
 	inline constexpr unsigned prediction_limit(bool story, unsigned normal, unsigned retained,
-		unsigned free_mib, unsigned reserve, unsigned video_free, bool fight = false)
+		unsigned free_mib, unsigned reserve, unsigned video_free, bool fight = false, unsigned level_links = 0)
 	{
 		// Keep space for demand and never start new background work
 		// at the lower retention threshold.
@@ -630,6 +636,12 @@ namespace uwp_shader
 			return (std::max)(normal, retained - 128);
 		if (!story || normal <= 512 || retained < 2048 || video_free < 512 ||
 			free_mib < 1664 || free_mib - 384 < reserve) return normal;
+		// The 2,680-link opening in .42 could never use a 2,560-slot
+		// idle allowance. Admit up to 192 deferred links on roomy
+		// devices only. Keep at least 128 free slots for real draws.
+		if (!fight && level_links >= 2048 && level_links <= 2816 && retained >= level_links + 128 &&
+			video_free >= 1024 && free_mib >= 2304 && free_mib - 1024 >= reserve)
+			return (std::min)(level_links + 192, retained - 128);
 		// The extra LBP2 capacity above the previous large-cache
 		// cutoff is for existing programs and real draws only.
 		return (std::max)(normal, (retained > 2688 ? 2560u : retained) - 128);

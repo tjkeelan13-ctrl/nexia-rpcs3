@@ -115,8 +115,105 @@ static void test_polling_handoff()
 	}
 }
 
+static void test_lbp2_handoff()
+{
+	using namespace uwp_recovery;
+	constexpr us tick = 5333;
+	group_guard group;
+	const auto train = [&]
+	{
+		for (unsigned i = 0; i < 8; ++i) group.finish(3, 0, 1, true, false);
+	};
+	for (us start : {100'000, 200'000})
+	{
+		train();
+		assert(group.limit(start, 55'000, tick, 3, 3, true, false, 0, true) == start + 2 * tick);
+		assert(group.finish(3, 3, 0, true, true));
+	}
+	train();
+	const auto stalled = group;
+	constexpr us now = 300'000;
+	for (us depth : {55'000, 100'000})
+	{
+		group = stalled;
+		assert(group.limit(now, depth, tick, 3, 3, true, false, 0, true) == now + 2'000);
+		assert(group.limit(now + 500, depth, tick, 3, 3, true, false, 0, true) == now + 2'000);
+		assert(group.limit(now + 800, depth, tick, 3, 3, true, false, now + 1000, true) == now + 1000);
+		assert(group.limit(now + 1200, depth, tick, 3, 3, true, false, 0, false) == now + 1000);
+		assert(group.finish(3, 0, 1, true, true));
+		assert(group.limit(now + 20'000, depth, tick, 3, 3, true, false, 0, true) == now + 20'000 + 2 * tick);
+	}
+	group = stalled;
+	assert(!group.limit(now, 55'000, tick, 3, 1, true, false, 0, true));
+	assert(!group.limit(now, 55'000, tick, 3, 3, true, true, 0, true));
+	assert(group.limit(now, 55'000, tick, 3, 3, true, false, 0, false) == now + tick);
+	group = stalled;
+	for (unsigned i = 0; i < 5625; ++i) group.finish(3, 0, 1, true, false);
+	assert(group.limit(now, 55'000, tick, 3, 3, true, false, 0, true) == now + 2 * tick);
+	uwp_protected_park::audio_detail.recovery16(true);
+}
+
+static void test_lbp2_wrapped_recovery()
+{
+	using namespace uwp_recovery;
+	constexpr us tick = 5333, base = 100'000;
+	// A delayed commit on a full ring used to leave the deadline behind
+	// indefinitely. Model the previous and new gates over all callback
+	// phases, with no change to sample count or device cadence.
+	for (bool enabled : {false, true})
+	for (us phase = 100; phase <= 10'000; phase += 100)
+	{
+		media_clock clock;
+		mix_reserve reserve;
+		steady_refill steady;
+		us now = 1'000'000, callback = now + phase, samples = 52 * 48;
+		const auto depth = [&]{ return samples * 1000 / 48; };
+		for (unsigned i = 0; i < 32; ++i)
+			assert(!reserve.commit(3, enabled, false, false, 95'000, base, tick));
+		assert(!reserve.commit(3, false, true, false, depth(), base, tick));
+		clock.period(now - tick - 14'000, 256, 48'000, depth(), 180'000, false, true);
+		us repaid = 0, restored = 0;
+		for (unsigned i = 0; i < 1000; ++i)
+		{
+			const auto period = [&]{ return clock.period(now, 256, 48'000, depth(), 180'000, false, true, false, enabled); };
+			const auto normal = period();
+			assert(normal == period());
+			if (!i) assert(clock.refill.deferred == (enabled ? 14'000 : 0));
+			const auto dt = steady.period(normal, now, clock.due, tick, 3, true);
+			assert(dt >= tick - tick / 24 && dt <= tick + 1);
+			now += dt;
+			while (callback <= now)
+			{
+				assert(samples >= 480);
+				samples -= 480;
+				callback += 10'000;
+			}
+			const bool ordinary = clock.refill.deferred != 0;
+			const bool ready = now <= clock.due + tick / 12;
+			assert(!clock.refill.commit(false, depth(), base, tick));
+			const auto refund = steady.commit(3, true, ready, depth(), base, tick, clock.refill.deferred, ready, true);
+			const auto extra = reserve.commit(3, ready && enabled, false, ordinary, depth(), base, tick);
+			assert(!extra || (!ordinary && !refund && extra <= tick / 96));
+			if (extra) steady.wrapped_step = extra;
+			clock.due -= refund + extra;
+			repaid += refund;
+			restored += extra;
+			samples += 256;
+		}
+		if (enabled)
+		{
+			assert(repaid == 14'000 && restored >= 24'000 && restored <= 8 * tick);
+			assert(depth() >= 84'000 && depth() < 104'000);
+		}
+		else assert(!repaid && !restored && depth() < 65'000);
+	}
+	uwp_protected_park::audio_detail.recovery15(true);
+}
+
 int main()
 {
+	test_lbp2_handoff();
+	test_lbp2_wrapped_recovery();
 	test_polling_handoff();
 	test_regular_wakes();
 	{

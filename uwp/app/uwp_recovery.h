@@ -565,6 +565,7 @@ namespace uwp_recovery
 		bool driven{};
 		unsigned watched{}, cooldown{};
 		us pressure_end{};
+		unsigned failed_holds{}, fail_window{};
 
 		// After a rejected MIX the queue remains marked busy for eight
 		// commits. A subsequent accepted event can already be producing
@@ -603,10 +604,17 @@ namespace uwp_recovery
 			// On the first empty slot after a confirmed LBP2 ring loss
 			// and a healthy recovery, give the writer up to two periods.
 			// Never stack with a pending dependency or another deadline.
-			if (!until && !existing && events && ring_retry && queued >= 40'000 + 2 * tick && budget < 2 * tick)
+			if (!until && !existing && events && ring_retry && queued >= 40'000 + 2 * tick)
 			{
-				ordinary_until = end;
-				end = now + 2 * tick;
+				// After two failed whole-group holds and an exact
+				// eight-slot return through a rejected MIX, the writer
+				// may need the next notification. Keep the pressure
+				// probe's 2 ms recheck instead of spending two ticks.
+				if (failed_holds == 2 || budget < 2 * tick)
+				{
+					ordinary_until = end;
+					end = now + (failed_holds == 2 ? (std::min)(tick, us{2'000}) : 2 * tick);
+				}
 			}
 			if (!until && (!existing || existing > end)) until = end;
 			if (until && existing && existing < until) until = existing;
@@ -632,8 +640,15 @@ namespace uwp_recovery
 				pressure_end = 0;
 			}
 			const bool capped = until && held;
+			if (fail_window && !--fail_window) failed_holds = 0;
 			if (capped)
 			{
+				if (events && missing == active && !sound)
+				{
+					failed_holds = (std::min)(2u, failed_holds + 1);
+					fail_window = 5625; // Same 30 s horizon as the ring return.
+				}
+				else failed_holds = fail_window = 0;
 				uwp_protected_park::audio_detail.group_probes.fetch_add(1, std::memory_order_relaxed);
 				if (sound & active)
 					uwp_protected_park::audio_detail.group_rescues.fetch_add(1, std::memory_order_relaxed);
@@ -858,7 +873,8 @@ namespace uwp_recovery
 				repeats >= ((ahead & supplied) == supplied ? 8u : 16u);
 		}
 
-		us period(us last, us samples, us rate, us queued, us ceiling, bool complete, bool ahead, bool backpressured = false)
+		us period(us last, us samples, us rate, us queued, us ceiling, bool complete, bool ahead, bool backpressured = false,
+			bool supplied_wrap = false)
 		{
 			const us numerator = samples * 1'000'000;
 			const us tick = numerator / rate;
@@ -872,7 +888,12 @@ namespace uwp_recovery
 					due = last;
 					fraction = 0;
 				}
-				if (backpressured && last > due)
+				// At wrap we always wait a full tick. A single late wake
+				// can then keep every subsequent commit outside the refill
+				// window. Convert that lateness to bounded debt once, only
+				// on a confirmed full LBP2 group. Never burst through it.
+				if (last > due && (backpressured ||
+					(supplied_wrap && ahead && !complete && last - due > tick / 12)))
 				{
 					refill.defer(last - due);
 					due = last;

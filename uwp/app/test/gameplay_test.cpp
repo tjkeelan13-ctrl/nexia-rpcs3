@@ -1061,6 +1061,42 @@ int main()
 		assert(sent[133] == (1024u | (1664u << 16)) && sent[137] == 23);
 		assert(!totals::any(uwp_protected_park::audio_detail.recovery19(false)));
 	}
+	{
+		using namespace uwp_window_detail;
+		totals t{};
+		uwp_gameplay::counters c{};
+		auto& g = c.rsx.graphics;
+		g.pipeline_cap = 2688;
+		g.postponed = 972;
+		g.late_links = 397;
+		g.prediction_jobs = 192;
+		g.prediction_adoptions = 11;
+		t.add(c);
+		t.add(c);
+		uwp_gameplay::row snap{}, sent{};
+		snap[523] = sent[523] = 2;
+		snap[132] = sent[132] = 3;
+		snap[133] = sent[133] = 17;
+		snap[136] = sent[136] = 28;
+		snap[137] = sent[137] = 12;
+		t.write(snap, {}, {});
+		t.write(sent, {}, {}, true);
+		assert(sent == snap && (sent[220] & totals::detail19) && (sent[220] & totals::type18) == (1u << 20));
+		assert(sent[133] == (972u | (397u << 16)) && sent[137] == (192u | (11u << 16)));
+		assert(sent[132] == (3u | (17u << 16)) && sent[136] == (28u | (12u << 16)));
+		sent = {};
+		sent[523] = 2;
+		sent[133] = 65536;
+		t.write(sent, {}, {});
+		assert(!(sent[220] & totals::detail19) && sent[133] == 65536 && !sent[137]);
+		g.first_cap = 1024;
+		g.first_retired = 5;
+		t.add(c);
+		sent = {};
+		sent[523] = 2;
+		t.write(sent, {}, {});
+		assert(sent[133] == (1024u | (1024u << 16)) && sent[137] == 5);
+	}
 	for (unsigned game : {1u, 2u, 3u, 4u})
 	{
 		using namespace uwp_pad_activity;

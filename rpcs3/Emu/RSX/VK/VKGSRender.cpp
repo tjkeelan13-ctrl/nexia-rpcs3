@@ -815,6 +815,7 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	m_prog_buffer->predictions().fight = m_prog_buffer->predictions().enabled && uwp_spu::mk9_edition(Emu.GetTitleID());
 	m_uwp_graphics.pipelines.keep_lbp1 = m_prog_buffer->predictions().enabled && Emu.GetTitleID() == "BCUS98148";
 	m_uwp_graphics.pipelines.keep_lbp2 = m_prog_buffer->predictions().enabled && Emu.GetTitleID() == "BCUS98372";
+	m_prog_buffer->predictions().levels = m_uwp_graphics.pipelines.keep_lbp2;
 	m_uwp_graphics.pipelines.keep_lbp3 = m_prog_buffer->predictions().enabled && uwp_rsx::is_lbp3(Emu.GetTitleID());
 #endif
 

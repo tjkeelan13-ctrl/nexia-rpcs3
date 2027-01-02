@@ -310,6 +310,43 @@ static void test_large_story_launch()
 	assert(step(3100, 1400, 3526) == 1152);
 }
 
+static void test_level_pressure()
+{
+	// .42 replay. Compare caps against .42 with the same room and
+	// launch costs. No prediction can rely on soft retention headroom.
+	uwp_graphics::pipeline_budget before, after;
+	before.keep_lbp2 = after.keep_lbp2 = true;
+	using uwp_shader::prediction_limit;
+	const auto step = [&](unsigned free, unsigned video, unsigned normal, bool levels)
+	{
+		auto& b = levels ? after : before;
+		b.free_mib = free;
+		const auto retained = b.retention(true, normal, 1280, video, 2680, false, levels);
+		const auto idle = prediction_limit(true, normal, retained, free, 1280, video, false, levels ? 2680 : 0);
+		const auto cap = b.protect_launch(true, normal, retained, 1280, video, 2680, 1817, levels);
+		return std::pair{cap, idle};
+	};
+	assert(step(2727, 1487, 1152, false) == std::make_pair(2688u, 2560u));
+	assert(step(2727, 1487, 1152, true) == std::make_pair(3072u, 2872u));
+	assert(step(2304, 1024, 1152, true) == std::make_pair(3000u, 2872u));
+	assert(step(2303, 1024, 1152, true).second <= 2432);
+	assert(step(2304, 1023, 1152, true).second <= 2432);
+	assert(step(1488, 1139, 1024, false) == std::make_pair(2680u, 1024u));
+	assert(step(1488, 1139, 1024, true) == std::make_pair(2680u, 1024u));
+	assert(step(1356, 1024, 768, false).first == 1312);
+	assert(step(1356, 1024, 768, true).first == 2048);
+	assert(step(1344, 1042, 768, false).first == 1024);
+	assert(step(1344, 1042, 768, true) == std::make_pair(2048u, 768u));
+	assert(step(1344, 1023, 768, true).first == 1024);
+	assert(step(1344, 1042, 768, true).first == 1024); // cannot regrow on marginal recovery
+	assert(step(1343, 1042, 512, true) == std::make_pair(512u, 512u));
+	assert(!after.costly_set);
+	assert(step(2727, 1487, 1152, true).first == 3072);
+	assert(step(2727, 1487, 512, true) == std::make_pair(512u, 512u));
+	assert(!after.costly_set);
+	assert(after.retention(false, 777, 1280, 1487, 2680, false, true) == 777);
+}
+
 static void test_costly_launch()
 {
 	// LBP2 .38 linked 3,607 programs, 2,012 with at least 50 ms
@@ -573,6 +610,7 @@ int main()
 	test_story_dip();
 	test_large_story_launch();
 	test_costly_launch();
+	test_level_pressure();
 	test_long_sessions();
 	test_lbp3_retention();
 	test_lbp2_retention();

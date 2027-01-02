@@ -251,7 +251,7 @@ namespace uwp_graphics
 		word triangles20{}, glyphs20{};
 		std::array<word, 10> primitives{};
 		word joined_strips{}, strip_cuts{}, cut_strips{}, host_restart_draws{};
-		word postponed{}, late_links{};
+		word postponed{}, late_links{}, prediction_jobs{}, prediction_adoptions{};
 		// Producer-only, disjoint within this group. The legacy profiler
 		// has separate boundaries and may overlap these measurements.
 		us sampler_us{}, framebuffer_us{}, query_us{}, swap_wait_us{}, cleanup_us{}, blit_us{};
@@ -380,7 +380,7 @@ namespace uwp_graphics
 		// Carry forward only a previously admitted, expensive startup set.
 		// The original retention and prediction policies remain independent.
 		word protect_launch(bool adjustable, word normal_limit, word admitted, word reserve_mib,
-			word video_free_mib, word linked, word slow)
+			word video_free_mib, word linked, word slow, bool levels = false)
 		{
 			const word reserve = (std::max)(reserve_mib, 1280u);
 			const word extra = free_mib > reserve ? free_mib - reserve : 0;
@@ -394,7 +394,13 @@ namespace uwp_graphics
 			// taken 50 ms or more. Never expand on a marginal recovery.
 			// Roll off from 4,096 to 1,024 across 128 MiB above the
 			// existing 64 MiB guard, in groups of 96 per 4 MiB.
-			const word ceiling = 1024u + (std::min)(32u, (extra - 64) / 4) * 96u;
+			// On a deferred story route a soft dip retired 1,746 unseen
+			// programs then stalled new draws for 25 seconds. Carry only
+			// previously granted objects. Never increase this allowance on
+			// recovery or admit predictions against it. Real pressure, a
+			// tight video heap or <64 MiB above reserve still win above.
+			const word floor = keep_lbp2 && levels && video_free_mib >= 1024 ? 2048u : 1024u;
+			const word ceiling = (std::max)(floor, 1024u + (std::min)(32u, (extra - 64) / 4) * 96u);
 			const word prior = (std::max)(costly_set, admitted > normal_limit ? admitted : 0u);
 			costly_set = (std::min)({prior, linked, ceiling});
 			return (std::max)(admitted, costly_set);
@@ -435,7 +441,7 @@ namespace uwp_graphics
 		// linked objects only. Idle predictions still use the normal limit.
 		// Require 1,280 MiB above the app reserve to admit the larger set.
 		// Subsequent samples already include its cost in the measured use.
-		word retention(bool automatic, word normal_limit, word reserve_mib, word video_free_mib, word linked = 0, bool fight = false)
+		word retention(bool automatic, word normal_limit, word reserve_mib, word video_free_mib, word linked = 0, bool fight = false, bool levels = false)
 		{
 			const word reserve = (std::max)(reserve_mib, 1280u);
 			const word extra = free_mib > reserve ? free_mib - reserve : 0;
@@ -488,6 +494,14 @@ namespace uwp_graphics
 			// full story set. Never enlarge it on marginal headroom.
 			if (!automatic || !keep_lbp2 || normal_limit <= 512 || video_free_mib < 384)
 				retained = 0;
+			// Leave room for a bounded group of deferred variants and
+			// 128 demand slots while the opening has substantial headroom.
+			// A soft dip may keep the set but cannot enlarge it.
+			else if (levels && linked >= 2048 && linked <= 2816 && video_free_mib >= 1024 && extra >= 1280)
+				retained = ((linked + 192 + 127) / 128 + 1) * 128;
+			else if (levels && linked >= 2048 && linked <= 2816 && retained >= linked + 320 &&
+				video_free_mib >= 896 && extra >= 384)
+				retained = (std::min)(retained, linked + 320);
 			// .37 linked 3,526 programs but the upper cutoff at 2,688
 			// reduced the cap to 2,560 before play. 968 unseen programs
 			// were discarded, then 349 preloads had to be rebuilt.

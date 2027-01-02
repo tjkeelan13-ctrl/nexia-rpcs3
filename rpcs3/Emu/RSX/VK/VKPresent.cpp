@@ -203,6 +203,8 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 			stats.predicted_ready = plan.ready_hits;
 			stats.postponed = plan.postponed;
 			stats.late_links = plan.late_links;
+			stats.prediction_jobs = plan.scheduled;
+			stats.prediction_adoptions = plan.adopted;
 		}
 		uwp_gameplay::current_submit = {submit_time, idle,
 			vk::g_uwp_fence_wait_us.load(), vk::g_uwp_submit_us.load(), uwp_pacing::snapshot(submit_time),
@@ -654,11 +656,12 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		const u32 video_free = video_used < video_budget ? video_budget - video_used : 0u;
 		const auto linked = adjustable && (fight || keep_lbp2 || keep_lbp1 || budget.keep_lbp3)
 			? uwp_shader::launch19.calls.load(std::memory_order_relaxed) : 0u;
-		const auto retention = budget.retention(adjustable, normal, gate::headroom_mb, video_free, linked, fight);
+		const bool levels = keep_lbp2 && plan.level_queue();
+		const auto retention = budget.retention(adjustable, normal, gate::headroom_mb, video_free, linked, fight, levels);
 		// Carry existing programs through a soft dip only. Predictions
 		// still see the original ceiling and memory relief takes priority.
 		const auto keep_live = budget.protect_launch(adjustable, normal, retention, gate::headroom_mb,
-			video_free, linked, linked >= 1024 ? uwp_shader::launch19.slow.load(std::memory_order_relaxed) : 0u);
+			video_free, linked, linked >= 1024 ? uwp_shader::launch19.slow.load(std::memory_order_relaxed) : 0u, levels);
 		const u32 target = m_uwp_graphics.relief.target(waiting && gate::idle(), normal,
 			adaptive ? uwp_diagnostics::spu_optimized.load(std::memory_order_relaxed) : 0, now);
 		// Preserve active, previous and pending pipelines. Limit the two extra
@@ -687,13 +690,13 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		// Use spare capacity only after real demand has subsided. Never
 		// evict a working pipeline just to make room for a prediction.
 		const auto idle_limit = uwp_shader::prediction_limit(keep_lbp2 || (keep_lbp1 && plan.postponed), normal, retention,
-			budget.free_mib, gate::headroom_mb, video_free, fight);
+			budget.free_mib, gate::headroom_mb, video_free, fight, levels ? linked : 0u);
 		if (fight)
 			uwp_work::mk36.scene(effective_limit, idle_limit, plan.scheduled, plan.postponed,
 				plan.late_links, plan.adopted, plan.previous(), plan.recorded());
 		if (info.emu_flip && adjustable && !retired && !target && m_prog_buffer->predictions().pending() &&
 			uwp_shader::predict_when_idle(budget.free_mib, gate::headroom_mb, usage_frame.pipeline_requests,
-				pressure, uwp_pacing::audio_pending(now), usage_frame.skipped_draws ||
+				pressure, uwp_pacing::graphics_audio_pressure(now), usage_frame.skipped_draws ||
 				uwp_graphics::slow_readback.load(std::memory_order_relaxed), m_prog_buffer->pipeline_count(), idle_limit))
 		{
 			uwp_rsx::pipeline_burst background{};

@@ -1,6 +1,7 @@
 #include "File.h"
 #ifdef RPCS3_UWP
 #include "../uwp/app/uwp_iso_read.h"
+#include "../uwp/app/uwp_read_peak.h"
 #endif
 #include "mutex.h"
 #include "StrFmt.h"
@@ -34,6 +35,24 @@ std::string g_android_cache_dir;
 #include <winioctl.h>
 
 #ifdef RPCS3_UWP
+uwp_read_peak::backing uwp_read_peak::identify_handle(void* native)
+{
+	if (!native || native == INVALID_HANDLE_VALUE) return {};
+	FILE_ID_INFO info{};
+	if (GetFileInformationByHandleEx(native, FileIdInfo, &info, sizeof(info)))
+	{
+		std::array<wide, 2> key{};
+		static_assert(sizeof(key) == sizeof(info.FileId));
+		std::memcpy(key.data(), &info.FileId, sizeof(key));
+		return {info.VolumeSerialNumber, key[0], key[1], false};
+	}
+	// Match the existing windows_file fallback on removable storage.
+	// Never mix identity formats or assume that an unavailable ID differs.
+	BY_HANDLE_FILE_INFORMATION old{};
+	if (!GetFileInformationByHandle(native, &old) || old.nNumberOfLinks != 1) return {};
+	return {old.dwVolumeSerialNumber, (wide{old.nFileIndexHigh} << 32) | old.nFileIndexLow, 0, true};
+}
+
 // UWP: files outside the app's own folders (USB drives) are only reachable through the brokered
 // *FromApp APIs (broadFileSystemAccess capability). Each wrapper tries the plain call first and
 // falls back to the brokered one when access is denied.

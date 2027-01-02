@@ -1166,8 +1166,31 @@ static void check_quiet_transition()
 	end_session();
 }
 
+static void check_mix_backlog()
+{
+	using namespace uwp_pacing;
+	begin("BCUS98372", "");
+	note_full_mix(20'000, false);
+	assert(!graphics_audio_pressure(20'001));
+	note_full_mix(25'333, true);
+	assert(!graphics_audio_pressure(25'332));
+	assert(graphics_audio_pressure(25'333) && !audio_pending(25'333));
+	update_audio(0, false);
+	assert(graphics_audio_pressure(41'332) && !graphics_audio_pressure(41'333));
+	note_full_mix(43'000, true);
+	begin("BCUS98148", "");
+	note_full_mix(43'100, true);
+	assert(!graphics_audio_pressure(43'101));
+	need_audio(44'000);
+	assert(graphics_audio_pressure(49'999) && !graphics_audio_pressure(50'000));
+	begin("BCUS98372", "");
+	assert(!graphics_audio_pressure(44'000));
+	end_session();
+}
+
 int main()
 {
+	check_mix_backlog();
 	check_fifo_publication();
 	check_quiet_transition();
 	check_foreground_reads();

@@ -1594,6 +1594,22 @@ static bool share_cache_flush(const lv2_file& file)
 		read_drive(file.mp.mp), file.type == lv2_file_type::regular, (file.flags & CELL_FS_O_ACCMODE) != 0);
 }
 
+// The Xbox host does not consume any guest buffer during a sync. Keep
+// the writer lock throughout. Normal saves, installed content, temporary
+// data and wrappers have no new sharing permission.
+static bool sync_lbp_file(const lv2_file& file)
+{
+	if (uwp_diagnostics::game_code.load(std::memory_order_relaxed) == 2 &&
+		file.mp.mp == &g_mp_sys_dev_hdd0 && file.type == lv2_file_type::regular &&
+		(file.flags & CELL_FS_O_ACCMODE) && profile_file(file).user)
+	{
+		return uwp_read_peak::profile.run(uwp_read_peak::identify_handle(file.file.get_handle()),
+			[&] { file.file.sync(); });
+	}
+	file.file.sync();
+	return false;
+}
+
 static bool time_lbp_storage()
 {
 	const auto title = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
@@ -1677,7 +1693,8 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 	const auto* volume = file->mp.mp;
 	const auto drive = read_drive(volume);
 	uwp_read_peak::read_lock lock(volume->mutex, file->read_cursor, read_access(*file, drive, false),
-		[]{ return get_system_time(); }, drive);
+		[]{ return get_system_time(); }, drive, nbytes,
+		[&] { return uwp_read_peak::identify_handle(file->file.get_handle()); });
 #else
 	std::unique_lock lock(file->mp->mutex);
 #endif
@@ -1870,13 +1887,18 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 			return {CELL_EBADF, fd};
 		}
 
+#ifdef RPCS3_UWP
+		bool profile_overlap = false;
+#endif
 		const bool must_sync = !(file->mp.read_only && file->mp->flags & lv2_mp_flag::cache) && (file->flags & CELL_FS_O_ACCMODE);
 		if (must_sync)
 		{
 			// Special: Ensure temporary directory for gamedata writes will remain on disk before final gamedata commitment
-			file->file.sync(); // For cellGameContentPermit atomicity
 #ifdef RPCS3_UWP
+			profile_overlap = sync_lbp_file(*file);
 			uwp_read_peak::completed(read_drive(file->mp.mp), true);
+#else
+			file->file.sync(); // For cellGameContentPermit atomicity
 #endif
 		}
 
@@ -1920,7 +1942,7 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 #ifdef RPCS3_UWP
 		if (must_sync && file->writes_total.load())
 			profile_file(*file).note(uwp_save_routes::synced_after_write);
-		interval.finish(drive, must_sync ? uwp_read_peak::operation::close_sync : uwp_read_peak::operation::close, shared, reacquired);
+		interval.finish(drive, must_sync ? uwp_read_peak::operation::close_sync : uwp_read_peak::operation::close, shared || profile_overlap, reacquired);
 #endif
 	}
 
@@ -3457,11 +3479,13 @@ error_code sys_fs_fdatasync(ppu_thread& ppu, u32 fd)
 		return CELL_EBADF;
 	}
 
-	file->file.sync();
 #ifdef RPCS3_UWP
+	const bool profile_overlap = sync_lbp_file(*file);
 	if (file->writes_total.load()) profile_file(*file).note(uwp_save_routes::synced_after_write);
-	interval.finish(drive, uwp_read_peak::operation::datasync, shared);
+	interval.finish(drive, uwp_read_peak::operation::datasync, shared || profile_overlap);
 	uwp_read_peak::completed(drive, true);
+#else
+	file->file.sync();
 #endif
 	return CELL_OK;
 }
@@ -3494,11 +3518,13 @@ error_code sys_fs_fsync(ppu_thread& ppu, u32 fd)
 		return CELL_EBADF;
 	}
 
-	file->file.sync();
 #ifdef RPCS3_UWP
+	const bool profile_overlap = sync_lbp_file(*file);
 	if (file->writes_total.load()) profile_file(*file).note(uwp_save_routes::synced_after_write);
-	interval.finish(drive, uwp_read_peak::operation::fsync, shared);
+	interval.finish(drive, uwp_read_peak::operation::fsync, shared || profile_overlap);
 	uwp_read_peak::completed(drive, true);
+#else
+	file->file.sync();
 #endif
 	return CELL_OK;
 }

@@ -316,6 +316,25 @@ namespace uwp_pacing
 	// single already waiting SPU recheck registered lines between short
 	// hardware waits. The original notification and LR checks remain final.
 	inline std::atomic<bool> assist_lbp2{};
+
+	// An accepted MIX can be followed by a full queue even when the
+	// current block has all its tags. A full queue in nearby mixer
+	// periods signals that the guest consumer needs CPU, independently
+	// of the existing 6 ms hint for a producer missing a block.
+	inline std::atomic<us> mix_backlog_until{};
+	inline void note_full_mix(us now, bool recent)
+	{
+		if (recent && assist_lbp2.load(std::memory_order_relaxed))
+			mix_backlog_until.store(now + 16'000, std::memory_order_relaxed);
+	}
+
+	inline bool graphics_audio_pressure(us now)
+	{
+		const auto until = mix_backlog_until.load(std::memory_order_relaxed);
+		return audio_pending(now) || (now < until && until - now <= 16'000 &&
+			assist_lbp2.load(std::memory_order_relaxed));
+	}
+
 	// LBP3 also has repeated late SPU label writes. Let a worker return to
 	// its own productive line without enabling LBP2's peer scans, stamp
 	// prediction, always-on reservation assistance or compiler policy.
@@ -1385,6 +1404,7 @@ namespace uwp_pacing
 		transition33.until = 0;
 		active = false;
 		assist_lbp2 = false;
+		mix_backlog_until = 0;
 		redirect_late_writers = false;
 		prioritize_scene = false;
 		watched_label = 0;
