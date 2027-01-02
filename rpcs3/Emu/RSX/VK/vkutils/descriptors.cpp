@@ -153,7 +153,13 @@ namespace vk
 
 	std::string get_descriptor_pool_stats()
 	{
-		return fmt::format("%llu descriptor pools, %llu sets, %llu descriptors", s_live_pools.load(), s_live_sets.load(), s_live_descriptors.load());
+		const auto pools = fmt::format("%llu descriptor pools, %llu sets, %llu descriptors", s_live_pools.load(), s_live_sets.load(), s_live_descriptors.load());
+#ifdef RPCS3_UWP
+		return pools + fmt::format(", recent sets reused %llu / %llu changed tables since last report",
+			uwp_descriptors::reused.exchange(0, std::memory_order_relaxed), uwp_descriptors::recorded.exchange(0, std::memory_order_relaxed));
+#else
+		return pools;
+#endif
 	}
 
 	void descriptor_pool::create(const vk::render_device& dev, const rsx::simple_array<VkDescriptorPoolSize>& pool_sizes, u32 min_sets, u32 max_sets)
@@ -260,6 +266,9 @@ namespace vk
 
 	void descriptor_pool::next_subpool()
 	{
+#ifdef RPCS3_UWP
+		++uwp_generation;
+#endif
 		if (m_current_subpool_index != umax)
 		{
 			// Enqueue release using gc
@@ -389,9 +398,14 @@ namespace vk
 	{
 		if (!m_in_use) [[unlikely]]
 		{
-			m_image_info_pool.reserve(m_pool_size);
-			m_buffer_view_pool.reserve(m_pool_size);
-			m_buffer_info_pool.reserve(m_pool_size);
+#ifdef RPCS3_UWP
+			const auto capacity = m_uwp_small_table ? uwp_descriptors::capacity : m_pool_size;
+#else
+			constexpr auto capacity = m_pool_size;
+#endif
+			m_image_info_pool.reserve(capacity);
+			m_buffer_view_pool.reserve(capacity);
+			m_buffer_info_pool.reserve(capacity);
 
 			m_in_use = true;
 			m_update_after_bind_mask = g_render_device->get_descriptor_update_after_bind_support();

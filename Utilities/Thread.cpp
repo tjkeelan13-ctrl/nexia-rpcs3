@@ -2413,8 +2413,17 @@ static LONG exception_handler(PEXCEPTION_POINTERS pExp) noexcept
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
+#ifdef RPCS3_UWP
+extern "C" void uwp_record_native_fault(const EXCEPTION_RECORD* record) noexcept;
+#endif
+
 static LONG exception_filter(PEXCEPTION_POINTERS pExp) noexcept
 {
+#ifdef RPCS3_UWP
+	// Only the last-chance filter. Handled guest page faults never come here.
+	// Persist a category before diagnostics allocate memory or walk the stack.
+	uwp_record_native_fault(pExp->ExceptionRecord);
+#endif
 	std::string msg = fmt::format("Unhandled Win32 exception 0x%08X.\n", pExp->ExceptionRecord->ExceptionCode);
 
 	if (pExp->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)

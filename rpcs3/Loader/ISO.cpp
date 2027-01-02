@@ -423,6 +423,27 @@ iso_type_status iso_file_decryption::retrieve_key(iso_archive& archive, std::str
 	return iso_type_status::ERROR_OPENING_KEY;
 }
 
+std::string iso_file_decryption::try_key_files(iso_archive& archive, std::span<const std::string> paths)
+{
+	if (paths.empty() || get_key_status(archive) != iso_key_status::MISSING)
+		return {};
+
+	std::vector<iso_magic_block> blocks;
+	if (read_magic_blocks(archive, blocks) != iso_type_status::REDUMP_ISO || !is_any_block_encrypted(blocks))
+		return {};
+
+	for (const auto& path : paths)
+	{
+		if (get_key(path, &m_aes_dec) == iso_type_status::REDUMP_ISO && decrypts_all_blocks(m_aes_dec, blocks))
+		{
+			m_enc_type = iso_encryption_type::REDUMP;
+			m_key_status = iso_key_status::OK;
+			return path;
+		}
+	}
+	return {};
+}
+
 void iso_file_decryption::verify_key_file(iso_archive& archive)
 {
 	std::vector<iso_magic_block> blocks;
@@ -1132,7 +1153,8 @@ static std::optional<iso_fs_metadata> iso_read_directory_entry(fs::file& entry, 
 		file_name.erase(file_name.end() - 2, file_name.end());
 	}
 
-	if (file_name.size() > 1 && file_name.ends_with("."))
+	// Strip the trailing dot of ISO9660 names without extension ("NAME."), but keep the parent directory record ("..")
+	if (file_name.size() > 1 && file_name != ".." && file_name.ends_with("."))
 	{
 		file_name.pop_back();
 	}
@@ -1341,7 +1363,7 @@ iso_archive::iso_archive(const std::string& path)
 	// NOTE: the file is opened once here and then handed over to the parsing below. Recognizing the ISO through its
 	//       path (i.e. "is_iso_file(m_path)") would open it and read its volume descriptor a second time, which is a
 	//       physical read when the path points to an optical drive
-	auto file = std::make_unique<iso_file>(m_path);
+	auto file = std::make_unique<iso_file>(m_path, fs::read_iso);
 
 	if (!is_iso_file(*file))
 	{
@@ -1568,7 +1590,7 @@ std::unique_ptr<fs::file_base> iso_archive::get_iso_file(const std::string& path
 
 			if (!m_image)
 			{
-				auto file = std::make_shared<fs::file>(m_path, fs::read);
+				auto file = std::make_shared<fs::file>(m_path, fs::read_iso);
 
 				if (*file)
 				{

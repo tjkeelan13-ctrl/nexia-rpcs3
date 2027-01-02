@@ -20,6 +20,9 @@
 #endif
 
 #include <algorithm>
+#include "uwp_rpcn_files.h"
+#include "uwp_rpcn_record.h"
+#include "uwp_rpcn_recovery.h"
 
 LOG_CHANNEL(rpcn_ui_log, "UWPRPCN");
 
@@ -50,10 +53,20 @@ namespace uwp_rpcn
 
 		// A fresh client (the singleton is dropped when the menu lets go of it, so an earlier
 		// failure doesn't stick), connected to the configured server.
-		std::shared_ptr<rpcn::rpcn_client> connect(result& res)
+		std::shared_ptr<rpcn::rpcn_client> connect(result& res, bool fresh_only = false)
 		{
 			g_cfg_rpcn.load();
-			auto rpcn = rpcn::rpcn_client::get_instance(0);
+			if (g_cfg_rpcn.storage_state() == cfg_rpcn::storage::locked)
+			{
+				res = {false, "The local RPCN file is locked. Check the Xbox user or restore an encrypted backup."};
+				return nullptr;
+			}
+			auto rpcn = rpcn::rpcn_client::get_instance(0, false, fresh_only);
+			if (!rpcn)
+			{
+				res = {false, "An RPCN session is still active. Stop the game and try again."};
+				return nullptr;
+			}
 			if (const auto state = rpcn->wait_for_connection(); state != rpcn::rpcn_state::failure_no_failure)
 			{
 				rpcn_ui_log.error("Connecting to %s failed: %s", g_cfg_rpcn.get_host(), rpcn::rpcn_state_to_string(state));
@@ -112,6 +125,7 @@ namespace uwp_rpcn
 			derived[i * 2] = pal[digest[i] >> 4];
 			derived[i * 2 + 1] = pal[digest[i] & 15];
 		}
+		SecureZeroMemory(digest, sizeof(digest));
 		return derived;
 	}
 
@@ -120,6 +134,8 @@ namespace uwp_rpcn
 		g_cfg_rpcn.load();
 		account acc;
 		acc.host = g_cfg_rpcn.get_host();
+		acc.locked = g_cfg_rpcn.storage_state() == cfg_rpcn::storage::locked;
+		acc.legacy = g_cfg_rpcn.storage_state() == cfg_rpcn::storage::legacy;
 		// Not get_npid(): that invents and saves a random name when none is set.
 		acc.npid = g_cfg_rpcn.npid.to_string();
 		acc.has_password = !g_cfg_rpcn.get_password().empty();
@@ -127,44 +143,139 @@ namespace uwp_rpcn
 		return acc;
 	}
 
-	void save_login(std::string_view npid, std::string_view password, std::string_view token)
+	namespace
 	{
-		g_cfg_rpcn.load();
-		g_cfg_rpcn.set_npid(npid);
-		g_cfg_rpcn.set_password(derive_password(password));
-		g_cfg_rpcn.set_token(token);
-		g_cfg_rpcn.save();
-		rpcn_ui_log.notice("Saved the login of RPCN account %s", npid);
+		using uwp_rpcn_files::wipe_at_exit;
+		constexpr auto save_error = "Could not encrypt and save this login. The previous local settings are unchanged.";
+		constexpr auto locked_error = "Local RPCN settings cannot be opened. Check the Xbox user or restore a backup first.";
+
+		result authenticate(bool fresh_only)
+		{
+			const account acc = get_account();
+			if (acc.locked) return {false, locked_error};
+			if (acc.npid.empty() || !acc.has_password)
+				return {false, "No RPCN account is set up on this console."};
+
+			result res;
+			const auto rpcn = connect(res, fresh_only);
+			if (!rpcn) return res;
+			if (const auto state = rpcn->wait_for_authentified(); state != rpcn::rpcn_state::failure_no_failure)
+				return {false, state_text(state)};
+
+			return {true, rpcn->get_online_name()};
+		}
+
+		// Only the single menu job can edit credentials, while the game is stopped.
+		// The native client reads the candidate through g_cfg_rpcn during login.
+		result change_login(std::string_view name, std::string_view derived, std::string_view token, bool verify, bool restore = false)
+		{
+			const auto before = get_account();
+			if (before.locked && !restore) return {false, locked_error};
+			std::string previous_secret = g_cfg_rpcn.get_password(), previous_token = g_cfg_rpcn.get_token();
+			wipe_at_exit clear_password{previous_secret}, clear_token{previous_token};
+			g_cfg_rpcn.set_npid(name);
+			g_cfg_rpcn.set_password(derived);
+			g_cfg_rpcn.set_token(token);
+			result res = verify ? authenticate(true) : result{true, {}};
+			if (res.ok && g_cfg_rpcn.save_protected(restore)) return res;
+			g_cfg_rpcn.set_npid(before.npid);
+			g_cfg_rpcn.set_password(previous_secret);
+			g_cfg_rpcn.set_token(previous_token);
+			if (res.ok) return {false, save_error};
+			return res;
+		}
+
+		bool usable_drive(const std::string& path)
+		{
+			return path.size() >= 10 && path.front() >= 'A' && path.front() <= 'Z' &&
+				path.substr(1) == ":/RPCS3/Nexia-RPCN.backup" && fs::is_dir(path.substr(0, 8)) &&
+				!fs::is_symlink(path.substr(0, 8)) && !fs::is_symlink(path) && !fs::is_symlink(path + ".previous");
+		}
 	}
 
-	void save_token(std::string_view token)
+	result login_and_save(std::string_view npid, std::string_view password, std::string_view token)
 	{
-		g_cfg_rpcn.load();
-		g_cfg_rpcn.set_token(token);
-		g_cfg_rpcn.save();
+		if (!valid_username(npid) || password.empty() || (!token.empty() && !valid_token(token)))
+			return {false, "Check the username, password and activation token."};
+		std::string derived = derive_password(password);
+		wipe_at_exit clear{derived};
+		return change_login(npid, derived, token, true);
 	}
 
-	void save_host(std::string_view host)
+	result activate_and_save(std::string_view token)
 	{
-		g_cfg_rpcn.load();
+		const auto acc = get_account();
+		if (!valid_token(token) || !acc.has_password) return {false, "Check the login and activation token."};
+		return change_login(acc.npid, g_cfg_rpcn.get_password(), token, true);
+	}
+
+	result save_host(std::string_view host)
+	{
+		const auto previous = get_account();
+		if (previous.locked) return {false, locked_error};
+		if (!uwp_rpcn_record::valid_host(host)) return {false, "Check the RPCN server name and port."};
+		if (previous.host == host) return {true, {}};
+		if (!previous.npid.empty() || previous.has_password || previous.has_token)
+			return {false, "Back up and remove the saved login before switching RPCN servers. Choose Beacon or Bonsai under LittleBigPlanet Online instead."};
 		g_cfg_rpcn.set_host(host);
-		g_cfg_rpcn.save();
-		rpcn_ui_log.notice("RPCN server set to %s", host);
+		if (g_cfg_rpcn.save_protected()) return {true, {}};
+		g_cfg_rpcn.set_host(previous.host);
+		return {false, save_error};
 	}
 
-	void forget_account()
+	result forget_account()
 	{
-		g_cfg_rpcn.load();
-		g_cfg_rpcn.set_npid("");
-		g_cfg_rpcn.set_password("");
-		g_cfg_rpcn.set_token("");
-		g_cfg_rpcn.save();
-		rpcn_ui_log.notice("RPCN account removed from this console");
+		return change_login({}, {}, {}, false);
+	}
+
+	result protect_again()
+	{
+		if (!get_account().legacy) return {false, "No legacy login to protect."};
+		if (g_cfg_rpcn.save_protected()) return {true, "Existing RPCN settings encrypted for this Xbox user."};
+		return {false, save_error};
+	}
+
+	result export_backup(const std::string& path, std::string_view phrase, bool replace)
+	{
+		const auto acc = get_account();
+		if (!usable_drive(path)) return {false, "Connect the game drive and try again."};
+		if (acc.locked || !acc.has_password) return {false, "No accessible login to back up."};
+		std::string plain = uwp_rpcn_record::login{acc.host, acc.npid, g_cfg_rpcn.get_password(), g_cfg_rpcn.get_token()}.encode();
+		wipe_at_exit clear{plain};
+		std::string encrypted, verified;
+		wipe_at_exit clear_verified{verified};
+		if (!uwp_rpcn_recovery::seal(plain, phrase, encrypted) ||
+			!uwp_rpcn_recovery::open(encrypted, phrase, verified) || verified != plain)
+			return {false, "Could not verify encryption. Use a recovery phrase of 12 to 64 bytes."};
+		if (!uwp_rpcn_files::write_backup(path, encrypted, replace))
+			return {false, "Could not save. Check the drive and any existing backup or .previous file before trying again."};
+		return {true, "Encrypted backup saved to " + path + ". Keep the phrase separately. Replace the backup after changing your login."};
+	}
+
+	result import_backup(const std::string& path, std::string_view phrase)
+	{
+		if (!usable_drive(path)) return {false, "Connect the game drive and try again."};
+		std::string encrypted, plain;
+		wipe_at_exit clear{plain};
+		using namespace uwp_rpcn_files;
+		auto status = read(path, uwp_rpcn_recovery::max_encrypted, encrypted);
+		if (status == read_result::absent) status = read(path + ".previous", uwp_rpcn_recovery::max_encrypted, encrypted);
+		if (status != read_result::ok) return {false, "No readable Nexia-RPCN.backup on this game drive."};
+		if (!uwp_rpcn_recovery::open(encrypted, phrase, plain))
+			return {false, "Wrong recovery phrase or invalid file. The local login is unchanged."};
+		const auto decoded = uwp_rpcn_record::decode(plain);
+		if (!decoded.valid()) return {false, "This is not a supported RPCN backup."};
+		if (decoded.host != get_account().host)
+			return {false, "Backup server differs. Select the original RPCN server first. No settings changed."};
+		const auto res = change_login(decoded.name, decoded.derived, decoded.token, false, true);
+		if (!res.ok) return res;
+		return {true, "Restored and encrypted for this Xbox user. Use Check the login to verify online access. Game network settings are unchanged."};
 	}
 
 	result create_account(std::string_view npid, std::string_view password, std::string_view email)
 	{
-		const std::string derived = derive_password(password);
+		std::string derived = derive_password(password);
+		wipe_at_exit clear{derived};
 
 		result res;
 		{
@@ -175,7 +286,7 @@ namespace uwp_rpcn
 			constexpr auto avatar_url = "https://rpcs3.net/cdn/netplay/DefaultAvatar.png";
 			if (const auto error = rpcn->create_user(npid, derived, npid, avatar_url, email); error != rpcn::ErrorType::NoError)
 			{
-				rpcn_ui_log.error("Creating RPCN account %s failed: %s", npid, error);
+				rpcn_ui_log.error("Creating an RPCN account failed: %s", error);
 				switch (error)
 				{
 				case rpcn::ErrorType::CreationExistingUsername: return {false, "An account with that username already exists."};
@@ -187,34 +298,14 @@ namespace uwp_rpcn
 			}
 		}
 
-		g_cfg_rpcn.load();
-		g_cfg_rpcn.set_npid(npid);
-		g_cfg_rpcn.set_password(derived);
-		g_cfg_rpcn.set_token("");
-		g_cfg_rpcn.save();
-		rpcn_ui_log.success("Created RPCN account %s", npid);
-		return {true, {}};
+		const auto saved = change_login(npid, derived, {}, false);
+		if (!saved.ok) return {false, "RPCN created the account, but local storage failed. Keep the activation email and log in later."};
+		return saved;
 	}
 
 	result check_login()
 	{
-		const account acc = get_account();
-		if (acc.npid.empty() || !acc.has_password)
-			return {false, "No RPCN account is set up on this console."};
-
-		result res;
-		const auto rpcn = connect(res);
-		if (!rpcn)
-			return res;
-
-		if (const auto state = rpcn->wait_for_authentified(); state != rpcn::rpcn_state::failure_no_failure)
-		{
-			rpcn_ui_log.error("Logging in as %s failed: %s", acc.npid, rpcn::rpcn_state_to_string(state));
-			return {false, state_text(state)};
-		}
-
-		rpcn_ui_log.success("Logged in to RPCN as %s", acc.npid);
-		return {true, rpcn->get_online_name()};
+		return authenticate(false);
 	}
 
 	result resend_token()
@@ -269,7 +360,8 @@ namespace uwp_rpcn
 
 	result reset_password(std::string_view npid, std::string_view token, std::string_view new_password)
 	{
-		const std::string derived = derive_password(new_password);
+		std::string derived = derive_password(new_password);
+		wipe_at_exit clear{derived};
 
 		result res;
 		{
@@ -291,12 +383,9 @@ namespace uwp_rpcn
 			}
 		}
 
-		g_cfg_rpcn.load();
-		g_cfg_rpcn.set_npid(npid);
-		g_cfg_rpcn.set_password(derived);
-		g_cfg_rpcn.save();
-		rpcn_ui_log.success("Changed the password of RPCN account %s", npid);
-		return {true, {}};
+		const auto saved = change_login(npid, derived, npid == get_account().npid ? g_cfg_rpcn.get_token() : std::string{}, false);
+		if (!saved.ok) return {false, "RPCN changed your password, but it could not be saved here. Log in with the new password."};
+		return saved;
 	}
 
 	namespace
@@ -314,7 +403,7 @@ namespace uwp_rpcn
 				return nullptr;
 			if (const auto state = rpcn->wait_for_authentified(); state != rpcn::rpcn_state::failure_no_failure)
 			{
-				rpcn_ui_log.error("Logging in as %s failed: %s", acc.npid, rpcn::rpcn_state_to_string(state));
+				rpcn_ui_log.error("RPCN login failed: %s", rpcn::rpcn_state_to_string(state));
 				res = {false, state_text(state)};
 				return nullptr;
 			}

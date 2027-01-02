@@ -57,6 +57,10 @@ TROPUSRLoader::load_result TROPUSRLoader::Load(std::string_view filepath, std::s
 
 	if (!m_file.open(path))
 	{
+#ifdef RPCS3_UWP
+		// Do not recreate a database on transient access errors.
+		if (fs::g_tls_error != fs::error::noent) return res;
+#endif
 		return generate();
 	}
 

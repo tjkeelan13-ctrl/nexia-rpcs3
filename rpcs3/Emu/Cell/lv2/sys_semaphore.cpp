@@ -8,6 +8,11 @@
 
 #include "util/asm.hpp"
 
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_transition_semaphore.h"
+static_assert(ppu_thread::id_step == 1 && ppu_thread::id_count <= uwp_transition_semaphore::observer::capacity);
+#endif
+
 LOG_CHANNEL(sys_semaphore);
 
 lv2_sema::lv2_sema(utils::serial& ar)
@@ -139,6 +144,10 @@ error_code sys_semaphore_wait(ppu_thread& ppu, u32 sem_id, u64 timeout)
 		{
 			sema.sleep(ppu, timeout);
 			lv2_obj::emplace(sema.sq, &ppu);
+#ifdef RPCS3_UWP
+			if (uwp_transition_semaphore::trace.enabled.load(std::memory_order_relaxed))
+				uwp_transition_semaphore::trace.enter(ppu.id, ppu.uwp_sleep_stamp.load(), sema.protocol == SYS_SYNC_PRIORITY);
+#endif
 			return false;
 		}
 
@@ -217,6 +226,10 @@ error_code sys_semaphore_wait(ppu_thread& ppu, u32 sem_id, u64 timeout)
 					}
 				}));
 
+#ifdef RPCS3_UWP
+				if (uwp_transition_semaphore::trace.enabled.load(std::memory_order_relaxed))
+					uwp_transition_semaphore::trace.note(ppu.id, uwp_transition_semaphore::observer::expired);
+#endif
 				ppu.gpr[3] = CELL_ETIMEDOUT;
 				break;
 			}
@@ -227,6 +240,10 @@ error_code sys_semaphore_wait(ppu_thread& ppu, u32 sem_id, u64 timeout)
 		}
 	}
 
+#ifdef RPCS3_UWP
+	if (uwp_transition_semaphore::trace.enabled.load(std::memory_order_relaxed) && ppu.gpr[3] == CELL_OK)
+		uwp_transition_semaphore::trace.note(ppu.id, uwp_transition_semaphore::observer::returned);
+#endif
 	return not_an_error(ppu.gpr[3]);
 }
 
@@ -323,13 +340,26 @@ error_code sys_semaphore_post(ppu_thread& ppu, u32 sem_id, s32 count)
 		// Wake threads
 		const s32 to_awake = std::min<s32>(-std::min<s32>(val, 0), count);
 
+#ifdef RPCS3_UWP
+		const bool observe = to_awake > 0 && uwp_transition_semaphore::trace.enabled.load(std::memory_order_relaxed);
+#endif
 		for (s32 i = 0; i < to_awake; i++)
 		{
-			sem->append((ensure(sem->schedule<ppu_thread>(sem->sq, sem->protocol))));
+			auto* selected = ensure(sem->schedule<ppu_thread>(sem->sq, sem->protocol));
+#ifdef RPCS3_UWP
+			if (observe) uwp_transition_semaphore::trace.note(selected->id, uwp_transition_semaphore::observer::selected);
+#endif
+			sem->append(selected);
 		}
 
 		if (to_awake > 0)
 		{
+#ifdef RPCS3_UWP
+			// This successful post selected other waiters on the same queue.
+			if (observe)
+				for (auto cpu = +sem->sq; cpu; cpu = cpu->next_cpu)
+					uwp_transition_semaphore::trace.note(cpu->id, uwp_transition_semaphore::observer::other);
+#endif
 			lv2_obj::awake_all();
 		}
 	}

@@ -8,6 +8,62 @@
 #include "Input/pad_thread.h"
 #include "Input/product_info.h"
 #include "cellPad.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_impact.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_pad_activity.h"
+#include "uwp/app/uwp_lbp_rejoin.h"
+
+static uwp_lbp_rejoin::key poll_lbp_pad(u32 port_no, const CellPadData& output)
+{
+	const u16 d1 = output.button[CELL_PAD_BTN_OFFSET_DIGITAL1];
+	const u16 d2 = output.button[CELL_PAD_BTN_OFFSET_DIGITAL2];
+	const int x = output.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X];
+	const int y = output.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y];
+	const bool cross = (d2 & CELL_PAD_CTRL_CROSS) != 0;
+	const bool circle = (d2 & CELL_PAD_CTRL_CIRCLE) != 0;
+	const bool up = (d1 & CELL_PAD_CTRL_UP) || y < 128 - 60;
+	const bool down = (d1 & CELL_PAD_CTRL_DOWN) || y > 128 + 60;
+	const bool other = (d1 & ~(CELL_PAD_CTRL_UP | CELL_PAD_CTRL_DOWN)) ||
+		(d2 & ~(CELL_PAD_CTRL_CROSS | CELL_PAD_CTRL_CIRCLE)) || x < 128 - 60 || x > 128 + 60;
+	return uwp_lbp_rejoin::poll(port_no, cross, circle, up, down, other);
+}
+
+static void write_lbp_pulse(CellPadData& data, const CellPadData& output, uwp_lbp_rejoin::key pulse, u32 setting)
+{
+	// Change only this reply. A release simply returns the physical state
+	// already copied, even if the hardware hasn't changed since the pulse.
+	using uwp_lbp_rejoin::key;
+	if (pulse == key::cross) uwp_pad_activity::checkpoint(uwp_pad_activity::stage::delivered);
+	const auto press = [&](u32 digital, u16 mask, u32 pressure)
+	{
+		data.button[digital] = static_cast<u16>(output.button[digital]) | mask;
+		if (setting & CELL_PAD_SETTING_PRESS_ON) data.button[pressure] = 255;
+	};
+	switch (pulse)
+	{
+	case key::up: press(CELL_PAD_BTN_OFFSET_DIGITAL1, CELL_PAD_CTRL_UP, CELL_PAD_BTN_OFFSET_PRESS_UP); break;
+	case key::down: press(CELL_PAD_BTN_OFFSET_DIGITAL1, CELL_PAD_CTRL_DOWN, CELL_PAD_BTN_OFFSET_PRESS_DOWN); break;
+	case key::cross: press(CELL_PAD_BTN_OFFSET_DIGITAL2, CELL_PAD_CTRL_CROSS, CELL_PAD_BTN_OFFSET_PRESS_CROSS); break;
+	case key::release:
+	case key::none: break;
+	}
+}
+
+static bool watch_pad_read(u32 port)
+{
+	return uwp_pad_activity::watch_guest(uwp_diagnostics::game_code.load(std::memory_order_relaxed), port);
+}
+
+static void observe_pad_packet(const CellPadData& data)
+{
+	// Inspect only the host state copied to the guest. Never read back
+	// a guest buffer, which can contain stale input after an empty reply.
+	uwp_pad_activity::packet(data.button[CELL_PAD_BTN_OFFSET_DIGITAL1] != 0 || data.button[CELL_PAD_BTN_OFFSET_DIGITAL2] != 0,
+		data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X], data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y],
+		data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X], data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y]);
+}
+#endif
 
 error_code sys_config_start(ppu_thread& ppu);
 error_code sys_config_stop(ppu_thread& ppu);
@@ -303,26 +359,6 @@ error_code cellPadEnd(ppu_thread& ppu)
 	return CELL_OK;
 }
 
-void clear_pad_buffer(const std::shared_ptr<Pad>& pad)
-{
-	if (!pad)
-		return;
-
-	// Set 'm_buffer_cleared' to force a resend of everything
-	// might as well also reset everything in our pad 'buffer' to nothing as well
-
-	pad->m_buffer_cleared = true;
-	pad->data = {};
-	pad->data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = 128;
-	pad->data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = 128;
-	pad->data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = 128;
-	pad->data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = 128;
-	pad->data.button[CELL_PAD_BTN_OFFSET_SENSOR_X] = DEFAULT_MOTION_X;
-	pad->data.button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = DEFAULT_MOTION_Y;
-	pad->data.button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = DEFAULT_MOTION_Z;
-	pad->data.button[CELL_PAD_BTN_OFFSET_SENSOR_G] = DEFAULT_MOTION_G;
-}
-
 error_code cellPadClearBuf(u32 port_no)
 {
 	cellPad.trace("cellPadClearBuf(port_no=%d)", port_no);
@@ -347,13 +383,20 @@ error_code cellPadClearBuf(u32 port_no)
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
 		return not_an_error(CELL_PAD_ERROR_NO_DEVICE);
 
-	clear_pad_buffer(pad);
+	pad->clear_buffer();
 
 	return CELL_OK;
 }
 
 void pad_get_data(u32 port_no, CellPadData* data, bool get_periph_data = false)
 {
+#ifdef RPCS3_UWP
+	if (port_no && port_no < 6)
+	{
+		const auto game = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
+		if (game >= 1 && game <= 3) uwp_pad_activity::note_link(uwp_pad_activity::link::guest_read);
+	}
+#endif
 	auto& config = g_fxo->get<pad_info>();
 	const auto handler = pad::get_pad_thread();
 	const auto& pad = handler->GetPads()[port_no];
@@ -361,6 +404,13 @@ void pad_get_data(u32 port_no, CellPadData* data, bool get_periph_data = false)
 
 	if (rinfo.system_info & CELL_PAD_INFO_INTERCEPTED)
 	{
+#ifdef RPCS3_UWP
+		if (watch_pad_read(port_no))
+		{
+			uwp_pad_activity::observe(uwp_pad_activity::guest::intercepted);
+			uwp_pad_activity::observe(uwp_pad_activity::guest::unchanged);
+		}
+#endif
 		data->len = CELL_PAD_LEN_NO_CHANGE;
 		return;
 	}
@@ -369,12 +419,21 @@ void pad_get_data(u32 port_no, CellPadData* data, bool get_periph_data = false)
 	bool btnChanged = false;
 
 	CellPadData& output = pad->data;
+#ifdef RPCS3_UWP
+	const bool watch = watch_pad_read(port_no);
+	bool cleared = false;
+#endif
 
 	if (rinfo.ignore_input || !is_input_allowed())
 	{
+#ifdef RPCS3_UWP
+		cleared = true;
+		if (watch) uwp_pad_activity::observe(rinfo.ignore_input ?
+			uwp_pad_activity::guest::ignored : uwp_pad_activity::guest::disallowed);
+#endif
 		// Needed for Hotline Miami and Ninja Gaiden Sigma after dialogs were closed and buttons are still pressed.
 		// Gran Turismo 6 would keep registering the Start button during OSK Dialogs if this wasn't cleared and if we'd return with len as CELL_PAD_LEN_NO_CHANGE.
-		clear_pad_buffer(pad);
+		pad->clear_buffer();
 	}
 	else if (pad->ldd)
 	{
@@ -383,6 +442,9 @@ void pad_get_data(u32 port_no, CellPadData* data, bool get_periph_data = false)
 		else
 			data->len = (setting & CELL_PAD_SETTING_PRESS_ON) ? CELL_PAD_LEN_CHANGE_PRESS_ON : CELL_PAD_LEN_CHANGE_DEFAULT;
 		std::memcpy(data->button, pad->ldd_data.button, data->len * sizeof(u16));
+#ifdef RPCS3_UWP
+		if (watch) uwp_pad_activity::observe(uwp_pad_activity::guest::payload);
+#endif
 		return;
 	}
 	else
@@ -536,6 +598,13 @@ void pad_get_data(u32 port_no, CellPadData* data, bool get_periph_data = false)
 		}
 	}
 
+#ifdef RPCS3_UWP
+	// P1 can operate the picker for a guest. Only guest ports report reconnects.
+	const auto pulse = !cleared && port_no < 6 && pad->m_class_type == CELL_PAD_PCLASS_TYPE_STANDARD &&
+		uwp_lbp_rejoin::enabled() ? poll_lbp_pad(port_no, output) : uwp_lbp_rejoin::key::none;
+	if (pulse != uwp_lbp_rejoin::key::none) btnChanged = true;
+#endif
+
 	if (setting & CELL_PAD_SETTING_SENSOR_ON)
 	{
 		// report back new data every ~10 ms even if the input doesn't change
@@ -593,7 +662,18 @@ void pad_get_data(u32 port_no, CellPadData* data, bool get_periph_data = false)
 			constexpr u32 copy_size = (static_cast<u32>(CELL_PAD_LEN_CHANGE_SENSOR_ON) - static_cast<u32>(CELL_PAD_BTN_OFFSET_SENSOR_X)) * sizeof(u16);
 			std::memcpy(&data->button[CELL_PAD_BTN_OFFSET_SENSOR_X], &output.button[CELL_PAD_BTN_OFFSET_SENSOR_X], copy_size);
 		}
+#ifdef RPCS3_UWP
+		if (pulse != uwp_lbp_rejoin::key::none) write_lbp_pulse(*data, output, pulse, setting);
+		if (watch)
+		{
+			if (cleared) uwp_pad_activity::observe(uwp_pad_activity::guest::payload);
+			else observe_pad_packet(output);
+		}
+#endif
 	}
+#ifdef RPCS3_UWP
+	else if (watch) uwp_pad_activity::observe(uwp_pad_activity::guest::unchanged);
+#endif
 
 	if (!get_periph_data || data->len <= CELL_PAD_LEN_CHANGE_SENSOR_ON)
 	{
@@ -700,6 +780,10 @@ error_code cellPadGetData(u32 port_no, vm::ptr<CellPadData> data)
 
 	auto& config = g_fxo->get<pad_info>();
 
+#ifdef RPCS3_UWP
+	const bool watch = watch_pad_read(port_no);
+	if (watch) uwp_pad_activity::request(!!config.max_connect, !!data && port_no < config.get_max_connect());
+#endif
 	if (!config.max_connect)
 		return CELL_PAD_ERROR_UNINITIALIZED;
 
@@ -713,8 +797,20 @@ error_code cellPadGetData(u32 port_no, vm::ptr<CellPadData> data)
 	const auto& pads = handler->GetPads();
 	const auto& pad = pads[port_no];
 
-	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
+	const bool connected = !pad->is_fake_pad && config.is_reportedly_connected(port_no) && pad->is_connected();
+#ifdef RPCS3_UWP
+	// A game can observe a removal through a failed read between two GetInfo calls.
+	if (port_no && port_no < 6 && !pad->is_fake_pad && uwp_lbp_rejoin::enabled())
+		uwp_lbp_rejoin::reported(port_no, connected);
+#endif
+	if (!connected)
+	{
+#ifdef RPCS3_UWP
+		if (watch) uwp_pad_activity::observe(pad->is_fake_pad ? uwp_pad_activity::guest::fake :
+			!config.is_reportedly_connected(port_no) ? uwp_pad_activity::guest::unreported : uwp_pad_activity::guest::disconnected);
+#endif
 		return not_an_error(CELL_PAD_ERROR_NO_DEVICE);
+	}
 
 	pad_get_data(port_no, data.get_ptr());
 
@@ -756,6 +852,10 @@ error_code cellPadPeriphGetInfo(vm::ptr<CellPadPeriphInfo> info)
 
 		info->port_status[i] = reported_info.port_status;
 		info->port_setting[i] = config.port_setting[i];
+#ifdef RPCS3_UWP
+		if (i && i < 6 && uwp_lbp_rejoin::enabled())
+			uwp_lbp_rejoin::reported(i, (reported_info.port_status & CELL_PAD_STATUS_CONNECTED) != 0);
+#endif
 
 		reported_info.port_status &= ~CELL_PAD_STATUS_ASSIGN_CHANGES;
 
@@ -772,6 +872,10 @@ error_code cellPadPeriphGetInfo(vm::ptr<CellPadPeriphInfo> info)
 		now_connect++;
 	}
 
+#ifdef RPCS3_UWP
+	if (watch_pad_read(0)) uwp_pad_activity::observe(config.is_reportedly_connected(0) ?
+		uwp_pad_activity::guest::listed : uwp_pad_activity::guest::absent);
+#endif
 	info->now_connect = now_connect;
 
 	return CELL_OK;
@@ -785,6 +889,10 @@ error_code cellPadPeriphGetData(u32 port_no, vm::ptr<CellPadPeriphData> data)
 
 	auto& config = g_fxo->get<pad_info>();
 
+#ifdef RPCS3_UWP
+	const bool watch = watch_pad_read(port_no);
+	if (watch) uwp_pad_activity::request(!!config.max_connect, !!data && port_no < config.get_max_connect());
+#endif
 	if (!config.max_connect)
 		return CELL_PAD_ERROR_UNINITIALIZED;
 
@@ -800,7 +908,13 @@ error_code cellPadPeriphGetData(u32 port_no, vm::ptr<CellPadPeriphData> data)
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
+	{
+#ifdef RPCS3_UWP
+		if (watch) uwp_pad_activity::observe(pad->is_fake_pad ? uwp_pad_activity::guest::fake :
+			!config.is_reportedly_connected(port_no) ? uwp_pad_activity::guest::unreported : uwp_pad_activity::guest::disconnected);
+#endif
 		return not_an_error(CELL_PAD_ERROR_NO_DEVICE);
+	}
 
 	pad_get_data(port_no, &data->cellpad_data, true);
 
@@ -903,7 +1017,11 @@ error_code cellPadSetActDirect(u32 port_no, vm::ptr<CellPadActParam> param)
 	if (!(pad->m_device_capability & CELL_PAD_CAPABILITY_ACTUATOR))
 		return CELL_PAD_ERROR_UNSUPPORTED_GAMEPAD;
 
-	handler->SetRumble(port_no, param->motor[1], param->motor[0]);
+	const u8 large_motor = param->motor[1], small_motor = param->motor[0];
+#ifdef RPCS3_UWP
+	uwp_impact::events.guest_request(large_motor || small_motor);
+#endif
+	handler->SetRumble(port_no, large_motor, small_motor);
 
 	return CELL_OK;
 }
@@ -937,6 +1055,10 @@ error_code cellPadGetInfo(vm::ptr<CellPadInfo> info)
 		reported_info.port_status &= ~CELL_PAD_STATUS_ASSIGN_CHANGES; // TODO: should ASSIGN flags be cleared here?
 
 		info->status[i] = reported_info.port_status;
+#ifdef RPCS3_UWP
+		if (i && i < 6 && uwp_lbp_rejoin::enabled())
+			uwp_lbp_rejoin::reported(i, (reported_info.port_status & CELL_PAD_STATUS_CONNECTED) != 0);
+#endif
 
 		if (~reported_info.port_status & CELL_PAD_STATUS_CONNECTED)
 		{
@@ -949,6 +1071,10 @@ error_code cellPadGetInfo(vm::ptr<CellPadInfo> info)
 		now_connect++;
 	}
 
+#ifdef RPCS3_UWP
+	if (watch_pad_read(0)) uwp_pad_activity::observe(config.is_reportedly_connected(0) ?
+		uwp_pad_activity::guest::listed : uwp_pad_activity::guest::absent);
+#endif
 	info->now_connect = now_connect;
 	return CELL_OK;
 }
@@ -984,6 +1110,10 @@ error_code cellPadGetInfo2(vm::ptr<CellPadInfo2> info)
 
 		info->port_status[i] = reported_info.port_status;
 		info->port_setting[i] = config.port_setting[i];
+#ifdef RPCS3_UWP
+		if (i && i < 6 && uwp_lbp_rejoin::enabled())
+			uwp_lbp_rejoin::reported(i, (reported_info.port_status & CELL_PAD_STATUS_CONNECTED) != 0);
+#endif
 
 		reported_info.port_status &= ~CELL_PAD_STATUS_ASSIGN_CHANGES;
 
@@ -998,6 +1128,10 @@ error_code cellPadGetInfo2(vm::ptr<CellPadInfo2> info)
 		now_connect++;
 	}
 
+#ifdef RPCS3_UWP
+	if (watch_pad_read(0)) uwp_pad_activity::observe(config.is_reportedly_connected(0) ?
+		uwp_pad_activity::guest::listed : uwp_pad_activity::guest::absent);
+#endif
 	info->now_connect = now_connect;
 	return CELL_OK;
 }

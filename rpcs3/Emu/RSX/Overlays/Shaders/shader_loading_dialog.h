@@ -14,6 +14,13 @@ namespace rsx
 		virtual void update_msg(u32 index, std::string msg);
 		virtual void inc_value(u32 index, u32 value);
 		virtual void set_value(u32 index, u32 value);
+#ifdef RPCS3_UWP
+		virtual void set_progress(u32 index, std::string msg, u32 value)
+		{
+			update_msg(index, std::move(msg));
+			set_value(index, value);
+		}
+#endif
 		virtual void set_limit(u32 index, u32 limit);
 		virtual void refresh();
 		virtual void close();

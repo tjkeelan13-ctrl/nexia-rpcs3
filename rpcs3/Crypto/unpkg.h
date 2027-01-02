@@ -8,6 +8,8 @@
 #include <iomanip>
 #include <span>
 #include <deque>
+#include <utility>
+#include <vector>
 
 // Constants
 enum : u32
@@ -372,6 +374,11 @@ public:
 	bool is_valid() const { return m_is_valid; }
 	const PKGHeader& get_header() const { return m_header; }
 	const PKGMetaData& get_metadata() const { return m_metadata; }
+#ifdef RPCS3_UWP
+	// Archive-relative names (directories end in /) and EDAT content IDs only.
+	bool inspect_dlc_entries(std::vector<std::pair<std::string, std::string>>& entries);
+	void require_new_dlc_files() { m_new_dlc_files_only = true; }
+#endif
 	package_install_result check_target_app_version() const;
 	static package_install_result extract_data(std::deque<package_reader>& readers, std::deque<std::string>& bootable_paths, bool from_optical_drive);
 	const psf::registry& get_psf() const { return m_psf; }
@@ -407,6 +414,9 @@ private:
 	atomic_t<usz> m_entry_indexer = 0;
 	atomic_t<usz> m_written_bytes = 0;
 	bool m_was_null = false;
+#ifdef RPCS3_UWP
+	bool m_new_dlc_files_only = false;
+#endif
 
 	static constexpr usz BUF_SIZE = 8192 * 1024; // 8 MB
 	static constexpr usz BUF_PADDING = 32;

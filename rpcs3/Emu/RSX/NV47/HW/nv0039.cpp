@@ -4,6 +4,9 @@
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/Core/RSXReservationLock.hpp"
 #include "Emu/RSX/Host/MM.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_inputs.h"
+#endif
 
 #include "Utilities/deferred_op.hpp"
 
@@ -132,6 +135,9 @@ namespace rsx
 				utils::address_range64::start_length(reinterpret_cast<u64>(src), read_length)
 			};
 			rsx::mm_flush(flush_mm_ranges);
+#ifdef RPCS3_UWP
+			uwp_rsx::inputs.transfer(read_address, read_length, write_address);
+#endif
 
 			const bool is_overlapping = dst_dma == src_dma && [&]() -> bool
 			{

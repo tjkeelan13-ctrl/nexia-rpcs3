@@ -4,6 +4,9 @@
 
 #include "util/types.hpp"
 #include "util/typeindices.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_teardown.h"
+#endif
 
 #include <utility>
 #include <type_traits>
@@ -348,6 +351,10 @@ namespace stx
 				}
 			}
 
+#ifdef RPCS3_UWP
+			const auto total = _max;
+			auto* const probe = uwp_teardown::scope::claim(total);
+#endif
 			// Order semi-destructors before the actual destructors
 			// This allows to safely access data that may be deallocated or destroyed from other members of FXO regardless of their intialization time
 			for (u32 i = 0; i < _max; i++)
@@ -357,6 +364,9 @@ namespace stx
 				if (auto op = info->thread_op)
 				{
 					constexpr thread_state destroying_context{7};
+#ifdef RPCS3_UWP
+					if (probe) probe->mark(uwp_teardown::thread_op, i + 1, info->name);
+#endif
 					op(*std::prev(m_order, i + 1), destroying_context);
 				}
 			}
@@ -366,12 +376,18 @@ namespace stx
 			{
 				auto* info = *--m_info;
 				const u32 type_index = static_cast<const type_info<typeinfo>*>(info)->index();
+#ifdef RPCS3_UWP
+				if (probe) probe->mark(uwp_teardown::destroying, total - _max + 1, info->name);
+#endif
 				info->destroy(*--m_order);
 
 				// Set init to false. We don't want other fxo to use this fxo in their destructor.
 				m_init[type_index] = false;
 			}
 
+#ifdef RPCS3_UWP
+			if (probe) probe->mark(uwp_teardown::storage);
+#endif
 			// Pointers should be restored to their positions
 			m_info--;
 			m_order--;

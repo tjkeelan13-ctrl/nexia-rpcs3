@@ -931,7 +931,13 @@ public:
 	static atomic_t<u32> g_raw_spu_id[5];
 	static atomic_t<u32> g_spu_work_count;
 
+#ifdef RPCS3_UWP
+	// More than one SPU group may be waiting in the emulated scheduler.
+	// This is a registry of sleeping reservations, not six physical SPUs.
+	static atomic_t<u64, 128> g_spu_waiters_by_value[16];
+#else
 	static atomic_t<u64, 128> g_spu_waiters_by_value[6];
+#endif
 
 	static u32 find_raw_spu(u32 id)
 	{

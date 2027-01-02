@@ -156,9 +156,14 @@ namespace vk
 			// AMD hw reports an annoyingly small maximum number of invocations in the X dimension
 			// Split the 1D job into 2 dimensions to accomodate this
 			invocations_x = static_cast<u32>(floor(std::sqrt(num_invocations)));
+#ifdef RPCS3_UWP
+			// Large textures can require two rows beyond floor(sqrt(n)).
+			invocations_y = utils::aligned_div(num_invocations, invocations_x);
+#else
 			invocations_y = invocations_x;
 
 			if (num_invocations % invocations_x) invocations_y++;
+#endif
 		}
 		else
 		{

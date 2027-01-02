@@ -27,6 +27,9 @@ namespace vk
 		swapchain_image_RPCS3(render_device& dev, const memory_type_mapping& memory_map, u32 width, u32 height);
 
 		void do_dma_transfer(command_buffer& cmd);
+#ifdef RPCS3_UWP
+		void read_surface(command_buffer& cmd, image& source);
+#endif
 
 		u32 get_required_memory_size() const;
 
@@ -60,6 +63,9 @@ namespace vk
 		virtual VkImage get_image(u32 index) = 0;
 		virtual VkResult acquire_next_swapchain_image(VkSemaphore semaphore, u64 timeout, u32* result) = 0;
 		virtual void end_frame(command_buffer& cmd, u32 index) = 0;
+#ifdef RPCS3_UWP
+		virtual bool read_surface(command_buffer&, u32, image&) { return false; }
+#endif
 		virtual VkResult present(VkSemaphore semaphore, u32 index) = 0;
 		virtual VkImageLayout get_optimal_present_layout() const = 0;
 
@@ -142,6 +148,18 @@ namespace vk
 			fmt::throw_exception("Native swapchain is not implemented yet!");
 		}
 
+#ifdef RPCS3_UWP
+		bool read_surface(command_buffer& cmd, u32 index, image& source) override
+		{
+			// VKPresent has verified a 1:1 visible rectangle at the origin.
+			// Padding outside that rectangle is never copied.
+			if (source.width() < m_width || source.height() < m_height ||
+				(source.format() != VK_FORMAT_B8G8R8A8_UNORM && source.format() != VK_FORMAT_R8G8B8A8_UNORM) ||
+				source.samples() != 1) return false;
+			swapchain_images[index].second->read_surface(cmd, source);
+			return true;
+		}
+#endif
 		// Generic accessors
 		void end_frame(command_buffer& cmd, u32 index) override
 		{

@@ -1,5 +1,10 @@
 #pragma once
 
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_playback.h"
+#include <mutex>
+#endif
+
 #ifdef _MSC_VER
 #pragma warning(push, 0)
 #else
@@ -345,6 +350,10 @@ public:
 	const bool to_rgba;
 
 	SwsContext* sws{};
+#ifdef RPCS3_UWP
+	std::mutex scale_mutex;
+	uwp_playback::alpha_plane alpha;
+#endif
 
 	VpostInstance(bool rgba)
 		: to_rgba(rgba)

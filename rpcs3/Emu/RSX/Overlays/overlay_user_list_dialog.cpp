@@ -1,6 +1,9 @@
 #include "stdafx.h"
 #include "overlay_manager.h"
 #include "overlay_user_list_dialog.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_profiles.h"
+#endif
 #include "Emu/system_utils.hpp"
 #include "Emu/System.h"
 #include "Emu/NP/np_avatar.h"
@@ -109,6 +112,12 @@ namespace rsx
 				if (const usz index = static_cast<usz>(m_list->get_selected_index()); index < m_entry_ids.size())
 				{
 					return_code = static_cast<s32>(m_entry_ids[index]);
+#ifdef RPCS3_UWP
+					// Latch the choice before the closing fade. A guest may
+					// power off during those 150 ms. The PS3 callback itself
+					// still runs at the ordinary close point.
+					if (m_guest_confirm) m_guest_confirm(m_entry_ids[index]);
+#endif
 				}
 				else
 				{
@@ -192,6 +201,28 @@ namespace rsx
 
 			const std::string home_dir = rpcs3::utils::get_hdd0_dir() + "home/";
 			s32 selected_index = 0;
+#ifdef RPCS3_UWP
+			const unsigned number = uwp_profiles::lbp_controller_number(title);
+			auto choice = uwp_profiles::choose(focused, user_ids, uwp_profiles::now_ms(),
+				uwp_couch::mapped_controller(number));
+			focused = choice.focus;
+			// The selection already passed the game's allowed-list check.
+			// Verify the local account before loading any avatars, showing
+			// the overlay or attaching its input thread.
+			if (choice.automatic && on_close)
+			{
+				const fs::file account{home_dir + uwp_profiles::folder(focused) + "/localusername"};
+				if (account && uwp_profiles::complete_choice(choice, focused))
+				{
+					this->on_close = std::move(on_close);
+					return_code = static_cast<s32>(focused);
+					close(true, false);
+					return CELL_OK;
+				}
+				if (!account && choice.lbp) uwp_pad_activity::mark(uwp_pad_activity::no_file);
+				choice.automatic = false;
+			}
+#endif
 
 			for (const auto& id : user_ids)
 			{
@@ -213,6 +244,20 @@ namespace rsx
 				}
 			}
 
+#ifdef RPCS3_UWP
+			if (choice.lbp && on_close && choice.port < uwp_couch::ports)
+			{
+				m_guest_confirm = [choice](u32 user) { uwp_profiles::complete_choice(choice, user); };
+			}
+			else if (on_close && choice.port < uwp_couch::ports)
+			{
+				on_close = [choice, finish = std::move(on_close)](s32 status)
+				{
+					uwp_profiles::complete_choice(choice, status > 0 ? static_cast<u32>(status) : 0);
+					finish(status);
+				};
+			}
+#endif
 			for (auto& entry : entries)
 			{
 				m_list->add_entry(entry);

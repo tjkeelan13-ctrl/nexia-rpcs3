@@ -1,5 +1,9 @@
 #include "stdafx.h"
 #include "system_utils.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_profiles.h"
+#include "uwp/app/uwp_compile_work.h"
+#endif
 #include "system_config.h"
 #include "vfs_config.h"
 #include "Emu/Io/pad_config.h"
@@ -38,26 +42,34 @@ namespace rpcs3::utils
 	static atomic_t<u64> s_uwp_compile_peak = 0;
 	static atomic_t<u64> s_uwp_compile_wait = 0;
 
-	uwp_compile_gate::uwp_compile_gate()
+	uwp_compile_gate::uwp_compile_gate(bool background)
 	{
+		uwp_work::optimizer_wait pressure;
 		u64 wait_start = 0;
+		bool reserved = false;
 
-		while (g_uwp_app_memory && !Emu.IsStopped())
+		while (g_uwp_app_memory && !Emu.IsStopped() && (!background || thread_ctrl::state() != thread_state::aborting))
 		{
 			u64 limit = 0;
 			const u64 usage = g_uwp_app_memory(&limit);
 			s_uwp_compile_peak.fetch_op([&](u64& v) { v = std::max(v, usage); });
 
-			// Jobs already running keep growing after they start, so each one counts for a share too.
-			const u64 needed = (u64{headroom_mb} << 20) + u64{s_uwp_compiles} * (u64{job_mb} << 20);
-
-			if (!limit || usage + needed < limit || s_uwp_compiles == 0)
+			// Reserve the job as part of the check. Otherwise two workers can
+			// both see the last available slot and enter LLVM together.
+			reserved = s_uwp_compiles.fetch_op([&](u32& active)
 			{
+				const u64 needed = (u64{headroom_mb} << 20) + u64{active} * (u64{job_mb} << 20);
+				if ((active || background) && limit && (usage >= limit || limit - usage <= needed))
+					return false;
+				++active;
+				return true;
+			}).second;
+			if (reserved)
 				break;
-			}
 
 			if (!wait_start)
 			{
+				if (background) pressure.begin();
 				wait_start = get_system_time();
 				sys_log.warning("UWP: compile waits for memory (%.2f GB of %.2f GB in use, %u jobs running)", usage / 1073741824., limit / 1073741824., +s_uwp_compiles);
 			}
@@ -70,7 +82,9 @@ namespace rpcs3::utils
 			s_uwp_compile_wait += get_system_time() - wait_start;
 		}
 
-		s_uwp_compiles++;
+		// Balance the destructor even when no probe exists or shutdown interrupted a wait.
+		if (!reserved)
+			s_uwp_compiles++;
 	}
 
 	uwp_compile_gate::~uwp_compile_gate()
@@ -82,6 +96,11 @@ namespace rpcs3::utils
 		}
 
 		s_uwp_compiles--;
+	}
+
+	bool uwp_compile_gate::idle()
+	{
+		return s_uwp_compiles.load() == 0;
 	}
 
 	std::pair<u64, u64> uwp_compile_gate::take_stats()
@@ -368,10 +387,11 @@ namespace rpcs3::utils
 	std::string get_savestates_dir()
 	{
 #ifdef RPCS3_UWP
-		if (!g_uwp_savestates_dir.empty())
-			return g_uwp_savestates_dir;
-#endif
+		return uwp_profiles::state_root(g_uwp_savestates_dir.empty() ? fs::get_config_dir() + "savestates/" :
+			g_uwp_savestates_dir, uwp_profiles::active.load());
+#else
 		return fs::get_config_dir() + "savestates/";
+#endif
 	}
 
 	std::string get_captures_dir()

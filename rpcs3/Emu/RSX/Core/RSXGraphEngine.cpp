@@ -592,6 +592,11 @@ namespace rsx
 			{
 				if (m_ctx->fb.surface_info[i].width != layout.width ||
 					m_ctx->fb.surface_info[i].height != layout.height ||
+#ifdef RPCS3_UWP
+					// A reused address may hold different rows. Rebind the image
+					// and its protected range when the effective pitch changes.
+					m_ctx->fb.surface_info[i].pitch != layout.actual_color_pitch[i] ||
+#endif
 					m_ctx->fb.surface_info[i].color_format != layout.color_format ||
 					m_ctx->fb.surface_info[i].samples != sample_count)
 				{
@@ -607,6 +612,9 @@ namespace rsx
 			if (layout.zeta_address == m_ctx->fb.depth_surface_info.address &&
 				layout.depth_format == m_ctx->fb.depth_surface_info.depth_format &&
 				sample_count == m_ctx->fb.depth_surface_info.samples &&
+#ifdef RPCS3_UWP
+				(!layout.zeta_address || m_ctx->fb.depth_surface_info.pitch == layout.actual_zeta_pitch) &&
+#endif
 				(!layout.zeta_address || (m_ctx->fb.depth_surface_info.width == layout.width && m_ctx->fb.depth_surface_info.height == layout.height)))
 			{
 				// Same target is reused
@@ -1273,7 +1281,13 @@ namespace rsx
 					constexpr auto subpixel_bias = 0.01f;
 					m_ctx->program.fragment_program.texture_params[i].bias[0] += (subpixel_bias * m_ctx->program.fragment_program.texture_params[i].scale[0]);
 					m_ctx->program.fragment_program.texture_params[i].bias[1] += (subpixel_bias * m_ctx->program.fragment_program.texture_params[i].scale[1]);
-					m_ctx->program.fragment_program.texture_params[i].bias[2] += (subpixel_bias * m_ctx->program.fragment_program.texture_params[i].scale[2]);
+#ifdef RPCS3_UWP
+					// A negative Z scale encodes dimensions on a 2D grid view.
+					if (m_ctx->program.fragment_program.texture_params[i].scale[2] >= 0.f)
+#endif
+					{
+						m_ctx->program.fragment_program.texture_params[i].bias[2] += (subpixel_bias * m_ctx->program.fragment_program.texture_params[i].scale[2]);
+					}
 				}
 			}
 

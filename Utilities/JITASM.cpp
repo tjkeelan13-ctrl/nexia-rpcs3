@@ -14,7 +14,7 @@
 #define CAN_OVERCOMMIT
 #endif
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(RPCS3_UWP)
 #include <mutex>
 #endif
 
@@ -195,8 +195,16 @@ static u8* add_jit_memory(usz size, usz align)
 	if (olda != newa) [[unlikely]]
 	{
 #ifndef CAN_OVERCOMMIT
-		// Commit more memory.
-		utils::memory_commit(pointer + olda, newa - olda, Prot);
+#ifdef RPCS3_UWP
+		// Reservation is lock-free. Only serialize growth of this arena.
+		// Another worker may have committed this page (or a larger
+		// range) since we reserved space. Never re-protect live JIT code.
+		static std::mutex growth_mutex;
+		std::lock_guard guard(growth_mutex);
+		olda = Ctr.load() >> 32;
+#endif
+		if (olda < newa)
+			utils::memory_commit(pointer + olda, newa - olda, Prot);
 #endif
 		// Acknowledge committed memory
 		Ctr.atomic_op([&](u64& ctr)

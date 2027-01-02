@@ -34,6 +34,7 @@ namespace rsx::assembler
 		RSXFragmentProgram program{};
 		auto bytecode = ir.compile();
 		program.data = bytecode.data();
+		program.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 
 		FlowGraph graph = deconstruct_fragment_program(program);
 
@@ -80,6 +81,7 @@ namespace rsx::assembler
 		RSXFragmentProgram program{};
 		auto bytecode = ir.compile();
 		program.data = bytecode.data();
+		program.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 
 		FlowGraph graph = deconstruct_fragment_program(program);
 
@@ -120,6 +122,7 @@ namespace rsx::assembler
 		RSXFragmentProgram program{};
 		auto bytecode = ir.compile();
 		program.data = bytecode.data();
+		program.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 
 		FlowGraph graph = deconstruct_fragment_program(program);
 
@@ -178,6 +181,7 @@ namespace rsx::assembler
 		RSXFragmentProgram program{};
 		auto bytecode = ir.compile();
 		program.data = bytecode.data();
+		program.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 
 		FlowGraph graph = deconstruct_fragment_program(program);
 
@@ -222,6 +226,7 @@ namespace rsx::assembler
 		RSXFragmentProgram program{};
 		auto bytecode = ir.compile();
 		program.data = bytecode.data();
+		program.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 
 		FlowGraph graph = deconstruct_fragment_program(program);
 
@@ -242,6 +247,7 @@ namespace rsx::assembler
 		RSXFragmentProgram program{};
 		auto bytecode = ir.compile();
 		program.data = bytecode.data();
+		program.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 
 		FlowGraph graph = deconstruct_fragment_program(program);
 
@@ -262,6 +268,7 @@ namespace rsx::assembler
 		RSXFragmentProgram program{};
 		auto bytecode = ir.compile();
 		program.data = bytecode.data();
+		program.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
 
 		ASSERT_EQ(bytecode.size(), 12);
 
@@ -275,5 +282,16 @@ namespace rsx::assembler
 
 		ASSERT_EQ(graph.blocks.size(), 1);
 		ASSERT_EQ(graph.blocks.front().instructions.size(), 1);
+	}
+	TEST(CFG, RejectTruncatedMicrocode)
+	{
+		auto ir = FPIR::from_source("MOV R0, #{ 0.25 };");
+		auto bytecode = ir.compile();
+		RSXFragmentProgram program{};
+		program.data = bytecode.data();
+		program.ucode_length = 16;
+		EXPECT_FALSE(deconstruct_fragment_program(program).valid);
+		program.ucode_length = static_cast<u32>(bytecode.size() * sizeof(u32));
+		EXPECT_TRUE(deconstruct_fragment_program(program).valid);
 	}
 }

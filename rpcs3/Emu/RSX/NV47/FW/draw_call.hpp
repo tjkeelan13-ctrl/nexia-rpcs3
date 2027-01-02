@@ -5,6 +5,9 @@
 #include "Emu/RSX/Common/simple_array.hpp"
 #include "Emu/RSX/gcm_enums.h"
 #include "util/logs.hpp"
+#ifdef RPCS3_UWP
+#include <bitset>
+#endif
 
 namespace rsx
 {
@@ -14,6 +17,10 @@ namespace rsx
 
 		u32 patch_load_offset;
 		u32 patch_load_count;
+#ifdef RPCS3_UWP
+		// Register indices are bounded by NV4097's 468 float4 constants.
+		std::bitset<468> additional_constants;
+#endif
 	};
 
 	class draw_clause

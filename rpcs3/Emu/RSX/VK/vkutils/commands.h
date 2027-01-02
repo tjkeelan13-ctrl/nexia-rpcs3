@@ -5,6 +5,9 @@
 #include "sync.h"
 
 #include <span>
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_descriptor_reuse.h"
+#endif
 
 namespace vk
 {
@@ -72,7 +75,11 @@ namespace vk
 		VkCommandBuffer commands = nullptr;
 
 		// State cache
+#ifdef RPCS3_UWP
+		mutable std::array<uwp_descriptors::bound_sets<VkPipelineLayout, VkDescriptorSet>, 2> m_bound_descriptor_sets{};
+#else
 		mutable std::array<VkDescriptorSet, 2> m_bound_descriptor_sets {{ VK_NULL_HANDLE }};
+#endif
 		mutable std::array<VkPipeline, 2> m_bound_pipelines{{ VK_NULL_HANDLE }};
 
 		void clear_state_cache();
@@ -96,6 +103,23 @@ namespace vk
 			cb_reload_dynamic_state   = 0x40
 		};
 		u32 flags = 0;
+#ifdef RPCS3_UWP
+		// A VkCommandBuffer handle is recycled between submissions.
+		u64 uwp_recording_id = 0;
+		mutable bool uwp_pipeline_reused{};
+		mutable u32 uwp_changed_sets{};
+
+		bool reuse_graphics_draw(VkPipeline pipeline, VkPipelineLayout layout,
+			const auto& vertex, const auto& fragment) const
+		{
+			constexpr auto graphics = VK_PIPELINE_BIND_POINT_GRAPHICS;
+			if (!m_bound_descriptor_sets[graphics].keep_draw(is_open, m_bound_pipelines[graphics],
+				pipeline, layout, vertex, fragment)) return false;
+			uwp_pipeline_reused = true;
+			uwp_changed_sets = 0;
+			return true;
+		}
+#endif
 
 	public:
 		command_buffer() = default;

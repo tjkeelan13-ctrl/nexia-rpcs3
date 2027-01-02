@@ -32,6 +32,10 @@ namespace uwp_xaml
 	{
 		// UI thread: creates the composition swap chain the game panel shows. The caller owns the reference.
 		std::function<IDXGISwapChain1*()> create_swap_chain;
+		// UI thread only. A successful claim means the display thread
+		// is parked until the old panel has been detached and replaced.
+		std::function<bool()> begin_rebind;
+		std::function<void(bool)> finish_rebind;
 		// UI thread, once the window is up: starts the emulator and render threads.
 		std::function<void()> launched;
 		// UI thread, every tick.

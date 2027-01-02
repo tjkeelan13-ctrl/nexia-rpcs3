@@ -15,6 +15,10 @@ namespace vk
 	struct VkDescriptorImageInfoEx : public VkDescriptorImageInfo
 	{
 		u64 resourceId = 0ull;
+#ifdef RPCS3_UWP
+		// Only direct draw bindings supply both independent lifetime IDs.
+		u64 uwp_view{}, uwp_sampler{};
+#endif
 
 		VkDescriptorImageInfoEx() = default;
 		VkDescriptorImageInfoEx(const vk::image_view& view, const vk::sampler& sampler, VkImageLayout layout);

@@ -364,7 +364,11 @@ error_code cellFsGetFreeSize(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u32> 
 	{
 		vm::var<u64> _block_size, avail;
 
+#ifdef RPCS3_UWP
+		if (auto err = uwp_fs_available(ppu, path, avail))
+#else
 		if (auto err = sys_fs_disk_free(ppu, path, vm::var<u64>{}, avail))
+#endif
 		{
 			if (err + 0u == CELL_EPERM)
 			{

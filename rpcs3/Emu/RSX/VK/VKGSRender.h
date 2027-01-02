@@ -16,6 +16,13 @@
 #include "VKOverlays.h"
 #include "VKProgramBuffer.h"
 #include "VKFramebuffer.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_draw_state.h"
+#include "uwp/app/uwp_mk_draw.h"
+#include "uwp/app/uwp_graphics.h"
+#include "uwp/app/uwp_rsx_transfer.h"
+#include "uwp/app/uwp_uniform_reuse.h"
+#endif
 #include "VKShaderInterpreter.h"
 #include "VKQueryPool.h"
 
@@ -103,6 +110,24 @@ private:
 	std::unique_ptr<vk::program_cache> m_prog_buffer;
 
 	std::unique_ptr<vk::swapchain_base> m_swapchain;
+#ifdef RPCS3_UWP
+	uwp_draw::dynamic_state<VkPipeline> m_uwp_draw_state;
+	uwp_draw::array_layout m_uwp_arrays;
+	uwp_draw::index_binding<VkBuffer> m_uwp_index_binding;
+	uwp_draw::pass_hint<VkRenderPass, VkFramebuffer> m_uwp_last_pass;
+	uwp_draw::geometry_batch m_uwp_geometry;
+	uwp_graphics::sampler_checks m_uwp_sampler_checks;
+	uwp_mk_draw::activity m_uwp_mk_draw;
+	bool m_uwp_fast_setup{};
+	std::array<uwp_mk_draw::sampler_recipe, rsx::limits::fragment_textures_count> m_uwp_sampler_recipes{};
+	uwp_graphics::scheduler m_uwp_graphics;
+	using upload_point = uwp_graphics::scheduler::upload_point;
+	bool uwp_try_submit_uploads(upload_point point = upload_point::blit_or_wait);
+	bool uwp_can_submit_query(bool before_query = false);
+	uwp_rsx::blit_batch m_uwp_blits;
+	std::string m_uwp_order_path;
+	u64 m_uwp_next_trim_check = 0;
+#endif
 	vk::instance m_instance;
 	vk::render_device *m_device;
 
@@ -133,6 +158,9 @@ private:
 	vk::data_heap m_attrib_ring_info;                         // Vertex data
 	vk::data_heap m_fragment_constants_ring_info;             // Fragment program constants
 	vk::data_heap m_transform_constants_ring_info;            // Transform program constants
+#ifdef RPCS3_UWP
+	uwp_uniform::inputs m_uwp_uniforms;
+#endif
 	vk::data_heap m_fragment_env_ring_info;                   // Fragment environment params
 	vk::data_heap m_vertex_env_ring_info;                     // Vertex environment params
 	vk::data_heap m_fragment_texture_params_ring_info;        // Fragment texture params
@@ -293,6 +321,7 @@ public:
 #ifdef RPCS3_UWP
 	// Xbox port: evicts unused textures on a frame boundary before the video memory cap is reached
 	void uwp_trim_texture_cache();
+	void uwp_note_upload(const vk::command_buffer& cmd, u32 bytes, uwp_graphics::scheduler::upload_type type);
 #endif
 
 	// Handle pool creation failure due to fragmentation

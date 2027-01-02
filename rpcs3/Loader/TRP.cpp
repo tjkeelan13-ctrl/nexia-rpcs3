@@ -2,6 +2,9 @@
 #include "Emu/VFS.h"
 #include "Emu/System.h"
 #include "TRP.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_trophy_files.h"
+#endif
 #include "Crypto/sha1.h"
 #include "Utilities/StrUtil.h"
 
@@ -17,6 +20,51 @@ TRPLoader::TRPLoader(const fs::file& f)
 	: m_file(f)
 {
 }
+
+#ifdef RPCS3_UWP
+uwp_trophy::verification TRPLoader::CheckInstalled(std::string_view dest) const
+{
+	using uwp_trophy::result;
+	const std::string root = vfs::get(dest);
+	fs::stat_t info{};
+	if (!fs::get_stat(root, info))
+	{
+		if (fs::g_tls_error != fs::error::noent) return {result::blocked};
+		// An interruption between the two directory moves leaves the
+		// previous complete set here. Recover before installing anything.
+		const std::string previous = root + ".nexia-previous";
+		if (!fs::get_stat(previous, info))
+			return {fs::g_tls_error == fs::error::noent ? result::absent : result::blocked};
+		if (!info.is_directory || info.is_symlink || !fs::rename(previous, root, false)) return {result::blocked};
+	}
+	if (!info.is_directory || info.is_symlink) return {result::blocked};
+	const fs::dir dir(root);
+	if (!dir) return {result::blocked};
+
+	uwp_trophy::installed_set files;
+	for (const auto& file : dir)
+	{
+		if (!files.add(file.name, file.size, !file.is_directory && !file.is_symlink)) return {result::blocked};
+	}
+
+	const u64 length = m_file.size();
+	for (const auto& entry : m_entries)
+	{
+		const std::string name = get_entry_name(entry);
+		const u64 offset = entry.offset;
+		const u64 size = entry.size;
+		if (!uwp_trophy::asset(name) || offset > length || size > length - offset || offset > INT64_MAX)
+			return {result::unsupported};
+		const std::string leaf = vfs::escape(name, true);
+		const std::string path = root + '/' + leaf;
+		if (!Emu.IsPathInsideDir(path, root, false) || m_file.seek(static_cast<s64>(offset)) != offset)
+			return {result::unreadable};
+		if (!files.match(leaf, size, [&] { return fs::file(path); },
+			[&](void* out, usz count) { return m_file.read(out, count); })) break;
+	}
+	return files.finish();
+}
+#endif
 
 bool TRPLoader::Install(std::string_view dest, bool /*show*/)
 {
@@ -39,22 +87,50 @@ bool TRPLoader::Install(std::string_view dest, bool /*show*/)
 	}
 
 	// Save TROPUSR.DAT
+#ifdef RPCS3_UWP
+	const u64 length = m_file.size();
+	const std::string user = local_path + "/TROPUSR.DAT";
+	fs::stat_t info{};
+	const bool existing = fs::get_stat(local_path, info);
+	const bool accessible = existing ? info.is_directory && !info.is_symlink : fs::g_tls_error == fs::error::noent;
+	const bool saved = accessible && (!existing || (fs::get_stat(user, info)
+		? !info.is_directory && !info.is_symlink && fs::copy_file(user, temp + "/TROPUSR.DAT", false)
+		: fs::g_tls_error == fs::error::noent));
+	if (!saved)
+	{
+		const auto error = fs::g_tls_error;
+		fs::remove_all(temp);
+		fs::g_tls_error = error;
+		return false;
+	}
+#else
 	if (!fs::copy_file(local_path + "/TROPUSR.DAT", temp + "/TROPUSR.DAT", false))
 	{
 		trp_log.error("Failed to copy TROPUSR.DAT from '%s' to '%s' (error=%s)", local_path, temp, fs::g_tls_error);
 	}
+#endif
 
 	std::vector<char> buffer(65536);
 
 	bool success = true;
 	for (const TRPEntry& entry : m_entries)
 	{
+#ifdef RPCS3_UWP
+		const u64 offset = entry.offset;
+		if (!uwp_trophy::asset(get_entry_name(entry)) || offset > length || static_cast<u64>(entry.size) > length - offset ||
+			offset > INT64_MAX || m_file.seek(static_cast<s64>(offset)) != offset || !m_file.read(buffer, entry.size))
+#else
 		m_file.seek(entry.offset);
-
 		if (!m_file.read(buffer, entry.size))
+#endif
 		{
 			trp_log.error("Failed to read TRPEntry at: offset=0x%x, size=0x%x", entry.offset, entry.size);
+#ifdef RPCS3_UWP
+			success = false;
+			break;
+#else
 			continue; // ???
+#endif
 		}
 
 		// Create the file in the temporary directory
@@ -68,7 +144,15 @@ bool TRPLoader::Install(std::string_view dest, bool /*show*/)
 			break;
 		}
 
+#ifdef RPCS3_UWP
+		{
+			const fs::file output(filename, fs::create + fs::excl + fs::write);
+			success = output && output.write(buffer.data(), buffer.size()) == buffer.size();
+			if (success && !uwp_trophy::icon(entry_name)) output.sync();
+		}
+#else
 		success = fs::write_file<true>(filename, fs::create + fs::excl, buffer);
+#endif
 		if (!success)
 		{
 			trp_log.error("Failed to write file '%s' (error=%s)", filename, fs::g_tls_error);
@@ -78,6 +162,27 @@ bool TRPLoader::Install(std::string_view dest, bool /*show*/)
 
 	if (success)
 	{
+#ifdef RPCS3_UWP
+		// Never delete the live unlock database to make room for the new
+		// set. A stale backup blocks replacement instead of being erased.
+		const std::string previous = local_path + ".nexia-previous";
+		success = !existing || fs::rename(local_path, previous, false);
+		if (success)
+		{
+			success = fs::rename(temp, local_path, false);
+			if (existing && !success)
+			{
+				const auto error = fs::g_tls_error;
+				if (!fs::rename(previous, local_path, false))
+					trp_log.error("Could not restore the previous trophy directory. Retaining it for recovery.");
+				fs::g_tls_error = error;
+			}
+			else if (existing && !fs::remove_all(previous))
+			{
+				trp_log.warning("Previous trophy directory retained after successful install");
+			}
+		}
+#else
 		success = fs::remove_all(local_path, true, true);
 
 		if (success)
@@ -93,6 +198,7 @@ bool TRPLoader::Install(std::string_view dest, bool /*show*/)
 		{
 			trp_log.error("Failed to remove directory '%s' (error=%s)", local_path, fs::g_tls_error);
 		}
+#endif
 	}
 
 	if (!success)
@@ -144,6 +250,9 @@ bool TRPLoader::LoadHeader(bool show)
 		if (!m_file.read(file_contents, m_header.trp_file_size))
 		{
 			trp_log.notice("Failed verifying checksum");
+#ifdef RPCS3_UWP
+			return false;
+#endif
 		}
 		else
 		{

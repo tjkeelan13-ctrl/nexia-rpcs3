@@ -7,7 +7,10 @@
 #include "Utilities/File.h"
 #include "Emu/VFS.h"
 #include "Emu/IdManager.h"
-#include "util/bit_set.hpp"
+#include "cellSsl_loader.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_certificate.h"
+#endif
 
 #include "cellRtc.h"
 
@@ -75,69 +78,42 @@ error_code cellSslGetMemoryInfo()
 	return CELL_OK;
 }
 
-std::string getCert(std::string_view certPath, const int certID, const bool isNormalCert)
-{
-	int newID = certID;
-
-	// The 'normal' certs have some special rules for loading.
-	if (isNormalCert && certID >= BaltimoreCert && certID <= GTECyberTrustGlobalCert)
-	{
-		if (certID == BaltimoreCert)
-			newID = GTECyberTrustGlobalCert;
-		else if (certID == Class3G2V2Cert)
-			newID = BaltimoreCert;
-		else if (certID == EntrustNetCert)
-			newID = ClassSSV4Cert;
-		else
-			newID = certID - 1;
-	}
-
-	const std::string filePath = fmt::format("%sCA%02d.cer", certPath, newID);
-
-	if (!fs::exists(filePath))
-	{
-		cellSsl.error("Can't find certificate file %s, do you have the PS3 firmware installed?", filePath);
-		return "";
-	}
-	return fs::file(filePath).to_string();
-}
-
 error_code cellSslCertificateLoader(u64 flag, vm::ptr<char> buffer, u32 size, vm::ptr<u32> required)
 {
-	cellSsl.trace("cellSslCertificateLoader(flag=%llu, buffer=*0x%x, size=%zu, required=*0x%x)", flag, buffer, size, required);
+	cellSsl.trace("cellSslCertificateLoader(flag=%llu, buffer=*0x%x, size=%u, required=*0x%x)", flag, buffer, size, required);
 
-	const bit_set<58> flagBits(flag);
-	const std::string certPath = vfs::get("/dev_flash/data/cert/");
-
-	if (required)
-	{
-		*required = 0;
-		for (uint i = 1; i <= flagBits.size(); i++)
+	const auto status = cell_ssl::load(flag, !!required, !!buffer, size,
+		[](unsigned id)
 		{
-			if (!flagBits.test(i - 1))
-				continue;
+			const auto path = vfs::get("/dev_flash/" + cell_ssl::relative_path(id));
+			return path.empty() ? fs::file{} : fs::file{path};
+		},
+		[&](u32 bytes) { return required.try_write(bytes); },
+		[&](char* data, u32 bytes) { return vm::try_access(buffer.addr(), data, bytes, true); });
 
-			// If we're loading cert 6 (the baltimore cert), then we need set that we're loading the 'normal' set of certs.
-			*required += ::size32(getCert(certPath, i, flagBits.test(BaltimoreCert - 1)));
-		}
-	}
-	else
+#ifdef RPCS3_UWP
+	uwp_diagnostics::record_certificate(status, flag);
+#endif
+
+	using cell_ssl::result;
+	switch (status)
 	{
-		std::string final;
-		for (uint i = 1; i <= flagBits.size(); i++)
-		{
-			if (!flagBits.test(i - 1))
-				continue;
-
-			// If we're loading cert 6 (the baltimore cert), then we need set that we're loading the 'normal' set of certs.
-			final.append(getCert(certPath, i, flagBits.test(BaltimoreCert - 1)));
-		}
-
-		std::memset(buffer.get_ptr(), '\0', size - 1);
-		std::memcpy(buffer.get_ptr(), final.c_str(), final.size());
+	case result::sized:
+	case result::copied:
+	case result::empty:
+		return CELL_OK;
+	case result::unavailable:
+		cellSsl.error("No requested PS3 certificates available. Check the installed firmware.");
+		return CELL_SSL_ERROR_NOT_FOUND;
+	case result::read_failure:
+		return CELL_SSL_ERROR_UNRETRIEVABLE;
+	case result::no_buffer:
+	case result::too_small:
+	case result::invalid_address:
+		return CELL_SSL_ERROR_NO_BUFFER;
 	}
 
-	return CELL_OK;
+	fmt::throw_exception("Unknown certificate loader result");
 }
 
 error_code cellSslCertGetSerialNumber(vm::cptr<void> sslCert, vm::cpptr<u8> sboData, vm::ptr<u64> sboLength)

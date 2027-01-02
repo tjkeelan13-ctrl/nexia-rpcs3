@@ -71,6 +71,10 @@ namespace rsx
 		bool skip_texture_barriers = false;
 		bool skip_texture_merge = false;
 		bool prefer_surface_cache = false;
+#ifdef RPCS3_UWP
+		bool uwp_grid_point = false;
+		bool uwp_grid_linear = false;
+#endif
 	};
 
 	namespace texture_cache_helpers

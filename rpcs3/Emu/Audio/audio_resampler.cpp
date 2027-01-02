@@ -16,9 +16,16 @@ audio_resampler::~audio_resampler()
 {
 }
 
-void audio_resampler::set_params(AudioChannelCnt ch_cnt, AudioFreq freq)
+void audio_resampler::set_params(AudioChannelCnt ch_cnt, AudioFreq freq, bool low_latency)
 {
 	flush();
+	if (low_latency)
+	{
+		resampler.setSetting(SETTING_SEQUENCE_MS, 24);
+		resampler.setSetting(SETTING_SEEKWINDOW_MS, 8);
+		resampler.setSetting(SETTING_OVERLAP_MS, 6);
+		resampler.setSetting(SETTING_USE_QUICKSEEK, 1);
+	}
 	resampler.setChannels(static_cast<u32>(ch_cnt));
 	resampler.setSampleRate(static_cast<u32>(freq));
 }

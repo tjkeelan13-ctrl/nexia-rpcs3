@@ -37,6 +37,7 @@ namespace rsx::assembler::FP
 		case RSX_FP_OPCODE_TXPBEM:
 		case RSX_FP_OPCODE_BEMLUM:
 		case RSX_FP_OPCODE_TIMESWTEX:
+		case RSX_FP_OPCODE_CAL:
 			return false;
 		default:
 			// This isn't necessarily true

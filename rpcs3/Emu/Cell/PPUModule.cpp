@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "Emu/Cell/PPUModule.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_spu_images.h"
+#endif
 
 #include "Utilities/bin_patch.h"
 #include "Utilities/StrUtil.h"
@@ -1425,12 +1428,12 @@ static void ppu_check_patch_spu_images(const ppu_module<lv2_obj>& mod, const ppu
 
 			if (prog.p_type == 0x1u /* LOAD */ && prog.p_filesz > 0u)
 			{
+#ifndef RPCS3_UWP
 				if (prog.p_vaddr && !is_firmware && _main == &mod)
 				{
-					extern void utilize_spu_data_segment(u32 vaddr, const void* ls_data_vaddr, u32 size);
-
 					utilize_spu_data_segment(prog.p_vaddr, (elf_header + prog.p_offset), prog.p_filesz);
 				}
+#endif
 
 				sha1_update(&sha2, (elf_header + prog.p_offset), prog.p_filesz);
 			}
@@ -1472,24 +1475,65 @@ static void ppu_check_patch_spu_images(const ppu_module<lv2_obj>& mod, const ppu
 			}
 		}
 
-		// Try to patch each segment, will only succeed if the address exists in SPU local storage
-		for (const auto& prog : obj.progs)
+#ifdef RPCS3_UWP
+		if (!is_firmware)
 		{
-			if (Emu.DeserialManager())
+			uwp_spu_images::discovered.observe({Emu.GetTitleID(), Emu.GetAppVersion()}, hash);
+			const auto state = uwp_spu_images::apply(hash, {elf_header, seg.size - prefix_addr}, obj.progs, !!Emu.DeserialManager());
+			if (state != uwp_spu_images::result::absent)
 			{
-				break;
+				uwp_spu_images::record(state, 9);
+				ppu_loader.notice("UWP SPU MLAA: %s, %s", uwp_spu_images::label(state), hash);
+				if (state == uwp_spu_images::result::fast)
+				{
+					applied.push_back(0x3744);
+					applied.push_back(0x3430);
+				}
 			}
-
-			// Apply the patch
-			g_fxo->get<patch_engine>().apply(applied, hash, [&](u32 addr, u32 /*size*/) { return addr + elf_header + prog.p_offset; }, prog.p_filesz, prog.p_vaddr);
-
-			if (!Emu.GetTitleID().empty())
+		}
+#endif
+		// Only a successful built-in match claims the image. Preserve both
+		// standard patch keys for every other program and never patch a restore.
+		if (applied.empty() && !Emu.DeserialManager())
+		{
+			for (const auto& prog : obj.progs)
 			{
-				// Alternative patch
-				g_fxo->get<patch_engine>().apply(applied, Emu.GetTitleID() + '-' + hash, [&](u32 addr, u32 /*size*/) { return addr + elf_header + prog.p_offset; }, prog.p_filesz, prog.p_vaddr);
+				// Apply the patch
+				g_fxo->get<patch_engine>().apply(applied, hash, [&](u32 addr, u32 /*size*/) { return addr + elf_header + prog.p_offset; }, prog.p_filesz, prog.p_vaddr);
+
+				if (!Emu.GetTitleID().empty())
+				{
+					// Alternative patch
+					g_fxo->get<patch_engine>().apply(applied, Emu.GetTitleID() + '-' + hash, [&](u32 addr, u32 /*size*/) { return addr + elf_header + prog.p_offset; }, prog.p_filesz, prog.p_vaddr);
+				}
 			}
 		}
 
+#ifdef RPCS3_UWP
+		// Unlike the original recipe above, the alternate LBP2 programs
+		// were user-selectable in .91. Honor both external patch scopes.
+		if (!is_firmware)
+		{
+			if (const auto* recipe = uwp_spu_images::alternate_for(hash, Emu.GetTitleID()))
+			{
+				const auto existing = applied.size();
+				const auto state = uwp_spu_images::apply_alternate(hash, Emu.GetTitleID(),
+					{elf_header, seg.size - prefix_addr}, obj, !!Emu.DeserialManager(), applied);
+				uwp_spu_images::record(state, recipe->number);
+				ppu_loader.notice("UWP SPU MLAA: %s, %s, existing patch entries=%u",
+					uwp_spu_images::label(state), hash, existing);
+			}
+		}
+		if (!is_firmware && _main == &mod)
+		{
+			// Warmup must see the same bytes that the game will execute.
+			for (const auto& prog : obj.progs)
+			{
+				if (prog.p_type == 1u && prog.p_vaddr && prog.p_filesz)
+					utilize_spu_data_segment(prog.p_vaddr, elf_header + prog.p_offset, prog.p_filesz);
+			}
+		}
+#endif
 		if (applied.empty())
 		{
 			ppu_loader.warning("SPU executable hash: %s%s", hash, dump);
@@ -2474,6 +2518,11 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 	}
 
 	Emu.SetExecutableHash(hash);
+#ifdef RPCS3_UWP
+	uwp_spu_images::variant = 0;
+	uwp_spu_images::current = uwp_spu_images::result::absent;
+	uwp_spu_images::discovered.begin({Emu.GetTitleID(), Emu.GetAppVersion()});
+#endif
 
 	// Apply the patch
 	std::vector<u32> applied;

@@ -1,4 +1,7 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_profiles.h"
+#endif
 #include "Emu/system_config.h"
 #include "Emu/NP/np_handler.h"
 #include "Emu/Cell/PPUCallback.h"
@@ -892,8 +895,21 @@ namespace np
 		return npid.handle;
 	}
 
-	const SceNpOnlineName& np_handler::get_online_name() const
+	SceNpOnlineName np_handler::get_online_name() const
 	{
+#ifdef RPCS3_UWP
+		// Local names can change while paused. Return a per-call snapshot
+		// without mutating shared NP state or a real RPCN display name.
+		if (g_cfg.net.psn_status == np_psn_status::psn_fake)
+		{
+			if (const auto name = uwp_profiles::display_name(); !name.empty())
+			{
+				SceNpOnlineName value{};
+				string_to_online_name(name, value);
+				return value;
+			}
+		}
+#endif
 		return online_name;
 	}
 

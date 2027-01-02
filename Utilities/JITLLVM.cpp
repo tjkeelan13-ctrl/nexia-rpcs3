@@ -510,7 +510,12 @@ public:
 
 		// Restore space that was overestimated
 		ensure(m_compiler->add_sub_disk_space(max_size - module_file.file.size()));
+#ifdef RPCS3_UWP
+		if (module_file.commit() && m_compiler->on_cached)
+			m_compiler->on_cached(obj.getBufferStart(), obj.getBufferSize());
+#else
 		module_file.commit();
+#endif
 	}
 
 	static std::unique_ptr<llvm::MemoryBuffer> load(const std::string& path)
@@ -808,7 +813,11 @@ jit_compiler::jit_compiler(const std::unordered_map<std::string, u64>& _link, st
 			.setErrorStr(&result)
 			.setEngineKind(llvm::EngineKind::JIT)
 			.setMCJITMemoryManager(std::move(mem))
+#ifdef RPCS3_UWP
+			.setOptLevel((flags & home_codegen) ? llvm::CodeGenOptLevel::Less : llvm::CodeGenOptLevel::Aggressive)
+#else
 			.setOptLevel(llvm::CodeGenOptLevel::Aggressive)
+#endif
 			.setCodeModel(flags & 0x2 ? llvm::CodeModel::Large : llvm::CodeModel::Small)
 #ifdef __APPLE__
 			//.setCodeModel(llvm::CodeModel::Large)
@@ -838,20 +847,21 @@ jit_compiler::jit_compiler(const std::unordered_map<std::string, u64>& _link, st
 		fmt::throw_exception("LLVM: Failed to create ExecutionEngine: %s", result);
 	}
 
-	fs::device_stat stats{};
-
-	if (fs::statfs(fs::get_cache_dir(), stats))
-	{
 #ifdef RPCS3_UWP
-		// UWP reports a small per-app figure for LocalState, far below what the app can actually
-		// write, so the cache budget ran out and modules were left uncached. Don't budget there.
-		static atomic_t<bool> s_logged = false;
-		if (!s_logged.exchange(true))
+	// UWP's reported LocalState quota is unsuitable as a disk budget. Probe it
+	// once for diagnostics instead of querying the drive for every object.
+	[[maybe_unused]] static const bool logged = []()
+	{
+		fs::device_stat stats{};
+		if (fs::statfs(fs::get_cache_dir(), stats))
 			jit_log.notice("LLVM: cache drive reports 0x%x bytes free (not used as a budget on UWP)", stats.avail_free);
+		return true;
+	}();
 #else
+	fs::device_stat stats{};
+	if (fs::statfs(fs::get_cache_dir(), stats))
 		m_disk_space = stats.avail_free / 4;
 #endif
-	}
 }
 
 jit_compiler& jit_compiler::operator=(thread_state s) noexcept
@@ -962,12 +972,24 @@ bool jit_compiler::add(const std::string& path)
 	return add(std::move(cache), path);
 }
 
-bool jit_compiler::add(std::unique_ptr<llvm::MemoryBuffer> object, const std::string& path)
+bool jit_compiler::add(std::unique_ptr<llvm::MemoryBuffer> object, const std::string& path,
+	std::unique_ptr<llvm::object::ObjectFile>* parsed)
 {
 	if (!object)
 	{
 		jit_log.error("ObjectCache: Failed to add nullptr object for file. (path='%s')", path);
 		return false;
+	}
+
+	// A worker has already checked this image. Reuse its parse only if
+	// the complete backing storage is identical. Fresh and disk fallback
+	// objects continue through the ordinary parser below.
+	if (parsed && *parsed && (*parsed)->getData().data() == object->getBufferStart() &&
+		(*parsed)->getData().size() == object->getBufferSize())
+	{
+		m_engine->addObjectFile(llvm::object::OwningBinary<llvm::object::ObjectFile>(std::move(*parsed), std::move(object)));
+		jit_log.trace("ObjectCache: Successfully added %s", path);
+		return true;
 	}
 
 	if (auto object_file = llvm::object::ObjectFile::createObjectFile(*object))
@@ -983,12 +1005,15 @@ bool jit_compiler::add(std::unique_ptr<llvm::MemoryBuffer> object, const std::st
 	}
 }
 
-std::unique_ptr<llvm::MemoryBuffer> jit_compiler::load_object(const std::string& path)
+std::unique_ptr<llvm::MemoryBuffer> jit_compiler::load_object(const std::string& path,
+	std::unique_ptr<llvm::object::ObjectFile>* parsed)
 {
+	if (parsed) parsed->reset();
 	if (auto cache = ObjectCache::load(path))
 	{
 		if (auto object_file = llvm::object::ObjectFile::createObjectFile(*cache))
 		{
+			if (parsed) *parsed = std::move(*object_file);
 			return cache;
 		}
 		else

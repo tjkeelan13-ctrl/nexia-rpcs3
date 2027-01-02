@@ -8,6 +8,10 @@
 #include "context_accessors.define.h"
 
 #ifdef RPCS3_UWP
+#include "Emu/RSX/uwp_rsx_wake.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_rsx_progress.h"
+#include "uwp/app/uwp_scanout.h"
 namespace rsx
 {
 	extern u32 g_uwp_rsx_idle_sleep_us; // RSXFIFO.cpp
@@ -72,12 +76,27 @@ namespace rsx
 
 			u64 start = get_system_time();
 			u64 last_check_val = start;
+#ifdef RPCS3_UWP
+			const bool paced = uwp_pacing::active.load(std::memory_order_relaxed);
+			const bool flip = addr == ctx->fw.label_addr + 0x10;
+			const bool hardware = utils::has_um_wait();
+			uwp_rsx::label_drain drain;
+			auto& trace = uwp_rsx::scanout.tiles;
+			uwp_pacing::label_watch watch;
+			auto& timer = uwp_pacing::clock;
+			auto& stats = uwp_pacing::work;
+			timer.enter(start, flip, hardware, paced ? addr : 0u);
+			if (paced && !flip) watch.arm(addr, !timer.known && g_uwp_rsx_idle_sleep_us == 200);
+#endif
 
 			while (sema != arg)
 			{
 				if (RSX(ctx)->test_stopped())
 				{
 					RSX(ctx)->state += cpu_flag::again;
+#ifdef RPCS3_UWP
+					timer.leave(stats, get_system_time());
+#endif
 					return;
 				}
 
@@ -103,9 +122,32 @@ namespace rsx
 
 					if ((current - start) > tdr)
 					{
-						// If longer than driver timeout force exit
-						rsx_log.error("nv406e::semaphore_acquire has timed out. semaphore_address=0x%X", addr);
-						break;
+#ifdef RPCS3_UWP
+						bool hold = false;
+						if (!flip && trace.lbp3() && tdr == uwp_rsx::label_drain::normal)
+						{
+							// A full queue can leave both VBlank and a second
+							// RSX send waiting for the guest to run. Breaking
+							// the wait here can expose unfinished frame data.
+							const auto stamp = uwp_diagnostics::millis();
+							const auto events = uwp_rsx_progress::read(stamp);
+							const bool busy = uwp_rsx_progress::paired(events.active, events.kinds, events.age_ms);
+							const bool recent = uwp_rsx_progress::recently_paired(stamp);
+							const bool first = !drain.checked;
+							hold = drain.defer(current, current - start, tdr, busy, trace.eligible, recent);
+							if (first)
+							{
+								trace.expired.fetch_add(1, std::memory_order_relaxed);
+								if (busy || recent) trace.paired.fetch_add(1, std::memory_order_relaxed);
+								if (hold) trace.extended.fetch_add(1, std::memory_order_relaxed);
+							}
+						}
+						if (!hold)
+#endif
+						{
+							rsx_log.error("nv406e::semaphore_acquire has timed out. semaphore_address=0x%X", addr);
+							break;
+						}
 					}
 				}
 
@@ -116,16 +158,55 @@ namespace rsx
 					continue;
 				}
 
+#ifdef RPCS3_UWP
+				const auto ticket = paced ? uwp_pacing::generation.load() : 0u;
+				timer.service(get_system_time());
+#endif
 				RSX(ctx)->renderer()->on_semaphore_acquire_wait();
 
 #ifdef RPCS3_UWP
-				// After 1 ms, sleep between checks like the empty-FIFO wait does (RSXFIFO.cpp) instead of
-				// spinning: RSX kept a whole core busy here while the game it waits for needed it. Hitch frames
-				// spent 30%+ in this wait in GTA V (110 of 160 sampled), Wolverine (690 of 930), PS Home and
-				// Portal 2; Wolverine's menu showed RSX 98% busy while idle 91%. LocalState/rsx_idle_sleep.
-				if (g_uwp_rsx_idle_sleep_us && get_system_time() - start >= 1000)
+				const auto now = get_system_time();
+				timer.resumed(stats, now);
+				if (paced)
+				{
+					// A flip performed by the callback may already have cleared
+					// the label. Never arm a monitor on the requested value.
+					const auto observed = atomic_sema.load();
+					const auto action = uwp_pacing::policy.next(now, now - start,
+						g_uwp_rsx_idle_sleep_us, hardware, flip, observed == arg,
+						ticket != uwp_pacing::generation.load(), timer.known);
+					if (action == uwp_pacing::step::complete)
+					{
+						++stats.waits.released;
+						break;
+					}
+					if (action == uwp_pacing::step::retry) continue;
+					if (action == uwp_pacing::step::monitor)
+					{
+						utils::spin_on_cacheline_once(atomic_sema, observed, 100);
+						continue;
+					}
+
+					// Recheck after publishing the label and before parking.
+					if (atomic_sema.load() == arg)
+					{
+						++stats.waits.released;
+						break;
+					}
+					uwp_pacing::generation.wait(ticket, atomic_wait_timeout{u64{g_uwp_rsx_idle_sleep_us} * 1000});
+					const auto wake = get_system_time();
+					const bool signaled = ticket != uwp_pacing::generation.load();
+					timer.woke(stats, wake - now, signaled);
+					watch.after_park(wake, wake - start, wake - now, signaled);
+					continue;
+				}
+
+				// Retain the normal Xbox sleep policy outside the trilogy and
+				// in Standard mode. Zero selects the upstream monitor loop.
+				if (g_uwp_rsx_idle_sleep_us && now - start >= 1000)
 				{
 					thread_ctrl::wait_for(g_uwp_rsx_idle_sleep_us, false);
+					timer.woke(stats, get_system_time() - now, false);
 					continue;
 				}
 #endif
@@ -135,7 +216,18 @@ namespace rsx
 			}
 
 			RSX(ctx)->fifo_wake_delay();
-			RSX(ctx)->performance_counters.idle_time += (get_system_time() - start);
+			const auto end = get_system_time();
+			const auto elapsed = end - start;
+			RSX(ctx)->performance_counters.idle_time += elapsed;
+#ifdef RPCS3_UWP
+			if (drain.extended)
+			{
+				trace.extra_time(elapsed);
+				if (!ctx->fw.free_requested && atomic_sema.load() == arg)
+					trace.released.fetch_add(1, std::memory_order_relaxed);
+			}
+			timer.leave(stats, end);
+#endif
 		}
 
 		void semaphore_release(context* ctx, u32 reg, u32 arg)

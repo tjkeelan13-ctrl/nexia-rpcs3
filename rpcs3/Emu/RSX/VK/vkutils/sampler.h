@@ -2,6 +2,9 @@
 
 #include "device.h"
 #include "shared.h"
+#ifdef RPCS3_UWP
+#include "unique_resource.h"
+#endif
 
 namespace vk
 {
@@ -38,6 +41,10 @@ namespace vk
 	struct sampler
 	{
 		VkSampler value;
+#ifdef RPCS3_UWP
+		// Non-movable wrapper, one handle for its entire lifetime.
+		const u64 uwp_id = gen_uid() + 1;
+#endif
 		VkSamplerCreateInfo info = {};
 
 		sampler(const vk::render_device& dev, VkSamplerAddressMode clamp_u, VkSamplerAddressMode clamp_v, VkSamplerAddressMode clamp_w,

@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "sys_event.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_guest_trace.h"
+#endif
 
 #include "Emu/IdManager.h"
 #include "Emu/IPC.h"
@@ -160,6 +163,10 @@ CellError lv2_event_queue::send(lv2_event event, bool* notified_thread, lv2_even
 			return {};
 		}
 
+#ifdef RPCS3_UWP
+		if (type == SYS_PPU_QUEUE)
+			uwp_full.full([] { return get_system_time(); });
+#endif
 		return CELL_EBUSY;
 	}
 
@@ -189,6 +196,12 @@ CellError lv2_event_queue::send(lv2_event event, bool* notified_thread, lv2_even
 			ppu.event_wakeup_time = get_system_time() + delay;
 		}
 
+#ifdef RPCS3_UWP
+		uwp_full.last_receiver = ppu.id;
+		const auto epoch = uwp_guest_trace::current();
+		if (epoch & 1u)
+			ppu.uwp_event_delivery_ticket = uwp_guest_trace::make_ticket(epoch, get_system_time());
+#endif
 		awake(&ppu);
 
 		if (port && ppu.prio.load().prio < ensure(cpu_thread::get_current<ppu_thread>())->prio.load().prio)
@@ -332,6 +345,11 @@ error_code sys_event_queue_destroy(ppu_thread& ppu, u32 equeue_id, s32 mode)
 		}
 
 		lv2_obj::on_id_destroy(queue, queue.key);
+#ifdef RPCS3_UWP
+		// As with drain, wake a parked VBlank sender for revalidation.
+		// A failed destruction leaves the pending observation untouched.
+		queue.uwp_full.discard();
+#endif
 
 		if (!head)
 		{
@@ -461,6 +479,10 @@ error_code sys_event_queue_tryreceive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sy
 		queue->events.pop_front();
 	}
 
+#ifdef RPCS3_UWP
+	if (count)
+		queue->uwp_full.removed([] { return get_system_time(); }, ppu.id);
+#endif
 	lock.unlock();
 	ppu.check_state();
 
@@ -473,6 +495,9 @@ error_code sys_event_queue_tryreceive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sy
 error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_event_t> dummy_event, u64 timeout)
 {
 	ppu.state += cpu_flag::wait;
+#ifdef RPCS3_UWP
+	ppu.uwp_event_delivery_ticket = 0;
+#endif
 
 	sys_event.trace("sys_event_queue_receive(equeue_id=0x%x, *0x%x, timeout=0x%llx)", equeue_id, dummy_event, timeout);
 
@@ -506,6 +531,9 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 
 		std::tie(ppu.gpr[4], ppu.gpr[5], ppu.gpr[6], ppu.gpr[7]) = queue.events.front();
 		queue.events.pop_front();
+#ifdef RPCS3_UWP
+		queue.uwp_full.removed([] { return get_system_time(); }, ppu.id);
+#endif
 		return {};
 	});
 
@@ -526,6 +554,9 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 		return CELL_OK;
 	}
 
+#ifdef RPCS3_UWP
+	uwp_guest_trace::span trace_wait(uwp_guest_trace::ppu_event, [] { return get_system_time(); });
+#endif
 	// If cancelled, gpr[3] will be non-zero. Other registers must contain event data.
 	while (auto state = +ppu.state)
 	{
@@ -596,6 +627,10 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 		}
 	}
 
+#ifdef RPCS3_UWP
+	if (const auto ticket = ppu.uwp_event_delivery_ticket.exchange(0))
+		uwp_guest_trace::finish_ticket(uwp_guest_trace::event_delivery, ticket, get_system_time());
+#endif
 	if (const u64 wakeup_time = std::exchange(ppu.event_wakeup_time, 0))
 	{
 		if (const u64 current = get_system_time(); current < wakeup_time)
@@ -618,6 +653,9 @@ error_code sys_event_queue_drain(ppu_thread& ppu, u32 equeue_id)
 		std::lock_guard lock(queue.mutex);
 
 		queue.events.clear();
+#ifdef RPCS3_UWP
+		queue.uwp_full.discard();
+#endif
 	});
 
 	if (!queue)

@@ -1,6 +1,10 @@
 #pragma once
 
 #include "Utilities/Config.h"
+#ifdef RPCS3_UWP
+#include <atomic>
+#include <mutex>
+#endif
 
 struct cfg_rpcn : cfg::node
 {
@@ -14,6 +18,16 @@ struct cfg_rpcn : cfg::node
 
 	void load();
 	void save() const;
+#ifdef RPCS3_UWP
+	enum class storage { locked, empty, legacy, protected_local };
+	storage storage_state() const { return m_storage.load(); }
+	bool save_protected(bool replace_locked = false) const;
+
+private:
+	std::once_flag m_loaded;
+	mutable std::atomic<storage> m_storage{storage::locked};
+public:
+#endif
 
 	std::string get_host() const;
 	std::string get_npid(); // not const because it can save if npid is requested and it has never been set

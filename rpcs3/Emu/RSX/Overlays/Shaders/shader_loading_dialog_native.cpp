@@ -38,6 +38,16 @@ namespace rsx
 		owner->flip({});
 	}
 
+#ifdef RPCS3_UWP
+	void shader_loading_dialog_native::set_progress(u32 index, std::string msg, u32 value)
+	{
+		// Synchronize the counter and its bar in a single presentation.
+		dlg->progress_bar_set_message(index, std::move(msg));
+		dlg->progress_bar_set_value(index, static_cast<f32>(value));
+		owner->flip({});
+	}
+#endif
+
 	void shader_loading_dialog_native::inc_value(u32 index, u32 value)
 	{
 		dlg->progress_bar_increment(index, static_cast<f32>(value));

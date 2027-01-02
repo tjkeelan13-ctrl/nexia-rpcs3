@@ -11,6 +11,9 @@
 #include "Emu/system_config.h"
 
 #include "util/asm.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_spu_startup_report.h"
+#endif
 
 LOG_CHANNEL(sys_log, "SYS");
 
@@ -185,6 +188,9 @@ void progress_dialog_server::operator()()
 
 		const u64 start_time = get_system_time();
 		u64 wait_no_update_count = 0;
+#ifdef RPCS3_UWP
+		u64 last_phase = 0;
+#endif
 
 		std::shared_ptr<atomic_t<u32>> ppu_cue_refs;
 
@@ -199,6 +205,11 @@ void progress_dialog_server::operator()()
 			const auto [text_new, ftotal_new, fdone_new, ftotal_bits_new, fknown_bits_new, ptotal_new, pdone_new] = get_state();
 
 			// Force-update every 20 seconds to update remaining time
+#ifdef RPCS3_UWP
+			const u64 phase = uwp_spu::boot_position.load(std::memory_order_relaxed) & 255;
+			if (std::exchange(last_phase, phase) != phase && ptotal_new && pdone_new >= ptotal_new)
+				wait_no_update_count = 100u * 20;
+#endif
 			if (wait_no_update_count == 100u * 20 || ftotal != ftotal_new || fdone != fdone_new || fknown_bits != fknown_bits_new
 				|| ftotal_bits != ftotal_bits_new || ptotal != ptotal_new || pdone != pdone_new || text_new != text1)
 			{
@@ -255,6 +266,9 @@ void progress_dialog_server::operator()()
 						}
 					}
 
+#ifdef RPCS3_UWP
+					if (ftotal == fdone && ptotal == pdone && text_new.empty()) break;
+#endif
 					sleep_for = 10000;
 					continue;
 				}
@@ -283,8 +297,8 @@ void progress_dialog_server::operator()()
 					if (of_1000 >= 2)
 					{
 						const u64 passed = (get_system_time() - start_time);
-						const u64 total = utils::rational_mul<u64>(passed, 1000, of_1000);
-						const u64 remaining = total - passed;
+						const u64 estimate_us = utils::rational_mul<u64>(passed, 1000, of_1000);
+						const u64 remaining = estimate_us - passed;
 
 						// Stabilize the result by using the maximum one from the recent history
 						// This is a very simple approach yet appears to solve most inconsistencies
@@ -316,6 +330,13 @@ void progress_dialog_server::operator()()
 						const u64 minutes = (max_seconds_remaining / 60) % 60;
 						const u64 hours = (max_seconds_remaining / 3600);
 
+#ifdef RPCS3_UWP
+						if (const char* label = uwp_spu::final_step(phase); label && done >= total)
+						{
+							fmt::append(progr, " (%s)", label);
+						}
+						else
+#endif
 						if (passed < 4'000'000)
 						{
 							// Cannot rely on such small duration of time for estimation
@@ -357,6 +378,9 @@ void progress_dialog_server::operator()()
 
 					native_dlg->progress_bar_set_message(0, std::move(progr));
 					native_dlg->progress_bar_set_value(0, static_cast<f32>(value));
+#ifdef RPCS3_UWP
+					if (phase && done >= total) native_dlg->refresh();
+#endif
 				}
 				else if (dlg)
 				{

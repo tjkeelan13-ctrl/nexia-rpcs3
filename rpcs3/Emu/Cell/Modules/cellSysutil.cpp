@@ -1,4 +1,7 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_profiles.h"
+#endif
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/IdManager.h"
@@ -630,6 +633,10 @@ error_code cellSysutilGetSystemParamString(CellSysutilParamId id, vm::ptr<char> 
 	{
 		copy_size = CELL_SYSUTIL_SYSTEMPARAM_NICKNAME_SIZE;
 		param_str = g_cfg.sys.system_name.to_string();
+#ifdef RPCS3_UWP
+		if (auto name = uwp_profiles::display_name(); !name.empty())
+			param_str = std::move(name);
+#endif
 		break;
 	}
 

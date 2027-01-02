@@ -153,6 +153,19 @@ vec2 _texcoord_xform(const in vec2 coord, const in sampler_info params)
 		);
 	}
 
+#ifdef UWP_COLOR_GRID
+	// Bilinear filtering after nearest 2x expansion has a half-texel
+	// plateau around each original center. Sample the original once.
+	if (params.scale_z < 0.)
+	{
+		vec2 size = vec2(-params.scale_z, max(-params.bias_z, 1.));
+		vec2 p = result * size;
+		vec2 f = 2. * fract(p);
+		vec2 uv = (floor(p) + min(f, vec2(.5)) + max(f - 1.5, vec2(0.))) / size;
+		result.x = uv.x;
+		if (params.bias_z < 0.) result.y = uv.y;
+	}
+#endif
 	return result;
 }
 #endif

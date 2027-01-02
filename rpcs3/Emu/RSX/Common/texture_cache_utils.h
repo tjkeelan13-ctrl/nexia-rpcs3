@@ -8,6 +8,9 @@
 #include "Emu/RSX/Host/MM.h"
 #include "util/vm.hpp"
 
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_cube_cache.h"
+#endif
 #include <list>
 #include <unordered_set>
 
@@ -374,6 +377,9 @@ namespace rsx
 		{
 			AUDIT(section.valid_range());
 			AUDIT(range.overlaps(section.get_section_base()));
+#ifdef RPCS3_UWP
+			m_storage->materials.invalidate(section.get_section_base());
+#endif
 			add_owned_section_overlaps(section);
 		}
 
@@ -381,6 +387,9 @@ namespace rsx
 		{
 			AUDIT(section.valid_range());
 			AUDIT(range.overlaps(section.get_section_base()));
+#ifdef RPCS3_UWP
+			m_storage->materials.invalidate(section.get_section_base());
+#endif
 			remove_owned_section_overlaps(section);
 		}
 
@@ -474,6 +483,9 @@ namespace rsx
 		std::unordered_set<block_type*> m_in_use;
 
 	public:
+#ifdef RPCS3_UWP
+		uwp_cube_cache::material_index<section_storage_type> materials;
+#endif
 		atomic_t<u32> m_unreleased_texture_objects = { 0 }; //Number of invalidated objects not yet freed from memory
 		atomic_t<u64> m_texture_memory_in_use = { 0 };
 
@@ -545,6 +557,9 @@ namespace rsx
 				block.clear();
 			}
 
+#ifdef RPCS3_UWP
+			materials.clear();
+#endif
 			m_in_use.clear();
 
 			AUDIT(m_unreleased_texture_objects == 0);

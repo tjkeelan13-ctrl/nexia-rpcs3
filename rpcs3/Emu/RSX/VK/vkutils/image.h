@@ -107,6 +107,10 @@ namespace vk
 	struct image_view
 	{
 		VkImageView value = VK_NULL_HANDLE;
+#ifdef RPCS3_UWP
+		// Non-movable wrapper, one handle for its entire lifetime.
+		const u64 uwp_id = gen_uid() + 1;
+#endif
 		VkImageViewCreateInfo info = {};
 
 		image_view(VkDevice dev, VkImage image, VkImageViewType view_type, VkFormat format, VkComponentMapping mapping, VkImageSubresourceRange range);

@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "RSXDrawCommands.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_rsx_transfer.h"
+#endif
 
 #include "Emu/RSX/Common/BufferUtils.h"
 #include "Emu/RSX/Common/buffer_stream.hpp"
@@ -129,6 +132,14 @@ namespace rsx
 						continue;
 					}
 
+#ifdef RPCS3_UWP
+					// The low 31 bits can be identical in local and main memory.
+					// A block has one translated address, so it cannot span both.
+					if (block->memory_location != (info.offset() >> 31))
+					{
+						continue;
+					}
+#endif
 					if (block->attribute_stride != info.stride())
 					{
 						// Stride does not match, continue
@@ -753,7 +764,7 @@ namespace rsx
 
 		if (fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING)
 		{
-			const auto blend_enable_mask = REGS(m_ctx)->blend_enabled_mask() & REGS(m_ctx)->surface_color_target_mask();
+			const auto blend_enable_mask = REGS(m_ctx)->blend_enabled_mask() & REGS(m_ctx)->color_write_enabled_mask() & REGS(m_ctx)->surface_color_target_mask();
 			rop_control.set_blend_target_mask(blend_enable_mask);
 		}
 
@@ -806,7 +817,15 @@ namespace rsx
 			payload.wpos_bias[1] -= 0.5f;
 		}
 
+#ifdef RPCS3_UWP
+		// The UWP renderer may compare this tiny result in ordinary
+		// CPU memory before allocating a uniform. Avoid streaming
+		// stores followed by an immediate read of the same cache line.
+		static_assert(sizeof(payload) == 32);
+		std::memcpy(buffer, &payload, sizeof(payload));
+#else
 		utils::stream_vector_from_memory<2>(buffer, &payload);
+#endif
 	}
 
 	void draw_command_processor::fill_constants_instancing_buffer(rsx::io_buffer& indirection_table_buf, rsx::io_buffer& constants_data_array_buffer, const VertexProgramBase* prog) const
@@ -864,6 +883,22 @@ namespace rsx
 				continue;
 			}
 
+#ifdef RPCS3_UWP
+			if (instance_config.additional_constants.any())
+			{
+				// All barriers have been decoded. Read each changed register once,
+				// after its final write, keeping prior instances immutable.
+				uwp_rsx::visit_transform_writes(instance_config, redirection_table_size, reloc_table,
+					[&](u32 dst, u32 src)
+					{
+						const u32 loc = ::size32(constants_data);
+						constants_data.resize(loc + 1);
+						std::memcpy(constants_data.data() + loc, &REGS(m_ctx)->transform_constants[src], sizeof(u128));
+						instancing_indirection_table[dst] = loc;
+					});
+				continue;
+			}
+#endif
 			const int translated_offset = full_reupload
 				? instance_config.patch_load_offset
 				: prog->translate_constants_range(instance_config.patch_load_offset, instance_config.patch_load_count);

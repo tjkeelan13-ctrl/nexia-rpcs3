@@ -62,6 +62,7 @@ namespace vk
 			m_surface = VK_NULL_HANDLE;
 		}
 
+		gpus.clear();
 		vkDestroyInstance(m_instance, nullptr);
 		m_instance = VK_NULL_HANDLE;
 	}
@@ -248,20 +249,40 @@ namespace vk
 
 	std::vector<physical_device>& instance::enumerate_devices()
 	{
-		u32 num_gpus;
-		// This may fail on unsupported drivers, so just assume no devices
-		if (vkEnumeratePhysicalDevices(m_instance, &num_gpus, nullptr) != VK_SUCCESS)
+		if (!gpus.empty())
+		{
+			// Don't bother re-enumerating devices if we already loaded their drivers
 			return gpus;
+		}
+
+		// This may fail on unsupported drivers, so just assume no devices
+		u32 num_gpus = 0;
+		const auto count_result = vkEnumeratePhysicalDevices(m_instance, &num_gpus, nullptr);
+#ifdef RPCS3_UWP
+		enumeration_result = count_result;
+#endif
+		if (count_result != VK_SUCCESS)
+		{
+			return gpus;
+		}
 
 		if (gpus.size() != num_gpus)
 		{
 			std::vector<VkPhysicalDevice> pdevs(num_gpus);
+#ifdef RPCS3_UWP
+			// An output array may shrink between count and fill, or be
+			// incomplete. Never expose uninitialized adapters on failure.
+			enumeration_result = vkEnumeratePhysicalDevices(m_instance, &num_gpus, pdevs.data());
+			if (enumeration_result != VK_SUCCESS) return gpus;
+#else
+			CHECK_RESULT(vkEnumeratePhysicalDevices(m_instance, &num_gpus, pdevs.data()));
+#endif
 			gpus.resize(num_gpus);
 
-			CHECK_RESULT(vkEnumeratePhysicalDevices(m_instance, &num_gpus, pdevs.data()));
-
 			for (u32 i = 0; i < num_gpus; ++i)
+			{
 				gpus[i].create(m_instance, pdevs[i], extensions_loaded);
+			}
 		}
 
 		auto priority = [](const physical_device& dev)

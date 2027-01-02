@@ -356,7 +356,7 @@ namespace rpcn
 		sem_authentified.release();
 	}
 
-	std::shared_ptr<rpcn_client> rpcn_client::get_instance(u32 binding_address, bool check_config)
+	std::shared_ptr<rpcn_client> rpcn_client::get_instance(u32 binding_address, bool check_config, bool fresh_only)
 	{
 		if (check_config && g_cfg.net.psn_status != np_psn_status::psn_rpcn)
 		{
@@ -366,6 +366,11 @@ namespace rpcn
 		std::shared_ptr<rpcn_client> sptr;
 
 		std::lock_guard lock(inst_mutex);
+		// A saved login must never be replaced on the strength of another
+		// client's existing authenticated session. Avoid releasing its last
+		// reference while holding inst_mutex (the destructor takes it too).
+		if (fresh_only && !instance.expired())
+			return {};
 		sptr = instance.lock();
 		if (!sptr)
 		{

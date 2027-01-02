@@ -23,6 +23,9 @@ namespace rsx
 		void update_msg(u32 index, std::string msg) override;
 		void inc_value(u32 index, u32 value) override;
 		void set_value(u32 index, u32 value) override;
+#ifdef RPCS3_UWP
+		void set_progress(u32 index, std::string msg, u32 value) override;
+#endif
 		void set_limit(u32 index, u32 limit) override;
 		void refresh() override;
 		void close() override;

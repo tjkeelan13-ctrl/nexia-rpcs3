@@ -79,10 +79,15 @@ namespace vk
 			flush();
 
 			// Run the on-exit callbacks
-			for (const auto& callback : m_exit_handlers)
+			// The manager is process-wide. Each exit hook belongs to one device.
+			// Consume it once, even when shutdown is followed by another boot.
+			std::vector<std::function<void()>> retiring;
+			retiring.swap(m_exit_handlers);
+			for (const auto& callback : retiring)
 			{
 				callback();
 			}
+			flush_disposables();
 		}
 
 		void flush()

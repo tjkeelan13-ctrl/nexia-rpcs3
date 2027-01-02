@@ -2,6 +2,9 @@
 
 #include "GLSLCommon.h"
 #include "RSXFragmentProgram.h"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_depth_clip.h"
+#endif
 
 #include "Emu/RSX/Utils/color_utils.hpp"
 #include "Emu/RSX/gcm_enums.h"
@@ -251,6 +254,11 @@ namespace glsl
 				enabled_options.push_back("_32_BIT_OUTPUT");
 			}
 
+			if (props.ROP_output_8bit)
+			{
+				enabled_options.push_back("_ENABLE_8BIT_FRAMEBUFFER");
+			}
+
 			if (props.ROP_sRGB_packing)
 			{
 				enabled_options.push_back("_ENABLE_FRAMEBUFFER_SRGB");
@@ -337,10 +345,23 @@ namespace glsl
 			// Import vertex header
 			program_common::define_glsl_switches(OS, enabled_options);
 
-			OS <<
+			constexpr std::string_view vertex_header =
 				#include "GLSLSnippets/RSXProg/RSXVertexPrologue.glsl"
 			;
-
+#ifdef RPCS3_UWP
+			// Inactive GLSL branches still participate in the full source
+			// cache key. Keep the original bytes for every other variant.
+			constexpr auto patch = vertex_header.find(uwp_depth_clip::old_expression);
+			static_assert(patch != vertex_header.npos &&
+				vertex_header.find(uwp_depth_clip::old_expression, patch + 1) == vertex_header.npos);
+			if (props.emulate_zclip_transform && !props.emulate_depth_clip_only && !props.emulate_depth_range)
+			{
+				OS << vertex_header.substr(0, patch) << uwp_depth_clip::new_expression
+				   << vertex_header.substr(patch + uwp_depth_clip::old_expression.size());
+				return;
+			}
+#endif
+			OS << vertex_header;
 			return;
 		}
 
@@ -507,6 +528,9 @@ namespace glsl
 			program_common::define_glsl_switches(OS, enabled_options);
 			enabled_options.clear();
 
+#ifdef RPCS3_UWP
+			OS << "#define UWP_COLOR_GRID\n";
+#endif
 			OS <<
 				#include "GLSLSnippets/RSXProg/RSXFragmentTextureOps.glsl"
 			;

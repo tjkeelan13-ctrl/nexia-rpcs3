@@ -1,4 +1,8 @@
 #include "File.h"
+#ifdef RPCS3_UWP
+#include "../uwp/app/uwp_iso_read.h"
+#include "../uwp/app/uwp_read_peak.h"
+#endif
 #include "mutex.h"
 #include "StrFmt.h"
 
@@ -31,6 +35,24 @@ std::string g_android_cache_dir;
 #include <winioctl.h>
 
 #ifdef RPCS3_UWP
+uwp_read_peak::backing uwp_read_peak::identify_handle(void* native)
+{
+	if (!native || native == INVALID_HANDLE_VALUE) return {};
+	FILE_ID_INFO info{};
+	if (GetFileInformationByHandleEx(native, FileIdInfo, &info, sizeof(info)))
+	{
+		std::array<wide, 2> key{};
+		static_assert(sizeof(key) == sizeof(info.FileId));
+		std::memcpy(key.data(), &info.FileId, sizeof(key));
+		return {info.VolumeSerialNumber, key[0], key[1], false};
+	}
+	// Match the existing windows_file fallback on removable storage.
+	// Never mix identity formats or assume that an unavailable ID differs.
+	BY_HANDLE_FILE_INFORMATION old{};
+	if (!GetFileInformationByHandle(native, &old) || old.nNumberOfLinks != 1) return {};
+	return {old.dwVolumeSerialNumber, (wide{old.nFileIndexHigh} << 32) | old.nFileIndexLow, 0, true};
+}
+
 // UWP: files outside the app's own folders (USB drives) are only reachable through the brokered
 // *FromApp APIs (broadFileSystemAccess capability). Each wrapper tries the plain call first and
 // falls back to the brokered one when access is denied.
@@ -600,8 +622,28 @@ namespace fs
 		HANDLE m_handle;
 		u64 m_raw_device_size; // Size of the raw device, 0 if it's not one: it never changes, so it's retrieved once when the file is opened
 		atomic_t<u64> m_pos {0};
+#ifdef RPCS3_UWP
+		std::unique_ptr<uwp_iso::read_ahead> m_iso;
+#endif
 
 	public:
+#ifdef RPCS3_UWP
+		void enable_iso_reads(u64 size)
+		{
+			// All reads on this writer-excluding synchronous file specify
+			// their own absolute offset. The worker never uses m_pos, a
+			// guest pointer, a filename or a caller-owned OVERLAPPED.
+			m_iso = std::make_unique<uwp_iso::read_ahead>(size, m_handle,
+				[](void* handle, std::uint64_t offset, void* dst, unsigned amount)
+				{
+					OVERLAPPED request{};
+					request.Offset = DWORD(offset);
+					request.OffsetHigh = DWORD(offset >> 32);
+					DWORD actual = 0;
+					return ReadFile(handle, dst, amount, &actual, &request) && actual == amount;
+				});
+		}
+#endif
 		windows_file(HANDLE handle, u64 raw_device_size = 0)
 			: m_handle(handle), m_raw_device_size(raw_device_size)
 		{
@@ -609,6 +651,9 @@ namespace fs
 
 		~windows_file() override
 		{
+#ifdef RPCS3_UWP
+			m_iso.reset(); // Join any pending read before closing its handle.
+#endif
 			if (m_handle != nullptr)
 			{
 				CloseHandle(m_handle);
@@ -701,6 +746,16 @@ namespace fs
 #ifdef RPCS3_UWP
 				// The kernel can't fault in lazily committed guest pages (sys_vm memory).
 				utils::memory_commit_lazy(data, size);
+				if (m_iso && m_iso->serve(offset, data, size, [&](void* dest, unsigned amount)
+				{
+					OVERLAPPED request = ovl;
+					DWORD actual = 0;
+					return ReadFile(m_handle, dest, amount, &actual, &request) && actual == amount;
+				}))
+				{
+					// A window hit is always smaller than the per-call DWORD limit.
+					return nread_sum + size;
+				}
 #endif
 				ensure(ReadFile(m_handle, data, size, &nread, &ovl) || GetLastError() == ERROR_HANDLE_EOF); // "file::read"
 				nread_sum += nread;
@@ -829,6 +884,9 @@ namespace fs
 
 		void release() override
 		{
+#ifdef RPCS3_UWP
+			m_iso.reset(); // Ownership may pass to another file or caller.
+#endif
 			m_handle = nullptr;
 		}
 	};
@@ -1719,8 +1777,29 @@ bool fs::rename(const std::string& from, const std::string& to, bool overwrite)
 	}
 
 #ifdef _WIN32
-	const auto ws1 = to_wchar(from);
-	const auto ws2 = to_wchar(to);
+	// MoveFileExW fails with ERROR_INVALID_PARAMETER on some Windows builds if a directory path ends with a delimiter
+	const auto trim_delim = [](std::string_view path) -> std::string_view
+	{
+		const usz pos = path.find_last_not_of(delim);
+
+		// Keep the delimiter of a root path (e.g. "C:/")
+		if (pos == umax || (pos == 1 && path[1] == ':'))
+		{
+			return path;
+		}
+
+		return path.substr(0, pos + 1);
+	};
+
+	const std::string_view from_trim = trim_delim(from);
+	const std::string_view to_trim = trim_delim(to);
+
+	// Only strip the delimiters of an existing directory, so a path such as "file.txt/" still fails
+	const bool trim = (from_trim.size() != from.size() || to_trim.size() != to.size()) && is_dir(from);
+
+	// to_wchar() requires a null-terminated string
+	const auto ws1 = to_wchar(trim ? std::string(from_trim) : from);
+	const auto ws2 = to_wchar(trim ? std::string(to_trim) : to);
 
 	if (!MoveFileExW(ws1.get(), ws2.get(), overwrite ? MOVEFILE_REPLACE_EXISTING : 0))
 	{
@@ -2060,6 +2139,10 @@ fs::file::file(const std::string& path, bs_t<open_mode> mode)
 		return;
 	}
 
+#ifdef RPCS3_UWP
+	const bool iso = mode == fs::read_iso;
+	if (iso) mode = fs::read;
+#endif
 	if (auto device = get_virtual_device(path))
 	{
 		if (auto&& _file = device->open(path, mode))
@@ -2105,7 +2188,18 @@ fs::file::file(const std::string& path, bs_t<open_mode> mode)
 		share |= FILE_SHARE_WRITE;
 	}
 
+#ifdef RPCS3_UWP
+	// Never keep prefetched bytes on a handle shared with a writer.
+	// If another process has write access, retain normal direct reads.
+	const bool candidate = iso && !is_optical_raw_device(path);
+	HANDLE handle = candidate ? CreateFileW(to_wchar(path).get(), access, share & ~FILE_SHARE_WRITE,
+		nullptr, disp, FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
+	const bool buffered = handle != INVALID_HANDLE_VALUE;
+	if (!buffered)
+		handle = CreateFileW(to_wchar(path).get(), access, share, nullptr, disp, FILE_ATTRIBUTE_NORMAL, NULL);
+#else
 	const HANDLE handle = CreateFileW(to_wchar(path).get(), access, share, nullptr, disp, FILE_ATTRIBUTE_NORMAL, NULL);
+#endif
 
 	if (handle == INVALID_HANDLE_VALUE)
 	{
@@ -2172,7 +2266,14 @@ fs::file::file(const std::string& path, bs_t<open_mode> mode)
 		return;
 	}
 
+#ifdef RPCS3_UWP
+	auto opened = std::make_unique<windows_file>(handle);
+	if (buffered)
+		opened->enable_iso_reads((u64{info.nFileSizeHigh} << 32) | info.nFileSizeLow);
+	m_file = std::move(opened);
+#else
 	m_file = std::make_unique<windows_file>(handle);
+#endif
 #else
 	// An optical raw device can only be read: any write related flag makes the opening fail (handled as any other error)
 	const bool raw_device = is_optical_raw_device(path);

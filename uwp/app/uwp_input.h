@@ -16,7 +16,12 @@ DWORD WINAPI uwp_xinput_get_battery_information(DWORD user_index, BYTE dev_type,
 // Marks gamepad B / back as handled so the console doesn't leave the app. Call on the view thread.
 void uwp_input_attach_view();
 
-// Writes an input config with the first four controllers on players 1-4 if none exists yet.
+// Synchronously suppress guest gamepads while the shell owns input.
+// Suppress held controls until release while allowing fresh inputs.
+void uwp_input_menu_capture(bool open);
+void uwp_input_session(bool playing, unsigned game = 0);
+
+// Seed the default pad layout on first use and extend the original stock layout.
 void uwp_input_default_config();
 
 // Scripted button presses on controller 1 for remote test runs: reads LocalState/autopress.

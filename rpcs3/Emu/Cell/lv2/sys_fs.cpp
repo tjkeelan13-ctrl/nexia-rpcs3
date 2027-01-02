@@ -1,4 +1,12 @@
 #include "stdafx.h"
+#ifdef RPCS3_UWP
+#include "Emu/Memory/vm_var.h"
+#include "uwp/app/uwp_pacing.h"
+#include "uwp/app/uwp_read_peak.h"
+#include "uwp/app/uwp_diagnostics.h"
+#include "uwp/app/uwp_iso_read.h"
+#include "uwp/app/uwp_save_routes.h"
+#endif
 #include "sys_sync.h"
 #include "sys_fs.h"
 #include "sys_memory.h"
@@ -761,8 +769,17 @@ void lv2_file::wait_read(ppu_thread& ppu, u64 end)
 	}
 }
 
+#ifdef RPCS3_UWP
+static u64 read_guest_data(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt_pos, uwp_read_peak::waits* trace)
+#else
 u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt_pos)
+#endif
 {
+#ifdef RPCS3_UWP
+	// LBP level reads use only the exact requested range. Leave
+	// speculative ISO reads restricted to trained fight streams.
+	const uwp_iso::stream_scope stream(trace && trace->fight_disc);
+#endif
 	if (u64 region = buf.addr() >> 28, region_end = (buf.addr() + size) >> 28;
 		size < u32{umax} && region == region_end && (region == 0 || region == 0xD) && vm::check_addr(buf.addr(), vm::page_writable, static_cast<u32>(size)))
 	{
@@ -771,6 +788,21 @@ u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt
 		return (opt_pos == umax ? file.read(buf_ptr, size) : file.read_at(opt_pos, buf_ptr, size));
 	}
 
+#ifdef RPCS3_UWP
+	// Retain the protected guest copy even on a checked, writable range.
+	const bool checked = trace && trace->can_batch() && size >= (128u << 10) &&
+		size <= UINT32_MAX - buf.addr() && vm::check_addr(buf.addr(), vm::page_writable, static_cast<u32>(size));
+	return uwp_read_peak::staged_read(size, trace, checked,
+		[&](u64 offset, void* dst, u64 count)
+		{
+			return opt_pos == umax ? file.read(dst, count) : file.read_at(opt_pos + offset, dst, count);
+		},
+		[&](u64 offset, const void* src, u64 count)
+		{
+			std::memcpy(static_cast<uchar*>(buf.get_ptr()) + offset, src, count);
+		},
+		[]{ return get_system_time(); });
+#else
 	// Copy data from intermediate buffer (avoid passing vm pointer to a native API)
 	std::vector<uchar> local_buf(std::min<u64>(size, 65536));
 
@@ -791,7 +823,15 @@ u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt
 	}
 
 	return result;
+#endif
 }
+
+#ifdef RPCS3_UWP
+u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt_pos)
+{
+	return read_guest_data(file, buf, size, opt_pos, nullptr);
+}
+#endif
 
 u64 lv2_file::op_write(const fs::file& file, vm::cptr<void> buf, u64 size)
 {
@@ -1455,6 +1495,23 @@ lv2_file::open_result_t lv2_file::open(std::string_view vpath, s32 flags, s32 /*
 	return {.error = error, .ppath = std::move(path), .real_path = std::move(local_path), .file = std::move(file), .type = type};
 }
 
+#ifdef RPCS3_UWP
+// Classify the already resolved guest path. Never inspect save payloads or
+// change the file selected by the game. Ordinary disc traffic exits early.
+static uwp_save_routes::route profile_file(std::string_view path)
+{
+	if (!path.starts_with("/dev_hdd0/game/") || path.find("_USER", 15) == path.npos) return {};
+	return uwp_save_routes::identify(uwp_diagnostics::game_code.load(std::memory_order_relaxed),
+		Emu.GetTitleID(), path);
+}
+
+static uwp_save_routes::route profile_file(const lv2_file& file)
+{
+	if (file.mp.mp != &g_mp_sys_dev_hdd0 || file.type != lv2_file_type::regular) return {};
+	return profile_file(file.name.data());
+}
+#endif
+
 error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<u32> fd, s32 mode, vm::cptr<void> arg, u64 size)
 {
 	lv2_obj::sleep(ppu);
@@ -1470,6 +1527,10 @@ error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<
 
 	auto [error, ppath, real, file, type] = lv2_file::open(vpath, flags, mode, arg.get_ptr(), size);
 
+#ifdef RPCS3_UWP
+	const auto live_profile = profile_file(ppath);
+	if (error && error != CELL_EEXIST) live_profile.note(error == CELL_ENOENT ? uwp_save_routes::missing_file : uwp_save_routes::open_error);
+#endif
 	if (error)
 	{
 		if (error == CELL_EEXIST)
@@ -1495,13 +1556,89 @@ error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<
 	}))
 	{
 		ppu.check_state();
+#ifdef RPCS3_UWP
+		live_profile.note((flags & CELL_FS_O_ACCMODE) ? uwp_save_routes::opened_write : uwp_save_routes::opened_read);
+#endif
 		*fd = id;
 		return CELL_OK;
 	}
 
+#ifdef RPCS3_UWP
+	live_profile.note(uwp_save_routes::open_error);
+#endif
 	// Out of file descriptors
 	return {CELL_EMFILE, path};
 }
+
+#ifdef RPCS3_UWP
+// Use the same static mount point for policy, locking and timing.
+// Do not keep a mount map entry across a cursor wait or after unlock.
+static uwp_read_peak::mount read_drive(const lv2_fs_mount_point* info)
+{
+	using uwp_read_peak::mount;
+	return info == &g_mp_sys_dev_bdvd ? mount::bdvd :
+		info == &g_mp_sys_dev_hdd0 ? mount::hdd0 :
+		info == &g_mp_sys_dev_hdd1 ? mount::hdd1 :
+		info == &g_mp_sys_dev_usb ? mount::usb : mount::other;
+}
+
+static void select_disc_read(uwp_read_peak::waits& trace, const lv2_file& file, uwp_read_peak::mount drive)
+{
+	trace.select_disc(uwp_diagnostics::game_code.load(std::memory_order_relaxed), drive,
+		file.type == lv2_file_type::regular, (file.flags & CELL_FS_O_ACCMODE) == CELL_FS_O_RDONLY);
+}
+
+static bool share_cache_flush(const lv2_file& file)
+{
+	return uwp_read_peak::stream_flush(uwp_diagnostics::game_code.load(std::memory_order_relaxed),
+		read_drive(file.mp.mp), file.type == lv2_file_type::regular, (file.flags & CELL_FS_O_ACCMODE) != 0);
+}
+
+// The Xbox host does not consume any guest buffer during a sync. Keep
+// the writer lock throughout. Normal saves, installed content, temporary
+// data and wrappers have no new sharing permission.
+static bool sync_lbp_file(const lv2_file& file)
+{
+	if (uwp_diagnostics::game_code.load(std::memory_order_relaxed) == 2 &&
+		file.mp.mp == &g_mp_sys_dev_hdd0 && file.type == lv2_file_type::regular &&
+		(file.flags & CELL_FS_O_ACCMODE) && profile_file(file).user)
+	{
+		return uwp_read_peak::profile.run(uwp_read_peak::identify_handle(file.file.get_handle()),
+			[&] { file.file.sync(); });
+	}
+	file.file.sync();
+	return false;
+}
+
+static bool time_lbp_storage()
+{
+	const auto title = uwp_diagnostics::game_code.load(std::memory_order_relaxed);
+	return title == 1 || title == 2 || title == 3;
+}
+
+struct uwp_fs_interval
+{
+	const bool enabled = time_lbp_storage();
+	const u64 start = enabled ? get_system_time() : 0;
+	u64 acquired{};
+
+	void locked()
+	{
+		if (enabled) acquired = get_system_time();
+	}
+
+	void finish(uwp_read_peak::mount drive, uwp_read_peak::operation op, bool shared = false, bool reacquired = false) const
+	{
+		if (enabled) uwp_read_peak::mutations.observe(start, acquired, get_system_time(), drive, op, shared, reacquired);
+	}
+};
+
+static uwp_read_peak::access read_access(const lv2_file& file, uwp_read_peak::mount drive, bool positioned)
+{
+	return uwp_read_peak::policy(drive, file.type == lv2_file_type::regular,
+		file.flags == CELL_FS_O_RDONLY, positioned, positioned && share_cache_flush(file));
+}
+#endif
 
 error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, vm::ptr<u64> nread)
 {
@@ -1542,12 +1679,25 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 		return CELL_OK;
 	}
 
+#ifdef RPCS3_UWP
+	const u64 io_start = get_system_time();
+	uwp_pacing::read_activity reading;
+	const auto before_reads = uwp_pacing::completed_reads.load(std::memory_order_relaxed);
+#endif
 	if (nbytes >= 0x100000 && file->type != lv2_file_type::regular)
 	{
 		lv2_obj::sleep(ppu);
 	}
 
+#ifdef RPCS3_UWP
+	const auto* volume = file->mp.mp;
+	const auto drive = read_drive(volume);
+	uwp_read_peak::read_lock lock(volume->mutex, file->read_cursor, read_access(*file, drive, false),
+		[]{ return get_system_time(); }, drive, nbytes,
+		[&] { return uwp_read_peak::identify_handle(file->file.get_handle()); });
+#else
 	std::unique_lock lock(file->mp->mutex);
+#endif
 
 	if (!file->file)
 	{
@@ -1563,13 +1713,29 @@ error_code sys_fs_read(ppu_thread& ppu, u32 fd, vm::ptr<void> buf, u64 nbytes, v
 	const u64 read_start = ((g_cfg.vfs.emulate_hdd_speed && (file->mp == &g_mp_sys_dev_hdd0 || file->mp == &g_mp_sys_dev_hdd1)) || (g_cfg.vfs.emulate_bdvd_speed && file->mp == &g_mp_sys_dev_bdvd))
 		? get_guest_system_time() : umax;
 	const u64 read_offset = read_start != umax ? file->file.pos() : 0;
+#ifdef RPCS3_UWP
+	select_disc_read(lock.delay, *file, drive);
+	const u64 io_transfer = get_system_time();
+	const u64 read_bytes = read_guest_data(file->file, buf, nbytes, umax, &lock.delay);
+	const u64 io_end = get_system_time();
+	if (lock.delay.fight_disc) uwp_iso::stats.record_read(io_end - io_transfer, lock.delay.batched);
+	if (io_end - io_start >= 20'000)
+		lock.delay.concurrent = before_reads != uwp_pacing::completed_reads.load(std::memory_order_relaxed) ||
+			uwp_pacing::foreground_reads.load(std::memory_order_relaxed) > 1;
+	reading.complete(io_end - io_start);
+#else
 	const u64 read_bytes = file->op_read(buf, nbytes);
+#endif
 	const bool failure = !read_bytes && file->file.pos() < file->file.size();
 
 	file->reads_total += read_bytes;
 
 	const u64 read_end = file->schedule_read(read_bytes, read_start, read_offset);
 	lock.unlock();
+#ifdef RPCS3_UWP
+	profile_file(*file).transfer(true, nbytes, read_bytes, failure);
+	uwp_read_peak::stats.observe(io_start, io_transfer, io_end, nbytes, read_bytes, drive, static_cast<u32>(file->type), false, &lock.delay);
+#endif
 	lv2_file::wait_read(ppu, read_end);
 	ppu.check_state();
 
@@ -1630,11 +1796,21 @@ error_code sys_fs_write(ppu_thread& ppu, u32 fd, vm::cptr<void> buf, u64 nbytes,
 
 	if (file->mp.read_only || file->mp.mp->flags & lv2_mp_flag::read_only)
 	{
+#ifdef RPCS3_UWP
+		profile_file(*file).note(uwp_save_routes::transfer_error);
+#endif
 		nwrite.try_write(0);
 		return CELL_EROFS;
 	}
 
+#ifdef RPCS3_UWP
+	const uwp_read_peak::mount drive = read_drive(file->mp.mp);
+	uwp_fs_interval interval;
+#endif
 	std::unique_lock lock(file->mp->mutex);
+#ifdef RPCS3_UWP
+	interval.locked();
+#endif
 
 	if (!file->file)
 	{
@@ -1643,6 +1819,9 @@ error_code sys_fs_write(ppu_thread& ppu, u32 fd, vm::cptr<void> buf, u64 nbytes,
 
 	if (file->lock)
 	{
+#ifdef RPCS3_UWP
+		profile_file(*file).note(uwp_save_routes::transfer_error);
+#endif
 		if (file->lock == 2)
 		{
 			nwrite.try_write(0);
@@ -1660,6 +1839,11 @@ error_code sys_fs_write(ppu_thread& ppu, u32 fd, vm::cptr<void> buf, u64 nbytes,
 
 	const u64 written = file->op_write(buf, nbytes);
 	file->writes_total += written;
+#ifdef RPCS3_UWP
+	profile_file(*file).transfer(false, nbytes, written);
+	interval.finish(drive, uwp_read_peak::operation::write);
+	uwp_read_peak::completed(drive, false);
+#endif
 
 	lock.unlock();
 	ppu.check_state();
@@ -1687,7 +1871,15 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 	}
 
 	{
+#ifdef RPCS3_UWP
+		const bool shared = share_cache_flush(*file);
+		const auto drive = read_drive(file->mp.mp);
+		uwp_fs_interval interval;
+		uwp_read_peak::flush_lock lock(file->mp->mutex, file->read_cursor, shared);
+		interval.locked();
+#else
 		std::lock_guard lock(file->mp->mutex);
+#endif
 
 		if (!file->file)
 		{
@@ -1695,12 +1887,35 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 			return {CELL_EBADF, fd};
 		}
 
-		if (!(file->mp.read_only && file->mp->flags & lv2_mp_flag::cache) && file->flags & CELL_FS_O_ACCMODE)
+#ifdef RPCS3_UWP
+		bool profile_overlap = false;
+#endif
+		const bool must_sync = !(file->mp.read_only && file->mp->flags & lv2_mp_flag::cache) && (file->flags & CELL_FS_O_ACCMODE);
+		if (must_sync)
 		{
 			// Special: Ensure temporary directory for gamedata writes will remain on disk before final gamedata commitment
+#ifdef RPCS3_UWP
+			profile_overlap = sync_lbp_file(*file);
+			uwp_read_peak::completed(read_drive(file->mp.mp), true);
+#else
 			file->file.sync(); // For cellGameContentPermit atomicity
+#endif
 		}
 
+#ifdef RPCS3_UWP
+		const bool slow_sync = shared && must_sync && interval.enabled && get_system_time() >= interval.acquired + 100'000;
+		const bool reacquired = !lock.before_close(slow_sync);
+		if (reacquired)
+		{
+			// A non-atomic upgrade can admit a mutation during the gap.
+			if (!file->file) return {CELL_EBADF, fd};
+			if (must_sync)
+			{
+				file->file.sync();
+				uwp_read_peak::completed(read_drive(file->mp.mp), true);
+			}
+		}
+#endif
 		if (!FD_state_log.empty())
 		{
 			sys_fs.warning("%s: %s", FD_state_log, *file);
@@ -1724,6 +1939,11 @@ error_code sys_fs_close(ppu_thread& ppu, u32 fd)
 
 		// Ensure Host file handle won't be kept open after this syscall
 		file->file.close();
+#ifdef RPCS3_UWP
+		if (must_sync && file->writes_total.load())
+			profile_file(*file).note(uwp_save_routes::synced_after_write);
+		interval.finish(drive, must_sync ? uwp_read_peak::operation::close_sync : uwp_read_peak::operation::close, shared || profile_overlap, reacquired);
+#endif
 	}
 
 	ensure(idm::withdraw<lv2_fs_object, lv2_file>(fd, [&](lv2_file& _file) -> CellError
@@ -2293,6 +2513,9 @@ error_code sys_fs_rename(ppu_thread& ppu, vm::cptr<char> from, vm::cptr<char> to
 
 	if (!vfs::host::rename(local_from, local_to, mp.mp, false))
 	{
+#ifdef RPCS3_UWP
+		profile_file(vto).note(uwp_save_routes::transfer_error);
+#endif
 		switch (auto error = fs::g_tls_error)
 		{
 		case fs::error::notdir: return {CELL_ENOTDIR, from};
@@ -2310,6 +2533,10 @@ error_code sys_fs_rename(ppu_thread& ppu, vm::cptr<char> from, vm::cptr<char> to
 		}
 	}
 
+#ifdef RPCS3_UWP
+	const auto destination = profile_file(vto);
+	destination.note(destination.little ? uwp_save_routes::little_rename : uwp_save_routes::big_rename);
+#endif
 	sys_fs.notice("sys_fs_rename(): %s renamed to %s", from, to);
 	return CELL_OK;
 }
@@ -2528,11 +2755,25 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 			sys_fs.error("%s type: Writing %u bytes to FD=%d (path=%s)", file->type, arg->size, fd, file->name.data());
 		}
 
+#ifdef RPCS3_UWP
+		const u64 io_start = op == 0x8000000a ? get_system_time() : 0;
+		uwp_pacing::read_activity reading(op == 0x8000000a && arg->size != 0);
+		const auto before_reads = uwp_pacing::completed_reads.load(std::memory_order_relaxed);
+#endif
 		if (op == 0x8000000a && file->type != lv2_file_type::regular && arg->size >= 0x100000)
 		{
 			lv2_obj::sleep(ppu);
 		}
 
+#ifdef RPCS3_UWP
+		const bool reading_offset = op == 0x8000000a;
+		const auto* volume = file->mp.mp;
+		const auto drive = read_drive(volume);
+		const bool measure_io = reading_offset || time_lbp_storage();
+		uwp_read_peak::read_lock io_lock(volume->mutex, file->read_cursor,
+			reading_offset ? read_access(*file, drive, true) : uwp_read_peak::access::exclusive,
+			[measure_io]{ return measure_io ? get_system_time() : 0; }, drive);
+#else
 		std::unique_lock wlock(file->mp->mutex, std::defer_lock);
 		std::shared_lock rlock(file->mp->mutex, std::defer_lock);
 
@@ -2546,6 +2787,7 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 			// Reader lock (not needing exclusivity in this special case because the state should not change)
 			rlock.lock();
 		}
+#endif
 
 		if (!file->file)
 		{
@@ -2573,20 +2815,50 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 
 		const u64 op_start = (op == 0x8000000a && ((g_cfg.vfs.emulate_hdd_speed && (file->mp == &g_mp_sys_dev_hdd0 || file->mp == &g_mp_sys_dev_hdd1)) || (g_cfg.vfs.emulate_bdvd_speed && file->mp == &g_mp_sys_dev_bdvd)))
 			? get_guest_system_time() : umax;
+		const u64 transfer_size = arg->size;
+#ifdef RPCS3_UWP
+		if (reading_offset) select_disc_read(io_lock.delay, *file, drive);
+		const u64 io_transfer = reading_offset ? get_system_time() : 0;
+		const u64 done_size = reading_offset
+			? read_guest_data(file->file, arg->buf, transfer_size, op_pos, &io_lock.delay)
+			: file->op_write(arg->buf, transfer_size);
+		profile_file(*file).transfer(reading_offset, transfer_size, done_size);
+		const u64 io_end = reading_offset ? get_system_time() : 0;
+		if (reading_offset)
+		{
+			if (io_lock.delay.fight_disc) uwp_iso::stats.record_read(io_end - io_transfer, io_lock.delay.batched);
+			if (io_end - io_start >= 20'000)
+				io_lock.delay.concurrent = before_reads != uwp_pacing::completed_reads.load(std::memory_order_relaxed) ||
+					uwp_pacing::foreground_reads.load(std::memory_order_relaxed) > 1;
+			reading.complete(io_end - io_start);
+		}
+		else if (transfer_size) uwp_read_peak::completed(drive, false);
+#else
 		const u64 done_size = op == 0x8000000a
-			? file->op_read(arg->buf, arg->size, op_pos)
-			: file->op_write(arg->buf, arg->size);
+			? file->op_read(arg->buf, transfer_size, op_pos)
+			: file->op_write(arg->buf, transfer_size);
+#endif
 
 		arg->out_size = done_size;
 
 		if (op == 0x8000000b)
 		{
 			ensure(old_pos == file->file.seek(old_pos));
+#ifdef RPCS3_UWP
+			if (measure_io)
+				uwp_read_peak::mutations.observe(io_lock.delay.start, io_lock.delay.acquired, get_system_time(),
+					drive, uwp_read_peak::operation::offset);
+#endif
 		}
 		else
 		{
 			const u64 read_end = file->schedule_read(done_size, op_start, op_pos);
+#ifdef RPCS3_UWP
+			io_lock.unlock();
+			uwp_read_peak::stats.observe(io_start, io_transfer, io_end, transfer_size, done_size, drive, static_cast<u32>(file->type), true, &io_lock.delay);
+#else
 			rlock.unlock();
+#endif
 			lv2_file::wait_read(ppu, read_end);
 		}
 
@@ -3192,14 +3464,29 @@ error_code sys_fs_fdatasync(ppu_thread& ppu, u32 fd)
 
 	lv2_obj::sleep(ppu);
 
+#ifdef RPCS3_UWP
+	const bool shared = share_cache_flush(*file);
+	const auto drive = read_drive(file->mp.mp);
+	uwp_fs_interval interval;
+	uwp_read_peak::flush_lock lock(file->mp->mutex, file->read_cursor, shared);
+	interval.locked();
+#else
 	std::lock_guard lock(file->mp->mutex);
+#endif
 
 	if (!file->file)
 	{
 		return CELL_EBADF;
 	}
 
+#ifdef RPCS3_UWP
+	const bool profile_overlap = sync_lbp_file(*file);
+	if (file->writes_total.load()) profile_file(*file).note(uwp_save_routes::synced_after_write);
+	interval.finish(drive, uwp_read_peak::operation::datasync, shared || profile_overlap);
+	uwp_read_peak::completed(drive, true);
+#else
 	file->file.sync();
+#endif
 	return CELL_OK;
 }
 
@@ -3216,14 +3503,29 @@ error_code sys_fs_fsync(ppu_thread& ppu, u32 fd)
 
 	lv2_obj::sleep(ppu);
 
+#ifdef RPCS3_UWP
+	const bool shared = share_cache_flush(*file);
+	const auto drive = read_drive(file->mp.mp);
+	uwp_fs_interval interval;
+	uwp_read_peak::flush_lock lock(file->mp->mutex, file->read_cursor, shared);
+	interval.locked();
+#else
 	std::lock_guard lock(file->mp->mutex);
+#endif
 
 	if (!file->file)
 	{
 		return CELL_EBADF;
 	}
 
+#ifdef RPCS3_UWP
+	const bool profile_overlap = sync_lbp_file(*file);
+	if (file->writes_total.load()) profile_file(*file).note(uwp_save_routes::synced_after_write);
+	interval.finish(drive, uwp_read_peak::operation::fsync, shared || profile_overlap);
+	uwp_read_peak::completed(drive, true);
+#else
 	file->file.sync();
+#endif
 	return CELL_OK;
 }
 
@@ -3505,7 +3807,7 @@ error_code sys_fs_chown(ppu_thread&, vm::cptr<char> path, s32 uid, s32 gid)
 	return CELL_OK;
 }
 
-error_code sys_fs_disk_free(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> total_free, vm::ptr<u64> avail_free)
+static error_code disk_free_impl(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> total_free, vm::ptr<u64> avail_free, bool measure_total)
 {
 	lv2_obj::sleep(ppu);
 
@@ -3574,7 +3876,10 @@ error_code sys_fs_disk_free(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> t
 
 	// HACK: Hopefully nothing uses this value or once at max because its hacked here:
 	// The total size can change based on the size of the directory
-	const u64 total = available + fs::get_dir_size(local_path, mp->sector_size);
+	// The internal cellFsGetFreeSize call discards the total. Avoid a
+	// recursive walk of the entire mount just to populate its scratch word.
+	// A direct LV2 query still gets both original values.
+	const u64 total = measure_total ? available + fs::get_dir_size(local_path, mp->sector_size) : 0;
 
 	ppu.check_state();
 	*total_free = total;
@@ -3582,6 +3887,18 @@ error_code sys_fs_disk_free(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> t
 
 	return CELL_OK;
 }
+
+error_code sys_fs_disk_free(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> total_free, vm::ptr<u64> avail_free)
+{
+	return disk_free_impl(ppu, path, total_free, avail_free, true);
+}
+
+#ifdef RPCS3_UWP
+error_code uwp_fs_available(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u64> avail_free)
+{
+	return disk_free_impl(ppu, path, vm::var<u64>{}, avail_free, false);
+}
+#endif
 
 error_code sys_fs_utime(ppu_thread& ppu, vm::cptr<char> path, vm::cptr<CellFsUtimbuf> timep)
 {

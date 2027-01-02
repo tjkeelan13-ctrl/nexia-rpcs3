@@ -22,24 +22,29 @@ namespace uwp_rpcn
 	bool valid_email(std::string_view email);
 	bool valid_token(std::string_view token);
 
-	// What rpcn.yml stores as the password: PBKDF2-SHA3-256 of the typed one (as desktop RPCS3).
+	// The reusable login secret inside the protected settings is PBKDF2-SHA3-256 of the typed one (as desktop RPCS3).
 	std::string derive_password(std::string_view password);
 
-	// Account state from rpcn.yml (reloaded on each call).
+	// Safe to display. No password or token leaves the account worker.
 	struct account
 	{
 		std::string host;
 		std::string npid; // empty: no account set up
 		bool has_password = false;
 		bool has_token = false;
+		bool locked = false;
+		bool legacy = false;
 	};
 	account get_account();
 
-	// Saves an existing account's login (password as typed; token may be empty) without checking it.
-	void save_login(std::string_view npid, std::string_view password, std::string_view token);
-	void save_token(std::string_view token);
-	void save_host(std::string_view host);
-	void forget_account();
+	// All account changes run on the worker. A failed check preserves the previous login.
+	result login_and_save(std::string_view npid, std::string_view password, std::string_view token);
+	result activate_and_save(std::string_view token);
+	result save_host(std::string_view host);
+	result forget_account();
+	result protect_again();
+	result export_backup(const std::string& path, std::string_view phrase, bool replace);
+	result import_backup(const std::string& path, std::string_view phrase);
 
 	// Server calls (blocking).
 	result create_account(std::string_view npid, std::string_view password, std::string_view email);

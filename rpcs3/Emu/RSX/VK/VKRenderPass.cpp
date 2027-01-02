@@ -5,6 +5,9 @@
 #include "vkutils/image.h"
 
 #include "Emu/RSX/Common/unordered_map.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_draw_state.h"
+#endif
 
 namespace vk
 {
@@ -434,6 +437,9 @@ namespace vk
 		g_cached_renderpass_key = 0;
 		g_cached_renderpass = VK_NULL_HANDLE;
 		g_current_renderpass.clear();
+#ifdef RPCS3_UWP
+		uwp_draw::pass_revision.fetch_add(1, std::memory_order_relaxed);
+#endif
 
 		// Destroy cache
 		for (const auto &renderpass : g_renderpass_cache)
@@ -467,6 +473,9 @@ namespace vk
 
 		vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
 		renderpass_info = { pass, target };
+#ifdef RPCS3_UWP
+		uwp_draw::pass_revision.fetch_add(1, std::memory_order_relaxed);
+#endif
 	}
 
 	void begin_renderpass(VkDevice dev, const vk::command_buffer& cmd, u64 renderpass_key, VkFramebuffer target, const coordu& framebuffer_region)
@@ -484,6 +493,9 @@ namespace vk
 	{
 		vkCmdEndRenderPass(cmd);
 		g_current_renderpass[cmd] = {};
+#ifdef RPCS3_UWP
+		uwp_draw::pass_revision.fetch_add(1, std::memory_order_relaxed);
+#endif
 	}
 
 	bool is_renderpass_open(const vk::command_buffer& cmd)

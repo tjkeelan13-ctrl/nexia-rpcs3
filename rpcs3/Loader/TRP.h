@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef RPCS3_UWP
+namespace uwp_trophy { struct verification; }
+#endif
+
 struct TRPHeader
 {
 	be_t<u32> trp_magic;
@@ -27,6 +31,9 @@ public:
 	TRPLoader(const fs::file& f);
 
 	bool Install(std::string_view dest, bool show = false);
+#ifdef RPCS3_UWP
+	uwp_trophy::verification CheckInstalled(std::string_view dest) const;
+#endif
 	bool LoadHeader(bool show = false);
 	u64 GetRequiredSpace() const;
 

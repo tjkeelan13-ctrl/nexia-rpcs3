@@ -132,16 +132,34 @@ void write_tiled(const in uint offset, const in uvec4 value)
 	case 2:
 	{
 		const uint word_offset = offset >> 1;
-		const uint word = tiled_data[word_offset];
 		const int shift = int(offset & 1) << 4;
+#ifdef UWP_TILE_WINDOW
+		if (((tile_address_offset - tile_rw_offset) & 3u) != 0u)
+		{
+			// Adjacent invocations can share a word on an unaligned row.
+			atomicAnd(tiled_data[word_offset], ~(0xffffu << shift));
+			atomicOr(tiled_data[word_offset], (value.x & 0xffffu) << shift);
+			break;
+		}
+#endif
+		const uint word = tiled_data[word_offset];
 		tiled_data[word_offset] = bitfieldInsert(word, value.x, shift, 16);
 		break;
 	}
 	case 1:
 	{
 		const uint word_offset = offset >> 2;
-		const uint word = tiled_data[word_offset];
 		const int shift = int(offset & 3) << 3;
+#ifdef UWP_TILE_WINDOW
+		if (((tile_address_offset - tile_rw_offset) & 3u) != 0u)
+		{
+			// Adjacent invocations can share a word on an unaligned row.
+			atomicAnd(tiled_data[word_offset], ~(0xffu << shift));
+			atomicOr(tiled_data[word_offset], (value.x & 0xffu) << shift);
+			break;
+		}
+#endif
+		const uint word = tiled_data[word_offset];
 		tiled_data[word_offset] = bitfieldInsert(word, value.x, shift, 8);
 		break;
 	}
@@ -219,16 +237,34 @@ void write_linear(const in uint offset, const in uvec4 value)
 	case 2:
 	{
 		const uint word_offset = offset >> 1;
-		const uint word = linear_data[word_offset];
 		const int shift = int(offset & 1) << 4;
+#ifdef UWP_TILE_WINDOW
+		if ((image_pitch & 3u) != 0u)
+		{
+			// Adjacent invocations can share a word on an unaligned row.
+			atomicAnd(linear_data[word_offset], ~(0xffffu << shift));
+			atomicOr(linear_data[word_offset], (value.x & 0xffffu) << shift);
+			break;
+		}
+#endif
+		const uint word = linear_data[word_offset];
 		linear_data[word_offset] = bitfieldInsert(word, value.x, shift, 16);
 		break;
 	}
 	case 1:
 	{
 		const uint word_offset = offset >> 2;
-		const uint word = linear_data[word_offset];
 		const int shift = int(offset & 3) << 3;
+#ifdef UWP_TILE_WINDOW
+		if ((image_pitch & 3u) != 0u)
+		{
+			// Adjacent invocations can share a word on an unaligned row.
+			atomicAnd(linear_data[word_offset], ~(0xffu << shift));
+			atomicOr(linear_data[word_offset], (value.x & 0xffu) << shift);
+			break;
+		}
+#endif
+		const uint word = linear_data[word_offset];
 		linear_data[word_offset] = bitfieldInsert(word, value.x, shift, 8);
 		break;
 	}
@@ -314,7 +350,12 @@ void do_memory_op(const in uint row, const in uint col)
 	uint tile_base_offset = tile_address - tile_base_address;  // Distance from tile base address
 	uint tile_data_offset = tile_base_offset - tile_rw_offset; // Distance from data base address
 
+#ifdef UWP_TILE_WINDOW
+	if (tile_base_offset < tile_rw_offset || tile_base_offset >= tile_size ||
+		image_bpp > tile_size - tile_base_offset || (col + 1u) * image_bpp > image_pitch)
+#else
 	if (tile_base_offset >= tile_size)
+#endif
 	{
 		// Do not touch anything out of bounds
 		return;
@@ -338,6 +379,16 @@ void main()
 	// The 2D coordinates are retrieved from gl_GlobalInvocationID
 	const uint num_iterations = (image_bpp < 4) ? (4 / image_bpp) : 1;
 	const uint row = gl_GlobalInvocationID.y;
+#ifdef UWP_TILE_WINDOW
+	// Keep all subtexels sharing a word in one invocation. The dispatch
+	// counts words for R8/R16 and texels for formats of 32 bits or more.
+	const uint col0 = gl_GlobalInvocationID.x * num_iterations;
+	for (uint col = col0; col < (col0 + num_iterations); ++col)
+	{
+		if (row >= image_height || col >= image_width) return;
+		do_memory_op(row, col);
+	}
+#else
 	const uint col0 = gl_GlobalInvocationID.x;
 	
 	for (uint col = col0; col < (col0 + num_iterations); ++col)
@@ -350,5 +401,6 @@ void main()
 
 		do_memory_op(row, col0);
 	}
+#endif
 }
 )"

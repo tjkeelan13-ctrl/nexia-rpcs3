@@ -7,6 +7,9 @@
 #include "Utilities/File.h"
 #include "Utilities/StrFmt.h"
 #include "serialization_ext.hpp"
+#ifdef RPCS3_UWP
+#include "uwp/app/uwp_manual_save.h"
+#endif
 
 #include <zlib.h>
 #include <zstd.h>
@@ -63,6 +66,11 @@ bool uncompressed_serialization_file_handler::handle_file_op(utils::serial& ar, 
 
 	if (pos == 0 && size == umax)
 	{
+		if (ar.pos == ar.data_offset)
+		{
+			return true;
+		}
+
 		// Discard loaded data until pos if profitable
 		const usz limit = ar.data_offset + ar.data.size();
 
@@ -353,6 +361,11 @@ bool compressed_serialization_file_handler::handle_file_op(utils::serial& ar, us
 
 	if (pos == 0 && size == umax)
 	{
+		if (ar.pos == ar.data_offset)
+		{
+			return true;
+		}
+
 		// Discard loaded data until pos if profitable
 		const usz limit = ar.data_offset + ar.data.size();
 
@@ -566,7 +579,7 @@ void compressed_serialization_file_handler::finalize(utils::serial& ar)
 	}
 
 	auto& stream = *m_stream;
-	z_stream& m_zs = m_stream->m_zs;
+	z_stream& m_zs = stream.m_zs;
 
 	if (m_read_inited)
 	{
@@ -782,7 +795,6 @@ usz compressed_serialization_file_handler::get_size(const utils::serial& ar, usz
 struct compressed_zstd_stream_data
 {
 	ZSTD_DCtx* m_zd{};
-	ZSTD_DStream* m_zs{};
 	lf_queue<std::vector<u8>> m_queued_data_to_process;
 	lf_queue<std::vector<u8>> m_queued_data_to_write;
 };
@@ -835,9 +847,7 @@ void compressed_zstd_serialization_file_handler::initialize(utils::serial& ar)
 			finalize(ar);
 		}
 
-		auto& m_zd = m_stream->m_zd;
-		m_zd = ZSTD_createDCtx();
-		m_stream->m_zs = ZSTD_createDStream();
+		m_stream->m_zd = ZSTD_createDCtx();
 		m_read_inited = true;
 		m_errored = false;
 	}
@@ -913,6 +923,11 @@ bool compressed_zstd_serialization_file_handler::handle_file_op(utils::serial& a
 
 	if (pos == 0 && size == umax)
 	{
+		if (ar.pos == ar.data_offset)
+		{
+			return true;
+		}
+
 		// Discard loaded data until pos if profitable
 		const usz limit = ar.data_offset + ar.data.size();
 
@@ -1012,7 +1027,7 @@ usz compressed_zstd_serialization_file_handler::read_at(utils::serial& ar, usz r
 
 	initialize(ar);
 
-	auto& m_zd = m_stream->m_zd;
+	ZSTD_DCtx* m_zd = m_stream->m_zd;
 
 	const usz total_to_read = size;
 	usz read_size = 0;
@@ -1119,12 +1134,11 @@ void compressed_zstd_serialization_file_handler::finalize(utils::serial& ar)
 		return;
 	}
 
-	auto& m_zd = m_stream->m_zd;
-
 	if (m_read_inited)
 	{
 		//ZSTD_decompressEnd(m_stream->m_zd);
-		ensure(ZSTD_freeDCtx(m_zd));
+		ensure(ZSTD_freeDCtx(m_stream->m_zd) == 0);
+		m_stream->m_zd = nullptr;
 		m_read_inited = false;
 		return;
 	}
@@ -1197,6 +1211,10 @@ void compressed_zstd_serialization_file_handler::finalize(utils::serial& ar)
 	{
 		// Join here to avoid log messages in the destructor
 		(*m_file_writer_thread)();
+#ifdef RPCS3_UWP
+		if (m_uwp_snapshot && *m_file_writer_thread == thread_state::errored)
+			m_uwp_snapshot->failed = true;
+#endif
 	}
 
 	m_compression_threads.clear();
@@ -1212,6 +1230,12 @@ void compressed_zstd_serialization_file_handler::finalize(utils::serial& ar)
 void compressed_zstd_serialization_file_handler::stream_data_prepare_thread_op()
 {
 	ZSTD_CCtx* m_zc = ZSTD_createCCtx();
+	// Only change the search effort for interactive snapshots. Keep the
+	// same independent frames, their order and the existing stream reader.
+	int level = ZSTD_btultra;
+#ifdef RPCS3_UWP
+	if (m_uwp_snapshot) level = uwp_manual_save::snapshot_writer::compression_level;
+#endif
 
 	std::vector<u8> stream_data;
 
@@ -1238,7 +1262,7 @@ void compressed_zstd_serialization_file_handler::stream_data_prepare_thread_op()
 		}
 
 		stream_data.resize(::ZSTD_compressBound(data->size()));
-		const usz out_size = ZSTD_compressCCtx(m_zc, stream_data.data(), stream_data.size(), data->data(), data->size(), ZSTD_btultra);
+		const usz out_size = ZSTD_compressCCtx(m_zc, stream_data.data(), stream_data.size(), data->data(), data->size(), level);
 
 		ensure(!ZSTD_isError(out_size) && out_size);
 
@@ -1284,6 +1308,13 @@ void compressed_zstd_serialization_file_handler::file_writer_thread_op()
 			break;
 		}
 
+#ifdef RPCS3_UWP
+		if (m_uwp_snapshot)
+		{
+			m_uwp_snapshot->append(*m_file, *data);
+			continue;
+		}
+#endif
 		m_file->write(*data);
 	}
 }
